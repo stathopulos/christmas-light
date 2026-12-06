@@ -1,0 +1,190 @@
+(version 1)
+# JLCPCB design rules for KiCad 10: 2 layers, 1 oz copper + Economic PCBA.
+# Sources (verified 2026-12-06):
+#   - https://jlcpcb.com/capabilities/pcb-capabilities
+#   - https://jlcpcb.com/capabilities/pcb-assembly-capabilities
+# Standard (non-economic) backup lives at ../JLCPCB-2L-standard.kicad_dru.
+# General minimums (electrical clearance, copper-to-edge, general hole clearances,
+# and solder mask settings) live in Board Setup (see ../README.md) so they never
+# weaken stricter net-class or board-level rules.
+#
+# Errors = JLCPCB Economic PCBA / fab limit. Warnings = allowed, but costs extra or advisory.
+# Later rules win when several match the same constraint; keep the order.
+
+# --- Copper ------------------------------------------------------------------
+
+(rule "JLC min track width"
+	(severity error)
+	(condition "A.Type == 'Track' && A.Width < 0.1mm")
+	(constraint track_width (min 0.1mm)))
+
+# --- Holes & Slots -----------------------------------------------------------
+
+(rule "JLC via min hole"
+	(severity error)
+	(condition "A.Type == 'Via' && A.Hole < 0.15mm")
+	(constraint hole_size (min 0.15mm)))
+
+(rule "JLC via max hole"
+	(severity error)
+	(condition "A.Type == 'Via' && A.Hole > 6.3mm")
+	(constraint hole_size (max 6.3mm)))
+
+(rule "JLC pad drilled hole min"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.Hole_Size_X > 0mm && (A.Hole_Size_X < 0.15mm || A.Hole_Size_Y < 0.15mm)")
+	(constraint hole_size (min 0.15mm)))
+
+(rule "JLC pad round hole max"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.Hole_Size_X == A.Hole_Size_Y && A.Hole_Size_X > 6.3mm")
+	(constraint hole_size (max 6.3mm)))
+
+(rule "JLC NPTH min diameter"
+	(severity error)
+	(condition "A.Type == 'Pad' && !A.isPlated() && A.Hole_Size_X > 0mm && A.Hole_Size_X == A.Hole_Size_Y && A.Hole_Size_X < 0.5mm")
+	(constraint hole_size (min 0.5mm)))
+
+(rule "JLC plated slot min width"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.isPlated() && A.Hole_Size_X != A.Hole_Size_Y && (A.Hole_Size_X < 0.5mm || A.Hole_Size_Y < 0.5mm)")
+	(constraint hole_size (min 0.5mm)))
+
+(rule "JLC plated slot min length (2x width)"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.isPlated() && A.Hole_Size_X != A.Hole_Size_Y")
+	(constraint assertion "(A.Hole_Size_X >= 2 * A.Hole_Size_Y) || (A.Hole_Size_Y >= 2 * A.Hole_Size_X)"))
+
+(rule "JLC NPTH slot min width"
+	(severity error)
+	(condition "A.Type == 'Pad' && !A.isPlated() && A.Hole_Size_X != A.Hole_Size_Y && (A.Hole_Size_X < 1.0mm || A.Hole_Size_Y < 1.0mm)")
+	(constraint hole_size (min 1.0mm)))
+
+(rule "JLC pad hole to hole"
+	(severity error)
+	(condition "A.Type == 'Pad' && B.Type == 'Pad'")
+	(constraint hole_to_hole (min 0.45mm)))
+
+# --- Vias & Annular Rings ----------------------------------------------------
+
+(rule "JLC via min diameter"
+	(severity error)
+	(condition "A.Type == 'Via' && A.Diameter < 0.25mm")
+	(constraint via_diameter (min 0.25mm)))
+
+(rule "JLC via annular ring"
+	(severity error)
+	(condition "A.Type == 'Via' && A.Diameter < A.Hole + 0.1mm")
+	(constraint annular_width (min 0.05mm)))
+
+(rule "JLC PTH pad annular ring"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.isPlated()")
+	(constraint annular_width (min 0.18mm)))
+
+(rule "JLC NPTH pad annular ring (recommended)"
+	(severity warning)
+	(condition "A.Type == 'Pad' && !A.isPlated() && A.Hole_Size_X > 0mm && (A.Size_X > A.Hole_Size_X || A.Size_Y > A.Hole_Size_Y)")
+	(constraint assertion "A.Size_X >= A.Hole_Size_X + 0.9mm && A.Size_Y >= A.Hole_Size_Y + 0.9mm"))
+
+# --- Hole to Copper ----------------------------------------------------------
+
+(rule "JLC PTH hole to track"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.isPlated() && B.Type == 'Track' && A.Net != B.Net")
+	(constraint hole_clearance (min 0.28mm)))
+
+# --- Pads --------------------------------------------------------------------
+
+# Uses physical_clearance so it enforces JLCPCB's 0.15 mm SMD floor without
+# overriding larger net-class electrical clearances (e.g. Default 0.20 mm or HV).
+(rule "JLC SMD pad to pad"
+	(severity error)
+	(layer outer)
+	(condition "A.Pad_Type == 'SMD' && B.Pad_Type == 'SMD' && A.Net != B.Net")
+	(constraint physical_clearance (min 0.15mm)))
+
+(rule "JLC SMD min pad size"
+	(severity error)
+	(condition "A.Pad_Type == 'SMD' && A.Fabrication_Property != 'BGA pad'")
+	(constraint assertion "A.Size_X >= 0.25mm && A.Size_Y >= 0.25mm"))
+
+(rule "JLC BGA min pad size"
+	(severity error)
+	(condition "A.Pad_Type == 'SMD' && A.Fabrication_Property == 'BGA pad'")
+	(constraint assertion "A.Size_X >= 0.2mm && A.Size_Y >= 0.2mm"))
+
+(rule "JLC BGA pad 0.2-0.25 mm requires ENIG (Economic PCBA: 1.6 mm Green only)"
+	(severity warning)
+	(condition "A.Pad_Type == 'SMD' && A.Fabrication_Property == 'BGA pad' && A.Size_X >= 0.2mm && A.Size_Y >= 0.2mm")
+	(constraint assertion "A.Size_X > 0.25mm && A.Size_Y > 0.25mm"))
+
+# --- Silkscreen --------------------------------------------------------------
+
+(rule "JLC silkscreen text"
+	(severity error)
+	(layer "?.Silkscreen")
+	(condition "A.Type == 'Text' || A.Type == 'Text Box'")
+	(constraint text_thickness (min 0.15mm))
+	(constraint text_height (min 1mm)))
+
+# Advisory: KiCad KLC library footprints default to 0.12 mm silkscreen strokes.
+(rule "JLC silkscreen graphic line width"
+	(severity warning)
+	(condition "A.Type == 'Graphic' && (A.Layer == 'F.Silkscreen' || A.Layer == 'B.Silkscreen') && A.Line_Width > 0mm")
+	(constraint assertion "A.Line_Width >= 0.15mm"))
+
+(rule "JLC pad to silkscreen"
+	(severity error)
+	(layer outer)
+	(condition "A.Type == 'Pad' && B.Layer == '?.Silkscreen'")
+	(constraint silk_clearance (min 0.15mm)))
+
+# --- Economic PCBA restrictions ----------------------------------------------
+
+# Assumes assembly on F.Cu; change B.Cu to F.Cu if assembling on the bottom side only.
+# DNP and non-position-file footprints (e.g. mounting holes, logos) are exempted.
+(rule "JLC Economic PCBA: single-sided assembly only (no populated footprints on B.Cu)"
+	(severity error)
+	(layer B.Cu)
+	(condition "A.Type == 'Footprint' && !A.Do_not_Populate && !A.Exclude_From_Position_Files")
+	(constraint disallow footprint))
+
+(rule "JLC Economic PCBA: minimum package is 0402 (no 0201/01005)"
+	(severity error)
+	(condition "A.Type == 'Footprint' && !A.Do_not_Populate && !A.Exclude_From_Position_Files && (A.Library_Link == '*_0201*' || A.Library_Link == '*_01005*' || A.Library_Link == '*:0201*' || A.Library_Link == '*:01005*' || A.Library_Link == '*-0201*' || A.Library_Link == '*-01005*')")
+	(constraint disallow footprint))
+
+(rule "JLC Economic PCBA: castellated holes not supported"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.Fabrication_Property == 'Castellated pad'")
+	(constraint disallow pad))
+
+(rule "JLC Economic PCBA: gold fingers / edge connectors not supported"
+	(severity error)
+	(condition "A.Type == 'Pad' && A.Pad_Type == 'Edge connector'")
+	(constraint disallow pad))
+
+(rule "JLC Economic PCBA: standard stackup only (no blind/buried/micro vias)"
+	(severity error)
+	(condition "A.Type == 'Via' && (A.isBlindBuriedVia() || A.isMicroVia())")
+	(constraint disallow via))
+
+(rule "JLC Economic PCBA: via in SMD pad (wicks solder unless paid Via-in-Pad)"
+	(severity warning)
+	(condition "A.Type == 'Via' && B.Pad_Type == 'SMD' && A.Net == B.Net && B.Fabrication_Property != 'Heatsink pad'")
+	(constraint physical_hole_clearance (min 0.001mm)))
+
+# --- Cost warnings (vias) ----------------------------------------------------
+# Uses assertion constraints so cost warnings never downgrade hard hole_size or
+# via_diameter errors and never weaken stricter Board Setup minimums.
+
+(rule "JLC via hole below 0.2 mm costs extra"
+	(severity warning)
+	(condition "A.Type == 'Via' && A.Hole >= 0.15mm && A.Hole < 0.2mm")
+	(constraint assertion "A.Hole >= 0.2mm"))
+
+(rule "JLC via 0.2/0.25 mm hole needs 0.45 mm diameter, else costs extra"
+	(severity warning)
+	(condition "A.Type == 'Via' && A.Hole >= 0.2mm && A.Hole < 0.3mm && A.Diameter >= 0.25mm")
+	(constraint assertion "A.Diameter >= 0.45mm"))
