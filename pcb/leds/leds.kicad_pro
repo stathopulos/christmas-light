@@ -50,11 +50,438 @@
         "silk_text_thickness": 0.15,
         "silk_text_upright": false,
         "zones": {
-          "min_clearance": 0.5
+          "min_clearance": 0.0
         }
       },
-      "diff_pair_dimensions": [],
-      "drc_exclusions": [],
+      "diff_pair_dimensions": [
+        {
+          "gap": 0.0,
+          "via_gap": 0.0,
+          "width": 0.0
+        }
+      ],
+      "drc_exclusions": [
+        [
+          "clearance|143500000|100500000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|8ebf09b1-5784-4122-a3f5-e6748cd30c01",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|143500000|93900000|1b9f8100-72fb-4eaf-aba1-4237fc3070d1|4eeb9b11-840c-47a2-bb10-d63ff185b14e",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|143500000|95700000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|511f44df-d0c3-4b42-ad1a-ed9cf4b3a07d",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|144400000|110700000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|85c0d5c2-eec6-4519-8aa2-fe94afc8cedc",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|144800000|108700000|4e0b554f-035c-43ca-b765-a2922ceb60bc|4eeb9b11-840c-47a2-bb10-d63ff185b14e",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|146300000|106500000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|8448f414-817b-46c8-9d0b-0743caf16121",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|146300000|112900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|b3616eb9-e481-44fc-828a-8bc3faad1447",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|146500000|100500000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|d780d814-8aae-4f30-ae4c-afa7bf0aad28",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|147400000|93900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|7786432c-1a54-45db-bbe3-acb33d9ca5c0",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|148500000|97100000|3151c898-ffe2-488a-9445-842a35f00db7|4eeb9b11-840c-47a2-bb10-d63ff185b14e",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|149700000|105400000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|5bdcd12f-be2b-4376-b199-9914b8221ea6",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|149800000|101400000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|c587f3d9-f27f-4d4a-90fc-115012c0497d",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|149800000|107700000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|d06b000c-19ac-4263-b13e-c22e6ddd85fe",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|150000000|95500000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|fcfa2ec5-d7a7-470c-abc2-afa82a5a8891",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|151900000|96900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|96ce4132-dcfe-4ef9-bc4e-0166cae08772",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|152200000|115200000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|b31d0fb3-8d69-4fe9-bf75-62d676decf3a",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|152800000|93900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|8690ba01-0a90-4e64-8ea7-0292d32c4b79",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|155500000|106500000|29fe859d-7e26-420d-ba36-60630f292990|4eeb9b11-840c-47a2-bb10-d63ff185b14e",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|155500000|112900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|e342a74c-d185-4cd1-9852-0872277869e6",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|155800000|100300000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|68b8233e-39bc-455a-8f8c-12556ccefa66",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|156100000|95700000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|69ac458a-f577-481d-8017-9694caf802d3",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|156500000|93900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|8194c145-baef-4c2f-b707-477df1c197d5",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|159700000|101400000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|9130b8f8-d230-4adc-9c25-702f2721fffe",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|159700000|110900000|2fef3c8f-174e-427a-8e5e-455a0ccdcfd7|4eeb9b11-840c-47a2-bb10-d63ff185b14e",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|159700000|95400000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|89ad3d87-183f-44eb-a785-2a232f2d8d2c",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|159800000|99200000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|68b218a3-3307-41d7-9418-6487806854d6",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|160100000|115500000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|a48eb197-7f5b-4e4f-b925-70312623fee6",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|162100000|94800000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|bbeb93e6-a8f7-4421-b21a-3f5111070920",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|163600000|101700000|08fe71f3-9bf4-4845-a879-3d95c711889e|4eeb9b11-840c-47a2-bb10-d63ff185b14e",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|164000000|113900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|c41f5e80-c695-4e9e-9a48-80a3e7675844",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|164100000|98800000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|556d0ef7-c3b5-47a6-99e9-cd3dce73b165",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|165300000|97300000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|dc588cd4-c796-4689-a500-a7e76e9f4a62",
+          "Silkscreen Clearance"
+        ],
+        [
+          "clearance|165700000|94900000|4eeb9b11-840c-47a2-bb10-d63ff185b14e|63913995-1d68-46ab-a0f4-27ed21c3ad04",
+          "Silkscreen Clearance"
+        ],
+        [
+          "silk_overlap|140350000|100750000|d9facf99-4758-43c0-9215-6a982b2e065b|893e0192-c16c-4a4c-af1e-4cfca0bfc443",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|102950000|c05e1c84-7025-4b5c-81ea-215d01281ba8|932f90ac-c067-4e35-9cf1-817dd49d63b1",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|103850000|e30a6be6-dd30-49fa-bd9e-0f331e793983|932f90ac-c067-4e35-9cf1-817dd49d63b1",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|106150000|e30a6be6-dd30-49fa-bd9e-0f331e793983|bd0db4a7-63be-4279-871e-de9159e31d2e",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|107050000|c859c10b-a082-4588-8def-798cdcaa324f|bd0db4a7-63be-4279-871e-de9159e31d2e",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|109250000|6fd704a0-104d-4197-b6e4-dcd400b90d35|d6bc9cc6-63d1-47fd-876e-5aa4f762e0f4",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|110150000|6cc01766-1690-4ed9-842c-fec88001a02d|d6bc9cc6-63d1-47fd-876e-5aa4f762e0f4",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|112450000|6cc01766-1690-4ed9-842c-fec88001a02d|d05342b2-491a-4d0d-bf69-1d2a940bf30d",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|113350000|0e8be9f0-7649-4a13-b54c-ff789c969d78|d05342b2-491a-4d0d-bf69-1d2a940bf30d",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|96650000|71358235-af36-4216-8dfc-46a8884d637f|cfc15433-9df3-4352-81c9-11fbf2948f1c",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|97550000|b7e3128f-24f0-4600-9af2-215d68e12018|cfc15433-9df3-4352-81c9-11fbf2948f1c",
+          ""
+        ],
+        [
+          "silk_overlap|140350000|99850000|b7e3128f-24f0-4600-9af2-215d68e12018|893e0192-c16c-4a4c-af1e-4cfca0bfc443",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|100750000|66e7b087-1b7d-4d2f-b081-1037ced8cc0b|1bc278b7-069b-4d31-b9cf-87fb9e426eff",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|102950000|74ae6750-b04a-49d7-977f-bea9b0f836a7|3caa83da-faf6-4368-9d8b-772d930d44b8",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|103850000|3d8b14f2-ec4e-4f11-8f99-64852a6aacd7|3caa83da-faf6-4368-9d8b-772d930d44b8",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|106150000|3d8b14f2-ec4e-4f11-8f99-64852a6aacd7|7f2cca1d-8fb4-4c1a-8958-ecbe939159ca",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|107050000|722ef3fb-612b-4e0d-b79a-47af93cf0477|7f2cca1d-8fb4-4c1a-8958-ecbe939159ca",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|109250000|afa33583-f2c1-4917-bd35-47accd701b0d|fc0c7c37-ec4c-4c3d-bde0-f3f826ba0a34",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|110150000|e60bc318-fdf2-42bc-9916-ea8648dec4c6|fc0c7c37-ec4c-4c3d-bde0-f3f826ba0a34",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|112450000|e60bc318-fdf2-42bc-9916-ea8648dec4c6|9e309ca2-9b87-42d8-bdee-535a71a82a60",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|113350000|cf278075-e417-452f-8ac4-ae60a7901753|9e309ca2-9b87-42d8-bdee-535a71a82a60",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|96650000|6397fa49-e75e-479a-9392-a879a105a1a0|e1529b4b-a73c-415d-b716-884480a26d6f",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|97550000|f0cb0b71-d8d7-4f9f-bd38-21dd6a737dab|e1529b4b-a73c-415d-b716-884480a26d6f",
+          ""
+        ],
+        [
+          "silk_overlap|145250000|99850000|f0cb0b71-d8d7-4f9f-bd38-21dd6a737dab|1bc278b7-069b-4d31-b9cf-87fb9e426eff",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|100750000|24b2c447-13b1-47cf-aa47-6d8de73ef60d|7ab5d010-557b-493c-b468-8d9dbf21da64",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|102950000|1cc64c78-7dc2-4833-8530-7535d2595d1b|b2cdb94e-dc23-47b1-b2e8-8c2d9306655b",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|103850000|dd64f6bf-4fb9-4565-aea2-78828c71d9f3|b2cdb94e-dc23-47b1-b2e8-8c2d9306655b",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|106150000|dd64f6bf-4fb9-4565-aea2-78828c71d9f3|b728425e-1e6b-4c60-a594-598372a0988d",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|107050000|7615aaed-f9a1-4e42-9f47-c0410b06f831|b728425e-1e6b-4c60-a594-598372a0988d",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|109250000|ce356b53-7bc1-4165-bac0-60b47f99ae9a|a839d3c7-d630-4ab2-ae7c-559d4d5e1565",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|110150000|d4edd6ea-97b6-4fc7-ac64-f7ed24bb067d|a839d3c7-d630-4ab2-ae7c-559d4d5e1565",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|112450000|d4edd6ea-97b6-4fc7-ac64-f7ed24bb067d|c38b8f83-6b6c-4a54-ae48-81bfb15d6670",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|113350000|a4952e1a-b0ae-486b-83c1-4008876f5bfa|c38b8f83-6b6c-4a54-ae48-81bfb15d6670",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|96650000|1a8b8713-67a9-4979-9fe7-c13dfe1984b7|4ec8e3b5-3b2c-4f53-a14d-ed5c32fdacc5",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|97550000|e2beeab7-af3e-4350-8b75-7bf8ec6e9731|4ec8e3b5-3b2c-4f53-a14d-ed5c32fdacc5",
+          ""
+        ],
+        [
+          "silk_overlap|149800000|99850000|e2beeab7-af3e-4350-8b75-7bf8ec6e9731|7ab5d010-557b-493c-b468-8d9dbf21da64",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|100750000|44b87763-a4df-4e72-9174-7b4ef4bc1d68|a1e088ba-859e-4925-ba86-e35f7e7d79ad",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|102950000|41a4bc3c-ae3c-40b4-92d8-8206dcb333ce|3eb396ac-a4d6-46e3-ae3f-860797468564",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|103850000|8ce4a389-5314-432e-943e-9a8905fd5537|3eb396ac-a4d6-46e3-ae3f-860797468564",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|106150000|8ce4a389-5314-432e-943e-9a8905fd5537|0cccf22c-9ff3-4dca-8c2a-c91e01719adb",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|107050000|43cfa45c-63b2-48a2-adeb-1f0566237343|0cccf22c-9ff3-4dca-8c2a-c91e01719adb",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|109250000|5fcc1f79-a44c-4a7c-85ff-98572106998c|87a1df56-2bdb-4080-b4d0-02f69d004430",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|110150000|6ac891b0-858c-44ff-8125-fa5336388916|87a1df56-2bdb-4080-b4d0-02f69d004430",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|112450000|6ac891b0-858c-44ff-8125-fa5336388916|1eed778e-14f0-4ec4-9748-68f0508ad909",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|113350000|dbd23073-47e1-4b31-943e-69864d36ee04|1eed778e-14f0-4ec4-9748-68f0508ad909",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|96650000|a26cabac-7bea-4ec0-be0b-7b9b81d65ad2|8118ece3-362a-433d-afd4-d2ba7071eac8",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|97550000|7e3a8d0e-bd5f-48f6-96f1-96391d222c0e|8118ece3-362a-433d-afd4-d2ba7071eac8",
+          ""
+        ],
+        [
+          "silk_overlap|154700000|99850000|7e3a8d0e-bd5f-48f6-96f1-96391d222c0e|a1e088ba-859e-4925-ba86-e35f7e7d79ad",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|100750000|1e89e7e1-f174-47ac-926b-a6d4258879a8|447bc216-cc1b-43bd-8cb4-a99dcc3e0b18",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|102950000|ea18ffe9-33ad-49e7-8ece-70e8fd771389|a9a9ee2c-0a3e-4f2c-a8db-bdf73ee31015",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|103850000|894be01d-e53d-4771-9d17-617fe33d8458|a9a9ee2c-0a3e-4f2c-a8db-bdf73ee31015",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|106150000|894be01d-e53d-4771-9d17-617fe33d8458|4d7b6cee-c5c0-4b5a-83cb-6e113ca2b3a3",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|107050000|b59bfb30-3205-4659-a1ab-dcb80586c5bd|4d7b6cee-c5c0-4b5a-83cb-6e113ca2b3a3",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|109250000|c3b97c56-bcb9-4ceb-a9ad-3f57ed28bca7|a3039e6d-1fa2-4e8d-81fa-b55f9d37fee4",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|110150000|ea298897-d344-4ab3-9f30-13b619bd5ee6|a3039e6d-1fa2-4e8d-81fa-b55f9d37fee4",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|112450000|ea298897-d344-4ab3-9f30-13b619bd5ee6|9638329d-7c1e-48c8-a021-b9ccb572fe9b",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|113350000|210c7a7e-3fa4-4114-9757-91f12061663b|9638329d-7c1e-48c8-a021-b9ccb572fe9b",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|96650000|0e519097-0a6a-4a9c-9207-83b997314412|91a9c0f5-e445-4caf-8b63-0c3352be7f3f",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|97550000|402f6433-a09a-4be0-ae5d-9e417cffc6d7|91a9c0f5-e445-4caf-8b63-0c3352be7f3f",
+          ""
+        ],
+        [
+          "silk_overlap|159250000|99850000|402f6433-a09a-4be0-ae5d-9e417cffc6d7|447bc216-cc1b-43bd-8cb4-a99dcc3e0b18",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|100750000|e2fb14f0-5130-41d0-81a1-1ae2fbbec300|559e8358-2f99-4072-9209-1f3acdb1e4bc",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|102950000|4a26d60d-808f-43f9-b757-76a3425052e3|0d8662a4-038e-48b6-85cf-63e348a47371",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|103850000|05271add-0ad9-425f-8734-fd0e3c4364cd|0d8662a4-038e-48b6-85cf-63e348a47371",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|106150000|05271add-0ad9-425f-8734-fd0e3c4364cd|5a202e35-4cf4-4067-8aed-6c1bac3114ce",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|107050000|e7a20608-e960-4b0a-9599-23b1d3e7c442|5a202e35-4cf4-4067-8aed-6c1bac3114ce",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|109250000|0614d50f-4de4-48a6-b0c6-2b042bd37b0a|0bdf06cc-b736-498f-ba37-7c14b5821351",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|110150000|0cfe492c-7055-4eaf-a09f-6532bfbf62fe|0bdf06cc-b736-498f-ba37-7c14b5821351",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|112450000|0cfe492c-7055-4eaf-a09f-6532bfbf62fe|fe95be67-f9f6-465c-9166-5c3215d97197",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|113350000|6b9f8fa8-a415-4aa8-ba64-74db2aeb49ed|fe95be67-f9f6-465c-9166-5c3215d97197",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|96650000|17415076-f617-473b-ab69-66e36146b81d|076eb14a-77ce-444f-8e2f-b5e4eee9e1e0",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|97550000|02ebc454-3860-4de4-878d-e2eebe4582a8|076eb14a-77ce-444f-8e2f-b5e4eee9e1e0",
+          ""
+        ],
+        [
+          "silk_overlap|164150000|99850000|02ebc454-3860-4de4-878d-e2eebe4582a8|559e8358-2f99-4072-9209-1f3acdb1e4bc",
+          ""
+        ]
+      ],
       "meta": {
         "version": 2
       },
@@ -187,7 +614,12 @@
           "td_width_to_size_filter_ratio": 0.9
         }
       ],
-      "track_widths": [],
+      "track_widths": [
+        0.0,
+        1.0,
+        1.5,
+        2.0
+      ],
       "tuning_pattern_settings": {
         "diff_pair_defaults": {
           "corner_radius_percentage": 80,
@@ -214,7 +646,12 @@
           "spacing": 0.6
         }
       },
-      "via_dimensions": [],
+      "via_dimensions": [
+        {
+          "diameter": 0.0,
+          "drill": 0.0
+        }
+      ],
       "zones_allow_external_fillets": false
     },
     "ipc2581": {
@@ -508,7 +945,7 @@
     "last_paths": {
       "idf": "",
       "netlist": "",
-      "plot": "",
+      "plot": "out/",
       "specctra_dsn": "",
       "vrml": ""
     },
@@ -554,22 +991,22 @@
           "show": true
         },
         {
-          "group_by": true,
+          "group_by": false,
           "label": "DNP",
           "name": "${DNP}",
-          "show": true
+          "show": false
         },
         {
-          "group_by": true,
+          "group_by": false,
           "label": "Exclude from BOM",
           "name": "${EXCLUDE_FROM_BOM}",
-          "show": true
+          "show": false
         },
         {
-          "group_by": true,
+          "group_by": false,
           "label": "Exclude from Board",
           "name": "${EXCLUDE_FROM_BOARD}",
-          "show": true
+          "show": false
         },
         {
           "group_by": true,
@@ -582,12 +1019,54 @@
           "label": "Datasheet",
           "name": "Datasheet",
           "show": true
+        },
+        {
+          "group_by": false,
+          "label": "Manufacturer",
+          "name": "Manufacturer",
+          "show": false
+        },
+        {
+          "group_by": false,
+          "label": "Manufacturer Part",
+          "name": "Manufacturer Part",
+          "show": false
+        },
+        {
+          "group_by": false,
+          "label": "Supplier",
+          "name": "Supplier",
+          "show": false
+        },
+        {
+          "group_by": false,
+          "label": "LCSC Part #",
+          "name": "Supplier Part",
+          "show": true
+        },
+        {
+          "group_by": false,
+          "label": "LCSC Part Name",
+          "name": "LCSC Part Name",
+          "show": false
+        },
+        {
+          "group_by": false,
+          "label": "Description",
+          "name": "Description",
+          "show": false
+        },
+        {
+          "group_by": false,
+          "label": "#",
+          "name": "${ITEM_NUMBER}",
+          "show": false
         }
       ],
       "filter_string": "",
       "group_symbols": true,
       "include_excluded_from_bom": true,
-      "name": "Default Editing",
+      "name": "",
       "sort_asc": true,
       "sort_field": "Reference"
     },
@@ -629,13 +1108,18 @@
       {
         "filename": "leds.kicad_sch",
         "name": "leds",
-        "uuid": "00000000-0000-0000-0000-000000000000"
+        "uuid": "1d616597-b537-4463-bf1e-9050bcf38aa9"
       }
     ],
-    "used_designators": "",
+    "used_designators": "J4-6",
     "variants": []
   },
-  "sheets": [],
+  "sheets": [
+    [
+      "1d616597-b537-4463-bf1e-9050bcf38aa9",
+      "leds"
+    ]
+  ],
   "text_variables": {},
   "tuning_profiles": {
     "meta": {
