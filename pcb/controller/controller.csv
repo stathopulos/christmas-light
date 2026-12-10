@@ -1,16 +1,31 @@
-"Supplier Part"
-""
-"C8678"
-"C2827693"
-""
-""
-""
-"C15127"
-""
-""
-""
-"C100024"
-"C5446"
-"C919459"
-"C2681921"
-"C2765186"
+Comment,Designator,Footprint,JLCPCB Part #,Datasheet,Description
+0.1uF,"C1,C12",Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+47nF,C2,Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+10uF,"C3,C6,C9,C11",Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+2.2uF,"C4,C5",Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+1uF,"C7,C8,C13",Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+22uF,"C10,C14",Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+100n,C15,Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+100nF,C16,Capacitor_SMD:C_0402_1005Metric,,,"Unpolarized capacitor, small symbol"
+,D1,EasyEDA_Lib:SMA_L4.3-W2.6-LS5.2-RD,C8678,https://item.szlcsc.com/datasheet/SS34/9178.html,Diode Configuration:Standalone Voltage - Forward(Vf@If):550mV@3A Voltage - DC Reverse(Vr):40V Current - Rectified:3A Reverse Leakage Current (Ir):500uA@40V Operating Junction Temperature Range:-55°C~+125°C Operating Junction Temperature Range:-55°C~+125°C Non
+,D2,EasyEDA_Lib:SOT-666-6_L1.6-W1.2-P0.50-LS1.6-BL,C2827693,https://item.szlcsc.com/datasheet/USBLC6-2P6/2973375.html,Polarity:Unidirectional Reverse Stand-Off Voltage (Vrwm):5V Clamping Voltage:14V Peak Pulse Current (Ipp):5.5A Peak Pulse Power Dissipation (Ppp):80W Voltage - Breakdown:6V Reverse Leakage Current (Ir):80nA Number of Channels:2 Operating Temperature:-55°C~
+KT-0805G,D3,EasyEDA_Lib:LED0805-R-RD,C2297,,"Light emitting diode, small symbol"
+Conn_01x01_Pin,"J1,J2,J3,J4,J5",Connector_Wire:SolderWirePad_1x01_SMD_2x4mm,,,"Generic connector, single row, 01x01, script generated"
+1uH,"L1,L2",EasyEDA_Lib:IND-SMD_L4.5-W4.1_SRP4020TA,C913245,,Inductor
+,Q1,EasyEDA_Lib:SOT-23_L2.9-W1.3-P1.90-LS2.4-BR,C15127,https://item.szlcsc.com/datasheet/AO3401A/15801.html,Number:1 P-Channel Drain to Source Voltage:30V Current - Continuous Drain(Id):4A RDS(on):47mΩ@10V；85mΩ@2.5V；60mΩ@4.5V Pd - Power Dissipation:- Gate Threshold Voltage (Vgs(th)):900mV Gate Charge(Qg):14nC@10V Input Capacitance(Ciss):645pF Reverse Transfer C
+10k,"R1,R5,R6,R12,R13,R17",Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+1k,R2,Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+1.5k,R3,Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+20k,R4,Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+100k,"R7,R9,R14",Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+732k,R8,Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+5.1k,"R10,R11",Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+1Meg,"R15,R16",Resistor_SMD:R_0402_1005Metric,,,"Resistor, small symbol"
+,"SW1,SW2",EasyEDA_Lib:SW-SMD_L3.9-W3.0-P4.45,C720477,https://item.szlcsc.com/datasheet/TS-1088-AR02016/763484.html,"Circuit:SPST Actuator Style:Round Button Operating Force:1.6N Mounting Type:Surface Mount,Vertical Length:3.9mm Width:3mm Switch Height:2mm with Bracket:Without Bracket Contact Current:50mA Voltage Rating:12V Actuator/Cap Color:Black With Lamp:- IP Rating"
+,U1,EasyEDA_Lib:WQFN-16_L3.0-W3.0-P0.50-BL-EP1.7,C2761617,https://www.ti.com/cn/lit/ds/symlink/bq25302.pdf,The Chip Type:Charging IC Voltage - Supply:6.2V Voltage - Supply:6.2V Charge Current - Max:2A Charging Saturation Voltage:4.4V Type of Battery:Lithium Battery Number of Cells:1 Number of Cells:1 Operating Temperature:-40°C~+85°C Operating Temperature:-40°C~+
+,U2,EasyEDA_Lib:SOT-23-5_L2.9-W1.6-P0.95-LS2.8-BR,C100024,https://www.ti.com/cn/lit/ds/symlink/sn74lv1t34.pdf,Input type:- output type:Push-pull Voltage - Supply:1.6V~5.5V Voltage - Supply:1.6V~5.5V Number of Elements:1 Number of Bits per Element:1 Channel Type:Unidirectional Current - Output Low(IOL):8mA Current - Output High(IOH):8mA Logic Family:74LV Operating
+,U3,EasyEDA_Lib:WIFIM-SMD_ESP32-C3-MINI-1,C2838502,https://item.szlcsc.com/datasheet/ESP32-C3-MINI-1-N4/3013227.html,
+,U4,EasyEDA_Lib:SOT-23-3_L3.0-W1.7-P0.95-LS2.9-BR,C236680,https://item.szlcsc.com/datasheet/ME6210A33M3G/236120.html,Output Configuration:Positive Voltage - Supply:18V Output Voltage:3.3V Output Voltage:3.3V Output Current:500mA Power Supply Rejection Ratio (PSRR):- Voltage Dropout:10mV@(10mA) standby current:1.6uA Noise:- Features:Short Circuit Protection Operating Tem
+,U5,EasyEDA_Lib:SOT-563_L1.6-W1.2-P0.50-LS1.6-BR,C919459,https://www.ti.com.cn/cn/lit/ds/symlink/tps61023.pdf?ts=1728812468331&ref_url=https%253A%252F%252Fwww.ti.com.cn%252Fproduct%252Fcn%252FTPS61023,Function:Boost Voltage - Supply:500mV~5.5V Voltage - Supply:500mV~5.5V Output Voltage:2.2V~5.5V Output Voltage:2.2V~5.5V Output Current:3A Frequency - Switching:1MHz Frequency - Switching:1MHz Operating Temperature:-40°C~+125°C@(TJ) Operating Temperature:-4
+,U6,EasyEDA_Lib:CPC-5_L2.6-W2.6-P0.53-LS4.0-BL,C2681921,https://item.szlcsc.com/datasheet/XB7608AJ/2775921.html,The Chip Type:Protection IC Voltage - Supply:2V~6V Voltage - Supply:2V~6V Charge Current - Max:- Charging Saturation Voltage:4.3V End-Off Voltage:2.4V Type of Battery:Lithium Battery Number of Cells:1 Number of Cells:1 Operating Temperature:-40°C~+85°C Oper
+,USB1,EasyEDA_Lib:USB-C-SMD_TYPE-C-16PIN-2MD-073,C2765186,https://item.szlcsc.com/datasheet/TYPE-C%252016PIN%25202MD(073)/2901843.html,"Connector Type:Type-C Protocol Standard:- Gender:Female Mounting Type:Surface Mount, Right Angle Number of Contacts:16P Number of Ports:1 Current Rating-Power:3A Voltage Rating:5V Connect-Disconnect Life:10,000 cycles Supplementary Features:- Center Heigh"

@@ -1,0 +1,6 @@
+Ref,Val,Package,PosX,PosY,Rot,Side
+"TP1","TestPoint","TestPoint_Pad_1.0x1.0mm",146.350000,-96.950000,180.000000,bottom
+"TP2","TestPoint","TestPoint_Pad_1.0x1.0mm",145.650000,-94.950000,180.000000,bottom
+"TP3","TestPoint","TestPoint_Pad_1.0x1.0mm",161.200000,-108.850000,180.000000,bottom
+"TP4","TestPoint","TestPoint_Pad_1.0x1.0mm",137.500000,-104.100000,180.000000,bottom
+"TP5","TestPoint","TestPoint_Pad_1.0x1.0mm",139.600000,-105.450000,180.000000,bottom
