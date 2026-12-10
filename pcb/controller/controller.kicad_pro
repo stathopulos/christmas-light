@@ -62,30 +62,6 @@
       ],
       "drc_exclusions": [
         [
-          "assertion_failure|137950000|100525000|22a9d8ee-8a0e-4a1d-9204-5375bc6c7ed8|00000000-0000-0000-0000-000000000000",
-          "Part in JLC economic PCBA library, slot OK"
-        ],
-        [
-          "assertion_failure|137950000|91875000|65525626-41c3-4a22-88d8-fac846aff6d7|00000000-0000-0000-0000-000000000000",
-          "Part in JLC economic PCBA library, slot OK"
-        ],
-        [
-          "assertion_failure|138650000|111850000|041a0cf1-5c0e-4651-a731-1e1ec90e441f|00000000-0000-0000-0000-000000000000",
-          "Courtyards with lots of space can overlap slightly"
-        ],
-        [
-          "assertion_failure|155750000|100250000|2f894e49-f86f-4f38-b9bb-d572516544c8|00000000-0000-0000-0000-000000000000",
-          "Part in JLC economic PCBA library, slot OK"
-        ],
-        [
-          "copper_edge_clearance|142150000|93275000|2ad2055b-05e6-469d-a2cf-9a9863a4bc67|c6562ee2-2acb-43d3-970c-240688edbb84",
-          "USB Cutout"
-        ],
-        [
-          "copper_edge_clearance|142150000|99135684|ede58892-ce47-4b10-b70b-a199dcacdf42|38a11882-ced4-4120-9ad2-5f8dce724b82",
-          "USB Cutout"
-        ],
-        [
           "courtyards_overlap|136505000|109705000|9d278555-9f0c-4fe0-98cb-9e307ea33f10|aee9d81d-50a0-4916-a70f-457e6bdf0d1f",
           "Courtyards with lots of space can overlap slightly"
         ],
@@ -102,15 +78,7 @@
           "Courtyards with lots of space can overlap slightly"
         ],
         [
-          "courtyards_overlap|144795000|104285000|ab72fe6a-3370-4eb9-8f50-a905add71ba9|c3ffe238-2093-4491-9feb-f9359f7bbbb2",
-          "Courtyards with lots of space can overlap slightly"
-        ],
-        [
           "courtyards_overlap|147515000|114455000|bd0dc3fc-b413-46f2-b839-0ef699550f5b|de2d75ba-30e5-49eb-a5ae-e0338f84dfc4",
-          "Courtyards with lots of space can overlap slightly"
-        ],
-        [
-          "courtyards_overlap|148232716|107855000|3dd66e91-52de-465c-b5f3-030dea89318b|ab72fe6a-3370-4eb9-8f50-a905add71ba9",
           "Courtyards with lots of space can overlap slightly"
         ],
         [
@@ -126,20 +94,8 @@
           "Testpoint not a footprint for PCBA"
         ],
         [
-          "items_not_allowed|145750000|94950000|918a804b-dbd9-452e-8546-2c2ab049f98d|00000000-0000-0000-0000-000000000000",
-          "Testpoint not a footprint for PCBA"
-        ],
-        [
-          "items_not_allowed|146450000|96950000|609902b5-168f-41bc-a7c8-60b06cc7dd98|00000000-0000-0000-0000-000000000000",
-          "Testpoint not a footprint for PCBA"
-        ],
-        [
           "items_not_allowed|161200000|108850000|5ecd5eb0-d12a-4a02-b7e6-ad58fde86fca|00000000-0000-0000-0000-000000000000",
           "Testpoint not a footprint for PCBA"
-        ],
-        [
-          "unconnected_items|146100000|96750000|F.Cu|4|9fe97433-8c35-468f-a876-74a033239d20|717cc134-9cb5-4d56-b68e-9cc5e606e826",
-          "TVS diode pins 1 and 6 are connected internally"
         ]
       ],
       "meta": {
@@ -789,7 +745,7 @@
         "uuid": "1d616597-b537-4463-bf1e-9050bcf38aa9"
       }
     ],
-    "used_designators": "#PWR57,TP1-5",
+    "used_designators": "U4",
     "variants": []
   },
   "sheets": [
