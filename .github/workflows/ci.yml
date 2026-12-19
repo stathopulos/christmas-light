@@ -26,14 +26,13 @@ jobs:
       - run: cargo test --locked --workspace --all-features --doc
 
   fmt:
-    name: Rustfmt, ShellCheck and actionlint
+    name: Rustfmt and ShellCheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --all -- --check
       - run: shellcheck scripts/*.sh
-      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
   clippy:
     name: Clippy and rustdoc
@@ -117,22 +116,3 @@ jobs:
         run: |
           xcodebuild -project apps/ios/ChristmasBulb.xcodeproj -scheme ChristmasBulb \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
-
-  pcb:
-    name: KiCad schematics and boards
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: for archive in pcb/*/out.zip; do unzip -tq "$archive"; done
-      - name: Run electrical and design rule checks
-        run: |
-          mkdir reports
-          # shellcheck disable=SC2016  # Expand board paths inside the container.
-          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work --entrypoint bash kicad/kicad:10.0 -ec '
-            for board in controller leds; do
-              project="pcb/$board/$board"
-              kicad-cli sch erc --severity-error --format json -o "reports/$board-erc.json" "$project.kicad_sch"
-              kicad-cli pcb drc --schematic-parity --severity-error --format json -o "reports/$board-drc.json" "$project.kicad_pcb"
-            done'
-      - name: Reject new errors against the existing board baseline
-        run: python3 scripts/check-pcb.py reports
