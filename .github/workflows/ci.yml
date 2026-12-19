@@ -22,25 +22,28 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
-      - run: cargo nextest run -P ci --all-features && cargo test --doc
+      - run: cargo nextest run -P ci --locked --workspace --all-features
+      - run: cargo test --locked --workspace --all-features --doc
 
   fmt:
-    name: Rustfmt
+    name: Rustfmt and ShellCheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --all -- --check
+      - run: shellcheck scripts/*.sh
 
   clippy:
-    name: Clippy
+    name: Clippy and rustdoc
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux BLE dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 
   coverage:
     name: Code coverage
@@ -54,4 +57,62 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@nextest
-      - run: cargo llvm-cov nextest
+      - run: cargo llvm-cov nextest --locked --workspace --all-features
+
+  features:
+    name: Core features and client without BLE
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check core with no_std, allocation, serialization and std
+        run: |
+          for features in "" alloc serde std; do
+            cargo check --locked -p bulb-core --no-default-features --features "$features"
+          done
+      - run: cargo test --locked -p bulb-client --no-default-features
+
+  web:
+    name: WebAssembly app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - run: cargo clippy --locked -p bulb-web --target wasm32-unknown-unknown -- -D warnings
+      - name: Build release bundle and validate web assets
+        working-directory: crates/bulb-web
+        run: |
+          trunk build --release
+          node --check dist/ble_bridge.js
+          jq -e '.name' dist/manifest.json
+          test -s dist/icon.svg
+      - name: Verify the WASM app mounts in Chrome
+        working-directory: crates/bulb-web/dist
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:8080/ >/dev/null
+          google-chrome --headless --virtual-time-budget=5000 --dump-dom http://127.0.0.1:8080/ > "$RUNNER_TEMP/app.html"
+          grep -q '<canvas id="bulb-canvas"' "$RUNNER_TEMP/app.html"
+
+  ios:
+    name: XCFramework, Swift tests and iOS app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+      - run: scripts/build-ios-xcframework.sh
+      - run: swift test --package-path apps/ios
+      - name: Build unsigned simulator app
+        run: |
+          xcodebuild -project apps/ios/ChristmasBulb.xcodeproj -scheme ChristmasBulb \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
