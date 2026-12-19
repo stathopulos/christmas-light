@@ -1,13 +1,4 @@
 # Rechargable RGB Christmas Bulb
-<!-- <p align="center">
-  <a href="https://kicanvas.org/?repo=https%3A%2F%2Fgithub.com%2Fstathopulos%2Fupdi%2Fblob%2Fmain%2Fpcb%2Fupdi.kicad_pro
-">KiCanvas</a> |
-  <a href="https://kicanvas.org/?repo=https%3A%2F%2Fgithub.com%2Fstathopulos%2Fupdi%2Fblob%2Fmain%2Fpcb%2Fupdi.kicad_sch
-">Schematic</a> |
-  <a href="https://kicanvas.org/?repo=https%3A%2F%2Fgithub.com%2Fstathopulos%2Fupdi%2Fblob%2Fmain%2Fpcb%2Fupdi.kicad_pcb">Board
-</a>
-  &nbsp;&nbsp;
-</p> -->
 > [!NOTE]
 > This is a work-in-progress. I haven't recieved boards yet. There is no firmware, bringup, or control software yet
 
