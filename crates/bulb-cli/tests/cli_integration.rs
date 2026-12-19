@@ -470,6 +470,7 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     let dev_json: Value = serde_json::from_str(&body).unwrap();
     let devs = dev_json["devices"].as_array().unwrap();
     assert_eq!(devs.len(), 2);
+    assert!(devs.iter().all(|dev| dev["telemetry"]["clock_synced"] == true));
     assert_eq!(devs[0]["id"], "sim-1");
     assert_eq!(devs[0]["name"], "Porch Left");
     assert_eq!(devs[1]["id"], "sim-2");
@@ -611,4 +612,8 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
             ..
         }
     ));
+
+    controller.exec_text("name sim-2").await.unwrap();
+    let tree = WsSimTransport::connect(&format!("ws://127.0.0.1:{port}/ws"), Some("sim-2")).await.unwrap();
+    assert_eq!(BulbController::from_transport(Box::new(tree)).info().name, "Tree Top");
 }

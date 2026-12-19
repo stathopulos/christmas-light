@@ -43,14 +43,15 @@ impl BulbController {
 
     /// Sync the host's current local time (`local_minute_of_day` + `unix_secs`) to the bulb.
     pub async fn sync_clock_now(&self) -> Result<String, BulbError> {
+        self.send_command(&Self::local_clock_command()).await
+    }
+
+    /// Initialize a simulator or a connected bulb with the host's wall clock.
+    pub fn local_clock_command() -> Command {
         let now = Local::now();
         let local_minute_of_day = (now.hour() * 60 + now.minute()) as u16;
         let unix_secs = now.timestamp().max(0) as u64;
-        self.send_command(&Command::SyncClock {
-            local_minute_of_day,
-            unix_secs,
-        })
-        .await
+        Command::SyncClock { local_minute_of_day, unix_secs }
     }
 
     /// Encode `cmd` using the binary BLE GATT protocol, send it over the transport,
@@ -125,6 +126,12 @@ impl BulbController {
     /// Parse and execute any command from the shared `bulb_core::text_cmd` grammar across
     /// any transport (Sim, BLE, or WebSocket).
     pub async fn exec_text(&self, line: &str) -> Result<TextResult, BulbError> {
+        // Parse contextual commands (toggle, sleep edits, paint) inside the local store lock.
+        if self.info().kind == TransportKind::Sim {
+            if let Some(result) = self.transport.exec_sim_text(line).await? {
+                return Ok(result);
+            }
+        }
         let current_state = self.read_state().await?;
         let action = parse_text_command(line, &current_state).map_err(BulbError::Command)?;
 

@@ -1,5 +1,6 @@
 //! Local virtual-bulb transport backed by `bulb_core::VirtualBulb` with optional multi-bulb JSON persistence.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,6 +71,21 @@ impl SimStoreFile {
         Ok(store)
     }
 
+    // Lock a stable sibling because saving replaces the JSON file by rename.
+    fn lock(path: &Path) -> Result<File, BulbError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     /// Atomically write the store JSON to disk (creating parent directories as needed).
     pub fn save_to_path(&self, path: &Path) -> Result<(), BulbError> {
         if let Some(parent) = path.parent() {
@@ -93,9 +109,14 @@ impl SimStoreFile {
     /// Find an entry index by id or bulb name (case-insensitive).
     pub fn find_index(&self, selector: &str) -> Option<usize> {
         let needle = selector.trim();
-        self.bulbs.iter().position(|e| {
-            e.id.eq_ignore_ascii_case(needle) || e.bulb.state.name.as_str().eq_ignore_ascii_case(needle)
-        })
+        self.bulbs
+            .iter()
+            .position(|e| e.id.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                self.bulbs
+                    .iter()
+                    .position(|e| e.bulb.state.name.as_str().eq_ignore_ascii_case(needle))
+            })
     }
 
     /// Allocate the next unused `sim-N` identifier.
@@ -143,6 +164,7 @@ impl SimTransport {
     /// - If `device` is `None`, selects `"Porch Left"` (or the first bulb in the store).
     /// - If `device` does not match an existing bulb, creates a new virtual bulb with that name.
     pub fn open(state_file: Option<PathBuf>, device: Option<&str>) -> Result<Self, BulbError> {
+        let _lock = state_file.as_deref().map(SimStoreFile::lock).transpose()?;
         let mut store = match &state_file {
             Some(path) => SimStoreFile::load_or_default(path)?,
             None => SimStoreFile::default_bulbs(),
@@ -205,21 +227,43 @@ impl SimTransport {
         Arc::clone(&self.bulb)
     }
 
-    /// Persist the current bulb snapshot into the JSON store (if configured).
-    fn persist_snapshot(&self, snapshot: VirtualBulb) -> Result<(), BulbError> {
+    /// Apply each mutation to the latest saved state, including ticks from a long-lived watch.
+    fn update<T>(
+        &self,
+        apply: impl FnOnce(&mut VirtualBulb) -> Result<T, BulbError>,
+    ) -> Result<T, BulbError> {
+        let mut bulb = self
+            .bulb
+            .lock()
+            .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
         let Some(path) = &self.state_file else {
-            return Ok(());
+            return apply(&mut bulb);
         };
+        let _lock = SimStoreFile::lock(path)?;
+        let existing = path.try_exists()?;
         let mut store = SimStoreFile::load_or_default(path)?;
-        if let Some(entry) = store.bulbs.iter_mut().find(|e| e.id == self.id) {
-            entry.bulb = snapshot;
+        let entry = match store.bulbs.iter_mut().find(|e| e.id == self.id) {
+            Some(entry) => entry,
+            None => {
+                store.bulbs.push(SimStoreEntry {
+                    id: self.id.clone(),
+                    bulb: bulb.clone(),
+                });
+                store.bulbs.last_mut().unwrap()
+            }
+        };
+        let mut next = if existing {
+            entry.bulb.clone()
         } else {
-            store.bulbs.push(SimStoreEntry {
-                id: self.id.clone(),
-                bulb: snapshot,
-            });
+            bulb.clone()
+        };
+        let result = apply(&mut next)?;
+        if next != entry.bulb {
+            entry.bulb = next.clone();
+            store.save_to_path(path)?;
         }
-        store.save_to_path(path)
+        *bulb = next;
+        Ok(result)
     }
 }
 
@@ -240,22 +284,10 @@ impl BulbTransport for SimTransport {
     }
 
     async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError> {
-        let snapshot = {
-            let mut bulb = self
-                .bulb
-                .lock()
-                .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
+        self.update(|bulb| {
             bulb.handle_gatt_write(payload)?;
-            if self.state_file.is_some() {
-                Some(bulb.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(snap) = snapshot {
-            self.persist_snapshot(snap)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
@@ -289,22 +321,10 @@ impl BulbTransport for SimTransport {
     }
 
     async fn exec_sim_text(&self, line: &str) -> Result<Option<TextResult>, BulbError> {
-        let (result, snapshot) = {
-            let mut bulb = self
-                .bulb
-                .lock()
-                .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
-            let res = execute_text_on_sim(&mut bulb, line).map_err(BulbError::Command)?;
-            let snap = if self.state_file.is_some() {
-                Some(bulb.clone())
-            } else {
-                None
-            };
-            (res, snap)
-        };
-        if let Some(snap) = snapshot {
-            self.persist_snapshot(snap)?;
-        }
-        Ok(Some(result))
+        self.update(|bulb| {
+            execute_text_on_sim(bulb, line)
+                .map(Some)
+                .map_err(BulbError::Command)
+        })
     }
 }
