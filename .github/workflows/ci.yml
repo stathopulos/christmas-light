@@ -33,10 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --all -- --check
       - run: shellcheck scripts/*.sh
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: actionlint
-      - run: actionlint
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
   clippy:
     name: Clippy and rustdoc
