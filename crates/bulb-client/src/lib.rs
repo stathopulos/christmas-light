@@ -38,6 +38,21 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn watch_ticks_keep_other_clients_changes_and_ids_win_over_names() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bulbs.json");
+        let open = |id| SimTransport::open(Some(path.clone()), Some(id)).unwrap();
+        let watch = open("sim-1");
+        let other = BulbController::from_transport(Box::new(open("sim-1")));
+        other.set_power(false).await.unwrap();
+        other.exec_text("name sim-2").await.unwrap();
+        watch.exec_sim_text("sim tick 150ms").await.unwrap();
+        assert!(!decode_state(&watch.read_gatt_state().await.unwrap()).unwrap().power);
+        assert!(!decode_state(&open("sim-1").read_gatt_state().await.unwrap()).unwrap().power);
+        assert_eq!(open("sim-2").info().name, "Tree Top");
+    }
+
+    #[tokio::test]
     async fn sim_transport_gatt_binary_roundtrip() {
         let transport = SimTransport::in_memory("Porch Left");
         assert_eq!(transport.info().name, "Porch Left");

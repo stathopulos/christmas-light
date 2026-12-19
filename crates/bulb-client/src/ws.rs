@@ -294,7 +294,8 @@ impl WsSimTransport {
                 let needle = sel.trim();
                 devices
                     .iter()
-                    .find(|d| d.id.eq_ignore_ascii_case(needle) || d.name.eq_ignore_ascii_case(needle))
+                    .find(|d| d.id.eq_ignore_ascii_case(needle))
+                    .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case(needle)))
                     .or_else(|| {
                         let lower = needle.to_ascii_lowercase();
                         devices
