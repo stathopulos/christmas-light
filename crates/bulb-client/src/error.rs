@@ -1,0 +1,40 @@
+//! Error types for `bulb-client`.
+
+use bulb_core::ProtocolError;
+
+/// Unified error type returned by all transports and `BulbController`.
+#[derive(Debug, thiserror::Error)]
+pub enum BulbError {
+    #[error("protocol error: {0}")]
+    Protocol(ProtocolError),
+
+    #[error("command error: {0}")]
+    Command(String),
+
+    #[error("device not found: {0}")]
+    DeviceNotFound(String),
+
+    #[error("transport error: {0}")]
+    Transport(String),
+
+    #[error("BLE error: {0}")]
+    Ble(String),
+
+    #[error("WebSocket error: {0}")]
+    WebSocket(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("invalid hex payload: {0}")]
+    InvalidHex(String),
+}
+
+impl From<ProtocolError> for BulbError {
+    fn from(err: ProtocolError) -> Self {
+        Self::Protocol(err)
+    }
+}
