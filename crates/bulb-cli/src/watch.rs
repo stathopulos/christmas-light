@@ -83,7 +83,9 @@ async fn watch_loop(
 
         // Advance virtual simulator time between frames for smooth deterministic animation.
         if *kind == TransportKind::Sim {
-            let _ = controller.exec_text(&format!("sim tick {step_ms}ms")).await?;
+            let _ = controller
+                .exec_text(&format!("sim tick {step_ms}ms"))
+                .await?;
         }
 
         // Sleep in interactive mode or when polling live hardware/WS hub.
@@ -141,7 +143,10 @@ pub fn render_dashboard(
     let board_lines = render_led_board(frame, plain);
 
     for i in 0..bulb_lines.len().max(board_lines.len()) {
-        let left = bulb_lines.get(i).map(String::as_str).unwrap_or("                   ");
+        let left = bulb_lines
+            .get(i)
+            .map(String::as_str)
+            .unwrap_or("                   ");
         let right = board_lines.get(i).map(String::as_str).unwrap_or("");
         if plain {
             out.push_str(&format!("  {left}   {right}\n"));
@@ -164,10 +169,7 @@ pub fn render_dashboard(
     );
     let line2 = format!(
         "  Batt: {batt_bar} {:>3}% ({}mV)  |  Draw: {:>3}mA / {}mA  |  Est: {runtime_str}",
-        telemetry.battery_pct,
-        telemetry.battery_mv,
-        telemetry.estimated_ma,
-        state.power_limit_ma
+        telemetry.battery_pct, telemetry.battery_mv, telemetry.estimated_ma, state.power_limit_ma
     );
     let line3 = format!(
         "  Sleep: {sleep_str}  |  Uptime: {}s",
@@ -193,13 +195,34 @@ fn render_giant_bulb(frame: &[Rgbw; LED_COUNT], plain: bool) -> Vec<String> {
     }
 
     let dome_rows = [
-        BulbRow { y: 0, template: "     .-------.     " },
-        BulbRow { y: 0, template: "   .'001111122'.   " },
-        BulbRow { y: 0, template: "  /0000111112222\\  " },
-        BulbRow { y: 1, template: " |000001111122222| " },
-        BulbRow { y: 1, template: " |000001111122222| " },
-        BulbRow { y: 2, template: "  \\0000111112222/  " },
-        BulbRow { y: 2, template: "   '.001111122.'   " },
+        BulbRow {
+            y: 0,
+            template: "     .-------.     ",
+        },
+        BulbRow {
+            y: 0,
+            template: "   .'001111122'.   ",
+        },
+        BulbRow {
+            y: 0,
+            template: "  /0000111112222\\  ",
+        },
+        BulbRow {
+            y: 1,
+            template: " |000001111122222| ",
+        },
+        BulbRow {
+            y: 1,
+            template: " |000001111122222| ",
+        },
+        BulbRow {
+            y: 2,
+            template: "  \\0000111112222/  ",
+        },
+        BulbRow {
+            y: 2,
+            template: "   '.001111122.'   ",
+        },
     ];
 
     let mut lines = Vec::with_capacity(10);
@@ -230,8 +253,12 @@ fn render_giant_bulb(frame: &[Rgbw; LED_COUNT], plain: bool) -> Vec<String> {
         lines.push("     |=======|     ".to_string());
         lines.push("      \\_____/      ".to_string());
     } else {
-        lines.push("     \x1b[48;2;92;96;104m\x1b[38;2;210;214;220m|=======|\x1b[0m     ".to_string());
-        lines.push("     \x1b[48;2;74;78;86m\x1b[38;2;190;194;200m|=======|\x1b[0m     ".to_string());
+        lines.push(
+            "     \x1b[48;2;92;96;104m\x1b[38;2;210;214;220m|=======|\x1b[0m     ".to_string(),
+        );
+        lines.push(
+            "     \x1b[48;2;74;78;86m\x1b[38;2;190;194;200m|=======|\x1b[0m     ".to_string(),
+        );
         lines.push("      \x1b[38;2;130;134;142m\\_____/\x1b[0m      ".to_string());
     }
 

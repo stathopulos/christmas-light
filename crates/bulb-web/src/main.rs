@@ -30,5 +30,7 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    println!("bulb-web is a WebAssembly app. Build with: (cd crates/bulb-web && trunk build --release)");
+    println!(
+        "bulb-web is a WebAssembly app. Build with: (cd crates/bulb-web && trunk build --release)"
+    );
 }

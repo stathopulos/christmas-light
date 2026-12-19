@@ -19,9 +19,9 @@ pub mod hardware;
 pub mod pattern;
 pub mod protocol;
 pub mod sim;
+pub mod state;
 #[cfg(feature = "alloc")]
 pub mod text_cmd;
-pub mod state;
 
 pub use color::{gamma8, Hsv, Rgbw, PALETTE_SWATCHES};
 pub use hardware::{
@@ -37,7 +37,7 @@ pub use protocol::{
 };
 pub use sim::VirtualBulb;
 pub use state::{
-    default_presets, BulbName, BulbState, BuiltinPattern, CustomPattern, CustomStop, DailySchedule,
+    default_presets, BuiltinPattern, BulbName, BulbState, CustomPattern, CustomStop, DailySchedule,
     DeviceTelemetry, LightMode, PaintMotion, PatternParams, PresetSlot, SleepConfig,
     TransitionMode, MAX_CUSTOM_STOPS, MAX_NAME_LEN, PRESET_COUNT,
 };
@@ -231,7 +231,10 @@ mod tests {
     #[test]
     fn schedule_times_countdown_and_fade_from_their_own_boundaries() {
         let mut sim = VirtualBulb::default();
-        sim.apply_command(Command::SyncClock { local_minute_of_day: 960, unix_secs: 0 });
+        sim.apply_command(Command::SyncClock {
+            local_minute_of_day: 960,
+            unix_secs: 0,
+        });
         sim.state.sleep.schedule = DailySchedule {
             enabled: true,
             on_minute: 1020,

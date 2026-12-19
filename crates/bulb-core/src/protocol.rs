@@ -8,9 +8,9 @@ use core::fmt;
 use crate::color::Rgbw;
 use crate::hardware::LED_COUNT;
 use crate::state::{
-    BulbName, BulbState, BuiltinPattern, CustomPattern, CustomStop, DailySchedule,
-    DeviceTelemetry, LightMode, PaintMotion, PatternParams, SleepConfig, TransitionMode,
-    MAX_CUSTOM_STOPS, MAX_NAME_LEN, PRESET_COUNT,
+    BuiltinPattern, BulbName, BulbState, CustomPattern, CustomStop, DailySchedule, DeviceTelemetry,
+    LightMode, PaintMotion, PatternParams, SleepConfig, TransitionMode, MAX_CUSTOM_STOPS,
+    MAX_NAME_LEN, PRESET_COUNT,
 };
 
 #[cfg(feature = "serde")]
@@ -638,9 +638,8 @@ pub fn encode_telemetry(t: &DeviceTelemetry, out: &mut [u8]) -> Result<usize, Pr
     w.push_u8(PROTOCOL_VERSION)?;
     w.push_u16(t.battery_mv)?;
     w.push_u8(t.battery_pct)?;
-    let flags = u8::from(t.charging)
-        | (u8::from(t.is_sleeping) << 1)
-        | (u8::from(t.clock_synced) << 2);
+    let flags =
+        u8::from(t.charging) | (u8::from(t.is_sleeping) << 1) | (u8::from(t.clock_synced) << 2);
     w.push_u8(flags)?;
     w.push_u16(t.estimated_ma)?;
     w.push_u16(t.estimated_runtime_mins)?;

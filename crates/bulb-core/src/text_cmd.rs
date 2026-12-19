@@ -16,7 +16,7 @@ use crate::hardware::{
 use crate::protocol::{encode_command, Command, MAX_PACKET_LEN};
 use crate::sim::VirtualBulb;
 use crate::state::{
-    BulbName, BulbState, BuiltinPattern, CustomPattern, CustomStop, DeviceTelemetry, LightMode,
+    BuiltinPattern, BulbName, BulbState, CustomPattern, CustomStop, DeviceTelemetry, LightMode,
     PaintMotion, SleepConfig, TransitionMode, MAX_CUSTOM_STOPS, PRESET_COUNT,
 };
 
@@ -199,10 +199,7 @@ pub fn execute_text_on_sim(sim: &mut VirtualBulb, input: &str) -> Result<TextRes
             };
             let hex = send_cmd_via_gatt(sim, &cmd)?;
             gatt_hex = Some(hex);
-            format!(
-                "power -> {}",
-                if sim.state.power { "ON" } else { "OFF" }
-            )
+            format!("power -> {}", if sim.state.power { "ON" } else { "OFF" })
         }
         TextAction::Command(cmd) => {
             let hex = send_cmd_via_gatt(sim, &cmd)?;
@@ -225,11 +222,7 @@ pub fn execute_text_on_sim(sim: &mut VirtualBulb, input: &str) -> Result<TextRes
         }
         TextAction::SimBatteryMv(mv) => {
             sim.set_battery_mv(mv);
-            format!(
-                "battery -> {}mV ({}%)",
-                mv,
-                sim.telemetry().battery_pct
-            )
+            format!("battery -> {}mV ({}%)", mv, sim.telemetry().battery_pct)
         }
         TextAction::SimCharging(on) => {
             sim.set_charging(on);
@@ -320,7 +313,12 @@ pub fn format_mode_brief(mode: &LightMode) -> String {
                 transition,
                 speed,
                 ..
-            } => format!("custom:seq({},{} stops,spd={})", transition.slug(), len, speed),
+            } => format!(
+                "custom:seq({},{} stops,spd={})",
+                transition.slug(),
+                len,
+                speed
+            ),
             CustomPattern::Paint3x3 { motion, speed, .. } => {
                 format!("custom:paint3x3({},spd={})", motion.slug(), speed)
             }
@@ -511,7 +509,9 @@ fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, 
                 },
             }))
         }
-        other => Err(format!("unknown custom subcommand '{other}' (use 'sequence' or 'paint')")),
+        other => Err(format!(
+            "unknown custom subcommand '{other}' (use 'sequence' or 'paint')"
+        )),
     }
 }
 
@@ -534,11 +534,16 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
             for tok in &args[1..] {
                 if let Some((k, v)) = tok.split_once('=') {
                     if k.eq_ignore_ascii_case("fade") {
-                        fade = v.trim_end_matches('s').parse().map_err(|_| format!("bad fade '{v}'"))?;
+                        fade = v
+                            .trim_end_matches('s')
+                            .parse()
+                            .map_err(|_| format!("bad fade '{v}'"))?;
                     }
                 }
             }
-            Ok(TextAction::Command(Command::SleepNow { fade_out_secs: fade }))
+            Ok(TextAction::Command(Command::SleepNow {
+                fade_out_secs: fade,
+            }))
         }
         "timer" => {
             let mins_s = args
@@ -548,8 +553,10 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
             for tok in &args[2..] {
                 if let Some((k, v)) = tok.split_once('=') {
                     if k.eq_ignore_ascii_case("fade") {
-                        cfg.fade_out_secs =
-                            v.trim_end_matches('s').parse().map_err(|_| format!("bad fade '{v}'"))?;
+                        cfg.fade_out_secs = v
+                            .trim_end_matches('s')
+                            .parse()
+                            .map_err(|_| format!("bad fade '{v}'"))?;
                     }
                 }
             }
@@ -604,22 +611,30 @@ fn parse_preset_cmd(args: &[String]) -> Result<TextAction, String> {
     match args[0].to_ascii_lowercase().as_str() {
         "save" | "set" => Ok(TextAction::Command(Command::SavePreset { slot })),
         "load" | "recall" | "get" => Ok(TextAction::Command(Command::RecallPreset { slot })),
-        other => Err(format!("unknown preset action '{other}' (use 'save' or 'load')")),
+        other => Err(format!(
+            "unknown preset action '{other}' (use 'save' or 'load')"
+        )),
     }
 }
 
 fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
     if args.is_empty() {
-        return Err("usage: sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>".to_string());
+        return Err(
+            "usage: sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>".to_string(),
+        );
     }
     match args[0].to_ascii_lowercase().as_str() {
         "tick" => {
-            let v = args.get(1).ok_or_else(|| "usage: sim tick <ms|Ns|Nm>".to_string())?;
+            let v = args
+                .get(1)
+                .ok_or_else(|| "usage: sim tick <ms|Ns|Nm>".to_string())?;
             let ms = parse_duration_ms(v)?;
             Ok(TextAction::SimTickMs(ms))
         }
         "battery" | "batt" => {
-            let v = args.get(1).ok_or_else(|| "usage: sim battery <mV>".to_string())?;
+            let v = args
+                .get(1)
+                .ok_or_else(|| "usage: sim battery <mV>".to_string())?;
             let mv: u16 = v
                 .trim_end_matches("mv")
                 .trim_end_matches("mV")
@@ -628,7 +643,9 @@ fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
             Ok(TextAction::SimBatteryMv(mv))
         }
         "charge" | "charging" => {
-            let v = args.get(1).ok_or_else(|| "usage: sim charge <on|off>".to_string())?;
+            let v = args
+                .get(1)
+                .ok_or_else(|| "usage: sim charge <on|off>".to_string())?;
             let on = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes");
             Ok(TextAction::SimCharging(on))
         }
@@ -703,7 +720,9 @@ pub fn parse_single_color(tok: &str) -> Result<Rgbw, String> {
             return Ok(Rgbw::from_kelvin(k));
         }
     }
-    Rgbw::from_hex(tok).ok_or_else(|| format!("invalid color '{tok}' (use #rrggbb, #rrggbbww, 2700k, or named color)"))
+    Rgbw::from_hex(tok).ok_or_else(|| {
+        format!("invalid color '{tok}' (use #rrggbb, #rrggbbww, 2700k, or named color)")
+    })
 }
 
 fn parse_hhmm(s: &str) -> Result<u16, String> {

@@ -7,7 +7,7 @@ use bulb_core::{
         bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
         parse_text_command, TextAction, TextResult, HELP_TEXT,
     },
-    BulbName, BulbState, BuiltinPattern, Command, CustomPattern, CustomStop, DeviceTelemetry,
+    BuiltinPattern, BulbName, BulbState, Command, CustomPattern, CustomStop, DeviceTelemetry,
     LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw, TransitionMode,
     VirtualBulb, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN, PALETTE_SWATCHES, PRESET_COUNT,
 };
@@ -944,7 +944,11 @@ impl AppModel {
                 out_action = out;
                 format!(
                     "power -> {}",
-                    if self.active_state().power { "ON" } else { "OFF" }
+                    if self.active_state().power {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
                 )
             }
             TextAction::Command(cmd) => {
@@ -1359,9 +1363,7 @@ mod tests {
         assert_eq!(m.active_id, "ble:ble-abc");
         assert_eq!(m.active_device().transport(), TransportKind::Ble);
 
-        let (_, out) = m
-            .dispatch_command(Command::Identify, 1000.0)
-            .unwrap();
+        let (_, out) = m.dispatch_command(Command::Identify, 1000.0).unwrap();
         assert!(matches!(
             out,
             Some(OutAction::BleGattWrite { ref device_id, .. }) if device_id == "ble-abc"

@@ -44,9 +44,15 @@ fn blend_over_diffuser(hue: (u8, u8, u8), intensity: f64) -> (u8, u8, u8) {
     const BASE: (f64, f64, f64) = (30.0, 34.0, 43.0);
     let t = intensity.clamp(0.0, 1.0);
     (
-        (BASE.0 + (hue.0 as f64 - BASE.0) * t).round().clamp(0.0, 255.0) as u8,
-        (BASE.1 + (hue.1 as f64 - BASE.1) * t).round().clamp(0.0, 255.0) as u8,
-        (BASE.2 + (hue.2 as f64 - BASE.2) * t).round().clamp(0.0, 255.0) as u8,
+        (BASE.0 + (hue.0 as f64 - BASE.0) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (BASE.1 + (hue.1 as f64 - BASE.1) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (BASE.2 + (hue.2 as f64 - BASE.2) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
     )
 }
 
@@ -405,7 +411,8 @@ pub fn point_to_hue_sat(dx: f64, dy: f64, radius: f64) -> (u16, u8) {
         deg += 360.0;
     }
     let hue = (deg.round() as u16) % 360;
-    let sat = (((dx * dx + dy * dy).sqrt() / radius.max(1.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let sat =
+        (((dx * dx + dy * dy).sqrt() / radius.max(1.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
     (hue, sat)
 }
 
