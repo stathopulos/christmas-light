@@ -380,6 +380,8 @@ pub struct AppModel {
     pub paint_brush: Rgbw,
     /// Console output buffer & history.
     pub console_lines: Vec<String>,
+    pub console_dirty: bool,
+    tick_remainder_ms: f64,
     pub last_gatt_hex: String,
     pub cmd_history: Vec<String>,
     pub history_cursor: Option<usize>,
@@ -460,6 +462,8 @@ impl AppModel {
             paint_motion: PaintMotion::Shimmer,
             paint_speed: 128,
             paint_brush: PALETTE_SWATCHES[3],
+            console_dirty: true,
+            tick_remainder_ms: 0.0,
             console_lines: vec!["type 'help' or 'pattern fire'".to_string()],
             last_gatt_hex: String::new(),
             cmd_history: Vec::new(),
@@ -507,7 +511,10 @@ impl AppModel {
 
     /// Tick all in-WASM `VirtualBulb` simulators forward by `delta_ms` and ease PCB overlay alpha.
     pub fn tick(&mut self, delta_ms: f64) {
-        let dt_u64 = delta_ms.clamp(0.0, 250.0) as u64;
+        // Carry fractional milliseconds across frames, including gaps when the tab is hidden.
+        let elapsed = delta_ms.max(0.0) + self.tick_remainder_ms;
+        let dt_u64 = elapsed.round() as u64;
+        self.tick_remainder_ms = elapsed - dt_u64 as f64;
         if dt_u64 > 0 {
             for dev in &mut self.devices {
                 if let BulbBackend::LocalSim(ref mut sim) = dev.backend {
@@ -984,6 +991,7 @@ impl AppModel {
     }
 
     pub fn push_console_log(&mut self, input: &str, response: &str) {
+        self.console_dirty = true;
         if !input.is_empty() {
             self.console_lines.push(format!("> {input}"));
         }
@@ -1204,6 +1212,32 @@ pub fn pct_from_u8(v: u8) -> u8 {
 mod tests {
     use super::*;
     use bulb_core::{encode_state, encode_telemetry};
+
+    #[test]
+    fn timer_tracks_fractional_frames_and_suspended_tabs() {
+        let mut model = AppModel::new(false);
+        model.execute_text_cmd("sleep timer 1 fade=0", 0.0).unwrap();
+        for _ in 0..3600 {
+            model.tick(1000.0 / 60.0);
+        }
+        assert!(model.active_telemetry().is_sleeping);
+        assert_eq!(model.active_telemetry().uptime_secs, 60);
+        model.tick(30_000.0);
+        assert_eq!(model.active_telemetry().uptime_secs, 90);
+    }
+
+    #[test]
+    fn capped_console_still_signals_new_output() {
+        let mut model = AppModel::new(false);
+        for _ in 0..80 {
+            model.push_console_log("", "old");
+        }
+        model.console_dirty = false;
+        model.push_console_log("status", "new");
+        assert!(model.console_dirty);
+        assert_eq!(model.console_lines.len(), 80);
+        assert_eq!(model.console_lines.last().unwrap(), "new");
+    }
 
     #[test]
     fn default_model_has_two_virtual_bulbs() {
