@@ -1,0 +1,4 @@
+module BulbFFI {
+    header "bulb_ffi.h"
+    export *
+}
