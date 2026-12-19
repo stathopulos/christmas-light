@@ -12,7 +12,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bulb_client::{
-    decode_hex, encode_hex, BulbController, BulbError, WsClientMessage, WsDeviceSnapshot, WsServerMessage,
+    decode_hex, encode_hex, BulbController, BulbError, WsClientMessage, WsDeviceSnapshot,
+    WsServerMessage,
 };
 use bulb_core::text_cmd::execute_text_on_sim;
 use bulb_core::{BuiltinPattern, Command, VirtualBulb, MAX_PACKET_LEN};
@@ -125,12 +126,21 @@ fn find_entry_index(entries: &[HubEntry], selector: Option<&str>) -> Option<usiz
         Some(needle) => entries
             .iter()
             .position(|e| e.id.eq_ignore_ascii_case(needle))
-            .or_else(|| entries.iter().position(|e| e.bulb.state.name.as_str().eq_ignore_ascii_case(needle)))
             .or_else(|| {
-                let lower = needle.to_ascii_lowercase();
                 entries
                     .iter()
-                    .position(|e| e.bulb.state.name.as_str().to_ascii_lowercase().contains(&lower))
+                    .position(|e| e.bulb.state.name.as_str().eq_ignore_ascii_case(needle))
+            })
+            .or_else(|| {
+                let lower = needle.to_ascii_lowercase();
+                entries.iter().position(|e| {
+                    e.bulb
+                        .state
+                        .name
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .contains(&lower)
+                })
             }),
     }
 }
@@ -178,7 +188,8 @@ pub fn spawn_ticker(hub: Arc<SimHub>) -> tokio::task::JoinHandle<()> {
                     let prev_power = entry.bulb.state.power;
                     let prev_sleep = entry.bulb.is_sleeping;
                     entry.bulb.tick(250);
-                    if entry.bulb.state.power != prev_power || entry.bulb.is_sleeping != prev_sleep {
+                    if entry.bulb.state.power != prev_power || entry.bulb.is_sleeping != prev_sleep
+                    {
                         if let Ok(hex) = read_char_hex(&entry.bulb, "state") {
                             changed_states.push((entry.id.clone(), hex));
                         }

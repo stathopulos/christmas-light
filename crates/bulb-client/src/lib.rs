@@ -47,8 +47,16 @@ mod tests {
         other.set_power(false).await.unwrap();
         other.exec_text("name sim-2").await.unwrap();
         watch.exec_sim_text("sim tick 150ms").await.unwrap();
-        assert!(!decode_state(&watch.read_gatt_state().await.unwrap()).unwrap().power);
-        assert!(!decode_state(&open("sim-1").read_gatt_state().await.unwrap()).unwrap().power);
+        assert!(
+            !decode_state(&watch.read_gatt_state().await.unwrap())
+                .unwrap()
+                .power
+        );
+        assert!(
+            !decode_state(&open("sim-1").read_gatt_state().await.unwrap())
+                .unwrap()
+                .power
+        );
         assert_eq!(open("sim-2").info().name, "Tree Top");
     }
 
@@ -89,7 +97,9 @@ mod tests {
         let frame_bytes = transport.read_gatt_frame().await.unwrap();
         assert_eq!(frame_bytes.len(), 36);
         let frame = decode_frame(&frame_bytes).unwrap();
-        assert!(frame.iter().any(|px| px.r > 0 || px.g > 0 || px.b > 0 || px.w > 0));
+        assert!(frame
+            .iter()
+            .any(|px| px.r > 0 || px.g > 0 || px.b > 0 || px.w > 0));
     }
 
     #[tokio::test]
@@ -99,9 +109,12 @@ mod tests {
 
         // Open default "Porch Left", change color & brightness.
         {
-            let transport = SimTransport::open(Some(state_path.clone()), Some("Porch Left")).unwrap();
+            let transport =
+                SimTransport::open(Some(state_path.clone()), Some("Porch Left")).unwrap();
             let ctrl = BulbController::connect(Box::new(transport)).await.unwrap();
-            ctrl.set_solid_color(Rgbw::new(255, 64, 16, 8)).await.unwrap();
+            ctrl.set_solid_color(Rgbw::new(255, 64, 16, 8))
+                .await
+                .unwrap();
             ctrl.set_brightness(140).await.unwrap();
         }
 

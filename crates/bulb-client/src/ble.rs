@@ -118,9 +118,10 @@ pub async fn connect_ble(
             Some(sel) => {
                 let s = sel.trim();
                 id.eq_ignore_ascii_case(s)
-                    || local_name
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(s) || n.to_ascii_lowercase().contains(&s.to_ascii_lowercase()))
+                    || local_name.as_deref().is_some_and(|n| {
+                        n.eq_ignore_ascii_case(s)
+                            || n.to_ascii_lowercase().contains(&s.to_ascii_lowercase())
+                    })
             }
             None => has_service,
         };

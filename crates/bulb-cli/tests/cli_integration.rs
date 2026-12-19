@@ -83,7 +83,11 @@ fn single_shot_json_commands_and_state_file_persistence() {
 
     // List default virtual bulbs
     let out = run_bulb(&["--state-file", sf_str, "devices", "--json"]);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let devices: Vec<BulbDeviceInfo> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(devices.len(), 2);
     assert_eq!(devices[0].name, "Porch Left");
@@ -92,7 +96,11 @@ fn single_shot_json_commands_and_state_file_persistence() {
 
     // Set solid color on default bulb ("Porch Left")
     let out = run_bulb(&["--state-file", sf_str, "color", "#ff6600", "--json"]);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
     assert!(res.ok);
     assert!(res.gatt_hex.is_some());
@@ -232,7 +240,11 @@ fn single_shot_json_commands_and_state_file_persistence() {
         "gold",
         "--json",
     ]);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let seq_res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
     assert!(matches!(
         seq_res.state.mode,
@@ -332,7 +344,10 @@ quit
 
     // Line 11 (index 11): invalid command produces ok=false JSON without aborting REPL
     assert_eq!(parsed[11]["ok"], Value::Bool(false));
-    assert!(parsed[11]["error"].as_str().unwrap().contains("unknown command"));
+    assert!(parsed[11]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown command"));
 
     // Line 12 (index 12): `presets` still ran after the error!
     let presets_res: TextResult = serde_json::from_value(parsed[12].clone()).unwrap();
@@ -438,7 +453,13 @@ fn ble_inspect_dumps_exact_gatt_hex_without_mutating_state() {
 async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     let port = free_local_port();
     let child = Command::new(BULB_BIN)
-        .args(["sim-server", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .args([
+            "sim-server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -470,7 +491,9 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     let dev_json: Value = serde_json::from_str(&body).unwrap();
     let devs = dev_json["devices"].as_array().unwrap();
     assert_eq!(devs.len(), 2);
-    assert!(devs.iter().all(|dev| dev["telemetry"]["clock_synced"] == true));
+    assert!(devs
+        .iter()
+        .all(|dev| dev["telemetry"]["clock_synced"] == true));
     assert_eq!(devs[0]["id"], "sim-1");
     assert_eq!(devs[0]["name"], "Porch Left");
     assert_eq!(devs[1]["id"], "sim-2");
@@ -523,7 +546,9 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     let ws_transport = WsSimTransport::connect(&ws_url, Some("Porch Left"))
         .await
         .unwrap();
-    let controller = BulbController::connect(Box::new(ws_transport)).await.unwrap();
+    let controller = BulbController::connect(Box::new(ws_transport))
+        .await
+        .unwrap();
     assert_eq!(controller.info().kind, TransportKind::WsSim);
     assert_eq!(controller.read_state().await.unwrap().brightness, 150);
 
@@ -551,7 +576,10 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     assert!(matches!(parsed_first, WsServerMessage::Devices { devices } if devices.len() == 2));
 
     let ping_json = serde_json::to_string(&WsClientMessage::Ping).unwrap();
-    ws_stream.send(Message::Text(ping_json.into())).await.unwrap();
+    ws_stream
+        .send(Message::Text(ping_json.into()))
+        .await
+        .unwrap();
 
     let mut saw_pong = false;
     for _ in 0..8 {
@@ -571,7 +599,14 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     // 7. Test `bulb --transport ws` CLI commands (both `ws://.../ws` and `http://...`)
     let http_url = format!("http://127.0.0.1:{port}");
     let out_devs = tokio::task::spawn_blocking(move || {
-        run_bulb(&["--transport", "ws", "--ws-url", &ws_url, "devices", "--json"])
+        run_bulb(&[
+            "--transport",
+            "ws",
+            "--ws-url",
+            &ws_url,
+            "devices",
+            "--json",
+        ])
     })
     .await
     .unwrap();
@@ -614,6 +649,11 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     ));
 
     controller.exec_text("name sim-2").await.unwrap();
-    let tree = WsSimTransport::connect(&format!("ws://127.0.0.1:{port}/ws"), Some("sim-2")).await.unwrap();
-    assert_eq!(BulbController::from_transport(Box::new(tree)).info().name, "Tree Top");
+    let tree = WsSimTransport::connect(&format!("ws://127.0.0.1:{port}/ws"), Some("sim-2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        BulbController::from_transport(Box::new(tree)).info().name,
+        "Tree Top"
+    );
 }

@@ -196,13 +196,11 @@ pub fn normalize_ws_url(raw: &str) -> String {
 /// Query all virtual bulbs currently hosted by a running `bulb sim-server`.
 pub async fn list_ws_devices(ws_url: &str) -> Result<Vec<BulbDeviceInfo>, BulbError> {
     let url = normalize_ws_url(ws_url);
-    let (mut ws_stream, _) = tokio::time::timeout(
-        WS_REQUEST_TIMEOUT,
-        tokio_tungstenite::connect_async(&url),
-    )
-    .await
-    .map_err(|_| BulbError::WebSocket(format!("timed out connecting to {url}")))?
-    .map_err(|e| BulbError::WebSocket(format!("failed to connect to {url}: {e}")))?;
+    let (mut ws_stream, _) =
+        tokio::time::timeout(WS_REQUEST_TIMEOUT, tokio_tungstenite::connect_async(&url))
+            .await
+            .map_err(|_| BulbError::WebSocket(format!("timed out connecting to {url}")))?
+            .map_err(|e| BulbError::WebSocket(format!("failed to connect to {url}: {e}")))?;
 
     let devices = tokio::time::timeout(WS_REQUEST_TIMEOUT, async {
         while let Some(msg) = ws_stream.next().await {
@@ -260,13 +258,11 @@ impl WsSimTransport {
     /// Connect to a `bulb sim-server` WebSocket endpoint and select a bulb by id or name.
     pub async fn connect(ws_url: &str, device_selector: Option<&str>) -> Result<Self, BulbError> {
         let url = normalize_ws_url(ws_url);
-        let (ws_stream, _) = tokio::time::timeout(
-            WS_REQUEST_TIMEOUT,
-            tokio_tungstenite::connect_async(&url),
-        )
-        .await
-        .map_err(|_| BulbError::WebSocket(format!("timed out connecting to {url}")))?
-        .map_err(|e| BulbError::WebSocket(format!("failed to connect to {url}: {e}")))?;
+        let (ws_stream, _) =
+            tokio::time::timeout(WS_REQUEST_TIMEOUT, tokio_tungstenite::connect_async(&url))
+                .await
+                .map_err(|_| BulbError::WebSocket(format!("timed out connecting to {url}")))?
+                .map_err(|e| BulbError::WebSocket(format!("failed to connect to {url}: {e}")))?;
 
         let (mut write, mut read) = ws_stream.split();
 
@@ -312,9 +308,7 @@ impl WsSimTransport {
                 .find(|d| d.name.eq_ignore_ascii_case("Porch Left") || d.id == "sim-1")
                 .or_else(|| devices.first())
                 .cloned()
-                .ok_or_else(|| {
-                    BulbError::DeviceNotFound("WS hub has no simulated bulbs".into())
-                })?,
+                .ok_or_else(|| BulbError::DeviceNotFound("WS hub has no simulated bulbs".into()))?,
         };
 
         let device_id = selected.id.clone();

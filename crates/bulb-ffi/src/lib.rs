@@ -15,7 +15,7 @@ use std::slice;
 
 use bulb_core::text_cmd::{execute_text_on_sim, parse_text_command, TextAction, TextResult};
 use bulb_core::{
-    decode_state, decode_telemetry, encode_command, encode_frame, BulbState, BuiltinPattern,
+    decode_state, decode_telemetry, encode_command, encode_frame, BuiltinPattern, BulbState,
     Command, PatternEngine, Rgbw, VirtualBulb, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID,
     CHAR_TELEMETRY_UUID, LED_COUNT, MAX_PACKET_LEN, PALETTE_SWATCHES, SERVICE_UUID,
 };
@@ -50,7 +50,10 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 // Compile-time guarantee that static C UUID strings stay identical to `bulb-core`.
 const _: () = {
-    assert!(bytes_eq(SERVICE_UUID_CSTR.to_bytes(), SERVICE_UUID.as_bytes()));
+    assert!(bytes_eq(
+        SERVICE_UUID_CSTR.to_bytes(),
+        SERVICE_UUID.as_bytes()
+    ));
     assert!(bytes_eq(
         CHAR_COMMAND_UUID_CSTR.to_bytes(),
         CHAR_COMMAND_UUID.as_bytes()
@@ -367,13 +370,7 @@ pub unsafe extern "C" fn bulb_render_frame_json(
 /// # Safety
 /// `out_rgb_3` must be `NULL` or valid for writes of 3 bytes.
 #[no_mangle]
-pub unsafe extern "C" fn bulb_rgbw_to_srgb_preview(
-    r: u8,
-    g: u8,
-    b: u8,
-    w: u8,
-    out_rgb_3: *mut u8,
-) {
+pub unsafe extern "C" fn bulb_rgbw_to_srgb_preview(r: u8, g: u8, b: u8, w: u8, out_rgb_3: *mut u8) {
     ffi_guard_unit(|| {
         if out_rgb_3.is_null() {
             return;
@@ -801,8 +798,12 @@ mod tests {
         let tel_len =
             unsafe { bulb_sim_read_telemetry_gatt(sim, tel_raw.as_mut_ptr(), tel_raw.len()) };
         assert_eq!(tel_len, 23);
-        let decoded_tel_str =
-            unsafe { take_owned_c_string(bulb_decode_telemetry_json(tel_raw.as_ptr(), tel_len as usize)) };
+        let decoded_tel_str = unsafe {
+            take_owned_c_string(bulb_decode_telemetry_json(
+                tel_raw.as_ptr(),
+                tel_len as usize,
+            ))
+        };
         let decoded_tel: DeviceTelemetry = serde_json::from_str(&decoded_tel_str).unwrap();
         assert_eq!(decoded_tel.battery_mv, 4050);
         assert_eq!(decoded_tel.hw_rev, 1);
@@ -875,7 +876,16 @@ mod tests {
         assert_eq!(n, 6);
 
         // Non-GATT queries return negative (-4)
-        for non_cmd in ["status", "help", "frame", "patterns", "presets", "sim tick 1s", "ble on", "bogus_cmd"] {
+        for non_cmd in [
+            "status",
+            "help",
+            "frame",
+            "patterns",
+            "presets",
+            "sim tick 1s",
+            "ble on",
+            "bogus_cmd",
+        ] {
             let c = CString::new(non_cmd).unwrap();
             let rc = unsafe {
                 bulb_parse_text_cmd_to_gatt(
@@ -905,12 +915,7 @@ mod tests {
         // Too-small buffer returns -3
         assert_eq!(
             unsafe {
-                bulb_parse_text_cmd_to_gatt(
-                    line.as_ptr(),
-                    state_json.as_ptr(),
-                    buf.as_mut_ptr(),
-                    2,
-                )
+                bulb_parse_text_cmd_to_gatt(line.as_ptr(), state_json.as_ptr(), buf.as_mut_ptr(), 2)
             },
             BULB_ERR_PROTOCOL
         );
@@ -936,9 +941,8 @@ mod tests {
         assert_eq!(decode_frame(&raw).unwrap(), expected);
 
         // Identify flash mode
-        let rc_id = unsafe {
-            bulb_render_frame_json(state_json.as_ptr(), 0, true, 255, raw.as_mut_ptr())
-        };
+        let rc_id =
+            unsafe { bulb_render_frame_json(state_json.as_ptr(), 0, true, 255, raw.as_mut_ptr()) };
         assert_eq!(rc_id, 36);
         let expected_id = PatternEngine::render_frame(&state, 0, true, 255);
         assert_eq!(decode_frame(&raw).unwrap(), expected_id);
@@ -1025,11 +1029,18 @@ mod tests {
             unsafe { bulb_sim_render_frame(sim, 2500, sim_frame.as_mut_ptr()) },
             36
         );
-        let state_json = CString::new(unsafe { take_owned_c_string(bulb_sim_state_json(sim)) }).unwrap();
+        let state_json =
+            CString::new(unsafe { take_owned_c_string(bulb_sim_state_json(sim)) }).unwrap();
         let mut direct_frame = [0u8; 36];
         assert_eq!(
             unsafe {
-                bulb_render_frame_json(state_json.as_ptr(), 2500, false, 255, direct_frame.as_mut_ptr())
+                bulb_render_frame_json(
+                    state_json.as_ptr(),
+                    2500,
+                    false,
+                    255,
+                    direct_frame.as_mut_ptr(),
+                )
             },
             36
         );
@@ -1173,7 +1184,12 @@ mod tests {
                 BULB_ERR_NULL_OR_UTF8
             );
             assert_eq!(
-                bulb_parse_text_cmd_to_gatt(valid_line.as_ptr(), ptr::null(), ptr::null_mut(), buf.len()),
+                bulb_parse_text_cmd_to_gatt(
+                    valid_line.as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    buf.len()
+                ),
                 BULB_ERR_NULL_OR_UTF8
             );
             assert_eq!(
@@ -1241,10 +1257,22 @@ mod tests {
 
             // Non-null sim with NULL / invalid UTF-8 line returns ok=false JSON
             let sim = bulb_sim_new(ptr::null());
-            assert_eq!(bulb_sim_write_gatt(sim, ptr::null(), 4), BULB_ERR_NULL_OR_UTF8);
-            assert_eq!(bulb_sim_read_state_gatt(sim, ptr::null_mut(), 128), BULB_ERR_NULL_OR_UTF8);
-            assert_eq!(bulb_sim_read_telemetry_gatt(sim, ptr::null_mut(), 128), BULB_ERR_NULL_OR_UTF8);
-            assert_eq!(bulb_sim_render_frame(sim, 0, ptr::null_mut()), BULB_ERR_NULL_OR_UTF8);
+            assert_eq!(
+                bulb_sim_write_gatt(sim, ptr::null(), 4),
+                BULB_ERR_NULL_OR_UTF8
+            );
+            assert_eq!(
+                bulb_sim_read_state_gatt(sim, ptr::null_mut(), 128),
+                BULB_ERR_NULL_OR_UTF8
+            );
+            assert_eq!(
+                bulb_sim_read_telemetry_gatt(sim, ptr::null_mut(), 128),
+                BULB_ERR_NULL_OR_UTF8
+            );
+            assert_eq!(
+                bulb_sim_render_frame(sim, 0, ptr::null_mut()),
+                BULB_ERR_NULL_OR_UTF8
+            );
 
             let null_line_json = take_owned_c_string(bulb_sim_exec_text_cmd(sim, ptr::null()));
             let null_line_res: TextResult = serde_json::from_str(&null_line_json).unwrap();
@@ -1341,12 +1369,17 @@ mod tests {
 
         for cmd in commands {
             let json = CString::new(serde_json::to_string(&cmd).unwrap()).unwrap();
-            let n = unsafe { bulb_encode_command_json(json.as_ptr(), gatt.as_mut_ptr(), gatt.len()) };
+            let n =
+                unsafe { bulb_encode_command_json(json.as_ptr(), gatt.as_mut_ptr(), gatt.len()) };
             assert!(n > 0, "failed to encode {cmd:?}");
             assert_eq!(decode_command(&gatt[..n as usize]).unwrap(), cmd);
-            assert_eq!(unsafe { bulb_sim_write_gatt(sim, gatt.as_ptr(), n as usize) }, 0);
+            assert_eq!(
+                unsafe { bulb_sim_write_gatt(sim, gatt.as_ptr(), n as usize) },
+                0
+            );
 
-            let sn = unsafe { bulb_sim_read_state_gatt(sim, state_raw.as_mut_ptr(), state_raw.len()) };
+            let sn =
+                unsafe { bulb_sim_read_state_gatt(sim, state_raw.as_mut_ptr(), state_raw.len()) };
             assert!(sn > 0);
             let decoded: BulbState = serde_json::from_str(&unsafe {
                 take_owned_c_string(bulb_decode_state_json(state_raw.as_ptr(), sn as usize))

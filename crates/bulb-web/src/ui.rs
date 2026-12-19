@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use bulb_core::{
-    index_to_designator, xy_to_index, BulbName, BuiltinPattern, Command, CustomStop, LightMode,
+    index_to_designator, xy_to_index, BuiltinPattern, BulbName, Command, CustomStop, LightMode,
     PaintMotion, Rgbw, TransitionMode, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID,
     CHAR_TELEMETRY_UUID, GRID_HEIGHT, GRID_WIDTH, LED_COUNT, MAX_CUSTOM_STOPS, PALETTE_SWATCHES,
     PRESET_COUNT, SERVICE_UUID,
@@ -380,7 +380,9 @@ impl AppController {
                     if let Ok(he) = el.dyn_into::<HtmlElement>() {
                         let _ = he.style().set_property(
                             "background",
-                            &format!("linear-gradient(90deg, #e8edf5 0%, rgb({hr},{hg},{hb}) 100%)"),
+                            &format!(
+                                "linear-gradient(90deg, #e8edf5 0%, rgb({hr},{hg},{hb}) 100%)"
+                            ),
                         );
                     }
                 }
@@ -541,7 +543,11 @@ impl AppController {
         if let Some(el) = doc.get_element_by_id("brush-eraser") {
             toggle_class(&el, "active", self.model.paint_brush == Rgbw::BLACK);
         }
-        set_input_value(&doc, "brush-custom-in", &rgbw_to_hex_rgb(self.model.paint_brush));
+        set_input_value(
+            &doc,
+            "brush-custom-in",
+            &rgbw_to_hex_rgb(self.model.paint_brush),
+        );
         for (m, _, _) in PAINT_MOTIONS {
             if let Some(el) = doc.get_element_by_id(&format!("pm-{}", m.slug())) {
                 toggle_class(&el, "active", self.model.paint_motion == m);
@@ -640,10 +646,7 @@ impl AppController {
 
         if let Some(chg_btn) = doc.get_element_by_id("btn-sim-charge") {
             let is_sim = transport == TransportKind::Sim;
-            let _ = chg_btn.set_attribute(
-                "style",
-                if is_sim { "" } else { "display:none;" },
-            );
+            let _ = chg_btn.set_attribute("style", if is_sim { "" } else { "display:none;" });
             toggle_class(&chg_btn, "active", telem.charging);
         }
 
@@ -682,10 +685,8 @@ impl AppController {
                     let _ = st.set_property("--glow-r", &glow.r.to_string());
                     let _ = st.set_property("--glow-g", &glow.g.to_string());
                     let _ = st.set_property("--glow-b", &glow.b.to_string());
-                    let _ = st.set_property(
-                        "--glow-a",
-                        &format!("{:.3}", 0.08 + glow.intensity * 0.42),
-                    );
+                    let _ = st
+                        .set_property("--glow-a", &format!("{:.3}", 0.08 + glow.intensity * 0.42));
                 }
             }
         }
@@ -1171,7 +1172,10 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
 
     // WebSocket Sim-Server button
     on_event(app, &doc, "btn-ws", "click", |ctrl, _ev| {
-        if matches!(ctrl.model.ws_status, WsStatus::Connected | WsStatus::Connecting) {
+        if matches!(
+            ctrl.model.ws_status,
+            WsStatus::Connected | WsStatus::Connecting
+        ) {
             bridge::disconnect_ws();
         } else {
             let url = ctrl.model.ws_url.clone();
@@ -1732,7 +1736,9 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
             ctrl.send_command(Command::Wake);
         } else {
             let fade = ctrl.model.active_state().sleep.fade_out_secs;
-            ctrl.send_command(Command::SleepNow { fade_out_secs: fade });
+            ctrl.send_command(Command::SleepNow {
+                fade_out_secs: fade,
+            });
         }
         ctrl.sync_ui();
     })?;
@@ -1871,8 +1877,16 @@ fn pick_wheel_at(ctrl: &mut AppController, client_x: f64, client_y: f64) {
     }
 }
 
-fn paint_cell_at_point(ctrl: &mut AppController, client_x: f64, client_y: f64, force_activate: bool) {
-    let Some(el) = ctrl.document.element_from_point(client_x as f32, client_y as f32) else {
+fn paint_cell_at_point(
+    ctrl: &mut AppController,
+    client_x: f64,
+    client_y: f64,
+    force_activate: bool,
+) {
+    let Some(el) = ctrl
+        .document
+        .element_from_point(client_x as f32, client_y as f32)
+    else {
         return;
     };
     let Some(cell) = el.closest("[data-led-idx]").ok().flatten() else {

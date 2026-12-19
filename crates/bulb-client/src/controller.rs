@@ -5,7 +5,7 @@ use bulb_core::text_cmd::{
     HELP_TEXT,
 };
 use bulb_core::{
-    decode_frame, decode_state, decode_telemetry, encode_command, BulbState, BuiltinPattern,
+    decode_frame, decode_state, decode_telemetry, encode_command, BuiltinPattern, BulbState,
     Command, DeviceTelemetry, PatternEngine, PatternParams, Rgbw, LED_COUNT, MAX_PACKET_LEN,
 };
 use chrono::{Local, Timelike};
@@ -51,7 +51,10 @@ impl BulbController {
         let now = Local::now();
         let local_minute_of_day = (now.hour() * 60 + now.minute()) as u16;
         let unix_secs = now.timestamp().max(0) as u64;
-        Command::SyncClock { local_minute_of_day, unix_secs }
+        Command::SyncClock {
+            local_minute_of_day,
+            unix_secs,
+        }
     }
 
     /// Encode `cmd` using the binary BLE GATT protocol, send it over the transport,
@@ -138,7 +141,9 @@ impl BulbController {
         match action {
             TextAction::Help => {
                 let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&current_state, &telemetry).await?;
+                let frame = self
+                    .read_frame_or_render(&current_state, &telemetry)
+                    .await?;
                 Ok(TextResult {
                     ok: true,
                     message: HELP_TEXT.to_string(),
@@ -150,7 +155,9 @@ impl BulbController {
             }
             TextAction::Status => {
                 let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&current_state, &telemetry).await?;
+                let frame = self
+                    .read_frame_or_render(&current_state, &telemetry)
+                    .await?;
                 Ok(TextResult {
                     ok: true,
                     message: format_status(&current_state, &telemetry),
@@ -174,7 +181,9 @@ impl BulbController {
             }
             TextAction::Patterns => {
                 let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&current_state, &telemetry).await?;
+                let frame = self
+                    .read_frame_or_render(&current_state, &telemetry)
+                    .await?;
                 let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
                 Ok(TextResult {
                     ok: true,
@@ -190,7 +199,9 @@ impl BulbController {
                     return Ok(res);
                 }
                 let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&current_state, &telemetry).await?;
+                let frame = self
+                    .read_frame_or_render(&current_state, &telemetry)
+                    .await?;
                 let active = current_state
                     .active_preset
                     .map(|slot| format!("slot {}", slot + 1))
@@ -242,7 +253,9 @@ impl BulbController {
                 let n = encode_command(&cmd, &mut buf)?;
                 let hex = bytes_to_hex(&buf[..n]);
                 let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&current_state, &telemetry).await?;
+                let frame = self
+                    .read_frame_or_render(&current_state, &telemetry)
+                    .await?;
                 Ok(TextResult {
                     ok: true,
                     message: format!("gatt ({n} bytes): {hex}"),

@@ -3,21 +3,16 @@
 //! Renders bit-for-bit identical frames on ESP32-C3 firmware, CLI, Web WASM, and iOS.
 
 use crate::color::{gamma8, Rgbw};
-use crate::hardware::{
-    apply_power_limit, index_to_xy, CENTER_LED_INDEX, LED_COUNT, PERIMETER_CW,
-};
+use crate::hardware::{apply_power_limit, index_to_xy, CENTER_LED_INDEX, LED_COUNT, PERIMETER_CW};
 use crate::state::{
-    BulbState, BuiltinPattern, CustomPattern, LightMode, PaintMotion, PatternParams,
-    TransitionMode,
+    BuiltinPattern, BulbState, CustomPattern, LightMode, PaintMotion, PatternParams, TransitionMode,
 };
 
 /// 64-entry quarter-wave sine LUT (`0..=127`) for smooth `sin8` (`0..=255`).
 const QUARTER_SIN: [u8; 65] = [
-    0, 3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46,
-    49, 51, 54, 57, 60, 63, 65, 68, 71, 73, 76, 78, 81, 83, 85, 88,
-    90, 92, 94, 96, 98, 100, 102, 104, 106, 107, 109, 111, 112, 113, 115, 116,
-    117, 118, 120, 121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127,
-    127,
+    0, 3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46, 49, 51, 54, 57, 60, 63, 65, 68, 71,
+    73, 76, 78, 81, 83, 85, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 107, 109, 111, 112, 113,
+    115, 116, 117, 118, 120, 121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127, 127,
 ];
 
 /// Fast `no_std` sine wave mapping phase `0..=255` to `0..=255` (centered at 128).
@@ -127,7 +122,11 @@ impl PatternEngine {
     }
 }
 
-fn render_builtin(pattern: BuiltinPattern, params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
+fn render_builtin(
+    pattern: BuiltinPattern,
+    params: &PatternParams,
+    time_ms: u64,
+) -> [Rgbw; LED_COUNT] {
     match pattern {
         BuiltinPattern::Solid => [params.primary; LED_COUNT],
         BuiltinPattern::Fire => render_fire(params, time_ms),
@@ -218,7 +217,10 @@ fn render_candle(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
         } else {
             80
         };
-        let color = params.primary.lerp(params.secondary, ((combined as u16 * wick_bonus) / 255) as u8);
+        let color = params.primary.lerp(
+            params.secondary,
+            ((combined as u16 * wick_bonus) / 255) as u8,
+        );
         frame[i] = color.scale(level);
         i += 1;
     }
@@ -313,7 +315,10 @@ fn render_aurora(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
         let w1 = sin8(p1);
         let w2 = sin8(p2);
 
-        let c = params.primary.lerp(params.secondary, w1).lerp(mid_accent, w2 / 2);
+        let c = params
+            .primary
+            .lerp(params.secondary, w1)
+            .lerp(mid_accent, w2 / 2);
         let shimmer = 140u8.saturating_add(((w2 as u16 * params.intensity as u16) / 510) as u8);
         frame[i] = c.scale(shimmer);
         i += 1;
