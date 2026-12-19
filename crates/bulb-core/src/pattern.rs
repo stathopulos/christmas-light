@@ -86,7 +86,7 @@ impl PatternEngine {
         identify_active: bool,
         fade_scale: u8,
     ) -> [Rgbw; LED_COUNT] {
-        if identify_active {
+        if identify_active && fade_scale != 0 {
             let phase = (time_ms / 140) % 2;
             let c = if phase == 0 {
                 Rgbw::new(180, 200, 255, 255)

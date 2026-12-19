@@ -173,7 +173,9 @@ impl VirtualBulb {
                 }
             }
             Command::Identify => {
-                self.identify_remaining_ms = 1_680; // 6 crisp pulses
+                if !self.is_sleeping {
+                    self.identify_remaining_ms = 1_680; // 6 crisp pulses
+                }
             }
             Command::SetPowerLimit { limit_ma } => {
                 self.state.power_limit_ma = limit_ma.clamp(MIN_POWER_LIMIT_MA, MAX_POWER_LIMIT_MA);
@@ -251,7 +253,9 @@ impl VirtualBulb {
         } else {
             estimate_runtime_mins(battery_pct, self.state.battery_capacity_mah, estimated_ma)
         };
-        let sleep_rem_ms = self.sleep_remaining_ms.saturating_add(self.fade_remaining_ms);
+        let sleep_rem_ms = self
+            .sleep_remaining_ms
+            .saturating_add(self.fade_remaining_ms);
         DeviceTelemetry {
             battery_mv,
             battery_pct,
@@ -290,11 +294,7 @@ impl VirtualBulb {
         if delta_ms == 0 {
             return;
         }
-        self.uptime_ms = self.uptime_ms.saturating_add(delta_ms);
-
-        // Identify flash timer
-        self.identify_remaining_ms = self.identify_remaining_ms.saturating_sub(delta_ms);
-
+        let mut remaining_ms = delta_ms;
         // Advance wall clock if synced, evaluating every crossed minute so large ticks don't skip schedules
         if self.clock_synced {
             self.clock_ms_acc = self.clock_ms_acc.saturating_add(delta_ms);
@@ -307,12 +307,31 @@ impl VirtualBulb {
                     let skip_mins = ((mins_elapsed - steps) % 1440) as u16;
                     self.local_minute_of_day = (self.local_minute_of_day + skip_mins) % 1440;
                 }
-                for _ in 0..steps {
+                for minutes_left in (0..steps).rev() {
                     self.local_minute_of_day = (self.local_minute_of_day + 1) % 1440;
-                    self.evaluate_schedule();
+                    let schedule = self.state.sleep.schedule;
+                    if schedule.enabled
+                        && (self.local_minute_of_day == schedule.on_minute
+                            || self.local_minute_of_day == schedule.off_minute)
+                    {
+                        // Only time after this boundary applies to a newly armed timer or fade.
+                        let after_ms = minutes_left * 60_000 + self.clock_ms_acc;
+                        self.advance_interval(remaining_ms - after_ms);
+                        remaining_ms = after_ms;
+                        self.evaluate_schedule();
+                    }
                 }
             }
         }
+
+        self.advance_interval(remaining_ms);
+    }
+
+    fn advance_interval(&mut self, delta_ms: u64) {
+        self.uptime_ms = self.uptime_ms.saturating_add(delta_ms);
+
+        // Identify flash timer
+        self.identify_remaining_ms = self.identify_remaining_ms.saturating_sub(delta_ms);
 
         // Handle active fade-out into deep sleep
         if self.fade_remaining_ms > 0 {
@@ -397,6 +416,7 @@ impl VirtualBulb {
     }
 
     fn enter_deep_sleep(&mut self) {
+        self.identify_remaining_ms = 0;
         self.is_sleeping = true;
         self.state.power = false;
         self.sleep_remaining_ms = 0;
@@ -406,9 +426,6 @@ impl VirtualBulb {
 
     fn evaluate_schedule(&mut self) {
         let sched = self.state.sleep.schedule;
-        if !sched.enabled {
-            return;
-        }
         let now = self.local_minute_of_day;
         if self.last_schedule_minute == Some(now) {
             return;

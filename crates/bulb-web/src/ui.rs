@@ -73,8 +73,6 @@ pub struct AppController {
     pub last_sync_ms: f64,
     pub last_glow_update_ms: f64,
     pub toast_until_ms: f64,
-    /// Last rendered console line count so we only update/scroll when new lines arrive.
-    pub rendered_console_len: usize,
     /// Last active device id synced into the rename input (avoids clobbering typing).
     pub last_rename_dev_id: String,
     pub last_rename_value: String,
@@ -120,7 +118,6 @@ impl AppController {
             last_sync_ms: 0.0,
             last_glow_update_ms: 0.0,
             toast_until_ms: 0.0,
-            rendered_console_len: 0,
             last_rename_dev_id: String::new(),
             last_rename_value: String::new(),
             _closures: Vec::new(),
@@ -243,12 +240,12 @@ impl AppController {
         if let Some(el) = doc.get_element_by_id("console-drawer") {
             toggle_class(&el, "open", self.model.console_open);
         }
-        if self.rendered_console_len != self.model.console_lines.len() {
+        if self.model.console_dirty {
             if let Some(log_el) = doc.get_element_by_id("console-log") {
                 log_el.set_text_content(Some(&self.model.console_lines.join("\n")));
                 log_el.set_scroll_top(log_el.scroll_height());
+                self.model.console_dirty = false;
             }
-            self.rendered_console_len = self.model.console_lines.len();
         }
         if let Some(hex_el) = doc.get_element_by_id("console-hex") {
             if self.model.last_gatt_hex.is_empty() {
@@ -660,8 +657,8 @@ impl AppController {
 
     /// Single 60fps animation frame step.
     pub fn on_animation_frame(&mut self, ts_ms: f64) {
-        let dt = (ts_ms - self.last_frame_ms).clamp(0.0, 120.0);
-        self.last_frame_ms = ts_ms;
+        let dt = (ts_ms - self.last_frame_ms).max(0.0);
+        self.last_frame_ms = self.last_frame_ms.max(ts_ms);
 
         self.model.tick(dt);
 

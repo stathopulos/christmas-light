@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bulb_client::{
-    decode_hex, encode_hex, BulbError, WsClientMessage, WsDeviceSnapshot, WsServerMessage,
+    decode_hex, encode_hex, BulbController, BulbError, WsClientMessage, WsDeviceSnapshot, WsServerMessage,
 };
 use bulb_core::text_cmd::execute_text_on_sim;
 use bulb_core::{BuiltinPattern, Command, VirtualBulb, MAX_PACKET_LEN};
@@ -36,9 +36,12 @@ pub struct SimHub {
 impl SimHub {
     /// Construct a hub pre-populated with "Porch Left" (`sim-1`) and "Tree Top" (`sim-2`).
     pub fn new_default() -> Arc<Self> {
-        let porch = VirtualBulb::new("Porch Left");
+        let mut porch = VirtualBulb::new("Porch Left");
+        let clock = BulbController::local_clock_command();
+        porch.apply_command(clock);
 
         let mut tree = VirtualBulb::new("Tree Top");
+        tree.apply_command(clock);
         tree.apply_command(Command::SetBuiltinPattern {
             pattern: BuiltinPattern::Fire,
             params: BuiltinPattern::Fire.default_params(),
@@ -121,10 +124,8 @@ fn find_entry_index(entries: &[HubEntry], selector: Option<&str>) -> Option<usiz
         None => (!entries.is_empty()).then_some(0),
         Some(needle) => entries
             .iter()
-            .position(|e| {
-                e.id.eq_ignore_ascii_case(needle)
-                    || e.bulb.state.name.as_str().eq_ignore_ascii_case(needle)
-            })
+            .position(|e| e.id.eq_ignore_ascii_case(needle))
+            .or_else(|| entries.iter().position(|e| e.bulb.state.name.as_str().eq_ignore_ascii_case(needle)))
             .or_else(|| {
                 let lower = needle.to_ascii_lowercase();
                 entries
