@@ -1,0 +1,18 @@
+[package]
+name = "bulb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared no_std core protocol, 3x3 SK6812RGBW pattern engine, sleep config, and virtual bulb simulator"
+
+[features]
+default = ["std", "serde"]
+alloc = []
+std = ["alloc"]
+serde = ["dep:serde", "alloc"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
