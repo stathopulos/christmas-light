@@ -1,0 +1,398 @@
+//! `bulb` — CLI, line-oriented REPL, ANSI terminal visualizer, and local Virtual Bulb Hub
+//! for the Rechargeable RGB Christmas Bulb.
+
+mod sim_server;
+mod watch;
+
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use bulb_client::{
+    connect_ble, list_sim_devices, list_ws_devices, scan_ble, BulbController, BulbDeviceInfo,
+    BulbError, BulbTransport, SimTransport, WsSimTransport,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use crate::watch::WatchOptions;
+
+/// Selectable transport backend for the `bulb` CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TransportArg {
+    Sim,
+    Ble,
+    Ws,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "bulb",
+    version,
+    about = "Control, simulate, and visualize Rechargeable RGB Christmas Bulbs"
+)]
+struct Cli {
+    /// Transport backend: local simulator (`sim`), real BLE (`ble`), or WebSocket hub (`ws`).
+    #[arg(long, global = true, value_enum, default_value_t = TransportArg::Sim)]
+    transport: TransportArg,
+
+    /// Target bulb name or device ID (defaults to "Porch Left" in sim mode).
+    #[arg(long, global = true)]
+    device: Option<String>,
+
+    /// Path to multi-bulb simulator state JSON (defaults to ~/.christmas-bulb-sim.json; use "none" for in-memory).
+    #[arg(long, global = true)]
+    state_file: Option<String>,
+
+    /// WebSocket hub URL for `--transport ws`.
+    #[arg(long, global = true, default_value = "ws://127.0.0.1:9753/ws")]
+    ws_url: String,
+
+    /// Emit structured JSON on stdout (NDJSON in `repl`).
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Execute any `bulb_core::text_cmd` command directly.
+    Cmd {
+        #[arg(required = true)]
+        args: Vec<String>,
+    },
+
+    /// List virtual bulbs (sim/ws) or scan nearby BLE Christmas Bulbs.
+    #[command(visible_alias = "scan")]
+    Devices {
+        /// BLE scan timeout in seconds.
+        #[arg(long, default_value_t = 4)]
+        timeout: u64,
+    },
+
+    /// Interactive or piped line-oriented text REPL (NDJSON when combined with `--json`).
+    Repl,
+
+    /// Live animated terminal preview of the glowing bulb and 3x3 LED board.
+    Watch {
+        /// Plain ASCII-only output with zero ANSI escape sequences.
+        #[arg(long)]
+        plain: bool,
+
+        /// Render a fixed number of frames and exit cleanly (for deterministic tests/scripts).
+        #[arg(long)]
+        frames: Option<usize>,
+
+        /// Time step per frame in milliseconds (~67ms = 15fps).
+        #[arg(long, default_value_t = 67)]
+        step_ms: u64,
+    },
+
+    /// Start the local multi-bulb Virtual Bulb Hub (WebSocket `/ws` + CORS HTTP `/api/*`).
+    SimServer {
+        /// Host address to bind.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// TCP port to listen on.
+        #[arg(long, default_value_t = 9753)]
+        port: u16,
+    },
+
+    // --- Convenient top-level text command aliases ---
+    /// Show current bulb state & battery telemetry.
+    Status,
+    /// Turn the bulb ON.
+    On,
+    /// Turn the bulb OFF.
+    Off,
+    /// Toggle bulb power.
+    Toggle,
+    /// Set brightness (`0-100%` or `0-255`).
+    Brightness { args: Vec<String> },
+    /// Set solid RGBW color (`#rrggbb`, `#rrggbbww`, `r g b [w]`, `warm`, `cool`, `2700k`, named).
+    Color { args: Vec<String> },
+    /// Activate a built-in pattern (`pattern fire speed=160 intensity=220`).
+    Pattern { args: Vec<String> },
+    /// Configure custom sequence or 3x3 painted pattern.
+    Custom { args: Vec<String> },
+    /// Configure sleep timer, fade-out, daily schedule, or low-battery cutoff.
+    Sleep { args: Vec<String> },
+    /// Wake the bulb from sleep.
+    Wake,
+    /// Save or load a favorite preset slot (`preset save 1` / `preset load 2`).
+    Preset { args: Vec<String> },
+    /// List stored preset slots.
+    Presets,
+    /// List available built-in patterns.
+    Patterns,
+    /// Flash the bulb to locate it physically.
+    Identify,
+    /// Rename the bulb.
+    Name { args: Vec<String> },
+    /// Inspect the live 3x3 SK6812RGBW LED grid values and current draw.
+    Frame,
+    /// Inspect the exact binary BLE GATT hex packet for a command without sending it.
+    Ble { args: Vec<String> },
+    /// Simulator-only controls (`sim tick 30s`, `sim battery 3250`, `sim charge on`, `sim button`).
+    Sim { args: Vec<String> },
+    /// Set maximum LED rail current cap in mA (`50-720`).
+    Powerlimit { args: Vec<String> },
+    /// Configure Li-ion battery capacity in mAh (`500-30000`).
+    Batterycap { args: Vec<String> },
+    /// Manually set the bulb's local wall clock (`HH:MM`).
+    Clock { args: Vec<String> },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if json_mode {
+                let payload = json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                println!("{payload}");
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), BulbError> {
+    match &cli.command {
+        Commands::SimServer { host, port } => {
+            return sim_server::run_sim_server(host, *port).await;
+        }
+        Commands::Devices { timeout } => {
+            let devices = match cli.transport {
+                TransportArg::Sim => {
+                    let path = resolve_state_file(cli.state_file.as_deref());
+                    list_sim_devices(path.as_deref())?
+                }
+                TransportArg::Ble => scan_ble(Duration::from_secs(*timeout)).await?,
+                TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
+            };
+            print_devices(&devices, cli.json)?;
+            return Ok(());
+        }
+        Commands::Repl => {
+            let controller = connect_controller(&cli, true).await?;
+            return run_repl(&controller, cli.json).await;
+        }
+        Commands::Watch {
+            plain,
+            frames,
+            step_ms,
+        } => {
+            let controller = connect_controller(&cli, false).await?;
+            return watch::run_watch(
+                &controller,
+                WatchOptions {
+                    plain: *plain,
+                    frames: *frames,
+                    step_ms: *step_ms,
+                },
+            )
+            .await;
+        }
+        _ => {}
+    }
+
+    let line = command_to_text_line(&cli.command)
+        .ok_or_else(|| BulbError::Command("no text command specified".into()))?;
+    let controller = connect_controller(&cli, false).await?;
+    let result = controller.exec_text(&line).await?;
+
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{}", result.message);
+    }
+    Ok(())
+}
+
+async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbController, BulbError> {
+    let transport: Box<dyn BulbTransport> = match cli.transport {
+        TransportArg::Sim => {
+            let path = resolve_state_file(cli.state_file.as_deref());
+            Box::new(SimTransport::open(path, cli.device.as_deref())?)
+        }
+        TransportArg::Ble => {
+            let t = connect_ble(cli.device.as_deref(), Duration::from_secs(5)).await?;
+            Box::new(t)
+        }
+        TransportArg::Ws => {
+            let t = WsSimTransport::connect(&cli.ws_url, cli.device.as_deref()).await?;
+            Box::new(t)
+        }
+    };
+    if sync_clock {
+        BulbController::connect(transport).await
+    } else {
+        Ok(BulbController::from_transport(transport))
+    }
+}
+
+fn resolve_state_file(flag: Option<&str>) -> Option<PathBuf> {
+    match flag {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                if let Some(home) = std::env::var_os("HOME") {
+                    Some(PathBuf::from(home).join(rest))
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        None => {
+            if let Some(home) = std::env::var_os("HOME") {
+                Some(PathBuf::from(home).join(".christmas-bulb-sim.json"))
+            } else {
+                Some(PathBuf::from(".christmas-bulb-sim.json"))
+            }
+        }
+    }
+}
+
+fn join_subcmd(head: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head} {}", args.join(" "))
+    }
+}
+
+fn command_to_text_line(cmd: &Commands) -> Option<String> {
+    Some(match cmd {
+        Commands::Cmd { args } => args.join(" "),
+        Commands::Status => "status".to_string(),
+        Commands::On => "on".to_string(),
+        Commands::Off => "off".to_string(),
+        Commands::Toggle => "toggle".to_string(),
+        Commands::Brightness { args } => join_subcmd("brightness", args),
+        Commands::Color { args } => join_subcmd("color", args),
+        Commands::Pattern { args } => join_subcmd("pattern", args),
+        Commands::Custom { args } => join_subcmd("custom", args),
+        Commands::Sleep { args } => join_subcmd("sleep", args),
+        Commands::Wake => "wake".to_string(),
+        Commands::Preset { args } => join_subcmd("preset", args),
+        Commands::Presets => "presets".to_string(),
+        Commands::Patterns => "patterns".to_string(),
+        Commands::Identify => "identify".to_string(),
+        Commands::Name { args } => join_subcmd("name", args),
+        Commands::Frame => "frame".to_string(),
+        Commands::Ble { args } => join_subcmd("ble", args),
+        Commands::Sim { args } => join_subcmd("sim", args),
+        Commands::Powerlimit { args } => join_subcmd("powerlimit", args),
+        Commands::Batterycap { args } => join_subcmd("batterycap", args),
+        Commands::Clock { args } => join_subcmd("clock", args),
+        Commands::Devices { .. }
+        | Commands::Repl
+        | Commands::Watch { .. }
+        | Commands::SimServer { .. } => return None,
+    })
+}
+
+fn print_devices(devices: &[BulbDeviceInfo], json_mode: bool) -> Result<(), BulbError> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(devices)?);
+        return Ok(());
+    }
+    if devices.is_empty() {
+        println!("No Christmas Bulbs found.");
+        return Ok(());
+    }
+    println!("{:<12} {:<24} {:<8} RSSI", "ID", "NAME", "KIND");
+    for d in devices {
+        let rssi = d
+            .rssi
+            .map(|r| format!("{r} dBm"))
+            .unwrap_or_else(|| "-".to_string());
+        println!("{:<12} {:<24} {:<8} {rssi}", d.id, d.name, d.kind);
+    }
+    Ok(())
+}
+
+async fn run_repl(controller: &BulbController, json_mode: bool) -> Result<(), BulbError> {
+    let is_tty = io::stdin().is_terminal();
+    let interactive = is_tty && !json_mode;
+
+    if interactive {
+        let info = controller.info();
+        println!(
+            "Christmas Bulb REPL — connected to \"{}\" ({}, id={})",
+            info.name, info.kind, info.id
+        );
+        println!("Type 'help' for commands, 'quit' or Ctrl-D to exit.");
+    }
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+
+    loop {
+        if interactive {
+            let name = controller.info().name;
+            let mut stdout = io::stdout();
+            write!(stdout, "bulb[{name}]> ")?;
+            stdout.flush()?;
+        }
+
+        let Some(raw_line) = lines.next_line().await? else {
+            if interactive {
+                println!();
+            }
+            break;
+        };
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "quit" | "exit" | ":q"
+        ) {
+            break;
+        }
+
+        match controller.exec_text(trimmed).await {
+            Ok(result) => {
+                if json_mode {
+                    println!("{}", serde_json::to_string(&result)?);
+                } else {
+                    println!("{}", result.message);
+                }
+            }
+            Err(err) => {
+                if json_mode {
+                    let payload = json!({
+                        "ok": false,
+                        "error": err.to_string(),
+                        "line": trimmed,
+                    });
+                    println!("{payload}");
+                } else {
+                    eprintln!("error: {err}");
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

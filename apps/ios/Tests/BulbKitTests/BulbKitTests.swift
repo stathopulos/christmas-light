@@ -1,0 +1,372 @@
+import Foundation
+import XCTest
+@testable import BulbKit
+
+final class BulbKitTests: XCTestCase {
+    // MARK: - Protocol UUIDs & Hardware Geometry
+
+    func testUUIDsMatchProtocolSpec() {
+        XCTAssertEqual(BulbCoreBridge.serviceUUID, "c1050001-b01b-4c48-9a54-786d61730001")
+        XCTAssertEqual(BulbCoreBridge.commandUUID, "c1050002-b01b-4c48-9a54-786d61730001")
+        XCTAssertEqual(BulbCoreBridge.stateUUID, "c1050003-b01b-4c48-9a54-786d61730001")
+        XCTAssertEqual(BulbCoreBridge.telemetryUUID, "c1050004-b01b-4c48-9a54-786d61730001")
+        XCTAssertEqual(BulbCoreBridge.frameUUID, "c1050005-b01b-4c48-9a54-786d61730001")
+    }
+
+    func testSerpentineLedGeometryMatchesRevAPcb() {
+        XCTAssertEqual(BulbHardware.ledCoords.count, 9)
+        XCTAssertEqual(BulbHardware.xyToIndex(x: 2, y: 2), 0) // LED9
+        XCTAssertEqual(BulbHardware.xyToIndex(x: 1, y: 1), 4) // LED5 center
+        XCTAssertEqual(BulbHardware.xyToIndex(x: 0, y: 0), 8) // LED1
+        XCTAssertNil(BulbHardware.xyToIndex(x: 3, y: 0))
+
+        XCTAssertEqual(BulbHardware.indexToDesignator(0), "LED9")
+        XCTAssertEqual(BulbHardware.indexToDesignator(4), "LED5")
+        XCTAssertEqual(BulbHardware.indexToDesignator(8), "LED1")
+
+        // Bijection across all 9 grid positions
+        var seen = Set<Int>()
+        for y in 0..<3 {
+            for x in 0..<3 {
+                let idx = try! XCTUnwrap(BulbHardware.xyToIndex(x: x, y: y))
+                seen.insert(idx)
+                let back = try! XCTUnwrap(BulbHardware.indexToXY(idx))
+                XCTAssertEqual(back.x, x)
+                XCTAssertEqual(back.y, y)
+            }
+        }
+        XCTAssertEqual(seen.count, 9)
+    }
+
+    // MARK: - Binary BLE GATT Encode / Write / Decode Roundtrips
+
+    func testGattRoundtripAcrossCommandsStateAndTelemetry() throws {
+        let bulb = RustVirtualBulb(name: "Mantel")
+
+        // 1. SetName + SetBrightness + SetSolidColor
+        let customColor = Rgbw(r: 220, g: 48, b: 14, w: 60)
+        for cmd: BulbCommand in [
+            .setName(name: "Porch Star"),
+            .setBrightness(brightness: 185),
+            .setSolidColor(color: customColor),
+            .setPowerLimit(limitMa: 380),
+            .setBatteryCapacity(capacityMah: 6000),
+            .syncClock(localMinuteOfDay: 19 * 60 + 30, unixSecs: 1_766_174_400),
+        ] {
+            let gatt = try BulbCoreBridge.encodeCommand(cmd)
+            XCTAssertFalse(gatt.isEmpty)
+            XCTAssertEqual(gatt[0], 0x01, "Protocol version byte must be 0x01")
+            try bulb.writeGatt(gatt)
+        }
+
+        let stateBytes = try bulb.readStateGatt()
+        let decodedState = try BulbCoreBridge.decodeState(stateBytes)
+        XCTAssertEqual(decodedState.name, "Porch Star")
+        XCTAssertEqual(decodedState.brightness, 185)
+        XCTAssertEqual(decodedState.mode, .solid(color: customColor))
+        XCTAssertEqual(decodedState.powerLimitMa, 380)
+        XCTAssertEqual(decodedState.batteryCapacityMah, 6000)
+        XCTAssertTrue(decodedState.power)
+
+        let telBytes = try bulb.readTelemetryGatt()
+        XCTAssertEqual(telBytes.count, 23, "Telemetry GATT packet is exactly 23 bytes per protocol.md")
+        let decodedTel = try BulbCoreBridge.decodeTelemetry(telBytes)
+        XCTAssertTrue(decodedTel.clockSynced)
+        XCTAssertEqual(decodedTel.localMinuteOfDay, 19 * 60 + 30)
+        XCTAssertEqual(decodedTel.hwRev, 1)
+        XCTAssertGreaterThan(decodedTel.batteryMv, 3500)
+
+        // 2. Builtin Pattern roundtrip
+        let auroraParams = BulbCoreBridge.defaultPatternParams(for: .aurora)
+        try bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setBuiltinPattern(pattern: .aurora, params: auroraParams)))
+        let auroraState = try BulbCoreBridge.decodeState(try bulb.readStateGatt())
+        XCTAssertEqual(auroraState.mode, .builtin(pattern: .aurora, params: auroraParams))
+
+        // 3. Custom Sequence roundtrip
+        let seq = CustomPattern.sequence(
+            stops: [
+                CustomStop(color: Rgbw(r: 255, g: 0, b: 0, w: 0), durationDs: 12),
+                CustomStop(color: Rgbw(r: 0, g: 255, b: 40, w: 0), durationDs: 18),
+            ],
+            len: 2,
+            transition: .ripple,
+            speed: 160
+        )
+        try bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setCustomPattern(custom: seq)))
+        let seqState = try BulbCoreBridge.decodeState(try bulb.readStateGatt())
+        if case let .custom(.sequence(stops, len, transition, speed)) = seqState.mode {
+            XCTAssertEqual(len, 2)
+            XCTAssertEqual(transition, .ripple)
+            XCTAssertEqual(speed, 160)
+            XCTAssertEqual(stops[0].color, Rgbw(r: 255, g: 0, b: 0, w: 0))
+            XCTAssertEqual(stops[1].durationDs, 18)
+        } else {
+            XCTFail("Expected CustomPattern.sequence, got \(seqState.mode)")
+        }
+
+        // 4. Custom Paint3x3 roundtrip
+        var grid = Array(repeating: Rgbw.black, count: BulbHardware.ledCount)
+        grid[4] = Rgbw(r: 255, g: 200, b: 20, w: 80) // LED5 center
+        grid[8] = Rgbw(r: 20, g: 120, b: 255, w: 0)  // LED1 top-left
+        let paint = CustomPattern.paint3x3(leds: grid, motion: .rotate, speed: 140)
+        try bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setCustomPattern(custom: paint)))
+        let paintState = try BulbCoreBridge.decodeState(try bulb.readStateGatt())
+        XCTAssertEqual(paintState.mode, .custom(custom: paint))
+
+        // 5. SleepConfig + Presets + Power Off
+        let sleepCfg = SleepConfig(
+            timerMins: 45,
+            fadeOutSecs: 20,
+            schedule: DailySchedule(enabled: true, onMinute: 17 * 60, offMinute: 22 * 60 + 30),
+            lowBatteryMv: 3250,
+            wakeOnButton: true,
+            bleWakeIntervalSecs: 60
+        )
+        try bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setSleepConfig(sleep: sleepCfg)))
+        let sleepState = try BulbCoreBridge.decodeState(try bulb.readStateGatt())
+        XCTAssertEqual(sleepState.sleep, sleepCfg)
+
+        try bulb.writeGatt(try BulbCoreBridge.encodeCommand(.savePreset(slot: 6)))
+        let presets = try bulb.presets()
+        XCTAssertEqual(presets.count, 8)
+        XCTAssertTrue(presets[6].occupied)
+        XCTAssertEqual(presets[6].mode, .custom(custom: paint))
+
+        try bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setPower(on: false)))
+        XCTAssertFalse(try BulbCoreBridge.decodeState(try bulb.readStateGatt()).power)
+    }
+
+    // MARK: - 60fps Frame Rendering & Color Utilities
+
+    func testRenderFrameForSolidFireAuroraAndPaint3x3() throws {
+        // Solid Warm White
+        let solidState = BulbState(power: true, brightness: 255, mode: .solid(color: .warmWhite))
+        let solidFrame = try BulbCoreBridge.renderFrame(state: solidState, timeMs: 1000)
+        XCTAssertEqual(solidFrame.count, 9)
+        XCTAssertTrue(solidFrame.allSatisfy { $0.w > 0 })
+
+        // Fire animates over time & produces non-zero warm colors
+        let fireState = BulbState(
+            power: true,
+            brightness: 240,
+            mode: .builtin(pattern: .fire, params: BulbCoreBridge.defaultPatternParams(for: .fire))
+        )
+        let fireT0 = try BulbCoreBridge.renderFrame(state: fireState, timeMs: 0)
+        let fireT1 = try BulbCoreBridge.renderFrame(state: fireState, timeMs: 750)
+        XCTAssertEqual(fireT0.count, 9)
+        XCTAssertTrue(fireT0.contains(where: { $0.r > 0 }))
+        XCTAssertNotEqual(fireT0, fireT1)
+
+        // Aurora animates smoothly across 9 pixels
+        let auroraState = BulbState(
+            power: true,
+            brightness: 230,
+            mode: .builtin(pattern: .aurora, params: BulbCoreBridge.defaultPatternParams(for: .aurora))
+        )
+        let auroraT0 = try BulbCoreBridge.renderFrame(state: auroraState, timeMs: 100)
+        let auroraT1 = try BulbCoreBridge.renderFrame(state: auroraState, timeMs: 1800)
+        XCTAssertEqual(auroraT0.count, 9)
+        XCTAssertTrue(auroraT0.contains(where: { $0.g > 0 || $0.b > 0 }))
+        XCTAssertNotEqual(auroraT0, auroraT1)
+
+        // Custom Paint3x3 Static preserves center LED lit & outer black
+        var leds = Array(repeating: Rgbw.black, count: 9)
+        leds[BulbHardware.centerLedIndex] = Rgbw(r: 255, g: 40, b: 10, w: 0)
+        let paintState = BulbState(
+            power: true,
+            brightness: 255,
+            mode: .custom(custom: .paint3x3(leds: leds, motion: .static, speed: 128))
+        )
+        let paintFrame = try BulbCoreBridge.renderFrame(state: paintState, timeMs: 500)
+        XCTAssertEqual(paintFrame.count, 9)
+        XCTAssertGreaterThan(paintFrame[BulbHardware.centerLedIndex].r, 0)
+        XCTAssertEqual(paintFrame[0], .black)
+
+        // Color utilities from Rust
+        let swatches = BulbCoreBridge.paletteSwatches()
+        XCTAssertEqual(swatches.count, 12)
+
+        let warmK = BulbCoreBridge.kelvinToRgbw(2000)
+        let coolK = BulbCoreBridge.kelvinToRgbw(6200)
+        XCTAssertGreaterThan(warmK.r, coolK.r)
+        XCTAssertGreaterThan(coolK.b, warmK.b)
+
+        let preview = BulbCoreBridge.rgbwToPreviewColor(.warmWhite)
+        XCTAssertGreaterThan(preview.r, 0.9)
+        XCTAssertGreaterThan(preview.g, 0.7)
+
+        let gatt = BulbCoreBridge.parseTextCommandToGatt("pattern fire", state: solidState)
+        XCTAssertNotNil(gatt)
+        XCTAssertEqual(gatt?.first, 0x01)
+    }
+
+    // MARK: - Shared Text Command Engine via Rust FFI
+
+    func testExecTextCommandDecodesSuccessAndErrorResults() throws {
+        let bulb = RustVirtualBulb(name: "Test Bulb")
+
+        // Valid command decodes full TextResult (state, telemetry, frame, gatt_hex)
+        let fireRes = try bulb.execTextCommand("pattern fire speed=180 intensity=220")
+        XCTAssertTrue(fireRes.ok)
+        XCTAssertNotNil(fireRes.gattHex)
+        XCTAssertEqual(fireRes.frame.count, BulbHardware.ledCount)
+        if case let .builtin(pattern, params) = fireRes.state.mode {
+            XCTAssertEqual(pattern, .fire)
+            XCTAssertEqual(params.speed, 180)
+            XCTAssertEqual(params.intensity, 220)
+        } else {
+            XCTFail("Expected builtin fire pattern")
+        }
+
+        // Invalid command decodes ok == false without throwing
+        let badRes = try bulb.execTextCommand("definitely-not-a-valid-command")
+        XCTAssertFalse(badRes.ok)
+        XCTAssertFalse(badRes.message.isEmpty)
+    }
+
+    // MARK: - BulbViewModel State Transitions
+
+    @MainActor
+    func testViewModelStateTransitionsAndTextConsole() async {
+        let vm = BulbViewModel(startBackgroundTick: false)
+
+        // Default active virtual bulb is sim-1 ("Porch Left")
+        XCTAssertEqual(vm.activeTransportKind, .simulator)
+        XCTAssertEqual(vm.activeDeviceId, "sim-1")
+        XCTAssertEqual(vm.state.name, "Porch Left")
+        XCTAssertEqual(vm.simDevices.count, 2)
+        XCTAssertEqual(vm.presets.count, 8)
+
+        // Direct command dispatch updates state through real GATT
+        await vm.sendCommandNow(.setBrightness(brightness: 150))
+        XCTAssertEqual(vm.state.brightness, 150)
+
+        await vm.sendCommandNow(.setBuiltinPattern(
+            pattern: .christmas,
+            params: BulbCoreBridge.defaultPatternParams(for: .christmas)
+        ))
+        XCTAssertEqual(vm.activeBuiltinPattern, .christmas)
+
+        // Render 60fps frame directly from ViewModel
+        let frame = vm.renderFrame(at: Date())
+        XCTAssertEqual(frame.count, 9)
+        XCTAssertTrue(frame.contains(where: { $0.r > 0 || $0.g > 0 }))
+
+        // Text command console updates ViewModel state & records history with GATT hex
+        let res = await vm.runTextCommand("color #12ab34")
+        XCTAssertTrue(res.ok)
+        XCTAssertNotNil(res.gattHex)
+        XCTAssertEqual(vm.state.mode, .solid(color: Rgbw(r: 0x12, g: 0xab, b: 0x34, w: 0)))
+        XCTAssertEqual(vm.consoleHistory.count, 1)
+
+        // Switch to second virtual bulb ("Tree Top" - Fire)
+        try? await vm.simTransport.connect(deviceId: "sim-2")
+        XCTAssertEqual(vm.state.name, "Tree Top")
+        XCTAssertEqual(vm.activeBuiltinPattern, .fire)
+
+        // Builder paint3x3 updates active mode
+        vm.selectedBrush = Rgbw(r: 255, g: 16, b: 16, w: 0)
+        vm.paintLed(wireIndex: BulbHardware.centerLedIndex)
+        if case let .custom(.paint3x3(leds, _, _)) = vm.state.mode {
+            XCTAssertEqual(leds[BulbHardware.centerLedIndex], Rgbw(r: 255, g: 16, b: 16, w: 0))
+        } else {
+            XCTFail("Expected Paint3x3 mode after paintLed")
+        }
+
+        // Kelvin & White channel updates
+        vm.setKelvin(2200, debounced: false)
+        if case let .solid(color) = vm.state.mode {
+            XCTAssertEqual(color, BulbCoreBridge.kelvinToRgbw(2200))
+        } else {
+            XCTFail("Expected solid mode after setKelvin")
+        }
+
+        vm.setWhiteChannel(180, debounced: false)
+        if case let .solid(color) = vm.state.mode {
+            XCTAssertEqual(color.w, 180)
+        } else {
+            XCTFail("Expected solid mode after setWhiteChannel")
+        }
+
+        // Sequence stop add/remove + per-stop duration update + preset save/recall
+        let beforeCount = vm.sequenceStops.count
+        vm.selectedStopIndex = 1
+        vm.updateSelectedStopDuration(ds: 32, debounced: false)
+        XCTAssertEqual(vm.sequenceStops[0].durationDs, 16)
+        XCTAssertEqual(vm.sequenceStops[1].durationDs, 32)
+        vm.addSequenceStop(color: Rgbw(r: 0, g: 200, b: 255, w: 0))
+        XCTAssertEqual(vm.sequenceStops.count, beforeCount + 1)
+        vm.removeSequenceStop(at: vm.sequenceStops.count - 1)
+        XCTAssertEqual(vm.sequenceStops.count, beforeCount)
+
+        await vm.sendCommandNow(.savePreset(slot: 7))
+        XCTAssertTrue(vm.presets[7].occupied)
+        XCTAssertEqual(vm.state.activePreset, 7)
+
+        // Switching pattern during a local fade-out clears the fade overlay cleanly
+        vm.setFadeOutSecs(10, debounced: false)
+        vm.sleepNow()
+        vm.selectBuiltinPattern(.fire)
+        let afterPatternFrame = vm.renderFrame(at: Date().addingTimeInterval(20))
+        XCTAssertTrue(afterPatternFrame.contains(where: { $0.r > 0 || $0.g > 0 || $0.b > 0 || $0.w > 0 }))
+
+        // Sleep timer + deterministic simulator tick transitions bulb to deep sleep
+        await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 5)))
+        XCTAssertGreaterThan(vm.telemetry.sleepRemainingSecs, 0)
+        vm.simTransport.stepTick(deltaMs: 70_000, emitTelemetry: true)
+        XCTAssertTrue(vm.telemetry.isSleeping)
+        XCTAssertFalse(vm.state.power)
+
+        // Wake restores power
+        await vm.sendCommandNow(.wake)
+        XCTAssertFalse(vm.telemetry.isSleeping)
+        XCTAssertTrue(vm.state.power)
+    }
+
+    @MainActor
+    func testSwitchCancelsQueuedBrightness() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        let second = try XCTUnwrap(vm.simTransport.bulb(for: "sim-2"))
+        let initial = try second.state().brightness
+        vm.setBrightness(42)
+        vm.selectSimDevice("sim-2")
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(vm.activeDeviceId, "sim-2")
+        XCTAssertEqual(vm.state.brightness, initial)
+        XCTAssertEqual(try second.state().brightness, initial)
+    }
+
+    @MainActor
+    func testTimerSupersedesQueuedFadeSettings() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.setFadeOutSecs(12)
+        vm.setSleepTimer(minutes: 15)
+        try await Task.sleep(for: .milliseconds(150))
+        let sleep = try await vm.simTransport.readState().sleep
+        XCTAssertEqual(sleep.timerMins, 15)
+        XCTAssertEqual(sleep.fadeOutSecs, 12)
+    }
+
+    @MainActor
+    func testTimerFadeMatchesSimulatedFrame() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 10)))
+        vm.simTransport.stepTick(deltaMs: 65_000)
+        let bulb = try XCTUnwrap(vm.simTransport.bulb())
+        XCTAssertEqual(vm.renderFrame(), bulb.renderFrame(timeMs: 65_000))
+    }
+
+    func testFfiErrorHandlingAndHexCodec() {
+        XCTAssertThrowsError(try BulbCoreBridge.decodeState(Data([0xFF, 0x00])))
+        XCTAssertThrowsError(try BulbCoreBridge.decodeTelemetry(Data([0x01, 0x02])))
+        XCTAssertNil(BulbCoreBridge.parseTextCommandToGatt("status"))
+        XCTAssertNil(BulbCoreBridge.parseTextCommandToGatt("totally_invalid_command"))
+
+        let sample = Data([0x01, 0x0a, 0xff, 0x00])
+        let hex = BulbCoreBridge.dataToHex(sample)
+        XCTAssertEqual(hex, "010aff00")
+        XCTAssertEqual(BulbCoreBridge.hexToData(hex), sample)
+        XCTAssertNil(BulbCoreBridge.hexToData("abc"))
+        XCTAssertNil(BulbCoreBridge.hexToData("zz"))
+    }
+}
