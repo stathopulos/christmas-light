@@ -323,6 +323,39 @@ final class BulbKitTests: XCTestCase {
         XCTAssertTrue(vm.state.power)
     }
 
+    @MainActor
+    func testSwitchCancelsQueuedBrightness() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        let second = try XCTUnwrap(vm.simTransport.bulb(for: "sim-2"))
+        let initial = try second.state().brightness
+        vm.setBrightness(42)
+        vm.selectSimDevice("sim-2")
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(vm.activeDeviceId, "sim-2")
+        XCTAssertEqual(vm.state.brightness, initial)
+        XCTAssertEqual(try second.state().brightness, initial)
+    }
+
+    @MainActor
+    func testTimerSupersedesQueuedFadeSettings() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.setFadeOutSecs(12)
+        vm.setSleepTimer(minutes: 15)
+        try await Task.sleep(for: .milliseconds(150))
+        let sleep = try await vm.simTransport.readState().sleep
+        XCTAssertEqual(sleep.timerMins, 15)
+        XCTAssertEqual(sleep.fadeOutSecs, 12)
+    }
+
+    @MainActor
+    func testTimerFadeMatchesSimulatedFrame() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 10)))
+        vm.simTransport.stepTick(deltaMs: 65_000)
+        let bulb = try XCTUnwrap(vm.simTransport.bulb())
+        XCTAssertEqual(vm.renderFrame(), bulb.renderFrame(timeMs: 65_000))
+    }
+
     func testFfiErrorHandlingAndHexCodec() {
         XCTAssertThrowsError(try BulbCoreBridge.decodeState(Data([0xFF, 0x00])))
         XCTAssertThrowsError(try BulbCoreBridge.decodeTelemetry(Data([0x01, 0x02])))

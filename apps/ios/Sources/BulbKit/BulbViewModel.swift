@@ -337,6 +337,9 @@ public final class BulbViewModel: ObservableObject {
                 let remaining = max(0.0, 1.0 - elapsed / localFadeDuration)
                 fadeScale = UInt8(min(max((remaining * 255.0).rounded(), 0.0), 255.0))
             }
+        } else if activeTransportKind == .simulator, let bulb = simTransport.bulb() {
+            // Timer and schedule fades start inside Rust. Keep rendering optimistic edits.
+            fadeScale = bulb.fadeScale
         } else {
             fadeScale = 255
         }
@@ -409,24 +412,46 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Core GATT Dispatch (Immediate or Debounced)
 
+    private func cancelSupersededWrites(for command: BulbCommand) {
+        let keys: [String]
+        switch command {
+        case .setSleepConfig: keys = ["sleep_cfg"]
+        case .setBrightness: keys = ["brightness"]
+        case .setPowerLimit: keys = ["power_limit"]
+        case .setSolidColor, .setBuiltinPattern, .setCustomPattern:
+            keys = ["color", "pattern_params", "custom_seq", "custom_paint"]
+        default: return
+        }
+        for key in keys {
+            debounceTasks.removeValue(forKey: key)?.cancel()
+        }
+    }
+
     public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
+        cancelSupersededWrites(for: command)
+        let kind = activeTransportKind
+        let id = activeDeviceId
         if let key = debounceKey {
-            debounceTasks[key]?.cancel()
-            debounceTasks[key] = Task { [weak self] in
+            debounceTasks.removeValue(forKey: key)?.cancel()
+        }
+        let task = Task { [weak self] in
+            if let key = debounceKey {
                 try? await Task.sleep(nanoseconds: self?.debounceNanoseconds ?? 55_000_000)
-                guard !Task.isCancelled, let self else { return }
-                self.debounceTasks[key] = nil
-                await self.dispatchGatt(command)
+                guard !Task.isCancelled else { return }
+                self?.debounceTasks[key] = nil
             }
-        } else {
-            Task { [weak self] in
-                await self?.dispatchGatt(command)
-            }
+            guard let self, self.activeTransportKind == kind, self.activeDeviceId == id,
+                  self.activeTransport.activeDeviceId == id else { return }
+            await self.dispatchGatt(command)
+        }
+        if let key = debounceKey {
+            debounceTasks[key] = task
         }
     }
 
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     public func sendCommandNow(_ command: BulbCommand) async {
+        cancelSupersededWrites(for: command)
         await dispatchGatt(command)
     }
 
@@ -762,7 +787,13 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Device & Transport Switching
 
+    private func cancelPendingWrites() {
+        for task in debounceTasks.values { task.cancel() }
+        debounceTasks.removeAll()
+    }
+
     public func selectSimDevice(_ id: String) {
+        cancelPendingWrites()
         Task { [weak self] in
             guard let self else { return }
             self.clearLocalFade()
@@ -789,6 +820,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func connectBLEDevice(_ id: String) {
+        cancelPendingWrites()
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -814,6 +846,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func connectWSHub(url: String? = nil) {
+        cancelPendingWrites()
         let target = url ?? wsURLString
         wsURLString = target
         Task { [weak self] in
@@ -841,6 +874,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func selectWSDevice(_ id: String) {
+        cancelPendingWrites()
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -866,6 +900,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func disconnectWSHub() {
+        cancelPendingWrites()
         Task { [weak self] in
             guard let self else { return }
             await self.wsTransport.disconnect()

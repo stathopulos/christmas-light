@@ -141,6 +141,9 @@ int32_t bulb_sim_render_frame(
     uint8_t out_rgbw_36[36]
 );
 
+/* Current sleep fade multiplier (0 = dark, 255 = full). */
+int32_t bulb_sim_fade_scale(const BulbSim *sim);
+
 /* Advance simulator clock, sleep timer, fade-out, schedule, and battery model. */
 void bulb_sim_tick(BulbSim *sim, uint64_t delta_ms);
 

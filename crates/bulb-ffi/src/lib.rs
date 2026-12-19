@@ -571,6 +571,21 @@ pub unsafe extern "C" fn bulb_sim_render_frame(
     })
 }
 
+/// Current simulator fade multiplier for previews with optimistic UI edits.
+///
+/// # Safety
+/// `sim` must be null or a valid simulator pointer for shared access.
+#[no_mangle]
+pub unsafe extern "C" fn bulb_sim_fade_scale(sim: *const BulbSim) -> i32 {
+    ffi_guard_i32(|| {
+        // SAFETY: caller guarantees shared access for any non-null pointer.
+        match unsafe { sim.as_ref() } {
+            Some(sim) => i32::from(sim.inner.current_fade_scale()),
+            None => BULB_ERR_NULL_OR_UTF8,
+        }
+    })
+}
+
 /// Advance the simulator clock, sleep timers, fade-out, schedule, and battery model.
 ///
 /// # Safety

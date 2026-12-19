@@ -371,6 +371,12 @@ public final class RustVirtualBulb: @unchecked Sendable {
         return BulbCoreBridge.unpackFrameBytes(raw)
     }
 
+    var fadeScale: UInt8 {
+        lock.lock()
+        defer { lock.unlock() }
+        return UInt8(clamping: bulb_sim_fade_scale(pointer))
+    }
+
     /// Advance the simulator clock, sleep timers, fade-out, schedule, and battery model.
     public func tick(deltaMs: UInt64) {
         lock.lock()
