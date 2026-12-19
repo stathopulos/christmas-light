@@ -1,0 +1,12 @@
+[package]
+name = "bulb-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+bulb-core = { workspace = true }
+serde_json = { workspace = true }

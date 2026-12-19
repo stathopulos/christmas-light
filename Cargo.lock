@@ -270,6 +270,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bulb-ffi"
+version = "0.1.0"
+dependencies = [
+ "bulb-core",
+ "serde_json",
+]
+
+[[package]]
 name = "bulb-web"
 version = "0.1.0"
 dependencies = [
