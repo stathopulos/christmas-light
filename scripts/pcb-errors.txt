@@ -1,0 +1,33 @@
+controller-drc assertion_failure 041a0cf1-5c0e-4651-a731-1e1ec90e441f
+controller-drc assertion_failure 22a9d8ee-8a0e-4a1d-9204-5375bc6c7ed8
+controller-drc assertion_failure 2f894e49-f86f-4f38-b9bb-d572516544c8
+controller-drc assertion_failure 65525626-41c3-4a22-88d8-fac846aff6d7
+controller-drc copper_edge_clearance 2ad2055b-05e6-469d-a2cf-9a9863a4bc67 c6562ee2-2acb-43d3-970c-240688edbb84
+controller-drc copper_edge_clearance 38a11882-ced4-4120-9ad2-5f8dce724b82 ede58892-ce47-4b10-b70b-a199dcacdf42
+controller-drc courtyards_overlap 3dd66e91-52de-465c-b5f3-030dea89318b b31ec3a5-1cda-4489-8785-416d24730824
+controller-drc courtyards_overlap 78644cd2-2770-45eb-9ca6-c516eec6d5ac db2d1092-2c37-4146-b62b-7bb81f672de5
+controller-drc courtyards_overlap b31ec3a5-1cda-4489-8785-416d24730824 c3ffe238-2093-4491-9feb-f9359f7bbbb2
+controller-drc courtyards_overlap b31ec3a5-1cda-4489-8785-416d24730824 fd6d59f6-c963-4ad9-9a02-32e9446825d7
+controller-drc items_not_allowed 609902b5-168f-41bc-a7c8-60b06cc7dd98
+controller-drc items_not_allowed 918a804b-dbd9-452e-8546-2c2ab049f98d
+controller-drc text_height 2a7581d2-fb18-48c4-b619-3bb6dc123280
+controller-drc unconnected_items /D+
+controller-erc pin_not_connected 22150557-9336-4db2-9970-4e25394396f8
+controller-erc pin_not_connected 330aecb5-b97b-4bac-ba40-bdc2f1e6ba47
+controller-erc pin_not_connected 3768bc2a-4b0e-477a-8130-fc3d13e5aa1f
+controller-erc pin_not_connected 3daa8f57-cfb5-426b-9651-08989926d382
+controller-erc pin_not_connected 484cf8b6-1c5f-4d94-a49b-831fa512a8dc
+controller-erc pin_not_connected 64cd5b2f-bf2f-4e75-8434-1811d5f8f677
+controller-erc pin_not_connected 6bcd3414-14c0-4559-bbc5-7daddb5b896a
+controller-erc pin_not_connected e27029ee-5f77-4ca0-baef-79ed2dae2600
+controller-erc pin_not_connected e9e24781-9f91-4652-af52-3bdbb2fff8c7
+controller-erc power_pin_not_driven 29f9b648-7c1a-4b9c-abf7-02776242e581
+controller-erc power_pin_not_driven 492e0964-5817-437a-90ea-8c3639b95852
+controller-erc power_pin_not_driven 74606ba7-649b-4a63-8804-166f673d883c
+controller-erc power_pin_not_driven 92c89413-510f-408d-9d8d-274c0a4cf6b3
+controller-erc power_pin_not_driven 9dd06b50-d3d7-479b-9567-6f2957e1e1e6
+controller-erc power_pin_not_driven 9f66ede1-4e26-44aa-b8ab-81433ee97b1e
+controller-erc power_pin_not_driven ad6167f9-b387-4472-8dbe-de28c65903fd
+leds-erc pin_not_connected 3b3aa8e4-a48e-459d-8084-5b151617b6c3
+leds-erc power_pin_not_driven 69bcecc8-06e2-4347-a055-cbdb1ef6e8c9
+leds-erc power_pin_not_driven fd5203fb-80a7-4130-8c6f-cd4a62baa7ca
