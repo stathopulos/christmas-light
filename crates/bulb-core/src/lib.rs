@@ -215,6 +215,42 @@ mod tests {
     }
 
     #[test]
+    fn deep_sleep_suppresses_new_and_in_flight_identify_pulses() {
+        let mut sim = VirtualBulb::default();
+        sim.apply_command(Command::SetPower { on: false });
+        sim.apply_command(Command::Identify);
+        assert_ne!(sim.render_frame(), [Rgbw::BLACK; LED_COUNT]);
+        sim.set_battery_mv(3100);
+        sim.tick(1);
+        assert!(sim.is_sleeping);
+        assert_eq!(sim.render_frame(), [Rgbw::BLACK; LED_COUNT]);
+        sim.apply_command(Command::Identify);
+        assert_eq!(sim.render_frame(), [Rgbw::BLACK; LED_COUNT]);
+    }
+
+    #[test]
+    fn schedule_times_countdown_and_fade_from_their_own_boundaries() {
+        let mut sim = VirtualBulb::default();
+        sim.apply_command(Command::SyncClock { local_minute_of_day: 960, unix_secs: 0 });
+        sim.state.sleep.schedule = DailySchedule {
+            enabled: true,
+            on_minute: 1020,
+            off_minute: 1030,
+        };
+        sim.state.sleep.timer_mins = 15;
+        sim.state.sleep.fade_out_secs = 30;
+        sim.apply_command(Command::SetPower { on: false });
+        sim.tick(3_600_000);
+        assert!(sim.state.power);
+        assert_eq!(sim.sleep_remaining_ms, 900_000);
+        sim.tick(500);
+        sim.tick(609_500);
+        assert_eq!(sim.fade_remaining_ms, 20_000);
+        sim.tick(20_000);
+        assert!(sim.is_sleeping);
+    }
+
+    #[test]
     fn fire_pattern_has_spatial_variation_across_rows() {
         let mut state = BulbState {
             mode: LightMode::Builtin {
