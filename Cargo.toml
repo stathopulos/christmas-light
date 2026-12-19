@@ -4,6 +4,7 @@ members = [
     "crates/bulb-core",
     "crates/bulb-client",
     "crates/bulb-cli",
+    "crates/bulb-web",
 ]
 
 [workspace.package]

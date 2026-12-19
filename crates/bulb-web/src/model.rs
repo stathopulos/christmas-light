@@ -1,0 +1,1384 @@
+//! Pure-Rust multi-bulb state model, GATT wire dispatch, WS envelope handling,
+//! and shared `bulb_core::text_cmd` execution.
+
+use bulb_core::{
+    decode_frame, decode_state, decode_telemetry, default_presets, encode_command,
+    text_cmd::{
+        bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
+        parse_text_command, TextAction, TextResult, HELP_TEXT,
+    },
+    BulbName, BulbState, BuiltinPattern, Command, CustomPattern, CustomStop, DeviceTelemetry,
+    LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw, TransitionMode,
+    VirtualBulb, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN, PALETTE_SWATCHES, PRESET_COUNT,
+};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_WS_URL: &str = "ws://127.0.0.1:9753/ws";
+
+/// The 8 animated built-in patterns displayed in the 2×4 Patterns grid.
+pub const ANIMATED_PATTERNS: [BuiltinPattern; 8] = [
+    BuiltinPattern::Fire,
+    BuiltinPattern::Candle,
+    BuiltinPattern::Breathe,
+    BuiltinPattern::Twinkle,
+    BuiltinPattern::Rainbow,
+    BuiltinPattern::Aurora,
+    BuiltinPattern::Christmas,
+    BuiltinPattern::Snowfall,
+];
+
+/// Transport backend backing a bulb entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    Sim,
+    Ble,
+    Ws,
+}
+
+impl TransportKind {
+    pub const fn css_class(self) -> &'static str {
+        match self {
+            Self::Sim => "sim",
+            Self::Ble => "ble",
+            Self::Ws => "ws",
+        }
+    }
+
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Sim => "SIM",
+            Self::Ble => "BLE",
+            Self::Ws => "WS",
+        }
+    }
+}
+
+/// Active primary tab in the 4-icon segmented bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Color,
+    Patterns,
+    Build,
+    Sleep,
+}
+
+/// Active sub-mode inside the Color tab (`Color` wheel+sliders vs `White` temperature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSubMode {
+    Color,
+    White,
+}
+
+/// Active sub-mode inside the Build tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildSubMode {
+    Sequence,
+    Paint3x3,
+}
+
+/// Pure RGB from Hue (`0..360`) and Saturation (`0..=255`) at full value (`255`).
+/// Unlike `Rgbw::from_hsv`, `sat == 0` stays pure RGB `(255, 255, 255)` so the independent `W`
+/// mix slider never fights the center of the wheel.
+pub fn rgb_from_hs(hue: u16, sat: u8) -> (u8, u8, u8) {
+    if sat == 0 {
+        return (255, 255, 255);
+    }
+    let c = Rgbw::from_hsv(hue % 360, sat, 255);
+    (c.r, c.g, c.b)
+}
+
+/// Extract `(hue, sat)` purely from RGB channels (ignoring `w`), returning `None` if RGB is black.
+pub fn rgb_only_hs(r: u8, g: u8, b: u8) -> Option<(u16, u8)> {
+    let max = r.max(g).max(b);
+    if max == 0 {
+        return None;
+    }
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let sat = ((delta as u16 * 255) / max as u16) as u8;
+    if delta == 0 {
+        return Some((0, 0));
+    }
+    let d = delta as i32;
+    let h_raw: i32 = if max == r {
+        (60 * (g as i32 - b as i32)) / d
+    } else if max == g {
+        120 + (60 * (b as i32 - r as i32)) / d
+    } else {
+        240 + (60 * (r as i32 - g as i32)) / d
+    };
+    let h = if h_raw < 0 {
+        (h_raw + 360) as u16
+    } else {
+        (h_raw % 360) as u16
+    };
+    Some((h, sat))
+}
+
+/// Connection status of the optional `bulb sim-server` WebSocket bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error,
+}
+
+/// Outbound transport packet produced by pure model mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutAction {
+    BleGattWrite { device_id: String, bytes: Vec<u8> },
+    WsGattWrite { device_id: String, hex: String },
+    WsTextCmd { device_id: String, line: String },
+}
+
+/// One bulb managed by the web app (either an in-WASM `VirtualBulb`, a Web BLE device,
+/// or a remote simulator exposed over `bulb sim-server` WebSocket).
+#[derive(Debug, Clone)]
+pub enum BulbBackend {
+    LocalSim(VirtualBulb),
+    Remote {
+        transport: TransportKind,
+        state: BulbState,
+        telemetry: DeviceTelemetry,
+        presets: [PresetSlot; PRESET_COUNT],
+        identify_until_ms: f64,
+        remote_frame: Option<[Rgbw; LED_COUNT]>,
+        remote_frame_ms: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BulbDevice {
+    /// Unique internal key (`local-1`, `ble:<id>`, `ws:<device_id>`).
+    pub id: String,
+    /// Raw transport identifier passed to Web BLE or `sim-server` (`sim-1`, BLE device id).
+    pub remote_id: String,
+    pub backend: BulbBackend,
+}
+
+impl BulbDevice {
+    pub fn new_sim(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            remote_id: id.to_string(),
+            backend: BulbBackend::LocalSim(VirtualBulb::new(name)),
+        }
+    }
+
+    pub fn new_remote(remote_id: &str, name: &str, transport: TransportKind) -> Self {
+        let state = BulbState {
+            name: BulbName::from_str_trunc(name),
+            ..BulbState::default()
+        };
+        let key = format!("{}:{remote_id}", transport.css_class());
+        Self {
+            id: key,
+            remote_id: remote_id.to_string(),
+            backend: BulbBackend::Remote {
+                transport,
+                state,
+                telemetry: DeviceTelemetry::default(),
+                presets: default_presets(),
+                identify_until_ms: 0.0,
+                remote_frame: None,
+                remote_frame_ms: 0.0,
+            },
+        }
+    }
+
+    pub fn transport(&self) -> TransportKind {
+        match &self.backend {
+            BulbBackend::LocalSim(_) => TransportKind::Sim,
+            BulbBackend::Remote { transport, .. } => *transport,
+        }
+    }
+
+    pub fn state(&self) -> BulbState {
+        match &self.backend {
+            BulbBackend::LocalSim(sim) => sim.state,
+            BulbBackend::Remote { state, .. } => *state,
+        }
+    }
+
+    pub fn telemetry(&self) -> DeviceTelemetry {
+        match &self.backend {
+            BulbBackend::LocalSim(sim) => sim.telemetry(),
+            BulbBackend::Remote { telemetry, .. } => *telemetry,
+        }
+    }
+
+    pub fn presets(&self) -> &[PresetSlot; PRESET_COUNT] {
+        match &self.backend {
+            BulbBackend::LocalSim(sim) => &sim.presets,
+            BulbBackend::Remote { presets, .. } => presets,
+        }
+    }
+
+    pub fn render_frame(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
+        match &self.backend {
+            BulbBackend::LocalSim(sim) => sim.render_frame_at(sim.uptime_ms),
+            BulbBackend::Remote {
+                state,
+                telemetry,
+                identify_until_ms,
+                remote_frame,
+                remote_frame_ms,
+                ..
+            } => {
+                // If the remote device streamed a fresh frame within 250ms, display it directly.
+                if let Some(frame) = remote_frame {
+                    if (anim_ms - *remote_frame_ms).abs() < 250.0 {
+                        return *frame;
+                    }
+                }
+                let identify = anim_ms < *identify_until_ms;
+                let fade_scale = if telemetry.is_sleeping { 0 } else { 255 };
+                PatternEngine::render_frame(state, anim_ms.max(0.0) as u64, identify, fade_scale)
+            }
+        }
+    }
+
+    pub fn apply_optimistic_remote_command(&mut self, cmd: Command, now_ms: f64) {
+        if let BulbBackend::Remote {
+            state,
+            telemetry,
+            presets,
+            identify_until_ms,
+            ..
+        } = &mut self.backend
+        {
+            match cmd {
+                Command::SetPower { on } => {
+                    state.power = on;
+                    if on {
+                        telemetry.is_sleeping = false;
+                    }
+                }
+                Command::SetBrightness { brightness } => {
+                    state.brightness = brightness;
+                    if brightness > 0 && telemetry.is_sleeping {
+                        telemetry.is_sleeping = false;
+                        state.power = true;
+                    }
+                }
+                Command::SetSolidColor { color } => {
+                    state.mode = LightMode::Solid { color };
+                    state.active_preset = None;
+                    state.power = true;
+                    telemetry.is_sleeping = false;
+                }
+                Command::SetBuiltinPattern { pattern, params } => {
+                    state.mode = LightMode::Builtin { pattern, params };
+                    state.active_preset = None;
+                    state.power = true;
+                    telemetry.is_sleeping = false;
+                }
+                Command::SetCustomPattern { custom } => {
+                    state.mode = LightMode::Custom { custom };
+                    state.active_preset = None;
+                    state.power = true;
+                    telemetry.is_sleeping = false;
+                }
+                Command::SetSleepConfig { sleep } => {
+                    state.sleep = sleep;
+                    telemetry.sleep_remaining_secs = (sleep.timer_mins as u32) * 60;
+                }
+                Command::SleepNow { fade_out_secs } => {
+                    if fade_out_secs == 0 {
+                        telemetry.is_sleeping = true;
+                        state.power = false;
+                    } else {
+                        telemetry.sleep_remaining_secs = fade_out_secs as u32;
+                    }
+                }
+                Command::Wake => {
+                    telemetry.is_sleeping = false;
+                    state.power = true;
+                }
+                Command::SyncClock {
+                    local_minute_of_day,
+                    ..
+                } => {
+                    telemetry.clock_synced = true;
+                    telemetry.local_minute_of_day = local_minute_of_day % 1440;
+                }
+                Command::SetName { name } => {
+                    if !name.is_empty() {
+                        state.name = name;
+                    }
+                }
+                Command::SavePreset { slot } => {
+                    if (slot as usize) < PRESET_COUNT {
+                        presets[slot as usize] = PresetSlot {
+                            occupied: true,
+                            mode: state.mode,
+                            brightness: state.brightness,
+                        };
+                        state.active_preset = Some(slot);
+                    }
+                }
+                Command::RecallPreset { slot } => {
+                    if (slot as usize) < PRESET_COUNT {
+                        let p = presets[slot as usize];
+                        if p.occupied {
+                            state.mode = p.mode;
+                            state.brightness = p.brightness;
+                            state.active_preset = Some(slot);
+                            state.power = true;
+                            telemetry.is_sleeping = false;
+                        }
+                    }
+                }
+                Command::Identify => {
+                    *identify_until_ms = now_ms + 1680.0;
+                }
+                Command::SetPowerLimit { limit_ma } => {
+                    state.power_limit_ma = limit_ma.clamp(50, 720);
+                }
+                Command::SetBatteryCapacity { capacity_mah } => {
+                    state.battery_capacity_mah = capacity_mah.clamp(500, 30_000);
+                }
+                Command::RequestState => {}
+            }
+        }
+    }
+}
+
+/// Complete client-side application model.
+pub struct AppModel {
+    pub devices: Vec<BulbDevice>,
+    pub active_id: String,
+    pub ble_supported: bool,
+    pub ws_status: WsStatus,
+    pub ws_url: String,
+    pub active_tab: ActiveTab,
+    pub color_sub_mode: ColorSubMode,
+    pub build_sub_mode: BuildSubMode,
+    pub show_pcb_overlay: bool,
+    pub pcb_overlay_alpha: f64,
+    pub console_open: bool,
+    pub device_menu_open: bool,
+    pub preset_save_mode: bool,
+    /// Independent Color-mode HSV + W mix values (never clobbered by White/Kelvin mode).
+    pub wheel_hue: u16,
+    pub wheel_sat: u8,
+    pub white_ch: u8,
+    /// Independent White-mode Kelvin temperature + W balance.
+    pub kelvin: u16,
+    pub kelvin_white_ch: u8,
+    /// Persistent drafts for Build tab (Sequence & 3×3 Paint).
+    pub seq_stops: [CustomStop; MAX_CUSTOM_STOPS],
+    pub seq_len: u8,
+    pub seq_transition: TransitionMode,
+    pub seq_speed: u8,
+    pub seq_selected: usize,
+    pub paint_leds: [Rgbw; LED_COUNT],
+    pub paint_motion: PaintMotion,
+    pub paint_speed: u8,
+    pub paint_brush: Rgbw,
+    /// Console output buffer & history.
+    pub console_lines: Vec<String>,
+    pub last_gatt_hex: String,
+    pub cmd_history: Vec<String>,
+    pub history_cursor: Option<usize>,
+}
+
+impl AppModel {
+    pub fn new(ble_supported: bool) -> Self {
+        let mut porch = BulbDevice::new_sim("local-1", "Porch Left");
+        if let BulbBackend::LocalSim(ref mut sim) = porch.backend {
+            sim.apply_command(Command::SetSolidColor {
+                color: Rgbw::WARM_WHITE,
+            });
+            sim.apply_command(Command::SetBrightness { brightness: 215 });
+            sim.set_battery_mv(4050);
+        }
+
+        let mut tree = BulbDevice::new_sim("local-2", "Tree Top");
+        if let BulbBackend::LocalSim(ref mut sim) = tree.backend {
+            sim.apply_command(Command::SetBuiltinPattern {
+                pattern: BuiltinPattern::Fire,
+                params: BuiltinPattern::Fire.default_params(),
+            });
+            sim.apply_command(Command::SetBrightness { brightness: 225 });
+            sim.set_battery_mv(3960);
+        }
+
+        let mut seq_stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
+        seq_stops[0] = CustomStop {
+            color: Rgbw::new(255, 24, 16, 0),
+            duration_ds: 16,
+        };
+        seq_stops[1] = CustomStop {
+            color: Rgbw::new(255, 190, 10, 40),
+            duration_ds: 16,
+        };
+        seq_stops[2] = CustomStop {
+            color: Rgbw::new(12, 230, 36, 0),
+            duration_ds: 16,
+        };
+
+        // Starter holiday 3×3 pattern (warm gold center + red/green alternating ring)
+        let mut paint_leds = [Rgbw::BLACK; LED_COUNT];
+        for (i, slot) in paint_leds.iter_mut().enumerate() {
+            *slot = if i == 4 {
+                Rgbw::new(255, 190, 10, 80)
+            } else if i % 2 == 0 {
+                Rgbw::new(255, 24, 16, 0)
+            } else {
+                Rgbw::new(12, 230, 36, 0)
+            };
+        }
+
+        let mut model = Self {
+            devices: vec![porch, tree],
+            active_id: "local-1".to_string(),
+            ble_supported,
+            ws_status: WsStatus::Disconnected,
+            ws_url: DEFAULT_WS_URL.to_string(),
+            active_tab: ActiveTab::Color,
+            color_sub_mode: ColorSubMode::White,
+            build_sub_mode: BuildSubMode::Sequence,
+            show_pcb_overlay: false,
+            pcb_overlay_alpha: 0.0,
+            console_open: false,
+            device_menu_open: false,
+            preset_save_mode: false,
+            wheel_hue: 22,
+            wheel_sat: 220,
+            white_ch: 0,
+            kelvin: 2800,
+            kelvin_white_ch: 255,
+            seq_stops,
+            seq_len: 3,
+            seq_transition: TransitionMode::Fade,
+            seq_speed: 128,
+            seq_selected: 0,
+            paint_leds,
+            paint_motion: PaintMotion::Shimmer,
+            paint_speed: 128,
+            paint_brush: PALETTE_SWATCHES[3],
+            console_lines: vec!["type 'help' or 'pattern fire'".to_string()],
+            last_gatt_hex: String::new(),
+            cmd_history: Vec::new(),
+            history_cursor: None,
+        };
+        model.sync_drafts_from_active();
+        model
+    }
+
+    pub fn active_device(&self) -> &BulbDevice {
+        self.devices
+            .iter()
+            .find(|d| d.id == self.active_id)
+            .unwrap_or(&self.devices[0])
+    }
+
+    pub fn active_device_mut(&mut self) -> &mut BulbDevice {
+        let active = self.active_id.clone();
+        if let Some(pos) = self.devices.iter().position(|d| d.id == active) {
+            &mut self.devices[pos]
+        } else {
+            &mut self.devices[0]
+        }
+    }
+
+    pub fn active_state(&self) -> BulbState {
+        self.active_device().state()
+    }
+
+    pub fn active_telemetry(&self) -> DeviceTelemetry {
+        self.active_device().telemetry()
+    }
+
+    pub fn select_device(&mut self, id: &str) -> bool {
+        if self.devices.iter().any(|d| d.id == id) {
+            self.active_id = id.to_string();
+            self.device_menu_open = false;
+            self.preset_save_mode = false;
+            self.sync_drafts_from_active();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tick all in-WASM `VirtualBulb` simulators forward by `delta_ms` and ease PCB overlay alpha.
+    pub fn tick(&mut self, delta_ms: f64) {
+        let dt_u64 = delta_ms.clamp(0.0, 250.0) as u64;
+        if dt_u64 > 0 {
+            for dev in &mut self.devices {
+                if let BulbBackend::LocalSim(ref mut sim) = dev.backend {
+                    sim.tick(dt_u64);
+                }
+            }
+        }
+        let target = if self.show_pcb_overlay { 1.0 } else { 0.0 };
+        let step = (delta_ms / 180.0).clamp(0.02, 0.35);
+        self.pcb_overlay_alpha += (target - self.pcb_overlay_alpha) * step;
+        if (target - self.pcb_overlay_alpha).abs() < 0.01 {
+            self.pcb_overlay_alpha = target;
+        }
+    }
+
+    /// Build the solid `Rgbw` from the current `Color` sub-mode `(wheel_hue, wheel_sat, white_ch)`.
+    pub fn current_color_mode_rgbw(&self) -> Rgbw {
+        let (r, g, b) = rgb_from_hs(self.wheel_hue, self.wheel_sat);
+        Rgbw::new(r, g, b, self.white_ch)
+    }
+
+    /// Build the solid `Rgbw` from the current `White` sub-mode `(kelvin, kelvin_white_ch)`.
+    pub fn current_white_mode_rgbw(&self) -> Rgbw {
+        let mut c = Rgbw::from_kelvin(self.kelvin);
+        c.w = self.kelvin_white_ch;
+        c
+    }
+
+    /// Sync Color controls from an externally chosen solid color (swatch, preset, device switch).
+    pub fn sync_color_from_solid(&mut self, color: Rgbw) {
+        if let Some((h, s)) = rgb_only_hs(color.r, color.g, color.b) {
+            if s > 4 {
+                self.wheel_hue = h;
+            }
+            self.wheel_sat = s;
+            self.white_ch = color.w;
+            // Pure/warm white presets have high W and low RGB tint; otherwise Color mode
+            let rgb_max = color.r.max(color.g).max(color.b);
+            if color.w >= 170 && rgb_max <= 170 && (color.r <= 150 || color.b >= 150) {
+                self.kelvin_white_ch = color.w;
+            }
+        } else if color.w > 0 {
+            self.kelvin_white_ch = color.w;
+            self.color_sub_mode = ColorSubMode::White;
+        }
+    }
+
+    /// Sync Color wheel & Build drafts whenever switching devices or receiving external state.
+    pub fn sync_drafts_from_active(&mut self) {
+        let state = self.active_state();
+        match state.mode {
+            LightMode::Solid { color } => {
+                self.sync_color_from_solid(color);
+            }
+            LightMode::Custom { custom } => match custom {
+                CustomPattern::Sequence {
+                    stops,
+                    len,
+                    transition,
+                    speed,
+                } => {
+                    self.seq_stops = stops;
+                    self.seq_len = len.clamp(1, MAX_CUSTOM_STOPS as u8);
+                    self.seq_transition = transition;
+                    self.seq_speed = speed;
+                    if self.seq_selected >= self.seq_len as usize {
+                        self.seq_selected = (self.seq_len as usize).saturating_sub(1);
+                    }
+                }
+                CustomPattern::Paint3x3 {
+                    leds,
+                    motion,
+                    speed,
+                } => {
+                    self.paint_leds = leds;
+                    self.paint_motion = motion;
+                    self.paint_speed = speed;
+                }
+            },
+            LightMode::Builtin { .. } => {}
+        }
+    }
+
+    /// Encode `cmd` into binary GATT bytes, apply to the active bulb (directly via GATT for local sim,
+    /// or optimistically + returning an `OutAction` for BLE/WS remotes).
+    pub fn dispatch_command(
+        &mut self,
+        cmd: Command,
+        now_ms: f64,
+    ) -> Result<(String, Option<OutAction>), String> {
+        let mut buf = [0u8; MAX_PACKET_LEN];
+        let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
+        let packet = buf[..n].to_vec();
+        let hex = bytes_to_hex(&packet);
+        self.last_gatt_hex = hex.clone();
+
+        let dev = self.active_device_mut();
+        let remote_id = dev.remote_id.clone();
+        let out = match &mut dev.backend {
+            BulbBackend::LocalSim(sim) => {
+                sim.handle_gatt_write(&packet)
+                    .map_err(|e| format!("gatt error: {e}"))?;
+                None
+            }
+            BulbBackend::Remote { transport, .. } => {
+                let t = *transport;
+                dev.apply_optimistic_remote_command(cmd, now_ms);
+                match t {
+                    TransportKind::Ble => Some(OutAction::BleGattWrite {
+                        device_id: remote_id,
+                        bytes: packet,
+                    }),
+                    TransportKind::Ws => Some(OutAction::WsGattWrite {
+                        device_id: remote_id,
+                        hex: hex.clone(),
+                    }),
+                    TransportKind::Sim => None,
+                }
+            }
+        };
+
+        if !matches!(cmd, Command::SetSolidColor { .. }) {
+            self.sync_drafts_from_active();
+        }
+        Ok((hex, out))
+    }
+
+    /// Build the active `CustomPattern::Sequence` from drafts.
+    pub fn current_sequence_pattern(&self) -> CustomPattern {
+        CustomPattern::Sequence {
+            stops: self.seq_stops,
+            len: self.seq_len.clamp(1, MAX_CUSTOM_STOPS as u8),
+            transition: self.seq_transition,
+            speed: self.seq_speed,
+        }
+    }
+
+    /// Build the active `CustomPattern::Paint3x3` from drafts.
+    pub fn current_paint_pattern(&self) -> CustomPattern {
+        CustomPattern::Paint3x3 {
+            leds: self.paint_leds,
+            motion: self.paint_motion,
+            speed: self.paint_speed,
+        }
+    }
+
+    /// Register or update a connected Web BLE bulb and select it.
+    pub fn on_ble_connected(&mut self, remote_id: &str, name: &str) {
+        let key = format!("ble:{remote_id}");
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
+            if let BulbBackend::Remote { state, .. } = &mut dev.backend {
+                state.name = BulbName::from_str_trunc(name);
+            }
+        } else {
+            self.devices
+                .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
+        }
+        self.active_id = key;
+        self.sync_drafts_from_active();
+    }
+
+    /// Remove a disconnected BLE bulb and fall back safely if it was selected.
+    pub fn on_ble_disconnected(&mut self, remote_id: &str) {
+        self.devices
+            .retain(|d| !(d.remote_id == remote_id && d.transport() == TransportKind::Ble));
+        if !self.devices.iter().any(|d| d.id == self.active_id) {
+            self.active_id = self.devices[0].id.clone();
+            self.sync_drafts_from_active();
+        }
+    }
+
+    /// Apply raw GATT notification bytes (`state` | `telemetry` | `frame`) for any BLE/WS bulb.
+    pub fn on_gatt_notify(
+        &mut self,
+        transport: TransportKind,
+        remote_id: &str,
+        char_kind: &str,
+        bytes: &[u8],
+        now_ms: f64,
+    ) -> Result<bool, String> {
+        let key = format!("{}:{remote_id}", transport.css_class());
+        let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) else {
+            return Ok(false);
+        };
+        let is_active = self.active_id == key;
+        if let BulbBackend::Remote {
+            state,
+            telemetry,
+            remote_frame,
+            remote_frame_ms,
+            ..
+        } = &mut dev.backend
+        {
+            match char_kind {
+                "state" => {
+                    *state = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
+                    if is_active {
+                        self.sync_drafts_from_active();
+                    }
+                    return Ok(true);
+                }
+                "telemetry" => {
+                    *telemetry =
+                        decode_telemetry(bytes).map_err(|e| format!("telemetry decode: {e}"))?;
+                    return Ok(true);
+                }
+                "frame" => {
+                    *remote_frame =
+                        Some(decode_frame(bytes).map_err(|e| format!("frame decode: {e}"))?);
+                    *remote_frame_ms = now_ms;
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Handle WebSocket status transition.
+    pub fn on_ws_status(&mut self, status: WsStatus) {
+        self.ws_status = status;
+        if matches!(status, WsStatus::Disconnected | WsStatus::Error) {
+            self.devices.retain(|d| d.transport() != TransportKind::Ws);
+            if !self.devices.iter().any(|d| d.id == self.active_id) {
+                self.active_id = self.devices[0].id.clone();
+                self.sync_drafts_from_active();
+            }
+        }
+    }
+
+    /// Handle incoming WS `{"type":"devices","devices":[...]}` JSON envelope.
+    pub fn on_ws_devices_json(&mut self, json: &str) -> Result<usize, String> {
+        let env: WsDevicesEnvelope =
+            serde_json::from_str(json).map_err(|e| format!("ws devices json: {e}"))?;
+        let had_ws_before = self
+            .devices
+            .iter()
+            .any(|d| d.transport() == TransportKind::Ws);
+        let mut incoming_keys = Vec::with_capacity(env.devices.len());
+        let mut active_updated = false;
+
+        for info in env.devices {
+            let remote_id = info.effective_id();
+            if remote_id.is_empty() {
+                continue;
+            }
+            let key = format!("ws:{remote_id}");
+            incoming_keys.push(key.clone());
+
+            let decoded_state = info.state.or_else(|| {
+                info.state_hex
+                    .as_deref()
+                    .and_then(hex_to_bytes)
+                    .and_then(|b| decode_state(&b).ok())
+            });
+            let decoded_telemetry = info.telemetry.or_else(|| {
+                info.telemetry_hex
+                    .as_deref()
+                    .and_then(hex_to_bytes)
+                    .and_then(|b| decode_telemetry(&b).ok())
+            });
+
+            if let Some(existing) = self.devices.iter_mut().find(|d| d.id == key) {
+                if let BulbBackend::Remote {
+                    state, telemetry, ..
+                } = &mut existing.backend
+                {
+                    if let Some(s) = decoded_state {
+                        if *state != s && self.active_id == key {
+                            active_updated = true;
+                        }
+                        *state = s;
+                    } else if let Some(n) = info.name {
+                        state.name = BulbName::from_str_trunc(&n);
+                    }
+                    if let Some(t) = decoded_telemetry {
+                        *telemetry = t;
+                    }
+                }
+            } else {
+                let label = info
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&remote_id);
+                let mut dev = BulbDevice::new_remote(&remote_id, label, TransportKind::Ws);
+                if let BulbBackend::Remote {
+                    state, telemetry, ..
+                } = &mut dev.backend
+                {
+                    if let Some(s) = decoded_state {
+                        *state = s;
+                    }
+                    if let Some(t) = decoded_telemetry {
+                        *telemetry = t;
+                    }
+                }
+                self.devices.push(dev);
+            }
+        }
+
+        // Remove stale WS bulbs no longer listed by server
+        self.devices.retain(|d| {
+            d.transport() != TransportKind::Ws || incoming_keys.iter().any(|k| k == &d.id)
+        });
+
+        // Auto-select the first WS device only on initial WS discovery (never override user switches).
+        if !had_ws_before {
+            if let Some(first_key) = incoming_keys.first() {
+                self.active_id = first_key.clone();
+                active_updated = true;
+            }
+        } else if !self.devices.iter().any(|d| d.id == self.active_id) {
+            self.active_id = self.devices[0].id.clone();
+            active_updated = true;
+        }
+
+        if active_updated {
+            self.sync_drafts_from_active();
+        }
+        Ok(incoming_keys.len())
+    }
+
+    /// Handle incoming WS `text_result` or `error` envelope from `bulb sim-server`.
+    pub fn on_ws_text_result_json(&mut self, json: &str) {
+        if let Ok(env) = serde_json::from_str::<WsTextResultEnvelope>(json) {
+            if let Some(result) = env.result {
+                if let Some(remote_id) = env.device_id {
+                    let key = format!("ws:{remote_id}");
+                    if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
+                        if let BulbBackend::Remote {
+                            state, telemetry, ..
+                        } = &mut dev.backend
+                        {
+                            *state = result.state;
+                            *telemetry = result.telemetry;
+                        }
+                    }
+                    if self.active_id == key {
+                        self.sync_drafts_from_active();
+                    }
+                }
+                if let Some(hex) = result.gatt_hex {
+                    self.last_gatt_hex = hex;
+                }
+                self.push_console_log("", &result.message);
+                return;
+            }
+            if let Some(msg) = env.message.or(env.error) {
+                self.push_console_log("", &msg);
+                return;
+            }
+        }
+        self.push_console_log("", json);
+    }
+
+    /// Execute a `bulb_core::text_cmd` line against the active bulb (local sim, BLE, or WS).
+    pub fn execute_text_cmd(
+        &mut self,
+        line: &str,
+        now_ms: f64,
+    ) -> Result<(TextResult, Option<OutAction>), String> {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if self.cmd_history.last().map(String::as_str) != Some(trimmed) {
+                self.cmd_history.push(trimmed.to_string());
+                if self.cmd_history.len() > 64 {
+                    self.cmd_history.remove(0);
+                }
+            }
+            self.history_cursor = None;
+        }
+
+        let transport = self.active_device().transport();
+        if transport == TransportKind::Sim {
+            let res = {
+                let dev = self.active_device_mut();
+                match &mut dev.backend {
+                    BulbBackend::LocalSim(sim) => execute_text_on_sim(sim, trimmed)?,
+                    BulbBackend::Remote { .. } => unreachable!(),
+                }
+            };
+            if let Some(ref hex) = res.gatt_hex {
+                self.last_gatt_hex = hex.clone();
+            }
+            self.sync_drafts_from_active();
+            self.push_console_log(trimmed, &res.message);
+            return Ok((res, None));
+        }
+
+        // BLE or WS remote device
+        let state = self.active_state();
+        let telemetry = self.active_telemetry();
+        let frame = self.active_device().render_frame(now_ms);
+        let action = parse_text_command(trimmed, &state)?;
+
+        let mut gatt_hex = None;
+        let mut out_action = None;
+        let message = match action {
+            TextAction::Help => HELP_TEXT.to_string(),
+            TextAction::Status => format_status(&state, &telemetry),
+            TextAction::Frame => format_frame_grid(&frame),
+            TextAction::Patterns => {
+                let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
+                format!("patterns: {}", list.join(", "))
+            }
+            TextAction::Presets => {
+                let mut lines = Vec::new();
+                for (i, slot) in self.active_device().presets().iter().enumerate() {
+                    if slot.occupied {
+                        lines.push(format!(
+                            "  [{}] {} (bri={})",
+                            i + 1,
+                            format_mode_brief(&slot.mode),
+                            slot.brightness
+                        ));
+                    } else {
+                        lines.push(format!("  [{}] <empty>", i + 1));
+                    }
+                }
+                format!("presets:\n{}", lines.join("\n"))
+            }
+            TextAction::TogglePower => {
+                let cmd = Command::SetPower { on: !state.power };
+                let (hex, out) = self.dispatch_command(cmd, now_ms)?;
+                gatt_hex = Some(hex);
+                out_action = out;
+                format!(
+                    "power -> {}",
+                    if self.active_state().power { "ON" } else { "OFF" }
+                )
+            }
+            TextAction::Command(cmd) => {
+                let (hex, out) = self.dispatch_command(cmd, now_ms)?;
+                gatt_hex = Some(hex);
+                out_action = out;
+                format_status(&self.active_state(), &self.active_telemetry())
+            }
+            TextAction::BleInspect(cmd) => {
+                let mut buf = [0u8; MAX_PACKET_LEN];
+                let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
+                let hex = bytes_to_hex(&buf[..n]);
+                self.last_gatt_hex = hex.clone();
+                gatt_hex = Some(hex.clone());
+                format!("gatt ({n} bytes): {hex}")
+            }
+            TextAction::SimTickMs(_)
+            | TextAction::SimBatteryMv(_)
+            | TextAction::SimCharging(_)
+            | TextAction::SimButton => {
+                if transport == TransportKind::Ws {
+                    let device_id = self.active_device().remote_id.clone();
+                    out_action = Some(OutAction::WsTextCmd {
+                        device_id,
+                        line: trimmed.to_string(),
+                    });
+                    format!("sent to sim-server: {trimmed}")
+                } else {
+                    return Err("sim commands only apply to local or WS virtual bulbs".to_string());
+                }
+            }
+        };
+
+        let res = TextResult {
+            ok: true,
+            message: message.clone(),
+            gatt_hex,
+            state: self.active_state(),
+            telemetry: self.active_telemetry(),
+            frame: self.active_device().render_frame(now_ms),
+        };
+        self.push_console_log(trimmed, &message);
+        Ok((res, out_action))
+    }
+
+    pub fn push_console_log(&mut self, input: &str, response: &str) {
+        if !input.is_empty() {
+            self.console_lines.push(format!("> {input}"));
+        }
+        for line in response.lines() {
+            self.console_lines.push(line.to_string());
+        }
+        if self.console_lines.len() > 80 {
+            let drain = self.console_lines.len() - 80;
+            self.console_lines.drain(..drain);
+        }
+    }
+
+    /// Helper to get current pattern parameters (from active mode if matching, else defaults).
+    pub fn active_pattern_params(&self, pat: BuiltinPattern) -> PatternParams {
+        match self.active_state().mode {
+            LightMode::Builtin { pattern, params } if pattern == pat => params,
+            _ => pat.default_params(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WsDevicesEnvelope {
+    devices: Vec<WsDeviceInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsDeviceInfo {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    state: Option<BulbState>,
+    #[serde(default)]
+    telemetry: Option<DeviceTelemetry>,
+    #[serde(default)]
+    state_hex: Option<String>,
+    #[serde(default)]
+    telemetry_hex: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsTextResultEnvelope {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    result: Option<TextResult>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl WsDeviceInfo {
+    fn effective_id(&self) -> String {
+        self.id
+            .clone()
+            .or_else(|| self.device_id.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Decode a lowercase/uppercase hex string into raw bytes.
+pub fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean = hex.trim().strip_prefix("0x").unwrap_or(hex.trim());
+    if (clean.len() & 1) != 0 {
+        return None;
+    }
+    let bytes = clean.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn rgbw_to_css(c: Rgbw) -> String {
+    let (r, g, b) = c.to_srgb_preview();
+    format!("rgb({r}, {g}, {b})")
+}
+
+pub fn rgbw_to_hex_rgb(c: Rgbw) -> String {
+    let (r, g, b) = c.to_srgb_preview();
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Preview CSS color/gradient for a preset slot dot.
+pub fn preset_preview_css(slot: &PresetSlot) -> String {
+    if !slot.occupied {
+        return "transparent".to_string();
+    }
+    match slot.mode {
+        LightMode::Solid { color } => rgbw_to_css(color),
+        LightMode::Builtin { pattern, params } => match pattern {
+            BuiltinPattern::Rainbow => {
+                "conic-gradient(#ff3b30, #ffd60a, #34c759, #0a84ff, #bf5af2, #ff3b30)".to_string()
+            }
+            BuiltinPattern::Christmas => {
+                "linear-gradient(135deg, #ff2820 0%, #ffbe0a 50%, #10e030 100%)".to_string()
+            }
+            _ => format!(
+                "linear-gradient(135deg, {}, {})",
+                rgbw_to_css(params.primary),
+                rgbw_to_css(params.secondary)
+            ),
+        },
+        LightMode::Custom { custom } => match custom {
+            CustomPattern::Sequence { stops, len, .. } => {
+                let c0 = rgbw_to_css(stops[0].color);
+                let c1 = if len > 1 {
+                    rgbw_to_css(stops[1].color)
+                } else {
+                    c0.clone()
+                };
+                format!("linear-gradient(135deg, {c0}, {c1})")
+            }
+            CustomPattern::Paint3x3 { leds, .. } => format!(
+                "linear-gradient(135deg, {}, {})",
+                rgbw_to_css(leds[4]),
+                rgbw_to_css(leds[8])
+            ),
+        },
+    }
+}
+
+/// Signature visual gradient for each built-in pattern tile.
+pub const fn pattern_tile_gradient(pattern: BuiltinPattern) -> &'static str {
+    match pattern {
+        BuiltinPattern::Fire => "linear-gradient(135deg, #ff3b14, #ffb703)",
+        BuiltinPattern::Candle => "linear-gradient(135deg, #ff922b, #ffe8a3)",
+        BuiltinPattern::Breathe => "linear-gradient(135deg, #ff5d5d, #ff9b85)",
+        BuiltinPattern::Twinkle => "linear-gradient(135deg, #3b82f6, #e2e8f0)",
+        BuiltinPattern::Rainbow => {
+            "linear-gradient(135deg, #ff3b30, #ffd60a, #34c759, #0a84ff, #bf5af2)"
+        }
+        BuiltinPattern::Aurora => "linear-gradient(135deg, #00e599, #22b8cf, #9d4edd)",
+        BuiltinPattern::Christmas => "linear-gradient(135deg, #ef233c, #ffd166, #16db65)",
+        BuiltinPattern::Snowfall => "linear-gradient(135deg, #2563eb, #dbeafe)",
+        BuiltinPattern::Solid => "linear-gradient(135deg, #ffd166, #fff4d6)",
+    }
+}
+
+/// Short 1-word label for pattern tiles.
+pub const fn pattern_label(pattern: BuiltinPattern) -> &'static str {
+    match pattern {
+        BuiltinPattern::Solid => "Solid",
+        BuiltinPattern::Fire => "Fire",
+        BuiltinPattern::Candle => "Candle",
+        BuiltinPattern::Breathe => "Breathe",
+        BuiltinPattern::Twinkle => "Twinkle",
+        BuiltinPattern::Rainbow => "Rainbow",
+        BuiltinPattern::Aurora => "Aurora",
+        BuiltinPattern::Christmas => "Holiday",
+        BuiltinPattern::Snowfall => "Snow",
+    }
+}
+
+pub fn format_hhmm(minute_of_day: u16) -> String {
+    let m = minute_of_day % 1440;
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+pub fn parse_hhmm(s: &str) -> Option<u16> {
+    let (hs, ms) = s.trim().split_once(':')?;
+    let h: u16 = hs.parse().ok()?;
+    let m: u16 = ms.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+pub fn format_countdown(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn format_runtime(mins: u16, is_sleeping: bool) -> String {
+    if is_sleeping || mins == u16::MAX {
+        return "ZZZ".to_string();
+    }
+    if mins >= 60 {
+        let h = (mins + 30) / 60;
+        format!("~{h}h")
+    } else {
+        format!("~{mins}m")
+    }
+}
+
+pub fn pct_from_u8(v: u8) -> u8 {
+    ((v as u16 * 100 + 127) / 255) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bulb_core::{encode_state, encode_telemetry};
+
+    #[test]
+    fn default_model_has_two_virtual_bulbs() {
+        let m = AppModel::new(true);
+        assert_eq!(m.devices.len(), 2);
+        assert_eq!(m.devices[0].state().name.as_str(), "Porch Left");
+        assert_eq!(m.devices[1].state().name.as_str(), "Tree Top");
+        assert_eq!(m.active_id, "local-1");
+    }
+
+    #[test]
+    fn dispatch_command_routes_through_real_gatt_wire_protocol() {
+        let mut m = AppModel::new(true);
+        let (hex, out) = m
+            .dispatch_command(
+                Command::SetBuiltinPattern {
+                    pattern: BuiltinPattern::Aurora,
+                    params: BuiltinPattern::Aurora.default_params(),
+                },
+                0.0,
+            )
+            .unwrap();
+        assert!(out.is_none()); // LocalSim handled directly
+        assert!(!hex.is_empty());
+        assert!(matches!(
+            m.active_state().mode,
+            LightMode::Builtin {
+                pattern: BuiltinPattern::Aurora,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn text_command_executes_and_ticks_sim() {
+        let mut m = AppModel::new(false);
+        let (res, out) = m.execute_text_cmd("sleep timer 1m fade=10", 0.0).unwrap();
+        assert!(res.ok);
+        assert!(out.is_none());
+        assert_eq!(res.state.sleep.timer_mins, 1);
+        assert_eq!(res.telemetry.sleep_remaining_secs, 60);
+
+        let (res2, _) = m.execute_text_cmd("sim tick 72s", 0.0).unwrap();
+        assert!(res2.telemetry.is_sleeping);
+        assert!(!res2.state.power);
+
+        let (res3, _) = m.execute_text_cmd("wake", 0.0).unwrap();
+        assert!(!res3.telemetry.is_sleeping);
+        assert!(res3.state.power);
+    }
+
+    #[test]
+    fn ws_devices_and_gatt_notifications_decode_cleanly() {
+        let mut m = AppModel::new(false);
+        m.on_ws_status(WsStatus::Connected);
+        let count = m
+            .on_ws_devices_json(
+                r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#,
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(m.active_id, "ws:sim-1");
+        assert_eq!(m.active_device().transport(), TransportKind::Ws);
+
+        // Switching back to local-1 is NOT clobbered by subsequent periodic WS devices broadcasts
+        assert!(m.select_device("local-1"));
+        m.on_ws_devices_json(
+            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.active_id, "local-1");
+        assert!(m.select_device("ws:sim-1"));
+
+        // Dispatch command over WS produces WsGattWrite using raw remote_id "sim-1"
+        let (hex, out) = m
+            .dispatch_command(Command::SetBrightness { brightness: 120 }, 100.0)
+            .unwrap();
+        assert_eq!(
+            out,
+            Some(OutAction::WsGattWrite {
+                device_id: "sim-1".to_string(),
+                hex,
+            })
+        );
+
+        // Simulate incoming gatt_notify for state & telemetry
+        let mut sim = VirtualBulb::new("Eaves West");
+        sim.apply_command(Command::SetSolidColor {
+            color: Rgbw::new(10, 200, 30, 5),
+        });
+        let mut buf = [0u8; MAX_PACKET_LEN];
+        let sn = sim.read_state_gatt(&mut buf).unwrap();
+        assert!(m
+            .on_gatt_notify(TransportKind::Ws, "sim-1", "state", &buf[..sn], 200.0)
+            .unwrap());
+        assert_eq!(m.active_state().mode, sim.state.mode);
+
+        let tn = encode_telemetry(&sim.telemetry(), &mut buf).unwrap();
+        assert!(m
+            .on_gatt_notify(TransportKind::Ws, "sim-1", "telemetry", &buf[..tn], 200.0)
+            .unwrap());
+        assert_eq!(m.active_telemetry().battery_mv, sim.telemetry().battery_mv);
+
+        // Verify state encode roundtrip via hex_to_bytes
+        let sn2 = encode_state(&sim.state, &mut buf).unwrap();
+        let hex_state = bytes_to_hex(&buf[..sn2]);
+        assert_eq!(hex_to_bytes(&hex_state).unwrap(), buf[..sn2]);
+
+        // Disconnecting WS removes ws:sim-1 and falls back to local-1
+        m.on_ws_status(WsStatus::Disconnected);
+        assert_eq!(m.active_id, "local-1");
+        assert_eq!(m.devices.len(), 2);
+    }
+
+    #[test]
+    fn ble_connect_and_disconnect_lifecycle() {
+        let mut m = AppModel::new(true);
+        m.on_ble_connected("ble-abc", "Mantle Bulb");
+        assert_eq!(m.active_id, "ble:ble-abc");
+        assert_eq!(m.active_device().transport(), TransportKind::Ble);
+
+        let (_, out) = m
+            .dispatch_command(Command::Identify, 1000.0)
+            .unwrap();
+        assert!(matches!(
+            out,
+            Some(OutAction::BleGattWrite { ref device_id, .. }) if device_id == "ble-abc"
+        ));
+
+        m.on_ble_disconnected("ble-abc");
+        assert_eq!(m.active_id, "local-1");
+    }
+
+    #[test]
+    fn ws_text_result_updates_remote_state_and_console() {
+        let mut m = AppModel::new(false);
+        m.on_ws_status(WsStatus::Connected);
+        m.on_ws_devices_json(
+            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
+        )
+        .unwrap();
+
+        let mut sim = VirtualBulb::new("Porch Left");
+        let res = execute_text_on_sim(&mut sim, "pattern snowfall speed=160").unwrap();
+        let envelope = serde_json::json!({
+            "type": "text_result",
+            "device_id": "sim-1",
+            "result": res,
+        })
+        .to_string();
+
+        m.on_ws_text_result_json(&envelope);
+        assert!(matches!(
+            m.active_state().mode,
+            LightMode::Builtin {
+                pattern: BuiltinPattern::Snowfall,
+                ..
+            }
+        ));
+        assert!(!m.last_gatt_hex.is_empty());
+        assert!(m.console_lines.iter().any(|l| l.contains("snowfall")));
+
+        m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#);
+        assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
+    }
+
+    #[test]
+    fn formatting_helpers() {
+        assert_eq!(format_hhmm(17 * 60), "17:00");
+        assert_eq!(parse_hhmm("23:15"), Some(23 * 60 + 15));
+        assert_eq!(parse_hhmm("25:00"), None);
+        assert_eq!(format_countdown(95), "01:35");
+        assert_eq!(format_countdown(3661), "1:01:01");
+        assert_eq!(format_runtime(1440, false), "~24h");
+        assert_eq!(format_runtime(45, false), "~45m");
+        assert_eq!(format_runtime(100, true), "ZZZ");
+    }
+}
