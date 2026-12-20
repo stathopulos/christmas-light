@@ -1,0 +1,148 @@
+# Rev A Board Test Checklist
+
+Use this checklist to test the first assembled Rev A controller and LED boards. It comes from `pcb/controller/controller.kicad_pcb`, `pcb/controller/production/controller.csv`, and `pcb/leds/leds.kicad_pcb`.
+
+Do the steps in order. This helps you find assembly faults before you connect a battery or the LED board.
+
+## Test Points and Connectors
+
+| Ref | Net | Expected Voltage | Notes |
+| --- | --- | --- | --- |
+| `TP1` | `/D+` (`IO19`) | USB FS D+ | Native USB Serial/JTAG (ESD protection: `D2`) |
+| `TP2` | `/D-` (`IO18`) | USB FS D- | Native USB Serial/JTAG (`RXD0`/`TXD0` are not connected) |
+| `TP3` | `+3V3` | `3.30 V ± 2%` | Output of `U4` (`ME6210A33M3G`) |
+| `TP4` | `BQ25302 REGN` / `D3-A` | `~4.6 V` (USB connected) | Internal LDO of `U1` (`BQ25302`), feeds `D3` and the `TS` divider |
+| `TP5` | `/CH_EN` | `0 V` (pulled down by `R7`, 100 kΩ) | Pull to `3.3 V` to turn off charging during bench tests |
+| `J1` / `J2` | `+BATT` / `-BATT` | `3.0 V – 4.2 V` | 1-cell Li-ion pack (protected by `U6`, `XB7608AJ`) |
+| `J3` / `J4` / `J5` | `+5V` / `/Dout` / `GND` | `4.95 V` when `BOOST_EN=1` | Connects to LED board `J1` (`+5V`), `J2` (`/data_in`), `J3` (`GND`) |
+
+## Step 0: Visual Check and Continuity (No Power)
+
+1. Check the orientation and polarity of: `U1` (`BQ25302`), `U3` (`ESP32-C3-MINI-1-N4`), `U4` (`ME6210`), `U5` (`TPS61023`), `U6` (`XB7608AJ`), `D1` (`SS34`), `Q1` (`AO3401A`), `USB1`, and `LED1..LED9` (`SKC6812RGBW-WS`).
+2. Disconnect the battery, USB cable, and LED board. With a multimeter in ohms mode, check that there is no short circuit (`> 1 kΩ` after capacitors charge) between `GND` (`J5`) and:
+   - `VBUS`
+   - `+BATT` (`J1`)
+   - `+4V` (cathode of `D1` / `C9`)
+   - `+3V3` (`TP3`)
+   - `+5V` (`J3`)
+3. Measure the `R15` / `R16` divider:
+   - `/VBATT_ADC` to `GND`: `~1.0 MΩ`
+   - `J1` (`+BATT`) to `/VBATT_ADC`: `~1.0 MΩ`
+
+## Step 1: First Power-Up (No Battery, No LED Board)
+
+1. Power the board from a current-limited USB supply (`<= 250 mA`) or through a USB power meter.
+2. Check that idle current before flashing is `< 80 mA` and that no parts feel hot.
+3. Measure DC voltages against `J5` (`GND`):
+   - `TP3` (`+3V3`): **`3.23 V – 3.37 V`**
+   - `TP4` (`BQ25302 REGN`): **`~4.5 V – 4.8 V`**
+   - `J3` (`+5V` with `BOOST_EN` pulled LOW by `R14`): **`< 0.2 V`**
+4. Connect USB-C to your computer and check that the ESP32-C3 USB Serial/JTAG port appears:
+   ```bash
+   cd firmware && cargo run --bin bulb-fw-test -- ports
+   ```
+   If an unprogrammed chip resets in a loop, hold `SW1` (`IO9`), press and release `SW2` (`EN`), then release `SW1` to enter download mode.
+
+## Step 2: Flash Firmware and Check Serial Console (No Battery, No LED Board)
+
+1. Build and flash the release firmware:
+   ```bash
+   cd firmware/bulb-fw-esp32c3 && cargo run --release
+   ```
+2. Open the serial port (`/dev/cu.usbmodem*`) or run `espflash monitor`. Send:
+   ```text
+   hw info
+   hw flash verify
+   ```
+3. Check that:
+   - `hw info` prints `fw=0.1.0 hw_rev=1 chip=ESP32-C3-MINI-1-N4`.
+   - `hw flash verify` prints `OK flash_verify seq=...`.
+
+Wait until after Step 5 (battery or bench supply and LED board connected) to run `bulb-fw-test flash-and-test --interactive` or `bulb-fw-test usb --interactive`. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
+
+## Step 3: Check the 5 V Boost Rail (No LED Board)
+
+1. On the serial console, send:
+   ```text
+   hw boost on
+   ```
+2. Measure `J3` (`+5V`) against `J5` (`GND`). It should read **`4.95 V ± 2%`** (`4.85 V – 5.05 V`, set by `R8 = 732 kΩ` and `R9 = 100 kΩ`).
+3. Send `hw boost off` and check that `J3` drops to `0 V`.
+4. Send `hw boost auto` to return control to the firmware.
+
+## Step 4: Connect and Check the LED Board
+
+1. Remove power. Wire controller `J3`/`J4`/`J5` to LED board `J1` (`+5V`), `J2` (`/data_in`), and `J3` (`GND`) with 26–28 AWG wire.
+2. Reconnect USB-C and test each color channel and the LED order:
+   ```text
+   hw led red      # All 9 LEDs show red (checks GRBW byte order)
+   hw led green    # All 9 LEDs show green
+   hw led blue     # All 9 LEDs show blue
+   hw led white    # All 9 LEDs show warm white (~3000K)
+   hw led walk     # One lit LED moves from LED9(2,2) to LED1(0,0)
+   hw led resume
+   ```
+3. Check the current limit:
+   ```text
+   brightness 100%
+   color 255 255 255 255
+   diag state
+   ```
+   Check that `led_5v_ma <= 450` and that measured 5 V rail current is `<= 500 mA`.
+4. Optional oscilloscope check on `J4` (`/Dout`): check for a clean 5 V signal from `U2` (`SN74LV1T34`), `T0H ≈ 312 ns`, `T1H ≈ 625 ns`, and a LOW reset gap `>= 300 µs` while BLE is active.
+
+## Step 5: Battery, Charger, and ADC Calibration
+
+1. Disconnect USB-C first.
+   - **Warning:** Do not connect USB-C charging power while a bench supply is connected to `J1`/`J2` unless you pull `TP5` (`/CH_EN`) to `3.3 V` to disable `BQ25302` charging, or use an isolated supply rated for reverse current (or a series blocking diode). Otherwise `U1` will try to push charge current back into the bench supply.
+   - **Warning:** Do not short `J2` (`-BATT`) to `GND`; they are on opposite sides of `U6` (`XB7608AJ`) and bridging them bypasses battery protection.
+   - Connect a current-limited, isolated bench supply (`3.80 V`, `1.5 A` limit) to `J1` (`+BATT`) and `J2` (`-BATT`). If `U6` starts latched off, apply USB `VBUS` briefly (with `/CH_EN` pulled to `3.3 V` or reverse-current protection in place) to wake it.
+2. Reconnect USB-C (keeping `/CH_EN` at `3.3 V` or reverse-current protection active). Send `hw adc` over USB and compare `batt_mv` with your multimeter voltage across `J1`–`J5`.
+   - If the error is more than `15 mV`, calculate `permille = round(1000 * dmm_mv / reported_mv)` and save it:
+     ```text
+     hw adc cal <permille>
+     hw flash save
+     ```
+3. Check low-battery shutdown:
+   - Disconnect USB-C. Lower the bench supply to `3.15 V` and wait about 15 seconds (filter settling plus 5 samples).
+   - Check that the LEDs turn off (`BOOST_EN = LOW`) and the ESP32-C3 enters Deep Sleep above the `XB7608AJ` cutoff (`~2.4 V`).
+4. Check charging and power path:
+   - Disconnect the bench supply and USB-C.
+   - Connect a partly discharged Li-ion cell (`~3.7 V`) to `J1`/`J2`. Plug in USB-C (`5 V`) and release `TP5` (`/CH_EN`) so `R7` pulls it LOW.
+   - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
+5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
+   ```bash
+   cd firmware && cargo run --bin bulb-fw-test -- flash-and-test --interactive --ble
+   ```
+
+## Step 6: BLE Tests and 3.3 V Supply Droop Check
+
+1. Probe `TP3` (`+3V3`) with an oscilloscope (AC coupled, 50 mV/div) while BLE advertises and transfers data. `U4` (`ME6210A33M3G`) is low quiescent current (`1.6 µA`) and rated to ~300–500 mA depending on bin. ESP32-C3 TX bursts can reach ~250–330 mA. Check that `+3V3` stays above `3.05 V` and that `hw info` does not report `reset=brownout`.
+2. Run the automated BLE GATT test suite:
+   ```bash
+   cd firmware && cargo run --bin bulb-fw-test -- ble \
+     --json-report test-reports/ble-revA.json \
+     --md-report test-reports/ble-revA.md
+   ```
+3. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
+
+## Step 7: Sleep Current and Button Checks
+
+1. Disconnect USB-C and measure battery current in series with `J1` (`+BATT`):
+   - **Solid warm white (default)**: ~150–450 mA (depends on brightness)
+   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~25–45 mA
+   - **Normal sleep (`wake_on_button = true`)**: currently active-idle standby (5 V boost rail off, BLE advertising paused outside wake windows) because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` / `esp-radio 1.0.0-rc.0`. Do not expect sub-milliamp light sleep until wake-lock release is validated on Rev A hardware.
+   - **Deep sleep (`wake_on_button = false` or low battery)**: target `< 80 µA`
+2. Check `SW1` button actions:
+   - Short press: toggle power, or wake from light sleep.
+   - 1.5 s hold: next preset.
+   - 3 s hold: flash Identify.
+   - 8 s hold: factory reset.
+
+## Rev A Notes for Rev B
+
+These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
+
+1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. When `wake_on_button = true`, the firmware requests Light Sleep (currently running active-idle standby with paused BLE advertising while `UsbSerialJtag` and `BleConnector` hold wake locks). For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
+2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware estimates charging from USB host presence and rising battery voltage. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
+3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.

@@ -1,0 +1,14 @@
+[package]
+name = "bulb-fw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable no_std firmware logic for the ESP32-C3 Rechargeable RGB Christmas Bulb (Rev A)"
+
+[features]
+default = ["alloc"]
+alloc = ["bulb-core/alloc"]
+std = ["alloc", "bulb-core/std"]
+
+[dependencies]
+bulb-core = { path = "../../crates/bulb-core", default-features = false }

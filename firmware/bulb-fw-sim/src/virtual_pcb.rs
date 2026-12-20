@@ -1,0 +1,504 @@
+//! Rev A board simulator HAL (`VirtualPcbHal`).
+//!
+//! Models the real Rev A schematic (`pcb/controller/controller.kicad_pcb` & `pcb/leds/leds.kicad_pcb`):
+//! - `IO6` (`/BOOST_EN`) -> `U5` (`TPS61023` 5 V boost with 8 ms soft-start settle verification)
+//! - `IO7` (`/LED_OUT_3V3`) -> `U2` (`SN74LV1T34`) -> 9× `SKC6812RGBW-WS` electrical waveform decoder
+//! - `IO4` (`/VBATT_ADC`) -> `R16` (1 MΩ) / `R15` (1 MΩ) + `C15` (100 nF) + 12-bit ESP32-C3 ADC model
+//! - `IO9` (`SW1`) -> mechanical tactile switch with optional contact bounce injection
+//! - `U1` (`BQ25302`) + `Q1`/`D1` power path + `U6` (`XB7608AJ` 2.4 V hard cutoff)
+//! - Internal 4 MiB SPI NOR flash (`bulb_cfg` partition via [`VirtualNorFlash`])
+
+use bulb_core::{estimate_led_current_ma, estimate_total_current_ma, Rgbw, LED_COUNT};
+use bulb_fw_core::{
+    decode_and_verify_spi_waveform, BoardHal, DecodedWaveform, HalError, ResetReason, SleepMode,
+    SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::nor_flash::VirtualNorFlash;
+
+/// Hardware rule violation caught by the virtual PCB monitor (must be empty in nominal runs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HardwareViolation {
+    /// Firmware transmitted LED data on `IO7` while `BOOST_EN` (`IO6`) was LOW.
+    LedDataWhileBoostOff { time_ms: u64 },
+    /// Firmware transmitted LED data before TPS61023 5 V rail finished soft-start settling.
+    LedDataBeforeBoostSettled { time_ms: u64, elapsed_ms: u64 },
+    /// SKC6812RGBW-WS SPI waveform violated electrical timing or bit count specification.
+    Sk6812WaveformInvalid { time_ms: u64, detail: String },
+    /// `LED_DATA` was not driven idle LOW before cutting `BOOST_EN` (risks back-powering U2).
+    BoostDisabledWhileDataActive { time_ms: u64 },
+    /// Battery dropped below XB7608AJ hard protection cutoff (~2.4 V).
+    Xb7608HardCutoffTriggered { time_ms: u64, battery_mv: u16 },
+}
+
+/// Logged hardware sleep transition for verification assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepRecord {
+    pub time_ms: u64,
+    pub mode: SleepMode,
+    pub wake_event: WakeEvent,
+}
+
+/// Snapshot of physical PCB measurements exposed to tests and the HTTP `/api/hardware` endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PcbTelemetrySnapshot {
+    pub time_ms: u64,
+    pub boost_en_io6: bool,
+    pub boost_vout_mv: u16,
+    pub led_data_idle_low: bool,
+    pub battery_ocv_mv: u16,
+    pub battery_terminal_mv: u16,
+    pub adc_pin_io4_mv: u16,
+    pub usb_vbus_present: bool,
+    pub usb_host_attached: bool,
+    pub button_io9_pressed: bool,
+    pub physical_leds: [Rgbw; LED_COUNT],
+    pub physical_led_5v_ma: u16,
+    pub total_battery_ma: u16,
+    pub last_reset_low_us: Option<u32>,
+    pub last_t0h_ns: Option<u32>,
+    pub last_t1h_ns: Option<u32>,
+    pub watchdog_feeds: u32,
+    pub flash_erases: u32,
+    pub flash_writes: u32,
+    pub flash_nor_violations: u32,
+    pub sleep_count: usize,
+    pub violations: Vec<HardwareViolation>,
+}
+
+/// Simulated Rev A PCB HAL implementation.
+#[derive(Debug, Clone)]
+pub struct VirtualPcbHal {
+    pub now_ms: u64,
+    pub reset_reason: ResetReason,
+    // Power & boost
+    boost_en: bool,
+    boost_enabled_at_ms: Option<u64>,
+    last_boost_disabled_at_ms: Option<u64>,
+    led_data_idle_low: bool,
+    // Physical SK6812RGBW LEDs latched from decoded SPI waveforms
+    physical_leds: [Rgbw; LED_COUNT],
+    last_decoded_waveform: Option<DecodedWaveform>,
+    last_black_frame_at_ms: Option<u64>,
+    // Battery / power-path model
+    /// Open-circuit battery voltage in microvolts (e.g. 4_050_000 = 4.05 V).
+    pub battery_ocv_uv: u32,
+    /// Fractional microvolt accumulator so small 60 FPS ticks do not truncate to 0 uV.
+    battery_ocv_uv_rem: u64,
+    last_usb_vbus_present: bool,
+    /// Battery pack capacity in mAh for charge and discharge calculation.
+    pub battery_capacity_mah: u16,
+    /// Cell + wire internal resistance in milliohms (sag under load).
+    pub battery_internal_mohm: u16,
+    /// Simulated ADC offset error in mV (0 = ideal eFuse calibration).
+    pub adc_offset_mv: i16,
+    /// Simulated ADC deterministic noise amplitude in mV (0 = noiseless).
+    pub adc_noise_mv: u16,
+    /// RC filter state on C15 (100 nF) in mV.
+    c15_voltage_mv: f64,
+    /// USB 5V VBUS present (powers BQ25302 & switches Q1 power path).
+    pub usb_vbus_present: bool,
+    /// USB Serial/JTAG host enumerated (subset of usb_vbus_present).
+    pub usb_host_attached: bool,
+    /// Next ADC read fails with error if true (fault injection).
+    pub inject_adc_error: bool,
+    /// Next SPI LED transfer fails with error if true (fault injection).
+    pub inject_led_tx_error: bool,
+    // Button IO9
+    pub button_pressed: bool,
+    // Sleep behavior & RTC-retained RAM
+    pub next_light_sleep_wake: WakeEvent,
+    pub sleep_log: Vec<SleepRecord>,
+    pub rtc_retention: Option<SleepRetention>,
+    // Flash
+    flash: VirtualNorFlash,
+    // Counters & violations
+    pub watchdog_feeds: u32,
+    pub reboot_count: u32,
+    pub violations: Vec<HardwareViolation>,
+    noise_lfsr: u32,
+}
+
+impl Default for VirtualPcbHal {
+    fn default() -> Self {
+        Self::new(VirtualNorFlash::new(4))
+    }
+}
+
+impl VirtualPcbHal {
+    pub fn new(flash: VirtualNorFlash) -> Self {
+        Self {
+            now_ms: 0,
+            reset_reason: ResetReason::PowerOn,
+            boost_en: false,
+            boost_enabled_at_ms: None,
+            last_boost_disabled_at_ms: None,
+            led_data_idle_low: true,
+            physical_leds: [Rgbw::BLACK; LED_COUNT],
+            last_decoded_waveform: None,
+            last_black_frame_at_ms: None,
+            battery_ocv_uv: 4_050_000,
+            battery_ocv_uv_rem: 0,
+            last_usb_vbus_present: false,
+            battery_capacity_mah: 5_000,
+            battery_internal_mohm: 120,
+            adc_offset_mv: 0,
+            adc_noise_mv: 0,
+            c15_voltage_mv: 2_025.0,
+            usb_vbus_present: false,
+            usb_host_attached: false,
+            inject_adc_error: false,
+            inject_led_tx_error: false,
+            button_pressed: false,
+            next_light_sleep_wake: WakeEvent::Timer,
+            sleep_log: Vec::new(),
+            rtc_retention: None,
+            flash,
+            watchdog_feeds: 0,
+            reboot_count: 0,
+            violations: Vec::new(),
+            noise_lfsr: 0xACE1_1234,
+        }
+    }
+
+    pub fn flash_ref(&self) -> &VirtualNorFlash {
+        &self.flash
+    }
+
+    /// Physical LEDs currently latched on the 3×3 LED board (black if 5 V boost is off).
+    pub fn physical_leds(&self) -> [Rgbw; LED_COUNT] {
+        if self.boost_en {
+            self.physical_leds
+        } else {
+            [Rgbw::BLACK; LED_COUNT]
+        }
+    }
+
+    pub fn last_decoded_waveform(&self) -> Option<DecodedWaveform> {
+        self.last_decoded_waveform
+    }
+
+    pub fn last_black_frame_at_ms(&self) -> Option<u64> {
+        self.last_black_frame_at_ms
+    }
+
+    pub fn last_boost_disabled_at_ms(&self) -> Option<u64> {
+        self.last_boost_disabled_at_ms
+    }
+
+    /// Set open-circuit battery voltage immediately (updates C15 RC cap to settled value).
+    pub fn set_battery_ocv_mv(&mut self, mv: u16) {
+        self.battery_ocv_uv = (mv.clamp(2_000, 4_250) as u32) * 1_000;
+        self.battery_ocv_uv_rem = 0;
+        self.c15_voltage_mv = (self.battery_terminal_mv() as f64) / 2.0;
+    }
+
+    /// Instantaneous battery terminal voltage under load (`V_ocv - I_batt * R_int`).
+    pub fn battery_terminal_mv(&self) -> u16 {
+        let ocv_mv = (self.battery_ocv_uv / 1000) as i32;
+        if self.usb_vbus_present {
+            // Q1 power-path disconnects load from battery; BQ25302 raises terminal slightly while charging
+            return (ocv_mv + 35).clamp(2_000, 4_210) as u16;
+        }
+        let load_ma = self.total_battery_current_ma() as i32;
+        let sag_mv = (load_ma * self.battery_internal_mohm as i32) / 1000;
+        (ocv_mv - sag_mv).clamp(2_000, 4_250) as u16
+    }
+
+    /// Instantaneous 5 V boost rail output voltage (mV), modeling TPS61023 soft-start ramp.
+    pub fn boost_vout_mv(&self) -> u16 {
+        if !self.boost_en {
+            return 0;
+        }
+        let elapsed = self
+            .boost_enabled_at_ms
+            .map(|t| self.now_ms.saturating_sub(t))
+            .unwrap_or(BOOST_SETTLE_MS);
+        if elapsed >= BOOST_SETTLE_MS {
+            4_950 // R8=732k, R9=100k -> 0.595 * 8.32 = 4.95 V
+        } else {
+            ((4_950 * elapsed) / BOOST_SETTLE_MS) as u16
+        }
+    }
+
+    /// Instantaneous battery-side current draw (mA) based on physical latched LEDs & boost state.
+    pub fn total_battery_current_ma(&self) -> u16 {
+        if !self.boost_en {
+            return 35; // ESP32-C3 active BLE
+        }
+        let leds = self.physical_leds();
+        estimate_total_current_ma(&leds, true)
+    }
+
+    /// Advance the board model (battery charge/discharge + C15 RC filter) by `delta_ms`.
+    pub fn advance_model(&mut self, delta_ms: u64) {
+        self.now_ms = self.now_ms.saturating_add(delta_ms);
+        if delta_ms == 0 {
+            return;
+        }
+
+        // Reset fractional remainder whenever charge/discharge direction changes.
+        if self.usb_vbus_present != self.last_usb_vbus_present {
+            self.battery_ocv_uv_rem = 0;
+            self.last_usb_vbus_present = self.usb_vbus_present;
+        }
+
+        // Integrate battery OCV with remainder accumulation so 60 FPS ticks do not truncate to 0 uV.
+        let cap = self.battery_capacity_mah.max(500) as u128;
+        let den = cap * 3_600_000;
+        if self.usb_vbus_present {
+            // BQ25302 2 A max charge (tapered near 4.2 V)
+            let ocv_mv = self.battery_ocv_uv / 1000;
+            let chg_ma: u128 = if ocv_mv > 4_100 { 600 } else { 1_800 };
+            let num = chg_ma * (delta_ms as u128) * 1_200_000 + (self.battery_ocv_uv_rem as u128);
+            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
+            self.battery_ocv_uv_rem = (num % den) as u64;
+            self.battery_ocv_uv = self.battery_ocv_uv.saturating_add(delta_uv).min(4_200_000);
+            if self.battery_ocv_uv == 4_200_000 {
+                self.battery_ocv_uv_rem = 0;
+            }
+        } else {
+            let draw_ma = self.total_battery_current_ma() as u128;
+            let num = draw_ma * (delta_ms as u128) * 1_200_000 + (self.battery_ocv_uv_rem as u128);
+            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
+            self.battery_ocv_uv_rem = (num % den) as u64;
+            self.battery_ocv_uv = self.battery_ocv_uv.saturating_sub(delta_uv).max(2_200_000);
+            if self.battery_ocv_uv == 2_200_000 {
+                self.battery_ocv_uv_rem = 0;
+            }
+        }
+
+        // Update C15 (100 nF) + R15||R16 (500 kΩ) RC low-pass filter (tau = 50 ms)
+        let target_adc_mv = (self.battery_terminal_mv() as f64) / 2.0;
+        let alpha = 1.0 - (-(delta_ms as f64) / 50.0).exp();
+        self.c15_voltage_mv += (target_adc_mv - self.c15_voltage_mv) * alpha;
+
+        // Check XB7608AJ 2.4 V hard cutoff
+        let term_mv = self.battery_terminal_mv();
+        if term_mv < 2_400 {
+            self.violations
+                .push(HardwareViolation::Xb7608HardCutoffTriggered {
+                    time_ms: self.now_ms,
+                    battery_mv: term_mv,
+                });
+        }
+    }
+
+    /// Capture a structured snapshot of all simulated PCB rails, pins, and stats.
+    pub fn snapshot(&self) -> PcbTelemetrySnapshot {
+        let leds = self.physical_leds();
+        PcbTelemetrySnapshot {
+            time_ms: self.now_ms,
+            boost_en_io6: self.boost_en,
+            boost_vout_mv: self.boost_vout_mv(),
+            led_data_idle_low: self.led_data_idle_low,
+            battery_ocv_mv: (self.battery_ocv_uv / 1000) as u16,
+            battery_terminal_mv: self.battery_terminal_mv(),
+            adc_pin_io4_mv: self.c15_voltage_mv.round().clamp(0.0, 3300.0) as u16,
+            usb_vbus_present: self.usb_vbus_present,
+            usb_host_attached: self.usb_host_attached,
+            button_io9_pressed: self.button_pressed,
+            physical_leds: leds,
+            physical_led_5v_ma: estimate_led_current_ma(&leds),
+            total_battery_ma: self.total_battery_current_ma(),
+            last_reset_low_us: self.last_decoded_waveform.map(|w| w.reset_low_us),
+            last_t0h_ns: self.last_decoded_waveform.map(|w| w.min_t0h_ns),
+            last_t1h_ns: self.last_decoded_waveform.map(|w| w.min_t1h_ns),
+            watchdog_feeds: self.watchdog_feeds,
+            flash_erases: self.flash.total_erases(),
+            flash_writes: self.flash.write_ops(),
+            flash_nor_violations: self.flash.nor_violations(),
+            sleep_count: self.sleep_log.len(),
+            violations: self.violations.clone(),
+        }
+    }
+
+    fn next_noise_mv(&mut self) -> i32 {
+        if self.adc_noise_mv == 0 {
+            return 0;
+        }
+        let bit = (self.noise_lfsr
+            ^ (self.noise_lfsr >> 2)
+            ^ (self.noise_lfsr >> 3)
+            ^ (self.noise_lfsr >> 5))
+            & 1;
+        self.noise_lfsr = (self.noise_lfsr >> 1) | (bit << 31);
+        let span = (self.adc_noise_mv as u32) * 2 + 1;
+        ((self.noise_lfsr % span) as i32) - (self.adc_noise_mv as i32)
+    }
+}
+
+impl BoardHal for VirtualPcbHal {
+    type Flash = VirtualNorFlash;
+
+    fn set_boost_enable(&mut self, enabled: bool) {
+        if enabled && !self.boost_en {
+            self.boost_enabled_at_ms = Some(self.now_ms);
+        } else if !enabled && self.boost_en {
+            if !self.led_data_idle_low {
+                self.violations
+                    .push(HardwareViolation::BoostDisabledWhileDataActive {
+                        time_ms: self.now_ms,
+                    });
+            }
+            self.boost_enabled_at_ms = None;
+            self.last_boost_disabled_at_ms = Some(self.now_ms);
+            self.physical_leds = [Rgbw::BLACK; LED_COUNT];
+        }
+        self.boost_en = enabled;
+    }
+
+    fn boost_enabled(&self) -> bool {
+        self.boost_en
+    }
+
+    fn set_led_data_idle_low(&mut self) {
+        self.led_data_idle_low = true;
+    }
+
+    fn transmit_led_spi(&mut self, spi_bytes: &[u8]) -> Result<(), HalError> {
+        if self.inject_led_tx_error {
+            self.inject_led_tx_error = false;
+            return Err(HalError::LedTransferFailed);
+        }
+
+        if !self.boost_en {
+            self.violations
+                .push(HardwareViolation::LedDataWhileBoostOff {
+                    time_ms: self.now_ms,
+                });
+        } else if let Some(en_ts) = self.boost_enabled_at_ms {
+            let elapsed = self.now_ms.saturating_sub(en_ts);
+            if elapsed < BOOST_SETTLE_MS {
+                self.violations
+                    .push(HardwareViolation::LedDataBeforeBoostSettled {
+                        time_ms: self.now_ms,
+                        elapsed_ms: elapsed,
+                    });
+            }
+        }
+
+        let ends_high = spi_bytes.last().is_some_and(|&b| (b & 1) != 0);
+        match decode_and_verify_spi_waveform(spi_bytes, SK6812_SPI_HZ) {
+            Ok(decoded) => {
+                self.physical_leds = decoded.leds;
+                self.last_decoded_waveform = Some(decoded);
+                let is_all_black = decoded.leds.iter().all(|&c| c == Rgbw::BLACK);
+                if is_all_black {
+                    self.last_black_frame_at_ms = Some(self.now_ms);
+                }
+                // Non-black frames (or a waveform ending HIGH) require an explicit blackout or
+                // `set_led_data_idle_low()` before cutting the 5 V boost rail.
+                self.led_data_idle_low = is_all_black && !ends_high;
+                Ok(())
+            }
+            Err(err) => {
+                if ends_high || matches!(err, WaveformError::LineNotIdleLowAtEnd) {
+                    self.led_data_idle_low = false;
+                }
+                self.violations
+                    .push(HardwareViolation::Sk6812WaveformInvalid {
+                        time_ms: self.now_ms,
+                        detail: format_waveform_error(err),
+                    });
+                Err(HalError::LedTransferFailed)
+            }
+        }
+    }
+
+    fn read_vbatt_adc_mv(&mut self) -> Result<u16, HalError> {
+        if self.inject_adc_error {
+            self.inject_adc_error = false;
+            return Err(HalError::AdcReadFailed);
+        }
+        let base = self.c15_voltage_mv.round() as i32;
+        let noisy = base + (self.adc_offset_mv as i32) + self.next_noise_mv();
+        // Quantize to ESP32-C3 12-bit SAR ADC at 11 dB (~2500 mV full scale => ~0.61 mV/LSB)
+        let clamped = noisy.clamp(0, 2_500);
+        Ok(clamped as u16)
+    }
+
+    fn is_button_pressed(&self) -> bool {
+        self.button_pressed
+    }
+
+    fn is_usb_connected(&self) -> bool {
+        self.usb_host_attached
+    }
+
+    fn flash(&mut self) -> &mut Self::Flash {
+        &mut self.flash
+    }
+
+    fn reset_reason(&self) -> ResetReason {
+        self.reset_reason
+    }
+
+    fn feed_watchdog(&mut self) {
+        self.watchdog_feeds = self.watchdog_feeds.saturating_add(1);
+    }
+
+    fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
+        let wake = match mode {
+            SleepMode::Light { .. } => self.next_light_sleep_wake,
+            SleepMode::Deep { .. } => WakeEvent::DeepSleepEntered,
+        };
+        if self.sleep_log.len() >= 64 {
+            self.sleep_log.remove(0);
+        }
+        self.sleep_log.push(SleepRecord {
+            time_ms: self.now_ms,
+            mode,
+            wake_event: wake,
+        });
+        wake
+    }
+
+    fn load_sleep_retention(&self) -> Option<SleepRetention> {
+        self.rtc_retention
+    }
+
+    fn save_sleep_retention(&mut self, data: Option<SleepRetention>) {
+        self.rtc_retention = data;
+    }
+
+    fn request_reboot(&mut self) {
+        self.reboot_count = self.reboot_count.saturating_add(1);
+    }
+}
+
+fn format_waveform_error(err: WaveformError) -> String {
+    match err {
+        WaveformError::EmptyStream => "empty SPI stream".into(),
+        WaveformError::PulseOutOfSpec {
+            bit_index,
+            high_ns,
+            low_ns,
+        } => format!("bit {bit_index} pulse out of spec (H={high_ns}ns, L={low_ns}ns)"),
+        WaveformError::WrongBitCount { got, expected } => {
+            format!("wrong bit count (got {got}, expected {expected})")
+        }
+        WaveformError::ResetTooShort { got_us, min_us } => {
+            format!("reset gap too short ({got_us}us < {min_us}us)")
+        }
+        WaveformError::LineNotIdleLowAtEnd => "MOSI line did not end LOW".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adc_noise_lfsr_handles_sign_bit_without_overflow_panic() {
+        // LFSR state 1 shifts into 0x8000_0000 (i32::MIN), which panicked with `.abs()`.
+        let mut hal = VirtualPcbHal {
+            adc_noise_mv: 15,
+            noise_lfsr: 1,
+            ..Default::default()
+        };
+        let sample = hal.next_noise_mv();
+        assert!((-15..=15).contains(&sample));
+    }
+}

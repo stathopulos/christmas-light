@@ -1,0 +1,79 @@
+name: Firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'firmware/**'
+      - 'crates/bulb-core/**'
+      - 'crates/bulb-client/**'
+      - '.github/workflows/firmware.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'firmware/**'
+      - 'crates/bulb-core/**'
+      - 'crates/bulb-client/**'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  ESP_QEMU_TAG: esp-develop-9.2.2-20261109
+  ESP_QEMU_ARCHIVE: qemu-riscv32-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz
+  ESP_QEMU_SHA256: afa59465495295b8aa4f804768983fa30b0bbf33d0f68a047f9caa436b9164c0
+
+jobs:
+  firmware:
+    name: Firmware verification, QEMU emulation & ESP32-C3 build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Linux BLE, USB serial, and QEMU runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-dev libudev-dev pkg-config \
+            libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: |
+            firmware -> target
+            firmware/bulb-fw-esp32c3 -> target
+          cache-bin: false
+          key: firmware-esp32c3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: espflash@4.3.0
+      - name: Install Espressif open-source QEMU (esp32c3)
+        run: |
+          mkdir -p "${RUNNER_TEMP}/esp-qemu"
+          curl -fsSL "https://github.com/espressif/qemu/releases/download/${ESP_QEMU_TAG}/${ESP_QEMU_ARCHIVE}" \
+            -o "${RUNNER_TEMP}/esp-qemu/${ESP_QEMU_ARCHIVE}"
+          echo "${ESP_QEMU_SHA256}  ${RUNNER_TEMP}/esp-qemu/${ESP_QEMU_ARCHIVE}" | sha256sum -c -
+          tar -xf "${RUNNER_TEMP}/esp-qemu/${ESP_QEMU_ARCHIVE}" -C "${RUNNER_TEMP}/esp-qemu"
+      - name: Run firmware checks (fmt, no_std, Clippy, tests, ESP32-C3 build, and QEMU)
+        run: |
+          cargo run --manifest-path firmware/Cargo.toml --bin bulb-fw-test -- verify \
+            --require-qemu \
+            --qemu-bin "${RUNNER_TEMP}/esp-qemu/qemu/bin/qemu-system-riscv32"
+      - name: Upload ESP32-C3 flash images and test reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bulb-fw-esp32c3
+          path: |
+            firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3
+            firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3-app.bin
+            firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3-merged.bin
+            firmware/bulb-fw-esp32c3/partitions.csv
+            firmware/test-reports/
+          if-no-files-found: error
+          retention-days: 14

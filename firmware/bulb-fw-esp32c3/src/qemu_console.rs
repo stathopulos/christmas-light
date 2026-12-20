@@ -1,0 +1,67 @@
+//! UART0 interactive & diagnostic console used only under `--features qemu` with Espressif's
+//! open-source `qemu-system-riscv32 -M esp32c3` emulator (`-serial stdio` or `-serial tcp:...`).
+
+use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer};
+use embassy_time::{Duration, Instant, Timer};
+use esp_hal::uart::{UartRx, UartTx};
+use esp_hal::Async;
+
+use crate::SharedApp;
+
+/// Serve the portable `bulb-fw-core` diagnostic console over QEMU's emulated `UART0`.
+pub async fn run_uart_console(
+    mut rx: UartRx<'static, Async>,
+    mut tx: UartTx<'static, Async>,
+    app: &'static SharedApp,
+) -> ! {
+    let mut line_buf = LineBuffer::<256>::new();
+    let mut resp = FixedResponse::<2560>::new();
+    let mut read_chunk = [0u8; 64];
+
+    let _ = write_all(
+        &mut tx,
+        b"\r\n[christmas-bulb] ESP32-C3 Rev A (QEMU) ready (type 'fwhelp' or 'diag selfcheck')\r\n",
+    )
+    .await;
+
+    loop {
+        match rx.read_async(&mut read_chunk).await {
+            Ok(0) => {
+                Timer::after(Duration::from_millis(10)).await;
+            }
+            Ok(n) => {
+                for &byte in &read_chunk[..n] {
+                    if let Some(line) = line_buf.push_byte(byte) {
+                        resp.clear();
+                        let now_ms = Instant::now().as_millis();
+                        let should_reboot = {
+                            let mut guard = app.lock().await;
+                            execute_console_line(&mut guard, line, now_ms, &mut resp);
+                            guard.reboot_requested()
+                        };
+                        let _ = write_all(&mut tx, resp.as_str().as_bytes()).await;
+                        if should_reboot {
+                            Timer::after(Duration::from_millis(25)).await;
+                            let mut guard = app.lock().await;
+                            guard.execute_pending_reboot();
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                Timer::after(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+async fn write_all(tx: &mut UartTx<'static, Async>, mut data: &[u8]) -> Result<(), ()> {
+    while !data.is_empty() {
+        match tx.write_async(data).await {
+            Ok(0) => break,
+            Ok(n) => data = &data[n..],
+            Err(_) => return Err(()),
+        }
+    }
+    tx.flush_async().await.map_err(|_| ())
+}

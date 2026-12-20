@@ -1,0 +1,1164 @@
+//! Unified `no_std` firmware application runtime (`FirmwareApp<H: BoardHal>`).
+//!
+//! Connects `bulb_core::VirtualBulb` (canonical state machine + `PatternEngine` + binary GATT
+//! protocol) to Rev A board peripherals: TPS61023 boost sequencer, SPI-DMA SK6812RGBW encoder,
+//! IO4 RC-filtered battery ADC monitor, IO9 `SW1` debouncer/gestures, A/B CRC32 NOR flash store,
+//! BLE advertising/GATT snapshot manager, and USB Serial/JTAG board test/diagnostic console.
+
+use bulb_core::{
+    apply_power_limit, decode_command, decode_state, encode_command, encode_frame, encode_state,
+    encode_telemetry, estimate_led_current_ma, BulbState, Command, DeviceTelemetry, PresetSlot,
+    ProtocolError, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN, PRESET_COUNT,
+};
+
+use crate::adc::{
+    BatteryMonitor, BatteryReading, BATT_PLAUSIBLE_MAX_MV, BATT_PLAUSIBLE_MIN_MV,
+    LOW_BATT_HYSTERESIS_MV,
+};
+use crate::ble::{
+    build_adv_data, build_scan_response, parse_advertising_packets, BleGattSnapshot, BleStats,
+    ADV_FLAGS_LE_ONLY,
+};
+use crate::button::{ButtonEvent, ButtonStateMachine};
+use crate::hal::{
+    BoardHal, FlashError, ResetReason, SleepMode, SleepRetention, WakeEvent, FW_VERSION_MAJOR,
+    FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
+};
+use crate::power::{select_sleep_mode, BoostOverride, BoostRailState, PowerAction, PowerSequencer};
+use crate::sk6812::{
+    decode_and_verify_spi_waveform, encode_black_spi, encode_frame_spi, SK6812_SPI_BUF_LEN,
+    SK6812_SPI_HZ,
+};
+use crate::storage::{PersistedConfig, StorageManager, StorageStats};
+
+/// Target LED refresh cadence (~60 FPS).
+pub const LED_FRAME_INTERVAL_MS: u64 = 16;
+/// Telemetry GATT notification refresh cadence (1 Hz).
+pub const TELEMETRY_NOTIFY_INTERVAL_MS: u64 = 1_000;
+/// Step interval for the `hw led walk` serpentine verification pattern.
+pub const TEST_WALK_STEP_MS: u64 = 350;
+/// Grace window (ms) after entering sleep while a BLE central is connected so final
+/// ATT write responses and `is_sleeping = true` notifications flush over the air before radio sleep.
+pub const BLE_SLEEP_FLUSH_GRACE_MS: u64 = 250;
+/// Active advertising window (ms) kept awake after a periodic timer wake so BLE centrals can
+/// discover, connect, and send `Command::Wake` before the bulb returns to sleep.
+pub const BLE_WAKE_WINDOW_MS: u64 = 5_000;
+/// Brief delay (ms) before entering a console-scheduled sleep (`hw sleep ...`) so USB Serial/JTAG
+/// finishes flushing the acknowledgement line when LEDs are already off.
+pub const CONSOLE_SLEEP_FLUSH_GRACE_MS: u64 = 50;
+
+/// Built-in test LED override modes for board test (`hw led ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestLedMode {
+    /// Set all 9 LEDs to a constant RGBW color (power-limited).
+    All(Rgbw),
+    /// Light one specific wire index (`0..9` = LED9..LED1) to verify soldering & coordinates.
+    Single { index: usize, color: Rgbw },
+    /// Walk a warm-white / colored marker sequentially from `LED9` (idx 0) to `LED1` (idx 8).
+    SerpentineWalk { started_ms: u64 },
+}
+
+/// Summary returned by each [`FirmwareApp::step`] iteration so platform tasks know what changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StepOutcome {
+    pub led_frame_sent: bool,
+    pub state_changed: bool,
+    pub telemetry_updated: bool,
+    pub adv_name_changed: bool,
+    pub flash_committed: bool,
+    pub sleep_entered: Option<SleepMode>,
+    pub wake_event: Option<WakeEvent>,
+    pub button_event: Option<ButtonEvent>,
+}
+
+/// Structured firmware/hardware self-check result returned by `diag selfcheck`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelfCheckReport {
+    pub adc_mv: u16,
+    pub battery_mv: u16,
+    pub adc_plausible: bool,
+    pub led_encoder_ok: bool,
+    pub protocol_ok: bool,
+    pub power_limit_ok: bool,
+    pub storage_ok: bool,
+    pub adv_packet_ok: bool,
+}
+
+impl SelfCheckReport {
+    pub const fn all_passed(&self) -> bool {
+        self.adc_plausible
+            && self.led_encoder_ok
+            && self.protocol_ok
+            && self.power_limit_ok
+            && self.storage_ok
+            && self.adv_packet_ok
+    }
+}
+
+/// Active BLE advertising window state following a periodic timer wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BleWakeWindow {
+    Inactive,
+    /// Set immediately when `enter_sleep` returns `WakeEvent::Timer`; computes the real
+    /// post-wake deadline on the next `step(post_wake_now_ms)` so sleep duration isn't subtracted.
+    Pending,
+    Until(u64),
+}
+
+/// Main firmware controller driving the Rev A ESP32-C3 Christmas Bulb.
+pub struct FirmwareApp<H: BoardHal> {
+    hal: H,
+    bulb: VirtualBulb,
+    battery: BatteryMonitor,
+    button: ButtonStateMachine,
+    power: PowerSequencer,
+    storage: StorageManager,
+    gatt: BleGattSnapshot,
+    ble_stats: BleStats,
+    test_led_override: Option<TestLedMode>,
+    boot_count: u32,
+    clean_prev_shutdown: bool,
+    last_tick_ms: u64,
+    last_frame_tx_ms: Option<u64>,
+    last_telemetry_ms: u64,
+    last_rendered_frame: [Rgbw; LED_COUNT],
+    spi_buf: [u8; SK6812_SPI_BUF_LEN],
+    frames_transmitted: u32,
+    led_tx_errors: u32,
+    adc_errors: u32,
+    flash_errors: u32,
+    pending_sleep_test: Option<(SleepMode, u64)>,
+    sleep_entered_at_ms: Option<u64>,
+    ble_wake_window: BleWakeWindow,
+    standby_next_ble_wake_ms: Option<u64>,
+    clock_sub_minute_ms: u16,
+    reboot_requested: bool,
+    force_frame_tx: bool,
+}
+
+impl<H: BoardHal> FirmwareApp<H> {
+    /// Construct and boot the firmware application against `hal`.
+    ///
+    /// Performs safe startup sequencing:
+    /// 1. Forces `IO7` LOW and `IO6` (`BOOST_EN`) LOW before anything else.
+    /// 2. Loads CRC-verified durable state & presets from NOR flash.
+    /// 3. Takes an initial calibrated ADC reading on `IO4` BEFORE evaluating wake/schedule policy.
+    /// 4. Restores RTC-retained sleep, low-batt cutoff, and sub-minute wall clock on `DeepSleepWakeTimer`.
+    pub fn boot(mut hal: H, now_ms: u64) -> Self {
+        hal.set_led_data_idle_low();
+        hal.set_boost_enable(false);
+
+        let mut storage = StorageManager::new();
+        let mut flash_errors = 0u32;
+        let persisted = match storage.load(hal.flash()) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                flash_errors += 1;
+                None
+            }
+        };
+
+        let mut bulb = VirtualBulb::default();
+        let reset_reason = hal.reset_reason();
+
+        let (boot_count, adc_gain_permille, clean_prev_shutdown) = if let Some(cfg) = persisted {
+            bulb.state = cfg.state;
+            bulb.presets = cfg.presets;
+            (
+                cfg.boot_count.saturating_add(1),
+                cfg.adc_gain_permille,
+                cfg.clean_shutdown,
+            )
+        } else {
+            (1, 1000, true)
+        };
+
+        // Sample IO4 ADC BEFORE evaluating schedule or BLE wake windows so a dead cell waking
+        // from low-battery deep sleep never energizes BOOST_EN or runs BLE.
+        let mut battery = BatteryMonitor::new(adc_gain_permille);
+        let mut adc_errors = 0u32;
+        let adc_sample = hal.read_vbatt_adc_mv();
+        let usb = hal.is_usb_connected();
+        let boot_reading = match adc_sample {
+            Ok(adc_mv) => {
+                let reading =
+                    battery.push_sample(adc_mv, now_ms, bulb.state.sleep.low_battery_mv, usb);
+                bulb.set_battery_mv(reading.battery_mv);
+                bulb.set_charging(reading.charging_detected);
+                Some(reading)
+            }
+            Err(_) => {
+                adc_errors += 1;
+                battery.record_sample_error(now_ms);
+                None
+            }
+        };
+
+        let mut ble_wake_window = BleWakeWindow::Inactive;
+        let mut clock_sub_minute_ms = 0u16;
+
+        if reset_reason == ResetReason::DeepSleepWakeTimer {
+            if let Some(ret) = hal.load_sleep_retention() {
+                let low_mv = bulb.state.sleep.low_battery_mv;
+                let still_low_batt = ret.low_battery_cutoff
+                    && low_mv > 0
+                    && !usb
+                    && boot_reading.is_none_or(|r| {
+                        r.battery_mv < low_mv.saturating_add(LOW_BATT_HYSTERESIS_MV)
+                    });
+
+                if ret.clock_synced {
+                    bulb.apply_command(Command::SyncClock {
+                        local_minute_of_day: ret.local_minute_of_day,
+                        unix_secs: 0,
+                    });
+                }
+
+                if still_low_batt {
+                    // Cell is still below recovery hysteresis: keep low-batt cutoff latched,
+                    // advance clock only (never wake LEDs or arm BLE wake window), and return
+                    // directly to low-battery deep sleep on the first step().
+                    battery.latch_low_cutoff();
+                    bulb.apply_command(Command::SleepNow { fade_out_secs: 0 });
+                    if ret.clock_synced {
+                        let total_ms =
+                            (ret.sub_minute_ms as u64).saturating_add(ret.sleep_duration_ms as u64);
+                        let mins = (total_ms / 60_000) % 1440;
+                        bulb.local_minute_of_day = (bulb.local_minute_of_day + mins as u16) % 1440;
+                        clock_sub_minute_ms = (total_ms % 60_000) as u16;
+                        // Keep VirtualBulb's internal sub-minute accumulator in sync (cannot cross
+                        // a minute/schedule boundary and is_sleeping is true so battery is untouched).
+                        bulb.tick(clock_sub_minute_ms as u64);
+                    }
+                } else if ret.is_sleeping {
+                    bulb.apply_command(Command::SleepNow { fade_out_secs: 0 });
+                    let total_ms =
+                        (ret.sub_minute_ms as u64).saturating_add(ret.sleep_duration_ms as u64);
+                    if total_ms > 0 {
+                        // Suppress VirtualBulb's synthetic discharge & low-batt cutoff while
+                        // advancing schedule across long sleep intervals; BatteryMonitor is authoritative.
+                        let saved_mv = boot_reading.map(|r| r.battery_mv).unwrap_or(4050);
+                        let saved_charging =
+                            boot_reading.map(|r| r.charging_detected).unwrap_or(usb);
+                        bulb.set_charging(true);
+                        bulb.tick(total_ms);
+                        bulb.set_battery_mv(saved_mv);
+                        bulb.set_charging(saved_charging);
+                        if ret.clock_synced {
+                            clock_sub_minute_ms = (total_ms % 60_000) as u16;
+                        }
+                    }
+                    if bulb.is_sleeping && bulb.state.sleep.ble_wake_interval_secs > 0 {
+                        ble_wake_window =
+                            BleWakeWindow::Until(now_ms.saturating_add(BLE_WAKE_WINDOW_MS));
+                    }
+                }
+            }
+        } else {
+            // Cold power-on / manual reset clears any prior RTC deep-sleep retention.
+            hal.save_sleep_retention(None);
+        }
+
+        // Persist incremented boot_count lazily on normal boots only when boot scan succeeded
+        // (never burn flash wear on periodic deep-sleep timer wakes, and never write after a failed scan).
+        if storage.is_initialized()
+            && !(reset_reason == ResetReason::DeepSleepWakeTimer && bulb.is_sleeping)
+        {
+            storage.mark_dirty(now_ms);
+        }
+
+        let mut app = Self {
+            hal,
+            bulb,
+            battery,
+            button: ButtonStateMachine::new(),
+            power: PowerSequencer::new(),
+            storage,
+            gatt: BleGattSnapshot::new(),
+            ble_stats: BleStats::default(),
+            test_led_override: None,
+            boot_count,
+            clean_prev_shutdown,
+            last_tick_ms: now_ms,
+            last_frame_tx_ms: None,
+            last_telemetry_ms: now_ms,
+            last_rendered_frame: [Rgbw::BLACK; LED_COUNT],
+            spi_buf: [0u8; SK6812_SPI_BUF_LEN],
+            frames_transmitted: 0,
+            led_tx_errors: 0,
+            adc_errors,
+            flash_errors,
+            pending_sleep_test: None,
+            sleep_entered_at_ms: None,
+            ble_wake_window,
+            standby_next_ble_wake_ms: None,
+            clock_sub_minute_ms,
+            reboot_requested: false,
+            force_frame_tx: true,
+        };
+        app.refresh_gatt_state();
+        app.refresh_gatt_telemetry();
+        app.refresh_gatt_frame_at(now_ms);
+        app
+    }
+
+    /// Borrow underlying HAL (useful for tests and platform instrumentation).
+    pub fn hal(&self) -> &H {
+        &self.hal
+    }
+
+    /// Mutably borrow underlying HAL (useful for virtual board fault/input injection).
+    pub fn hal_mut(&mut self) -> &mut H {
+        &mut self.hal
+    }
+
+    pub fn state(&self) -> &BulbState {
+        &self.bulb.state
+    }
+
+    pub fn presets(&self) -> &[PresetSlot; PRESET_COUNT] {
+        &self.bulb.presets
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.bulb.is_sleeping
+    }
+
+    pub fn boot_count(&self) -> u32 {
+        self.boot_count
+    }
+
+    pub fn clean_prev_shutdown(&self) -> bool {
+        self.clean_prev_shutdown
+    }
+
+    pub fn reset_reason(&self) -> ResetReason {
+        self.hal.reset_reason()
+    }
+
+    pub fn boost_enabled(&self) -> bool {
+        self.hal.boost_enabled()
+    }
+
+    pub fn boost_rail_state(&self) -> BoostRailState {
+        self.power.state()
+    }
+
+    pub fn boost_override(&self) -> BoostOverride {
+        self.power.override_mode()
+    }
+
+    pub fn set_boost_override(&mut self, mode: BoostOverride) {
+        self.power.set_override(mode);
+        self.force_frame_tx = true;
+    }
+
+    pub fn test_led_override(&self) -> Option<TestLedMode> {
+        self.test_led_override
+    }
+
+    pub fn set_test_led_override(&mut self, mode: Option<TestLedMode>) {
+        self.test_led_override = mode;
+        self.force_frame_tx = true;
+    }
+
+    pub fn adc_gain_permille(&self) -> u16 {
+        self.battery.gain_permille()
+    }
+
+    pub fn set_adc_gain_permille(&mut self, gain_permille: u16, now_ms: u64) {
+        self.battery.set_gain_permille(gain_permille);
+        self.storage.mark_dirty(now_ms);
+    }
+
+    pub fn battery_reading(&self) -> BatteryReading {
+        self.battery.reading(self.hal.is_usb_connected())
+    }
+
+    pub fn is_button_pressed_raw(&self) -> bool {
+        self.hal.is_button_pressed()
+    }
+
+    pub fn is_button_pressed_debounced(&self) -> bool {
+        self.button.is_pressed()
+    }
+
+    pub fn button_press_count(&self) -> u32 {
+        self.button.press_count()
+    }
+
+    pub fn is_usb_connected(&self) -> bool {
+        self.hal.is_usb_connected()
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        self.storage.stats()
+    }
+
+    pub fn ble_stats(&self) -> BleStats {
+        self.ble_stats
+    }
+
+    pub fn set_ble_connection_state(&mut self, connected: bool, advertising: bool) {
+        self.ble_stats.connected = connected;
+        self.ble_stats.advertising = advertising;
+    }
+
+    /// True when the BLE peripheral should advertise (awake, or inside an active sleep wake window).
+    pub fn should_ble_advertise(&self, now_ms: u64) -> bool {
+        if !self.bulb.is_sleeping {
+            return true;
+        }
+        if self.battery_reading().low_battery_cutoff {
+            return false;
+        }
+        match self.ble_wake_window {
+            BleWakeWindow::Pending => true,
+            BleWakeWindow::Until(until) => now_ms < until,
+            BleWakeWindow::Inactive => false,
+        }
+    }
+
+    pub fn frames_transmitted(&self) -> u32 {
+        self.frames_transmitted
+    }
+
+    pub fn led_tx_errors(&self) -> u32 {
+        self.led_tx_errors
+    }
+
+    pub fn adc_errors(&self) -> u32 {
+        self.adc_errors
+    }
+
+    pub fn flash_errors(&self) -> u32 {
+        self.flash_errors
+    }
+
+    pub fn last_rendered_frame(&self) -> [Rgbw; LED_COUNT] {
+        self.last_rendered_frame
+    }
+
+    pub fn reboot_requested(&self) -> bool {
+        self.reboot_requested
+    }
+
+    /// Mark a software reset as pending so callers (e.g., USB Serial/JTAG) can flush responses first.
+    pub fn schedule_reboot(&mut self) {
+        self.reboot_requested = true;
+    }
+
+    /// Execute a pending software reset if scheduled.
+    pub fn execute_pending_reboot(&mut self) {
+        if self.reboot_requested {
+            self.reboot_requested = false;
+            self.hal.request_reboot();
+        }
+    }
+
+    /// Return canonical live [`DeviceTelemetry`] with firmware version & Rev A hardware revision.
+    pub fn telemetry(&self) -> DeviceTelemetry {
+        let mut t = self.bulb.telemetry();
+        t.fw_major = FW_VERSION_MAJOR;
+        t.fw_minor = FW_VERSION_MINOR;
+        t.fw_patch = FW_VERSION_PATCH;
+        t.hw_rev = HW_REV_A;
+        t
+    }
+
+    /// Borrow the latest encoded BLE GATT buffers & dirty flags.
+    pub fn gatt_snapshot(&self) -> &BleGattSnapshot {
+        &self.gatt
+    }
+
+    /// Acknowledge completed GATT characteristic updates/notifications individually.
+    /// Each tuple is `(snapshot_seq, notification_sent)`: clears the dirty flag only if no newer
+    /// update arrived during transmission, and increments counters only on actual send success.
+    pub fn acknowledge_gatt_notifications(
+        &mut self,
+        state: Option<(u32, bool)>,
+        telemetry: Option<(u32, bool)>,
+        frame: Option<(u32, bool)>,
+    ) {
+        if let Some((seq, sent)) = state {
+            if self.gatt.state_seq == seq {
+                self.gatt.state_dirty = false;
+            }
+            if sent {
+                self.ble_stats.state_notifications =
+                    self.ble_stats.state_notifications.saturating_add(1);
+            }
+        }
+        if let Some((seq, sent)) = telemetry {
+            if self.gatt.telemetry_seq == seq {
+                self.gatt.telemetry_dirty = false;
+            }
+            if sent {
+                self.ble_stats.telemetry_notifications =
+                    self.ble_stats.telemetry_notifications.saturating_add(1);
+            }
+        }
+        if let Some((seq, sent)) = frame {
+            if self.gatt.frame_seq == seq {
+                self.gatt.frame_dirty = false;
+            }
+            if sent {
+                self.ble_stats.frame_notifications =
+                    self.ble_stats.frame_notifications.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn acknowledge_adv_name_updated(&mut self) {
+        self.gatt.adv_name_dirty = false;
+    }
+
+    /// Decode and apply a raw BLE GATT Command characteristic write (`CHAR_COMMAND_UUID`).
+    pub fn handle_gatt_command(
+        &mut self,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<Command, ProtocolError> {
+        match decode_command(bytes) {
+            Ok(cmd) => {
+                self.ble_stats.record_command(&cmd);
+                self.apply_command(cmd, now_ms);
+                Ok(cmd)
+            }
+            Err(err) => {
+                self.ble_stats.command_errors = self.ble_stats.command_errors.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+
+    /// Apply a decoded [`Command`] from BLE, USB console, or local button gesture.
+    pub fn apply_command(&mut self, cmd: Command, now_ms: u64) {
+        let prev_name = self.bulb.state.name;
+        let prev_low_mv = self.bulb.state.sleep.low_battery_mv;
+        let prev_ble_wake_secs = self.bulb.state.sleep.ble_wake_interval_secs;
+        let persists = !matches!(
+            cmd,
+            Command::RequestState | Command::Identify | Command::SyncClock { .. }
+        );
+
+        // User-initiated command cancels any LED test override so normal lighting responds
+        if !matches!(cmd, Command::RequestState | Command::SyncClock { .. }) {
+            self.test_led_override = None;
+        }
+
+        if let Command::SyncClock { unix_secs, .. } = cmd {
+            self.clock_sub_minute_ms = ((unix_secs % 60) * 1000) as u16;
+        }
+        if matches!(cmd, Command::SleepNow { .. }) {
+            self.ble_wake_window = BleWakeWindow::Inactive;
+            self.standby_next_ble_wake_ms = None;
+            self.sleep_entered_at_ms = None;
+        }
+
+        // Clear low-voltage cutoff only on USB attachment or explicit threshold reconfiguration,
+        // never on repeated Wake / SetPower(true) while the cell is still depleted.
+        if self.hal.is_usb_connected() {
+            self.battery.clear_low_cutoff();
+        }
+        if let Command::SetSleepConfig { sleep } = cmd {
+            if sleep.low_battery_mv != prev_low_mv {
+                self.battery.clear_low_cutoff();
+            }
+            if sleep.ble_wake_interval_secs != prev_ble_wake_secs {
+                self.standby_next_ble_wake_ms = None;
+                if sleep.ble_wake_interval_secs == 0 {
+                    self.ble_wake_window = BleWakeWindow::Inactive;
+                }
+            }
+        }
+
+        self.bulb.apply_command(cmd);
+
+        if self.battery_reading().low_battery_cutoff && !self.bulb.is_sleeping {
+            self.bulb
+                .apply_command(Command::SleepNow { fade_out_secs: 0 });
+        }
+        if !self.bulb.is_sleeping {
+            self.pending_sleep_test = None;
+            self.standby_next_ble_wake_ms = None;
+        }
+
+        if self.bulb.state.name != prev_name {
+            self.gatt.adv_name_dirty = true;
+        }
+        if persists {
+            self.storage.mark_dirty(now_ms);
+        }
+
+        self.force_frame_tx = true;
+        self.refresh_gatt_state();
+        self.refresh_gatt_telemetry();
+        self.refresh_gatt_frame_at(now_ms);
+    }
+
+    /// Immediately sample `IO4` (`/VBATT_ADC`) and update filtered battery telemetry.
+    pub fn sample_adc_now(&mut self, now_ms: u64) -> BatteryReading {
+        let adc_sample = self.hal.read_vbatt_adc_mv();
+        let usb = self.hal.is_usb_connected();
+        match adc_sample {
+            Ok(adc_mv) => {
+                let reading = self.battery.push_sample(
+                    adc_mv,
+                    now_ms,
+                    self.bulb.state.sleep.low_battery_mv,
+                    usb,
+                );
+                self.bulb.set_battery_mv(reading.battery_mv);
+                self.bulb.set_charging(reading.charging_detected);
+                self.refresh_gatt_telemetry();
+                reading
+            }
+            Err(_) => {
+                self.adc_errors = self.adc_errors.saturating_add(1);
+                self.battery.record_sample_error(now_ms);
+                self.battery.reading(usb)
+            }
+        }
+    }
+
+    /// Flush the current configuration immediately to NOR flash.
+    pub fn flush_storage_now(&mut self, clean_shutdown: bool) -> Result<u32, FlashError> {
+        let cfg = self.build_persisted_config(clean_shutdown);
+        match self.storage.save(self.hal.flash(), &cfg) {
+            Ok(seq) => Ok(seq),
+            Err(err) => {
+                self.flash_errors = self.flash_errors.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+
+    /// Verify flash persistence roundtrip by saving and reloading the latest record.
+    pub fn verify_storage_roundtrip(&mut self) -> Result<u32, FlashError> {
+        let expected = self.build_persisted_config(true);
+        let seq = self.storage.save(self.hal.flash(), &expected)?;
+        let mut verifier = StorageManager::new();
+        let loaded = verifier.load(self.hal.flash())?;
+        if loaded.as_ref() == Some(&expected) {
+            Ok(seq)
+        } else {
+            self.flash_errors = self.flash_errors.saturating_add(1);
+            Err(FlashError::IoError)
+        }
+    }
+
+    /// Erase both NOR flash persistence sectors.
+    pub fn erase_storage_all(&mut self) -> Result<(), FlashError> {
+        match self.storage.erase_all(self.hal.flash()) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.flash_errors = self.flash_errors.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+
+    /// Restore factory default state & presets, erase flash, and commit clean defaults.
+    pub fn factory_reset(&mut self, now_ms: u64) -> Result<u32, FlashError> {
+        self.bulb.state = BulbState::default();
+        self.bulb.presets = bulb_core::default_presets();
+        self.bulb.is_sleeping = false;
+        self.bulb.state.power = true;
+        self.test_led_override = None;
+        self.battery.set_gain_permille(1000);
+        self.battery.clear_low_cutoff();
+        self.apply_command(Command::Identify, now_ms);
+        self.gatt.adv_name_dirty = true;
+        self.erase_storage_all()?;
+        self.flush_storage_now(true)
+    }
+
+    /// Compute the sleep mode the power manager will use when entering sleep.
+    pub fn planned_sleep_mode(&self) -> SleepMode {
+        let low_batt = self.battery_reading().low_battery_cutoff;
+        select_sleep_mode(
+            &self.bulb.state.sleep,
+            self.bulb.clock_synced,
+            self.bulb.local_minute_of_day,
+            self.clock_sub_minute_ms,
+            low_batt,
+        )
+    }
+
+    /// Schedule a one-shot hardware sleep test (`hw sleep light|deep <secs>`).
+    /// Waits briefly (`CONSOLE_SLEEP_FLUSH_GRACE_MS`) so USB Serial/JTAG finishes transmitting
+    /// the command acknowledgement before entering sleep even when LEDs are already off.
+    pub fn schedule_test_sleep(&mut self, mode: SleepMode, now_ms: u64) {
+        self.pending_sleep_test = Some((mode, now_ms.saturating_add(CONSOLE_SLEEP_FLUSH_GRACE_MS)));
+        self.ble_wake_window = BleWakeWindow::Inactive;
+        self.standby_next_ble_wake_ms = None;
+        self.bulb
+            .apply_command(Command::SleepNow { fade_out_secs: 0 });
+        self.force_frame_tx = true;
+        self.refresh_gatt_state();
+        self.refresh_gatt_telemetry();
+        self.refresh_gatt_frame_at(now_ms);
+    }
+
+    /// Execute one deterministic firmware loop iteration at monotonic timestamp `now_ms`.
+    pub fn step(&mut self, now_ms: u64) -> StepOutcome {
+        self.hal.feed_watchdog();
+        let mut outcome = StepOutcome::default();
+
+        let delta_ms = now_ms.saturating_sub(self.last_tick_ms);
+        self.last_tick_ms = now_ms;
+
+        // 1. Sample and debounce SW1 (IO9)
+        let raw_btn = self.hal.is_button_pressed();
+        if let Some(ev) = self.button.update(raw_btn, now_ms) {
+            outcome.button_event = Some(ev);
+            self.handle_button_event(ev, now_ms);
+            outcome.state_changed = true;
+        }
+
+        // 2. Sample battery ADC at <= 1 Hz (respects R15||R16 = 500 kΩ, C15 = 100 nF RC time constant)
+        if self.hal.is_usb_connected() {
+            self.battery.clear_low_cutoff();
+        }
+        if self.battery.should_sample(now_ms) {
+            let reading = self.sample_adc_now(now_ms);
+            outcome.telemetry_updated = true;
+            if reading.low_battery_cutoff {
+                self.test_led_override = None;
+                if !self.bulb.is_sleeping {
+                    self.bulb
+                        .apply_command(Command::SleepNow { fade_out_secs: 0 });
+                    outcome.state_changed = true;
+                }
+            }
+        }
+
+        // 3. Advance VirtualBulb timers, schedule, fade-out, and identify pulses while keeping
+        //    real BatteryMonitor authoritative for battery voltage and low-batt cutoff.
+        let was_sleeping = self.bulb.is_sleeping;
+        let prev_power = self.bulb.state.power;
+        let batt = self.battery_reading();
+        if delta_ms > 0 {
+            // Suppress VirtualBulb's synthetic discharge & low-batt cutoff; BatteryMonitor is authoritative.
+            self.bulb.set_charging(true);
+            self.bulb.tick(delta_ms);
+            if self.bulb.clock_synced {
+                self.clock_sub_minute_ms =
+                    (((self.clock_sub_minute_ms as u64).saturating_add(delta_ms)) % 60_000) as u16;
+            }
+            self.bulb.set_battery_mv(batt.battery_mv);
+            self.bulb.set_charging(batt.charging_detected);
+        }
+        if batt.low_battery_cutoff {
+            self.test_led_override = None;
+            if !self.bulb.is_sleeping {
+                self.bulb
+                    .apply_command(Command::SleepNow { fade_out_secs: 0 });
+            }
+        }
+        if self.bulb.is_sleeping != was_sleeping || self.bulb.state.power != prev_power {
+            outcome.state_changed = true;
+            self.refresh_gatt_state();
+            self.force_frame_tx = true;
+        }
+
+        // 4. Advance TPS61023 5 V boost power sequencer (low-battery cutoff overrides all manual overrides)
+        let need_leds = self.needs_led_rail();
+        match self.power.step(need_leds, batt.low_battery_cutoff, now_ms) {
+            PowerAction::None => {}
+            PowerAction::EnableBoost => {
+                self.hal.set_led_data_idle_low();
+                self.hal.set_boost_enable(true);
+                self.force_frame_tx = true;
+            }
+            PowerAction::BlackoutBeforeBoostOff => {
+                encode_black_spi(&mut self.spi_buf);
+                if self.hal.transmit_led_spi(&self.spi_buf).is_err() {
+                    self.led_tx_errors = self.led_tx_errors.saturating_add(1);
+                } else {
+                    self.frames_transmitted = self.frames_transmitted.saturating_add(1);
+                    self.last_rendered_frame = [Rgbw::BLACK; LED_COUNT];
+                    outcome.led_frame_sent = true;
+                }
+                self.hal.set_led_data_idle_low();
+                self.refresh_gatt_frame_from(&self.last_rendered_frame.clone());
+            }
+            PowerAction::DisableBoost => {
+                self.hal.set_led_data_idle_low();
+                self.hal.set_boost_enable(false);
+                self.last_rendered_frame = [Rgbw::BLACK; LED_COUNT];
+                self.refresh_gatt_frame_from(&self.last_rendered_frame.clone());
+            }
+        }
+
+        // 5. Render and transmit SK6812RGBW frame over SPI-DMA when 5 V rail is settled
+        let frame_due = match self.last_frame_tx_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= LED_FRAME_INTERVAL_MS,
+        };
+        if self.power.can_transmit_leds() && (self.force_frame_tx || frame_due) {
+            let frame = self.compute_active_frame(now_ms);
+            encode_frame_spi(&frame, &mut self.spi_buf);
+            match self.hal.transmit_led_spi(&self.spi_buf) {
+                Ok(()) => {
+                    self.frames_transmitted = self.frames_transmitted.saturating_add(1);
+                    if frame != self.last_rendered_frame {
+                        self.last_rendered_frame = frame;
+                        self.refresh_gatt_frame_from(&frame);
+                    }
+                    self.last_frame_tx_ms = Some(now_ms);
+                    self.force_frame_tx = false;
+                    outcome.led_frame_sent = true;
+                }
+                Err(_) => {
+                    self.led_tx_errors = self.led_tx_errors.saturating_add(1);
+                }
+            }
+        }
+
+        // 6. Refresh Telemetry GATT snapshot at 1 Hz
+        if now_ms.saturating_sub(self.last_telemetry_ms) >= TELEMETRY_NOTIFY_INTERVAL_MS
+            || outcome.state_changed
+        {
+            self.last_telemetry_ms = now_ms;
+            self.refresh_gatt_telemetry();
+            outcome.telemetry_updated = true;
+        }
+
+        // 7. Debounced NOR flash persistence commit
+        if self.storage.should_flush(now_ms) && self.flush_storage_now(false).is_ok() {
+            outcome.flash_committed = true;
+        }
+
+        // 8. Enter hardware Light/Deep sleep once sleeping AND TPS61023 boost rail is fully off.
+        //    - If a BLE client is connected (and not emergency low-batt), allow BLE_SLEEP_FLUSH_GRACE_MS.
+        //    - After a periodic timer wake, compute the 5 s BLE window using post-wake `now_ms`
+        //      so hardware sleep duration never eats the wake window.
+        //    - Persist volatile sleep/clock/sub-minute metadata in RTC RAM (zero NOR flash wear)
+        //      and flush NOR flash only when durable settings are actually dirty.
+        if self.bulb.is_sleeping {
+            let entered_at = *self.sleep_entered_at_ms.get_or_insert(now_ms);
+            let mode = self
+                .pending_sleep_test
+                .map(|(m, _)| m)
+                .unwrap_or_else(|| self.planned_sleep_mode());
+            let sleep_test_ready = self
+                .pending_sleep_test
+                .is_none_or(|(_, earliest)| now_ms >= earliest);
+            let urgent = matches!(
+                mode,
+                SleepMode::Deep {
+                    low_battery_cutoff: true,
+                    ..
+                }
+            );
+
+            // In active-idle standby (WakeEvent::BleOrConsole), periodically open the BLE wake
+            // advertising window on the configured `ble_wake_interval_secs` cadence.
+            if !urgent && self.bulb.state.sleep.ble_wake_interval_secs > 0 {
+                if let Some(wake_at) = self.standby_next_ble_wake_ms {
+                    if now_ms >= wake_at {
+                        self.standby_next_ble_wake_ms = None;
+                        self.ble_wake_window =
+                            BleWakeWindow::Until(now_ms.saturating_add(BLE_WAKE_WINDOW_MS));
+                    }
+                }
+            } else {
+                self.standby_next_ble_wake_ms = None;
+            }
+
+            // Promote `Pending` -> `Until(post_wake_now_ms + BLE_WAKE_WINDOW_MS)` on the first step after wake.
+            if matches!(self.ble_wake_window, BleWakeWindow::Pending) {
+                self.ble_wake_window = if urgent {
+                    BleWakeWindow::Inactive
+                } else {
+                    BleWakeWindow::Until(now_ms.saturating_add(BLE_WAKE_WINDOW_MS))
+                };
+            }
+            let wake_window_active = match self.ble_wake_window {
+                BleWakeWindow::Until(until) if !urgent => {
+                    now_ms < until || self.ble_stats.connected
+                }
+                _ => false,
+            };
+            if !wake_window_active {
+                self.ble_wake_window = BleWakeWindow::Inactive;
+            }
+
+            let ble_grace_done = !self.ble_stats.connected
+                || urgent
+                || now_ms.saturating_sub(entered_at) >= BLE_SLEEP_FLUSH_GRACE_MS;
+
+            if self.power.is_rail_off() && ble_grace_done && !wake_window_active && sleep_test_ready
+            {
+                let mode = self
+                    .pending_sleep_test
+                    .take()
+                    .map(|(m, _)| m)
+                    .unwrap_or(mode);
+                if self.storage.is_initialized()
+                    && self.storage.stats().dirty
+                    && self.flush_storage_now(true).is_ok()
+                {
+                    outcome.flash_committed = true;
+                }
+                if let SleepMode::Deep {
+                    wake_after_ms,
+                    low_battery_cutoff,
+                } = mode
+                {
+                    let retention = SleepRetention {
+                        is_sleeping: true,
+                        low_battery_cutoff,
+                        clock_synced: self.bulb.clock_synced,
+                        local_minute_of_day: self.bulb.local_minute_of_day,
+                        sub_minute_ms: self.clock_sub_minute_ms,
+                        sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
+                    };
+                    self.hal.save_sleep_retention(Some(retention));
+                }
+                let wake = self.hal.enter_sleep(mode);
+                outcome.sleep_entered = Some(mode);
+                outcome.wake_event = Some(wake);
+                match wake {
+                    WakeEvent::Button if self.bulb.state.sleep.wake_on_button => {
+                        self.sleep_entered_at_ms = None;
+                        self.ble_wake_window = BleWakeWindow::Inactive;
+                        self.standby_next_ble_wake_ms = None;
+                        self.button
+                            .consume_wake_press(self.hal.is_button_pressed(), now_ms);
+                        self.apply_command(Command::Wake, now_ms);
+                        outcome.state_changed = true;
+                    }
+                    WakeEvent::Timer
+                        if !urgent && self.bulb.state.sleep.ble_wake_interval_secs > 0 =>
+                    {
+                        self.ble_wake_window = BleWakeWindow::Pending;
+                        self.standby_next_ble_wake_ms = None;
+                    }
+                    WakeEvent::BleOrConsole
+                        if !urgent
+                            && self.bulb.state.sleep.ble_wake_interval_secs > 0
+                            && self.standby_next_ble_wake_ms.is_none() =>
+                    {
+                        let interval_ms =
+                            (self.bulb.state.sleep.ble_wake_interval_secs as u64) * 1000;
+                        self.standby_next_ble_wake_ms = Some(now_ms.saturating_add(interval_ms));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.sleep_entered_at_ms = None;
+            self.ble_wake_window = BleWakeWindow::Inactive;
+            self.standby_next_ble_wake_ms = None;
+            self.pending_sleep_test = None;
+        }
+
+        outcome.adv_name_changed = self.gatt.adv_name_dirty;
+        outcome
+    }
+
+    /// Run a non-destructive built-in hardware & firmware self-check (exposed as `diag selfcheck`).
+    pub fn run_selfcheck(&mut self, now_ms: u64) -> SelfCheckReport {
+        let batt = self.sample_adc_now(now_ms);
+        let adc_plausible = batt.last_sample_ok
+            && batt.battery_mv >= BATT_PLAUSIBLE_MIN_MV
+            && batt.battery_mv <= BATT_PLAUSIBLE_MAX_MV;
+
+        // Verify SK6812 SPI encoder + timing decoder bit-for-bit
+        let test_frame = [
+            Rgbw::new(255, 0, 0, 0),
+            Rgbw::new(0, 255, 0, 0),
+            Rgbw::new(0, 0, 255, 0),
+            Rgbw::new(0, 0, 0, 255),
+            Rgbw::WARM_WHITE,
+            Rgbw::COOL_WHITE,
+            Rgbw::new(12, 34, 56, 78),
+            Rgbw::BLACK,
+            Rgbw::new(128, 64, 32, 16),
+        ];
+        let mut spi = [0u8; SK6812_SPI_BUF_LEN];
+        encode_frame_spi(&test_frame, &mut spi);
+        let led_encoder_ok = decode_and_verify_spi_waveform(&spi, SK6812_SPI_HZ)
+            .map(|d| d.leds == test_frame)
+            .unwrap_or(false);
+
+        // Verify GATT command & state wire roundtrip
+        let mut pkt = [0u8; MAX_PACKET_LEN];
+        let cmd = Command::SetBrightness { brightness: 177 };
+        let cmd_ok = encode_command(&cmd, &mut pkt)
+            .ok()
+            .and_then(|n| decode_command(&pkt[..n]).ok())
+            == Some(cmd);
+        let state_ok = encode_state(&self.bulb.state, &mut pkt)
+            .ok()
+            .and_then(|n| decode_state(&pkt[..n]).ok())
+            == Some(self.bulb.state);
+        let protocol_ok = cmd_ok && state_ok;
+
+        // Verify LED current cap invariant
+        let mut full_white = [Rgbw::new(255, 255, 255, 255); LED_COUNT];
+        apply_power_limit(&mut full_white, self.bulb.state.power_limit_ma);
+        let power_limit_ok = estimate_led_current_ma(&full_white) <= self.bulb.state.power_limit_ma;
+
+        // Verify BLE advertising + scan response packet validity
+        let adv = build_adv_data();
+        let (sr, sr_len) = build_scan_response(&self.bulb.state.name);
+        let adv_packet_ok = parse_advertising_packets(&adv, &sr[..sr_len])
+            .map(|d| {
+                d.flags == Some(ADV_FLAGS_LE_ONLY)
+                    && d.service_uuid_be == Some(bulb_core::protocol::SERVICE_UUID_BYTES)
+                    && d.local_name == Some(self.bulb.state.name)
+            })
+            .unwrap_or(false);
+
+        // Verify NOR flash readability and that boot scan succeeded
+        let storage_ok = self.storage.is_initialized() && {
+            let mut probe = StorageManager::new();
+            probe.load(self.hal.flash()).is_ok()
+        };
+
+        SelfCheckReport {
+            adc_mv: if batt.last_sample_ok {
+                batt.last_adc_mv
+            } else {
+                0
+            },
+            battery_mv: if batt.last_sample_ok {
+                batt.battery_mv
+            } else {
+                0
+            },
+            adc_plausible,
+            led_encoder_ok,
+            protocol_ok,
+            power_limit_ok,
+            storage_ok,
+            adv_packet_ok,
+        }
+    }
+
+    fn needs_led_rail(&self) -> bool {
+        if self.battery_reading().low_battery_cutoff {
+            return false;
+        }
+        if let Some(override_mode) = self.test_led_override {
+            return !matches!(override_mode, TestLedMode::All(c) if c == Rgbw::BLACK);
+        }
+        if self.bulb.is_sleeping {
+            return false;
+        }
+        (self.bulb.state.power
+            && self.bulb.state.brightness > 0
+            && self.bulb.current_fade_scale() > 0)
+            || self.bulb.identify_remaining_ms > 0
+    }
+
+    fn compute_active_frame(&self, now_ms: u64) -> [Rgbw; LED_COUNT] {
+        if let Some(mode) = self.test_led_override {
+            let mut frame = match mode {
+                TestLedMode::All(color) => [color; LED_COUNT],
+                TestLedMode::Single { index, color } => {
+                    let mut f = [Rgbw::BLACK; LED_COUNT];
+                    if index < LED_COUNT {
+                        f[index] = color;
+                    }
+                    f
+                }
+                TestLedMode::SerpentineWalk { started_ms } => {
+                    let step = ((now_ms.saturating_sub(started_ms)) / TEST_WALK_STEP_MS) as usize
+                        % LED_COUNT;
+                    let mut f = [Rgbw::BLACK; LED_COUNT];
+                    f[step] = Rgbw::new(0, 180, 0, 120);
+                    f
+                }
+            };
+            apply_power_limit(&mut frame, self.bulb.state.power_limit_ma);
+            return frame;
+        }
+        self.bulb.render_frame()
+    }
+
+    fn handle_button_event(&mut self, ev: ButtonEvent, now_ms: u64) {
+        match ev {
+            ButtonEvent::ShortPress => {
+                if self.bulb.is_sleeping {
+                    if self.bulb.state.sleep.wake_on_button {
+                        self.apply_command(Command::Wake, now_ms);
+                    }
+                } else {
+                    let next = !self.bulb.state.power;
+                    self.apply_command(Command::SetPower { on: next }, now_ms);
+                }
+            }
+            ButtonEvent::CyclePreset => {
+                let start = self
+                    .bulb
+                    .state
+                    .active_preset
+                    .map(|p| (p as usize + 1) % PRESET_COUNT)
+                    .unwrap_or(0);
+                for offset in 0..PRESET_COUNT {
+                    let idx = (start + offset) % PRESET_COUNT;
+                    if self.bulb.presets[idx].occupied {
+                        self.apply_command(Command::RecallPreset { slot: idx as u8 }, now_ms);
+                        break;
+                    }
+                }
+            }
+            ButtonEvent::LongHoldIdentify => {
+                if self.bulb.is_sleeping {
+                    self.apply_command(Command::Wake, now_ms);
+                }
+                self.apply_command(Command::Identify, now_ms);
+            }
+            ButtonEvent::FactoryReset => {
+                let _ = self.factory_reset(now_ms);
+            }
+        }
+    }
+
+    fn build_persisted_config(&self, clean_shutdown: bool) -> PersistedConfig {
+        PersistedConfig {
+            state: self.bulb.state,
+            presets: self.bulb.presets,
+            boot_count: self.boot_count,
+            adc_gain_permille: self.battery.gain_permille(),
+            clean_shutdown,
+        }
+    }
+
+    fn refresh_gatt_state(&mut self) {
+        if let Ok(n) = encode_state(&self.bulb.state, &mut self.gatt.state_buf) {
+            self.gatt.state_len = n;
+            self.gatt.state_dirty = true;
+            self.gatt.state_seq = self.gatt.state_seq.wrapping_add(1);
+        }
+    }
+
+    fn refresh_gatt_telemetry(&mut self) {
+        let t = self.telemetry();
+        if encode_telemetry(&t, &mut self.gatt.telemetry_buf).is_ok() {
+            self.gatt.telemetry_dirty = true;
+            self.gatt.telemetry_seq = self.gatt.telemetry_seq.wrapping_add(1);
+        }
+    }
+
+    fn refresh_gatt_frame_at(&mut self, now_ms: u64) {
+        let frame = if self.needs_led_rail() {
+            self.compute_active_frame(now_ms)
+        } else {
+            [Rgbw::BLACK; LED_COUNT]
+        };
+        self.refresh_gatt_frame_from(&frame);
+    }
+
+    fn refresh_gatt_frame_from(&mut self, frame: &[Rgbw; LED_COUNT]) {
+        if encode_frame(frame, &mut self.gatt.frame_buf).is_ok() {
+            self.gatt.frame_dirty = true;
+            self.gatt.frame_seq = self.gatt.frame_seq.wrapping_add(1);
+        }
+    }
+}
