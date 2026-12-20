@@ -113,7 +113,8 @@ public final class BulbViewModel: ObservableObject {
 
     // Debounce & animation clock
     private let clockStart = Date()
-    private var debounceTasks: [String: Task<Void, Never>] = [:]
+    private var connectionTask: Task<Void, Never>?
+    private var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
     private let debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
     @Published private var localIdentifyUntil: Date?
     private var localFadeStart: Date?
@@ -139,9 +140,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     deinit {
-        for task in debounceTasks.values {
-            task.cancel()
-        }
+        for write in pendingWrites.values { write.task.cancel() }
     }
 
     private func wireTransportCallbacks() {
@@ -212,10 +211,10 @@ public final class BulbViewModel: ObservableObject {
     private func applyIncomingState(_ next: BulbState) {
         var merged = next
         // Preserve in-flight optimistic slider edits while debounced writes are pending
-        if debounceTasks["brightness"] != nil {
+        if pendingWrites["brightness"] != nil {
             merged.brightness = state.brightness
         }
-        if ["color", "pattern_params", "custom_seq", "custom_paint"].contains(where: { debounceTasks[$0] != nil }) {
+        if ["color", "pattern_params", "custom_seq", "custom_paint"].contains(where: { pendingWrites[$0] != nil }) {
             merged.mode = state.mode
             merged.activePreset = state.activePreset
         }
@@ -331,57 +330,63 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Core GATT Dispatch (Immediate or Debounced)
 
-    private func cancelSupersededWrites(for command: BulbCommand) {
+    private func orderedWrites(for command: BulbCommand) -> [BulbCommand] {
         let keys: [String]
         switch command {
+        case .setPower, .sleepNow, .savePreset:
+            // A color write wakes the bulb. Finish edits before switching off or saving.
+            let edits = pendingWrites.values.map(\.command)
+            cancelPendingWrites()
+            return edits + [command]
         case .setSleepConfig: keys = ["sleep_cfg"]
         case .setBrightness: keys = ["brightness"]
         case .recallPreset: keys = ["brightness", "color", "pattern_params", "custom_seq", "custom_paint"]
         case .setPowerLimit: keys = ["power_limit"]
         case .setSolidColor, .setBuiltinPattern, .setCustomPattern:
             keys = ["color", "pattern_params", "custom_seq", "custom_paint"]
-        default: return
+        default: return [command]
         }
         for key in keys {
-            debounceTasks.removeValue(forKey: key)?.cancel()
+            pendingWrites.removeValue(forKey: key)?.task.cancel()
         }
+        return [command]
     }
 
     public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
-        cancelSupersededWrites(for: command)
+        let writes = orderedWrites(for: command)
         let kind = activeTransportKind
         let id = activeDeviceId
         if let key = debounceKey {
-            debounceTasks.removeValue(forKey: key)?.cancel()
+            pendingWrites.removeValue(forKey: key)?.task.cancel()
         }
         let task = Task { [weak self] in
             if let key = debounceKey {
                 try? await Task.sleep(nanoseconds: self?.debounceNanoseconds ?? 55_000_000)
                 guard !Task.isCancelled else { return }
-                self?.debounceTasks[key] = nil
+                self?.pendingWrites[key] = nil
             }
-            guard let self, self.activeTransportKind == kind, self.activeDeviceId == id,
-                  self.activeTransport.activeDeviceId == id else { return }
-            await self.dispatchGatt(command)
+            await self?.dispatchGatt(writes, kind: kind, id: id)
         }
         if let key = debounceKey {
-            debounceTasks[key] = task
+            pendingWrites[key] = (command, task)
         }
     }
 
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     public func sendCommandNow(_ command: BulbCommand) async {
-        cancelSupersededWrites(for: command)
-        await dispatchGatt(command)
+        await dispatchGatt(orderedWrites(for: command), kind: activeTransportKind, id: activeDeviceId)
     }
 
-    private func dispatchGatt(_ command: BulbCommand) async {
+    private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String) async {
         do {
-            let gattBytes = try BulbCoreBridge.encodeCommand(command)
-            try await activeTransport.writeGattCommand(gattBytes)
+            for command in writes {
+                guard activeTransportKind == kind, activeDeviceId == id,
+                      activeTransport.activeDeviceId == id else { return }
+                try await activeTransport.writeGattCommand(BulbCoreBridge.encodeCommand(command))
+            }
             lastError = nil
             if activeTransportKind == .simulator,
-               let refreshedPresets = await simTransport.readPresets() {
+               let refreshedPresets = simTransport.readPresets() {
                 presets = refreshedPresets
             }
         } catch {
@@ -449,7 +454,8 @@ public final class BulbViewModel: ObservableObject {
         let temperature = selectedTab == .white
         if temperature { whiteModeWhiteCh = white } else { colorWhiteMix = white }
         var color: Rgbw
-        if case let .solid(active) = state.mode, (active.whiteTemperature != nil) == temperature {
+        if case let .solid(active) = state.mode,
+           (active.whiteTemperature != nil) == temperature || (!temperature && (active.r, active.g, active.b) == (0, 0, 0)) {
             color = active
         } else if temperature {
             color = BulbCoreBridge.kelvinToRgbw(UInt16(selectedKelvin.rounded()))
@@ -664,8 +670,13 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func identify() {
-        localIdentifyUntil = Date().addingTimeInterval(1.68)
+        let end = Date().addingTimeInterval(1.68)
+        localIdentifyUntil = end
         sendCommand(.identify)
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1680))
+            if self?.localIdentifyUntil == end { self?.localIdentifyUntil = nil }
+        }
     }
 
     public func setPowerLimit(_ ma: UInt16, debounced: Bool = true) {
@@ -692,29 +703,26 @@ public final class BulbViewModel: ObservableObject {
     // MARK: Device & Transport Switching
 
     private func cancelPendingWrites() {
-        for task in debounceTasks.values { task.cancel() }
-        debounceTasks.removeAll()
+        for write in pendingWrites.values { write.task.cancel() }
+        pendingWrites.removeAll()
     }
 
     public func selectSimDevice(_ id: String) {
+        guard simTransport.bulb(for: id) != nil else { return }
+        cancelConnection()
         cancelPendingWrites()
-        Task { [weak self] in
-            guard let self else { return }
-            self.clearLocalFade()
-            self.consoleHistory.removeAll()
-            self.activeTransportKind = .simulator
-            self.activeDeviceId = id
-            do {
-                try await self.simTransport.connect(deviceId: id)
-                self.localIdentifyUntil = nil
-                self.openActiveMode()
-                if let p = await self.simTransport.readPresets() {
-                    self.presets = p
-                }
-                self.lastError = nil
-            } catch {
-                self.lastError = error.localizedDescription
-            }
+        clearLocalFade()
+        consoleHistory.removeAll()
+        activeTransportKind = .simulator
+        activeDeviceId = id
+        do {
+            try simTransport.connect(deviceId: id)
+            localIdentifyUntil = nil
+            openActiveMode()
+            presets = simTransport.readPresets() ?? Self.fallbackPresets()
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
         }
     }
 
@@ -755,69 +763,58 @@ public final class BulbViewModel: ObservableObject {
         lastError = nil
     }
 
-    public func connectBLEDevice(_ id: String) {
-        cancelPendingWrites()
-        Task { [weak self] in
-            guard let self else { return }
+    // The last choice wins, even when an earlier radio or socket request finishes late.
+    func cancelConnection() {
+        connectionTask?.cancel()
+        connectionTask = nil
+        if bleStatus == .connecting { bleTransport.disconnect() }
+        if wsStatus == .connecting { wsTransport.disconnect() }
+    }
+
+    private func connectRemote(_ kind: BulbDeviceKind, using connect: @escaping @MainActor () async throws -> String) {
+        cancelConnection()
+        connectionTask = Task { [weak self] in
             do {
-                try await self.bleTransport.connect(deviceId: id)
-                self.activateRemote(.ble, id: id)
-                if self.bleTransport.cachedTelemetry() == nil {
-                    _ = try? await self.bleTransport.readTelemetry()
-                }
-                if self.bleTransport.cachedState() == nil {
-                    _ = try? await self.bleTransport.readState()
-                }
+                try Task.checkCancellation()
+                let id = try await connect()
+                if !Task.isCancelled { self?.activateRemote(kind, id: id) }
             } catch {
-                self.lastError = error.localizedDescription
+                if !Task.isCancelled { self?.lastError = error.localizedDescription }
             }
+        }
+    }
+
+    public func connectBLEDevice(_ id: String) {
+        connectRemote(.ble) { [bleTransport] in
+            try await bleTransport.connect(deviceId: id)
+            return id
         }
     }
 
     public func connectWSHub(url: String? = nil) {
-        cancelPendingWrites()
         let target = url ?? wsURLString
         wsURLString = target
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.wsTransport.connectHub(urlString: target)
-                self.activateRemote(.wsHub, id: self.wsTransport.activeDeviceId ?? "")
-            } catch {
-                self.lastError = error.localizedDescription
-            }
+        connectRemote(.wsHub) { [wsTransport] in
+            try await wsTransport.connectHub(urlString: target)
+            return wsTransport.activeDeviceId ?? ""
         }
     }
 
     public func selectWSDevice(_ id: String) {
-        cancelPendingWrites()
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.wsTransport.connect(deviceId: id)
-                self.activateRemote(.wsHub, id: id)
-            } catch {
-                self.lastError = error.localizedDescription
-            }
+        connectRemote(.wsHub) { [wsTransport] in
+            try await wsTransport.connect(deviceId: id)
+            return id
         }
     }
 
     public func disconnectBLEDevice() {
-        Task {
-            await bleTransport.disconnect()
-            if activeTransportKind == .ble { selectSimDevice("sim-1") }
-        }
+        bleTransport.disconnect()
+        if activeTransportKind == .ble { selectSimDevice("sim-1") }
     }
 
     public func disconnectWSHub() {
-        cancelPendingWrites()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.wsTransport.disconnect()
-            if self.activeTransportKind == .wsHub {
-                self.selectSimDevice("sim-1")
-            }
-        }
+        wsTransport.disconnect()
+        if activeTransportKind == .wsHub { selectSimDevice("sim-1") }
     }
 
     // MARK: Shared Text Command Interface (`bulb_core::text_cmd`)
@@ -836,7 +833,7 @@ public final class BulbViewModel: ObservableObject {
         }
         applyIncomingState(result.state)
         if activeTransportKind == .simulator,
-           let refreshedPresets = await simTransport.readPresets() {
+           let refreshedPresets = simTransport.readPresets() {
             presets = refreshedPresets
         }
 

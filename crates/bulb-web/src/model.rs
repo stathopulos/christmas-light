@@ -512,7 +512,11 @@ impl AppModel {
         } else {
             self.white_ch = w;
         }
+        // Raising W from black produces pure white. Keep RGB at zero throughout the drag.
         let rgb = match self.active_state().mode {
+            LightMode::Solid { color } if !white && (color.r, color.g, color.b) == (0, 0, 0) => {
+                color
+            }
             LightMode::Solid { color } if white_temperature(color).is_some() == white => color,
             _ if white => Rgbw::from_kelvin(self.kelvin),
             _ => self.current_color_mode_rgbw(),
@@ -522,7 +526,6 @@ impl AppModel {
 
     /// Restore the matching editor on device selection or preset recall.
     pub fn open_active_mode(&mut self) {
-        self.preset_save_mode = false;
         self.sync_drafts_from_active();
         self.active_tab = match self.active_state().mode {
             LightMode::Solid { color } if white_temperature(color).is_some() => ActiveTab::White,
@@ -1091,6 +1094,9 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// Kelvin isn't transmitted. Match the RGB tint produced by the temperature slider,
 /// allowing the independent white channel to be adjusted separately.
 pub fn white_temperature(color: Rgbw) -> Option<u16> {
+    if color == Rgbw::BLACK {
+        return None;
+    }
     let same_tint = |c: Rgbw| (color.r, color.g, color.b) == (c.r, c.g, c.b);
     if same_tint(Rgbw::WARM_WHITE) {
         return Some(2800);

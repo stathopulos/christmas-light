@@ -260,7 +260,7 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(vm.consoleHistory.count, 1)
 
         // Switch to second virtual bulb ("Tree Top" - Fire)
-        try? await vm.simTransport.connect(deviceId: "sim-2")
+        vm.selectSimDevice("sim-2")
         XCTAssertEqual(vm.state.name, "Tree Top")
         XCTAssertEqual(vm.activeBuiltinPattern, .fire)
 
@@ -343,6 +343,22 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(vm.selectedTab, .white)
         XCTAssertEqual(vm.selectedKelvin, 2800)
         XCTAssertEqual(vm.whiteModeWhiteCh, 37)
+    }
+
+    @MainActor
+    func testSaveAndPowerOffApplyPendingSliderValuesInOrder() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.setBrightness(33)
+        vm.setKelvin(4500)
+        await vm.sendCommandNow(.savePreset(slot: 6))
+        XCTAssertEqual(vm.presets[6].brightness, 33)
+        XCTAssertEqual(vm.presets[6].mode, .solid(color: BulbCoreBridge.kelvinToRgbw(4500)))
+
+        vm.setKelvin(2200)
+        await vm.sendCommandNow(.setPower(on: false))
+        let actual = try await vm.simTransport.readState()
+        XCTAssertEqual(actual.mode, .solid(color: BulbCoreBridge.kelvinToRgbw(2200)))
+        XCTAssertFalse(actual.power)
     }
 
     @MainActor

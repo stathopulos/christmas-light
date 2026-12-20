@@ -518,14 +518,23 @@ impl AppController {
         for (i, slot) in device.presets().iter().enumerate() {
             let id = format!("slot-{i}");
             let dot = self.el(&format!("slot-dot-{i}"));
-            let _ = dot.class_list().toggle_with_force("empty", !slot.occupied);
+            let unknown = !slot.occupied && device.transport() != TransportKind::Sim;
+            let empty = !slot.occupied && !unknown && !saving;
+            let _ = dot.class_list().toggle_with_force("empty", empty);
+            dot.set_inner_html(if saving && !slot.occupied {
+                icons::PLUS
+            } else if unknown {
+                icons::STAR
+            } else {
+                ""
+            });
             let _ = dot
                 .style()
                 .set_property("--color", &preset_preview_css(slot));
             self.pressed(&id, !saving && state.active_preset == Some(i as u8));
             let slot_name = if slot.occupied {
                 mode_label(slot.mode)
-            } else if device.transport() != TransportKind::Sim {
+            } else if unknown {
                 "On bulb"
             } else {
                 "Empty"
@@ -534,10 +543,7 @@ impl AppController {
             let title = format!("{action} {}, {slot_name}", i + 1);
             self.el(&id).set_title(&title);
             let _ = self.el(&id).set_attribute("aria-label", &title);
-            let _ = self.el(&id).toggle_attribute_with_force(
-                "disabled",
-                !saving && !slot.occupied && device.transport() == TransportKind::Sim,
-            );
+            let _ = self.el(&id).toggle_attribute_with_force("disabled", empty);
         }
     }
 
@@ -850,15 +856,14 @@ impl AppController {
         let Some(touch) = self.slider_touch.take() else {
             return;
         };
-        if kind == "pointermove" {
-            let dx = (event.client_x() - touch.start.0).abs();
-            let dy = (event.client_y() - touch.start.1).abs();
-            if dx < 12 || dx <= dy {
-                self.slider_touch = Some(touch);
-                return;
-            }
+        let dx = (event.client_x() - touch.start.0).abs();
+        let dy = (event.client_y() - touch.start.1).abs();
+        if kind == "pointermove" && (dx < 12 || dx <= dy) {
+            self.slider_touch = Some(touch);
+            return;
         }
-        if kind == "pointercancel" {
+        // At a scroll boundary a vertical swipe can end with pointerup.
+        if kind == "pointercancel" || (dy >= 12 && dy >= dx) {
             self.sync_ui();
         } else if let Some(value) = touch.pending {
             touch.input.set_value(&value);
@@ -1239,6 +1244,9 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
             let mut ctrl = app_c.borrow_mut();
             let ws = match status.as_str() {
                 "connected" => {
+                    if ctrl.dialog().is_some_and(|d| d.id() == "devices") {
+                        ctrl.close();
+                    }
                     ctrl.show_toast("Hub connected");
                     WsStatus::Connected
                 }

@@ -111,6 +111,8 @@ header { grid-column: 1 / -1; }
 }
 .preview-caption { gap: 10px; min-height: 44px; }
 .preview-caption svg { width: 15px; height: 15px; }
+[aria-pressed=false] .preview-caption svg:last-child,
+[aria-pressed=true] .preview-caption svg:first-of-type { display: none; }
 .controls { min-width: 0; align-self: start; }
 .segments, .choices, .whites, .palette, .patterns, .slots {
   display: grid;
@@ -302,7 +304,8 @@ input[type=url] { width: 100%; }
 [aria-checked=true] .toggle::before { transform: translateX(17px); background: #222; }
 .slots { margin: 8px 0 0; }
 .slots button { font-size: 14px; }
-.slots .swatch { width: 28px; height: 28px; }
+.slots .swatch { width: 28px; height: 28px; display: grid; place-items: center; }
+.slots .swatch svg { width: 23px; height: 23px; color: var(--muted); }
 .slots [aria-pressed=true] .swatch { outline: none; }
 .slots .empty { border: 1px dashed #999; }
 #countdown { color: var(--warm); }

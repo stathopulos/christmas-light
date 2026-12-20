@@ -61,7 +61,7 @@ public struct BulbRootView: View {
         .onChange(of: viewModel.activeDeviceId) { _, _ in sheet = nil }
         .onChange(of: viewModel.activeTransportKind) { _, _ in sheet = nil }
         .onChange(of: viewModel.readyForCommands) { _, ready in
-            if !ready && sheet != .bulbs { sheet = nil }
+            if (ready && sheet == .bulbs) || (!ready && sheet != .bulbs) { sheet = nil }
         }
         .alert("Bulb unavailable", isPresented: Binding(
             get: { sheet == nil && viewModel.lastError != nil },

@@ -96,14 +96,20 @@ private struct BulbPicker: View {
             }
         }
         Button {
-            if viewModel.isScanningBLE { viewModel.stopBLEScan() } else { viewModel.startBLEScan() }
+            switch viewModel.bleStatus {
+            case .connecting: viewModel.cancelConnection()
+            case .scanning: viewModel.stopBLEScan()
+            default: viewModel.startBLEScan()
+            }
         } label: {
             Label(scanLabel, systemImage: "antenna.radiowaves.left.and.right")
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(ControlButtonStyle())
-        .disabled(viewModel.bleStatus == .connecting)
-        .onDisappear { if viewModel.isScanningBLE { viewModel.stopBLEScan() } }
+        .onDisappear {
+            viewModel.cancelConnection()
+            if viewModel.isScanningBLE { viewModel.stopBLEScan() }
+        }
 
         Divider()
         DisclosureGroup("Simulator hub", isExpanded: $hubExpanded) {
@@ -119,16 +125,16 @@ private struct BulbPicker: View {
                     .background(BulbTheme.raised, in: RoundedRectangle(cornerRadius: 12))
                     .disabled(viewModel.wsStatus == .connected || viewModel.wsStatus == .connecting)
                 Button {
-                    if viewModel.wsStatus == .connected {
-                        viewModel.disconnectWSHub()
-                    } else {
-                        viewModel.connectWSHub()
+                    switch viewModel.wsStatus {
+                    case .connected: viewModel.disconnectWSHub()
+                    case .connecting: viewModel.cancelConnection()
+                    default: viewModel.connectWSHub()
                     }
                 } label: {
                     Text(hubAction).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(ControlButtonStyle())
-                .disabled(viewModel.wsStatus == .connecting || (viewModel.wsStatus != .connected && !validAddress))
+                .disabled(viewModel.wsStatus != .connected && viewModel.wsStatus != .connecting && !validAddress)
             }
             .padding(.top, 12)
         }
@@ -141,14 +147,14 @@ private struct BulbPicker: View {
     }
 
     private var scanLabel: String {
-        if viewModel.bleStatus == .connecting { return "Connecting…" }
+        if viewModel.bleStatus == .connecting { return "Cancel Bluetooth connection" }
         return viewModel.isScanningBLE ? "Stop scanning" : "Find Bluetooth bulbs"
     }
 
     private var hubAction: String {
         switch viewModel.wsStatus {
         case .connected: return "Disconnect hub"
-        case .connecting: return "Connecting…"
+        case .connecting: return "Cancel connection"
         default: return "Connect"
         }
     }
@@ -170,7 +176,7 @@ private struct BulbPicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(device.name)
+        .accessibilityLabel(active ? viewModel.activeDeviceLabel : device.name)
         .accessibilityValue(detail)
         .accessibilityAddTraits(active ? .isSelected : [])
     }

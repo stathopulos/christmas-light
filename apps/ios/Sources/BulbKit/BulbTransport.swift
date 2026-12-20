@@ -192,13 +192,13 @@ public final class SimBulbTransport: BulbTransport {
         }
     }
 
-    public func connect(deviceId: String) async throws {
-        guard entries.contains(where: { $0.id == deviceId }) else {
+    public func connect(deviceId: String) throws {
+        guard let target = bulb(for: deviceId) else {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
+        let state = try target.state()
+        let telemetry = try target.telemetry()
         activeDeviceId = deviceId
-        let state = try await readState()
-        let telemetry = try await readTelemetry()
         onStateUpdate?(state)
         onTelemetryUpdate?(telemetry)
     }
@@ -248,7 +248,7 @@ public final class SimBulbTransport: BulbTransport {
             ?? Array(repeating: .black, count: BulbHardware.ledCount)
     }
 
-    public func readPresets() async -> [PresetSlot]? {
+    public func readPresets() -> [PresetSlot]? {
         guard let target = bulb() else { return nil }
         return try? target.presets()
     }
@@ -443,12 +443,12 @@ public final class CoreBluetoothTransport: NSObject, BulbTransport {
         }
     }
 
-    public func disconnect() async {
+    public func disconnect() {
         if let cont = connectContinuation {
             connectContinuation = nil
-            cont.resume(throwing: BulbTransportError.notConnected)
+            cont.resume(throwing: CancellationError())
         }
-        if let peripheral = connectedPeripheral, let centralManager {
+        if let peripheral = connectedPeripheral ?? pendingConnectId.flatMap({ peripheralsById[$0] }), let centralManager {
             centralManager.cancelPeripheralConnection(peripheral)
         }
         connectedPeripheral = nil
@@ -939,7 +939,7 @@ public final class WsSimTransport: BulbTransport {
     public var devices: [BulbDeviceDescriptor] {
         snapshotsById.values
             .sorted { $0.id < $1.id }
-            .map { BulbDeviceDescriptor(id: $0.id, name: $0.name, kind: .wsHub) }
+            .map { BulbDeviceDescriptor(id: $0.id, name: latestStates[$0.id]?.name ?? $0.name, kind: .wsHub) }
     }
 
     /// Open WebSocket connection to `bulb sim-server` and subscribe to live device broadcasts.
@@ -951,7 +951,7 @@ public final class WsSimTransport: BulbTransport {
             throw BulbTransportError.invalidURL(self.urlString)
         }
 
-        await disconnect()
+        disconnect()
         updateStatus(.connecting)
 
         let task = session.webSocketTask(with: url)
@@ -991,7 +991,7 @@ public final class WsSimTransport: BulbTransport {
         }
     }
 
-    public func disconnect() async {
+    public func disconnect() {
         receiveTask?.cancel()
         receiveTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
@@ -1209,7 +1209,9 @@ public final class WsSimTransport: BulbTransport {
         case let .gattNotify(deviceId, charName, hex):
             guard let bytes = BulbCoreBridge.hexToData(hex) else { return }
             if charName == "state", let state = try? BulbCoreBridge.decodeState(bytes) {
+                let renamed = latestStates[deviceId]?.name != state.name
                 latestStates[deviceId] = state
+                if renamed { onDevicesChanged?(devices) }
                 if deviceId == activeDeviceId {
                     onStateUpdate?(state)
                 }

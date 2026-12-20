@@ -110,7 +110,7 @@ public struct Rgbw: Codable, Equatable, Hashable, Sendable {
     }()
 
     var whiteTemperature: UInt16? {
-        Self.temperatures[Rgbw(r: r, g: g, b: b)]
+        self == .black ? nil : Self.temperatures[Rgbw(r: r, g: g, b: b)]
     }
 
     /// SwiftUI preview color computed via Rust `bulb_rgbw_to_srgb_preview`.

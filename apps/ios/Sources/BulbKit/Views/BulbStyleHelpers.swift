@@ -37,6 +37,7 @@ extension LightMode {
     func label(palette: [Rgbw]) -> String {
         switch self {
         case let .solid(color):
+            if color == .black { return "Off" }
             if let k = color.whiteTemperature {
                 switch k {
                 case ...2400: return "Amber white"
