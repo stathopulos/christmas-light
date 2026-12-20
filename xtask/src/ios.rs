@@ -85,25 +85,48 @@ pub fn check() -> Result {
     let mut tests = Command::new("swift")
         .args(["test", "--package-path", "apps/ios"])
         .spawn()?;
-    let build = run(Command::new("xcodebuild").args([
-        "-project",
-        "apps/ios/ChristmasBulb.xcodeproj",
-        "-scheme",
-        "ChristmasBulb",
-        "-derivedDataPath",
+    let build = build_app(
         "apps/ios/build/CI",
-        "-configuration",
         "Debug",
-        "-destination",
         "generic/platform=iOS Simulator",
-        "CODE_SIGNING_ALLOWED=NO",
-        "COMPILER_INDEX_STORE_ENABLE=NO",
-        "build",
-    ]));
+    );
     // Reap the test process even when the simulator build fails.
     let status = tests.wait()?;
     if !status.success() {
         return Err(format!("swift test exited with {status}").into());
     }
     build
+}
+
+fn build_app(derived_data: &str, configuration: &str, destination: &str) -> Result {
+    run(Command::new("xcodebuild").args([
+        "-project",
+        "apps/ios/ChristmasBulb.xcodeproj",
+        "-scheme",
+        "ChristmasBulb",
+        "-derivedDataPath",
+        derived_data,
+        "-configuration",
+        configuration,
+        "-destination",
+        destination,
+        "CODE_SIGNING_ALLOWED=NO",
+        "COMPILER_INDEX_STORE_ENABLE=NO",
+        "build",
+    ]))
+}
+
+pub fn package_device() -> Result {
+    let dir = "apps/ios/build/Device";
+    build_app(dir, "Release", "generic/platform=iOS")?;
+    let app = Path::new(dir).join("Build/Products/Release-iphoneos/ChristmasBulb.app");
+    let stage = tempfile::tempdir_in("target")?;
+    let payload = stage.path().join("Payload/ChristmasBulb.app");
+    run(Command::new("ditto").arg("--norsrc").arg(app).arg(&payload))?;
+    let name = "ChristmasBulb-unsigned.ipa";
+    run(Command::new("zip")
+        .current_dir(stage.path())
+        .args(["-qry", name, "Payload"]))?;
+    fs::rename(stage.path().join(name), Path::new("target").join(name))?;
+    Ok(())
 }

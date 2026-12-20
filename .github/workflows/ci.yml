@@ -85,7 +85,17 @@ jobs:
           retention-days: 14
 
   ios:
-    name: XCFramework, Swift tests and iOS app
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: XCFramework, Swift tests and iOS app
+            task: check-ios
+            artifact: target/bulb-apple.tar.gz
+          - name: iPhone release IPA
+            task: ipa
+            artifact: target/ChristmasBulb-unsigned.ipa
     runs-on: macos-26
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -94,14 +104,17 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           cache-bin: false
+          # Both jobs build the same Rust targets. Only one needs to save them.
           key: ios-xcode-26.6
+          save-if: ${{ matrix.task == 'check-ios' }}
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-      - run: cargo xtask check-ios
-      - run: tar -czf target/bulb-apple.tar.gz -C apps/ios/Frameworks BulbFFI.xcframework -C "$GITHUB_WORKSPACE/apps/ios/build/CI/Build/Products/Debug-iphonesimulator" ChristmasBulb.app
+      - run: cargo xtask ${{ matrix.task }}
+      - if: matrix.task == 'check-ios'
+        run: tar -czf target/bulb-apple.tar.gz -C apps/ios/Frameworks BulbFFI.xcframework -C "$GITHUB_WORKSPACE/apps/ios/build/CI/Build/Products/Debug-iphonesimulator" ChristmasBulb.app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: false
-          path: target/bulb-apple.tar.gz
+          path: ${{ matrix.artifact }}
           if-no-files-found: error
           retention-days: 14
 

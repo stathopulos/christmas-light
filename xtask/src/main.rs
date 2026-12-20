@@ -10,7 +10,7 @@ fn main() -> Result {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [task] => dispatch(task),
-        _ => Err("usage: cargo xtask <task> (see README.md)".into()),
+        _ => Err("usage: cargo xtask <task> (see docs/builds.md)".into()),
     }
 }
 
@@ -100,6 +100,10 @@ fn dispatch(task: &str) -> Result {
         "web" => web::build(),
         "smoke-web" => web::smoke(),
         "ios" => ios::framework(),
+        "ipa" => {
+            ios::framework()?;
+            ios::package_device()
+        }
         "check-ios" => ios::check(),
         "ci" => {
             for check in [
@@ -115,6 +119,7 @@ fn dispatch(task: &str) -> Result {
             }
             if ios::SUPPORTED {
                 ios::check()?;
+                ios::package_device()?;
             } else {
                 eprintln!(
                     "Skipping Apple builds and Swift tests (require Apple silicon and Xcode)"
@@ -122,6 +127,6 @@ fn dispatch(task: &str) -> Result {
             }
             Ok(())
         }
-        _ => Err(format!("unknown task {task:?} (see README.md)").into()),
+        _ => Err(format!("unknown task {task:?} (see docs/builds.md)").into()),
     }
 }
