@@ -1,0 +1,167 @@
+<main>
+  <header>
+    <h1>
+      <button id="btn-device" aria-haspopup="dialog" title="Choose a bulb">
+        <span class="device-title"><span id="active-dev-name"></span>{chevron}</span>
+        <span class="status"><span id="transport"></span><span class="dot"></span><span id="battery"></span></span>
+      </button>
+    </h1>
+    <button class="circle" id="btn-settings" aria-label="Bulb settings" aria-haspopup="dialog" title="Bulb settings">{settings}</button>
+    <button class="circle" id="btn-power" aria-label="Power">{power}</button>
+  </header>
+
+  <section class="preview" aria-label="Live preview">
+    <button id="btn-pcb-toggle">
+      <canvas id="bulb-canvas"></canvas>
+      <span class="preview-caption"><span id="mode-name"></span>{grid}{flash}</span>
+    </button>
+  </section>
+
+  <section class="controls" aria-label="Light controls">
+    <div class="dimmer">{brightness}</div>
+    <nav class="segments" aria-label="Light controls">
+      <button id="tab-white">White</button>
+      <button id="tab-color">Color</button>
+      <button id="tab-patterns">Patterns</button>
+      <button id="tab-custom">Custom</button>
+    </nav>
+
+    <section id="pane-white">
+      <div class="whites">{whites}</div>
+      {temperature}
+      {white_level}
+    </section>
+
+    <section id="pane-color">
+      <div class="palette" id="swatches">{colors}</div>
+      {hue}
+      {saturation}
+      {mix}
+    </section>
+
+    <section id="pane-patterns">
+      <div class="patterns">{patterns}</div>
+      <div id="pattern-options">
+        {pattern_speed}
+        {intensity}
+        <div class="row">
+          <div id="pattern-colors" class="row">
+            <label class="color-well">Primary<input id="pat-c1-in" type="color"></label>
+            <label class="color-well">Accent<input id="pat-c2-in" type="color"></label>
+          </div>
+          <button id="reset-pattern" class="text-button">Reset</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="pane-custom">
+      <div class="row">
+        <div class="switcher">
+          <button id="edit-sequence">Sequence</button>
+          <button id="edit-paint">Paint LEDs</button>
+        </div>
+        <button class="soft" id="apply-custom">Play</button>
+      </div>
+      <div id="sequence">
+        <div class="stops">{stops}<button class="circle" id="add-stop" aria-label="Add step">{plus}</button></div>
+        <div class="row">
+          <label class="color-well">Step color<input id="seq-color-in" type="color"></label>
+          <button class="text-button" id="remove-stop">Remove step</button>
+        </div>
+        <div class="palette" id="step-palette">{step_palette}</div>
+        {duration}
+        <div class="choices">{transitions}</div>
+        {sequence_speed}
+      </div>
+      <div id="paint">
+        <div class="paint-tools">
+          <div id="paint-grid">{cells}</div>
+          <div class="stack">
+            <label class="color-well">Brush<input id="brush-custom-in" type="color"></label>
+            <button class="soft" id="eraser">Eraser</button>
+            <button class="soft" id="fill">Fill all</button>
+            <button class="soft" id="clear">Clear</button>
+          </div>
+        </div>
+        <div class="palette" id="brushes">{brushes}</div>
+        <div class="choices">{motions}</div>
+        {paint_speed}
+      </div>
+    </section>
+
+    <footer>
+      <button id="btn-presets" aria-haspopup="dialog">{star}<span>Presets</span>{right}</button>
+      <button id="btn-timer" aria-haspopup="dialog">{moon}<span id="timer-label">Timer</span>{right}</button>
+    </footer>
+  </section>
+</main>
+
+<dialog closedby="any" id="devices" aria-labelledby="devices-title">
+  <div class="sheet-head"><h2 id="devices-title">Bulbs</h2>{close}</div>
+  <div id="device-list"></div>
+  <button class="full" id="btn-ble">{bluetooth}Connect Bluetooth bulb</button>
+  <p id="no-ble">Bluetooth isn’t available in this browser. You can still try a simulated bulb.</p>
+  <details>
+    <summary>Simulator hub</summary>
+    <label>WebSocket address<input type="url" id="hub-url" spellcheck="false" autocomplete="off"></label>
+    <button id="btn-ws" class="full">Connect</button>
+  </details>
+</dialog>
+
+<dialog closedby="any" id="settings" aria-labelledby="settings-title">
+  <div class="sheet-head"><h2 id="settings-title">Bulb settings</h2>{close}</div>
+  <form id="rename">
+    <label for="in-rename">Bulb name</label>
+    <div class="row">
+      <input id="in-rename" type="text" required maxlength="24" autocomplete="off">
+      <button class="soft">Save</button>
+    </div>
+  </form>
+  <button class="full" id="identify">{flash}Identify bulb</button>
+  <div class="section">
+    <dl>
+      <dt>Battery</dt><dd id="battery-info"></dd>
+      <dt>Estimated runtime</dt><dd id="runtime"></dd>
+      <dt>Current draw</dt><dd id="draw"></dd>
+    </dl>
+    {power_limit}
+    <button class="row" id="sim-charge" role="switch">Simulate charging<span class="toggle"></span></button>
+  </div>
+  <button id="btn-console" class="full" aria-haspopup="dialog">{terminal}Command console</button>
+</dialog>
+
+<dialog closedby="any" id="presets" aria-labelledby="presets-title">
+  <div class="sheet-head"><h2 id="presets-title">Presets</h2>{close}</div>
+  <div class="row">
+    <span id="save-prompt">Choose a preset</span>
+    <button class="text-button" id="save-mode">Save current</button>
+  </div>
+  <div class="slots">{slots}</div>
+</dialog>
+
+<dialog closedby="any" id="timer" aria-labelledby="timer-title">
+  <div class="sheet-head"><h2 id="timer-title">Sleep timer</h2>{close}</div>
+  <div class="row"><span>Turn off after</span><span id="countdown"></span></div>
+  <div class="choices">{timers}</div>
+  {fade}
+  <button class="full" id="sleep-now">Sleep now</button>
+  <div class="section">
+    <button id="schedule" class="row" role="switch">Daily schedule<span class="toggle"></span></button>
+    <div id="times">
+      <label class="row">Turn on<input id="in-sched-on" type="time" required></label>
+      <label class="row">Turn off<input id="in-sched-off" type="time" required></label>
+    </div>
+  </div>
+</dialog>
+
+<dialog closedby="any" id="console" aria-labelledby="console-title">
+  <div class="sheet-head"><h2 id="console-title">Command console</h2>{close}</div>
+  <p id="console-bulb"></p>
+  <pre id="console-log" role="log"></pre>
+  <code id="console-hex"></code>
+  <form class="row" id="console-form">
+    <input id="console-input" aria-label="Command" type="text" spellcheck="false" placeholder="pattern fire" autocomplete="off" autocapitalize="off" autofocus>
+    <button class="soft">Run</button>
+  </form>
+</dialog>
+<div id="toast" role="status"></div>

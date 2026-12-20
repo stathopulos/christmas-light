@@ -92,6 +92,27 @@ public struct Rgbw: Codable, Equatable, Hashable, Sendable {
     public static let warmWhite = Rgbw(r: 24, g: 8, b: 0, w: 255)
     public static let coolWhite = Rgbw(r: 120, g: 165, b: 255, w: 190)
 
+    // The board reports RGBW. Match the RGB tints emitted by the
+    // temperature control, even when the white LED level has changed.
+    private static let temperatures: [Rgbw: UInt16] = {
+        var lookup: [Rgbw: UInt16] = [
+            Rgbw(r: warmWhite.r, g: warmWhite.g, b: warmWhite.b): 2800,
+            Rgbw(r: coolWhite.r, g: coolWhite.g, b: coolWhite.b): 6500,
+            Rgbw(r: 40, g: 12, b: 0): 2400,
+            Rgbw(r: 140, g: 170, b: 255): 6000,
+        ]
+        for k in stride(from: UInt16(1800), through: 6500, by: 50) {
+            var tint = BulbCoreBridge.kelvinToRgbw(k)
+            tint.w = 0
+            lookup[tint] = k
+        }
+        return lookup
+    }()
+
+    var whiteTemperature: UInt16? {
+        self == .black ? nil : Self.temperatures[Rgbw(r: r, g: g, b: b)]
+    }
+
     /// SwiftUI preview color computed via Rust `bulb_rgbw_to_srgb_preview`.
     public var previewColor: Color {
         let rgb = BulbCoreBridge.rgbwToPreviewColor(self)
@@ -215,7 +236,7 @@ public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, 
         case .twinkle: return "Twinkle"
         case .rainbow: return "Rainbow"
         case .aurora: return "Aurora"
-        case .christmas: return "Xmas"
+        case .christmas: return "Holiday"
         case .snowfall: return "Snow"
         }
     }

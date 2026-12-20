@@ -1,24 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320">
   <defs>
-    <radialGradient id="glow" cx="50%" cy="40%" r="50%">
-      <stop offset="0%" stop-color="#fff4d6" />
-      <stop offset="48%" stop-color="#ffaa3b" stop-opacity="0.72" />
-      <stop offset="100%" stop-color="#0c0f14" stop-opacity="0" />
-    </radialGradient>
-    <linearGradient id="glass" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#fffaf0" />
-      <stop offset="65%" stop-color="#ffd58c" />
-      <stop offset="100%" stop-color="#ff9938" />
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffb855"/>
+      <stop offset=".56" stop-color="#fff5d3"/>
+      <stop offset="1" stop-color="#ffca71"/>
     </linearGradient>
-    <linearGradient id="cap" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#5d6675" />
-      <stop offset="50%" stop-color="#a8b2c2" />
-      <stop offset="100%" stop-color="#525a68" />
+    <linearGradient id="base">
+      <stop stop-color="#635f5c"/>
+      <stop offset=".25" stop-color="#dad5cd"/>
+      <stop offset=".75" stop-color="#756f6e"/>
+      <stop offset="1" stop-color="#999899"/>
     </linearGradient>
   </defs>
-  <rect width="128" height="128" rx="28" fill="#0c0f14" />
-  <circle cx="64" cy="54" r="56" fill="url(#glow)" />
-  <path d="M64 16 C40 16 28 38 33 61 C36 74 44 82 47 90 L81 90 C84 82 92 74 95 61 C100 38 88 16 64 16 Z" fill="url(#glass)" />
-  <rect x="46" y="90" width="36" height="19" rx="5" fill="url(#cap)" />
-  <path d="M52 109 L76 109 L71 115 L57 115 Z" fill="#464d59" />
+  <path fill="#171619" d="M0 0h320v320H0z"/>
+  <path fill="url(#glass)" d="M160 31C184 31 232 109 232 161C232 201 202 213 202 233H118C118 213 88 201 88 161C88 109 136 31 160 31Z"/>
+  <path fill="#fff" opacity=".39" d="M143 63C120 96 102 139 111 142C119 145 119 112 143 63Z"/>
+  <g fill="url(#base)">
+    <rect x="115" y="229" width="90" height="16" rx="8"/>
+    <rect x="119" y="250" width="82" height="14" rx="7"/>
+    <rect x="126" y="269" width="68" height="13" rx="6.5"/>
+  </g>
 </svg>

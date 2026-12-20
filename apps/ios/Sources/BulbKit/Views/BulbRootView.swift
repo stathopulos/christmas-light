@@ -1,289 +1,223 @@
 import SwiftUI
 
-/// Root screen of the Rechargeable RGB Christmas Bulb iOS app.
-/// Minimal text, SF-Symbol driven, subtly ambient-tinted dark winter interface.
 public struct BulbRootView: View {
     @StateObject private var viewModel: BulbViewModel
+    @State private var sheet: Sheet?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    enum Sheet: String, Identifiable {
+        case bulbs, settings, presets, timer
+        var id: Self { self }
+    }
 
     public init(viewModel: BulbViewModel? = nil) {
-        if let viewModel {
-            _viewModel = StateObject(wrappedValue: viewModel)
-        } else {
-            _viewModel = StateObject(wrappedValue: BulbViewModel())
-        }
+        _viewModel = StateObject(wrappedValue: viewModel ?? BulbViewModel())
     }
 
     public var body: some View {
-        ZStack {
-            ambientBackground
-
+        GeometryReader { geo in
+            let wide = geo.size.width >= 760 && !typeSize.isAccessibilitySize
+            let compact = geo.size.height < 710
+            let inset: CGFloat = wide ? 44 : (compact ? 16 : 24)
             VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                header
+                    .padding(.horizontal, inset)
+                    .padding(.top, wide ? max(24, geo.size.height / 2 - 328) : 10)
+                    .padding(.bottom, wide ? 36 : 6)
 
-                BulbDivider(inset: 16)
-
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        BulbHeroCanvas(viewModel: viewModel)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 10)
-                            .padding(.bottom, 14)
-
-                        BulbDivider(inset: 16)
-
-                        tabBar
-                            .padding(.horizontal, 16)
-
-                        BulbDivider(inset: 16)
-
-                        activeTabContent
-                            .padding(.horizontal, 16)
-                            .padding(.top, 16)
-                            .padding(.bottom, 28)
+                ScrollView {
+                    if wide {
+                        HStack(alignment: .top, spacing: 64) {
+                            BulbHeroCanvas(viewModel: viewModel)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 420)
+                            controls()
+                        }
+                        .padding(.horizontal, inset)
+                        .padding(.bottom, 24)
+                    } else {
+                        VStack(spacing: compact ? 8 : 16) {
+                            BulbHeroCanvas(viewModel: viewModel)
+                                .frame(height: max(132, min(286, geo.size.height - (compact ? 514 : 540))))
+                            controls(compact: compact)
+                        }
+                        .frame(maxWidth: 450)
+                        .padding(.horizontal, inset)
+                        .padding(.bottom, compact ? 8 : 16)
+                        .frame(maxWidth: .infinity)
                     }
                 }
+                .scrollBounceBehavior(.basedOnSize)
             }
+            .frame(maxWidth: 960)
+            .frame(maxWidth: .infinity)
         }
+        .background(BulbTheme.surface.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $viewModel.showConsoleSheet) {
-            TextConsoleSheet(viewModel: viewModel)
-                .presentationDetents([.medium, .large])
+        .sheet(item: $sheet) { selection in
+            BulbSheet(viewModel: viewModel, selection: selection)
                 .presentationDragIndicator(.visible)
         }
+        .onChange(of: viewModel.activeDeviceId) { _, _ in sheet = nil }
+        .onChange(of: viewModel.activeTransportKind) { _, _ in sheet = nil }
+        .onChange(of: viewModel.readyForCommands) { _, ready in
+            if (ready && sheet == .bulbs) || (!ready && sheet != .bulbs) { sheet = nil }
+        }
+        .alert("Bulb unavailable", isPresented: Binding(
+            get: { sheet == nil && viewModel.lastError != nil },
+            set: { if !$0 { viewModel.lastError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.lastError ?? "")
+        }
     }
 
-    // MARK: - Ambient Winter Background
-
-    private var ambientBackground: some View {
-        BulbTheme.surface
-            .ignoresSafeArea()
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerActions
+            if typeSize.isAccessibilitySize { connectionStatus }
+        }
     }
 
-    // MARK: - Top Bar (Device Menu, Battery %, Console >_, Power)
-
-    private var topBar: some View {
-        HStack(spacing: 8) {
-            // Bulb Selector & Transport Menu Pill
-            Menu {
-                Section("Virtual Bulbs") {
-                    ForEach(viewModel.simDevices) { dev in
-                        Button {
-                            viewModel.selectSimDevice(dev.id)
-                        } label: {
-                            Label(
-                                dev.name,
-                                systemImage: (viewModel.activeTransportKind == .simulator && viewModel.activeDeviceId == dev.id)
-                                    ? "checkmark"
-                                    : "cpu"
-                            )
-                        }
+    private var headerActions: some View {
+        HStack(spacing: 10) {
+            Button { sheet = .bulbs } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(viewModel.activeDeviceLabel)
+                            .font(.title.bold())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(BulbTheme.muted)
                     }
+                    if !typeSize.isAccessibilitySize { connectionStatus }
                 }
-
-                Section("Bluetooth LE") {
-                    Button {
-                        if viewModel.isScanningBLE {
-                            viewModel.stopBLEScan()
-                        } else {
-                            viewModel.startBLEScan()
-                        }
-                    } label: {
-                        Label(
-                            viewModel.isScanningBLE ? "Stop Scan" : "Scan BLE",
-                            systemImage: "antenna.radiowaves.left.and.right"
-                        )
-                    }
-
-                    ForEach(viewModel.bleDevices) { dev in
-                        Button {
-                            viewModel.connectBLEDevice(dev.id)
-                        } label: {
-                            Label(
-                                dev.rssi.map { "\(dev.name) (\($0) dBm)" } ?? dev.name,
-                                systemImage: (viewModel.activeTransportKind == .ble && viewModel.activeDeviceId == dev.id)
-                                    ? "checkmark"
-                                    : "lightbulb.fill"
-                            )
-                        }
-                    }
-
-                    if case let .unavailable(reason) = viewModel.bleStatus {
-                        Text(reason)
-                    }
-                }
-
-                Section("WS Sim Hub") {
-                    if viewModel.wsStatus == .connected {
-                        ForEach(viewModel.wsDevices) { dev in
-                            Button {
-                                viewModel.selectWSDevice(dev.id)
-                            } label: {
-                                Label(
-                                    dev.name,
-                                    systemImage: (viewModel.activeTransportKind == .wsHub && viewModel.activeDeviceId == dev.id)
-                                        ? "checkmark"
-                                        : "network"
-                                )
-                            }
-                        }
-                        Button(role: .destructive) {
-                            viewModel.disconnectWSHub()
-                        } label: {
-                            Label("Disconnect Hub", systemImage: "xmark.circle")
-                        }
-                    } else {
-                        Button {
-                            viewModel.connectWSHub()
-                        } label: {
-                            Label("Connect 127.0.0.1:9753", systemImage: "network")
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: viewModel.activeTransportKind.symbolName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(transportAccent)
-
-                    Text(viewModel.activeDeviceLabel)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
-
-            Spacer()
-
-            // Top Bar inline controls (uniform 32pt height & center alignment)
-            HStack(spacing: 5) {
-                Image(systemName: viewModel.telemetry.batterySymbolName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(batteryColor)
-                Text("\(viewModel.telemetry.batteryPct)%")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.75))
+            .accessibilityLabel(viewModel.activeDeviceLabel)
+            .accessibilityValue(viewModel.transportLabel + (viewModel.readyForCommands ? ", \(viewModel.telemetry.batteryPct)% battery" : ""))
+            .accessibilityHint("Choose a bulb")
+            Spacer(minLength: 0)
+            Button { sheet = .settings } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 17))
+                    .frame(width: 46, height: 46)
+                    .background(BulbTheme.raised, in: Circle())
             }
-            .frame(height: 32)
-            .padding(.horizontal, 4)
+            .accessibilityLabel("Bulb settings")
+            .disabled(!viewModel.readyForCommands)
 
-            // Compact `>_` Console Button
+            let on = viewModel.state.power && !viewModel.telemetry.isSleeping && viewModel.readyForCommands
             Button {
                 BulbHaptics.tap()
-                viewModel.showConsoleSheet = true
-            } label: {
-                Image(systemName: "terminal")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .frame(width: 32, height: 32)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Text Command Console")
-
-            // Circular Power Button
-            let powerOn = viewModel.state.power && !viewModel.telemetry.isSleeping
-            Button {
-                BulbHaptics.medium()
                 viewModel.togglePower()
             } label: {
-                Image(systemName: viewModel.telemetry.isSleeping ? "moon.zzz.fill" : "power")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(powerOn ? .black : .white.opacity(0.75))
-                    .frame(width: 32, height: 32)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous).fill(
-                            powerOn
-                                ? viewModel.currentPrimaryColor.previewColor
-                                : BulbTheme.surfaceSubtle
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(
-                            powerOn ? Color.clear : BulbTheme.border,
-                            lineWidth: 1
-                        )
-                    )
+                Image(systemName: "power")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(on ? BulbTheme.surface : Color.white)
+                    .frame(width: 46, height: 46)
+                    .background(on ? Color.white : BulbTheme.raised, in: Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(powerOn ? "Power Off" : "Power On")
+            .accessibilityLabel(viewModel.telemetry.isSleeping ? "Wake bulb" : (on ? "Turn off" : "Turn on"))
+            .disabled(!viewModel.readyForCommands)
         }
+        .buttonStyle(.plain)
     }
 
-    // MARK: - 4-Icon Underline Tab Strip
-
-    private var tabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(BulbTab.allCases) { tab in
-                let selected = viewModel.selectedTab == tab
-                Button {
-                    BulbHaptics.tap()
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        viewModel.selectedTab = tab
-                    }
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: tab.symbolName)
-                            .font(.system(size: 16, weight: .semibold))
-                        Text(tab.title)
-                            .font(.system(size: 10, weight: selected ? .semibold : .medium))
-                    }
-                    .foregroundStyle(selected ? .white : .white.opacity(0.55))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(selected ? Color.white : Color.clear)
-                            .frame(height: 2)
-                    }
-                }
-                .buttonStyle(.plain)
+    private var connectionStatus: some View {
+        HStack(spacing: 6) {
+            Text(viewModel.transportLabel)
+            if viewModel.readyForCommands {
+                Text("·")
+                Image(systemName: viewModel.telemetry.batterySymbolName)
+                    .foregroundStyle(batteryTint)
+                Text("\(viewModel.telemetry.batteryPct)%").monospacedDigit()
             }
         }
+        .font(.subheadline)
+        .foregroundStyle(BulbTheme.muted)
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
+        .accessibilityHidden(true)
     }
 
-    // MARK: - Active Tab Content
+    private var batteryTint: Color {
+        if viewModel.telemetry.charging { return .green }
+        if viewModel.telemetry.batteryPct <= 15 { return .red }
+        return BulbTheme.muted
+    }
 
     @ViewBuilder
-    private var activeTabContent: some View {
-        switch viewModel.selectedTab {
-        case .color:
-            ColorTabView(viewModel: viewModel)
-        case .patterns:
-            PatternsTabView(viewModel: viewModel)
-        case .builder:
-            BuilderTabView(viewModel: viewModel)
-        case .sleep:
-            SleepDeviceTabView(viewModel: viewModel)
+    private func controls(compact: Bool = false) -> some View {
+        if viewModel.readyForCommands {
+            VStack(spacing: compact ? 8 : 16) {
+                BulbSlider("Brightness", level: viewModel.state.brightness, primary: true) { viewModel.setBrightness($0) }
+                Options(values: BulbTab.allCases, selection: viewModel.selectedTab, title: \.title) {
+                    viewModel.selectedTab = $0
+                }
+                Group {
+                    switch viewModel.selectedTab {
+                    case .white, .color: ColorTabView(viewModel: viewModel)
+                    case .patterns: PatternsTabView(viewModel: viewModel)
+                    case .custom: BuilderTabView(viewModel: viewModel)
+                    }
+                }
+                .padding(.top, 6)
+                VStack(spacing: 8) {
+                    Divider()
+                    let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
+                    layout {
+                        shortcut("Presets", icon: "star", sheet: .presets)
+                        if !typeSize.isAccessibilitySize { Divider().frame(height: 20) }
+                        shortcut(timerLabel, icon: "moon", sheet: .timer)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+        } else {
+            Button("Choose a bulb") { sheet = .bulbs }
+                .buttonStyle(ControlButtonStyle())
+                .frame(maxWidth: .infinity)
         }
     }
 
-    // MARK: - Helpers
-
-    private var transportAccent: Color {
-        switch viewModel.activeTransportKind {
-        case .simulator: return .cyan
-        case .ble: return .blue
-        case .wsHub: return .green
-        }
+    private var timerLabel: String {
+        if viewModel.telemetry.isSleeping { return "Sleeping" }
+        let seconds = viewModel.telemetry.sleepRemainingSecs
+        return seconds == 0 ? "Timer" : BulbViewModel.formatCountdown(seconds)
     }
 
-    private var batteryColor: Color {
-        if viewModel.telemetry.charging {
-            return .green
+    private func shortcut(_ title: String, icon: String, sheet selection: Sheet) -> some View {
+        Button { sheet = selection } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                Text(title).monospacedDigit()
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(BulbTheme.muted)
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        if viewModel.telemetry.batteryPct <= 15 {
-            return .red
+        .buttonStyle(.plain)
+        .accessibilityLabel(selection == .timer ? "Timer" : title)
+        .accessibilityValue(selection == .timer && title != "Timer" ? title : "")
+    }
+}
+
+extension BulbViewModel {
+    var transportLabel: String {
+        switch activeTransportKind {
+        case .simulator: return "Simulator"
+        case .ble:
+            if !bleTransport.isConnected { return "Disconnected" }
+            return readyForCommands ? "Bluetooth" : "Reading bulb…"
+        case .wsHub:
+            if !wsTransport.isConnected { return "Disconnected" }
+            return readyForCommands ? "Simulator hub" : "Waiting for bulbs…"
         }
-        if viewModel.telemetry.batteryPct <= 35 {
-            return .orange
-        }
-        return .green
     }
 }
