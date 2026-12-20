@@ -1,5 +1,6 @@
 //! Real BLE GATT transport using `btleplug` (CoreBluetooth on macOS, BlueZ on Linux, WinRT on Windows).
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,12 +9,20 @@ use btleplug::api::{
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use bulb_core::{
-    CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, SERVICE_UUID,
+    decode_state, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID,
+    SERVICE_UUID,
 };
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::error::BulbError;
 use crate::transport::{BulbDeviceInfo, BulbTransport, TransportKind};
+
+const BLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const BLE_SETTLE_WINDOW: Duration = Duration::from_millis(400);
+
+type BleRank = (bool, u8, i16);
+type RankedBleCandidate = (Peripheral, BulbDeviceInfo, BleRank);
 
 fn parse_uuid(raw: &str) -> Result<Uuid, BulbError> {
     Uuid::parse_str(raw).map_err(|e| BulbError::Ble(format!("invalid UUID '{raw}': {e}")))
@@ -78,6 +87,85 @@ pub async fn scan_ble(timeout: Duration) -> Result<Vec<BulbDeviceInfo>, BulbErro
     Ok(found)
 }
 
+/// Rank a discovered BLE peripheral against an optional user selector.
+///
+/// Higher tuples win:
+/// 1. `has_service`: advertising `SERVICE_UUID` always beats unverified cached peripherals
+/// 2. `match_rank`: `3` exact ID > `2` exact name > `1` substring name (service-verified only) > `0` unselected
+/// 3. `rssi`: strongest signal
+fn rank_ble_candidate(
+    selector: Option<&str>,
+    id: &str,
+    local_name: Option<&str>,
+    has_service: bool,
+    rssi: Option<i16>,
+) -> Option<BleRank> {
+    let rssi_key = rssi.unwrap_or(i16::MIN);
+    match selector.map(str::trim).filter(|s| !s.is_empty()) {
+        None => has_service.then_some((true, 0, rssi_key)),
+        Some(sel) => {
+            if id.eq_ignore_ascii_case(sel) {
+                Some((has_service, 3, rssi_key))
+            } else if local_name.is_some_and(|n| n.eq_ignore_ascii_case(sel)) {
+                Some((has_service, 2, rssi_key))
+            } else if has_service
+                && local_name
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&sel.to_ascii_lowercase()))
+            {
+                Some((true, 1, rssi_key))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+async fn find_best_ble_candidate(
+    adapter: &Adapter,
+    service_uuid: Uuid,
+    selector: Option<&str>,
+) -> Result<Option<RankedBleCandidate>, BulbError> {
+    let peripherals = adapter
+        .peripherals()
+        .await
+        .map_err(|e| BulbError::Ble(format!("failed to list BLE peripherals: {e}")))?;
+
+    let mut best: Option<RankedBleCandidate> = None;
+    for p in peripherals {
+        let Ok(Some(props)) = p.properties().await else {
+            continue;
+        };
+        let has_service = props.services.contains(&service_uuid);
+        let id = p.id().to_string();
+        let Some(rank) = rank_ble_candidate(
+            selector,
+            &id,
+            props.local_name.as_deref(),
+            has_service,
+            props.rssi,
+        ) else {
+            continue;
+        };
+
+        if best.as_ref().is_none_or(|(_, _, cur)| rank > *cur) {
+            let name = props
+                .local_name
+                .unwrap_or_else(|| format!("Christmas Bulb ({})", &id[..id.len().min(8)]));
+            best = Some((
+                p,
+                BulbDeviceInfo {
+                    id,
+                    name,
+                    rssi: props.rssi,
+                    kind: TransportKind::Ble,
+                },
+                rank,
+            ));
+        }
+    }
+    Ok(best)
+}
+
 /// Connect to a physical Christmas Bulb over BLE GATT and discover its characteristics.
 pub async fn connect_ble(
     id_or_name: Option<&str>,
@@ -88,6 +176,7 @@ pub async fn connect_ble(
     let state_uuid = parse_uuid(CHAR_STATE_UUID)?;
     let telemetry_uuid = parse_uuid(CHAR_TELEMETRY_UUID)?;
     let frame_uuid = parse_uuid(CHAR_FRAME_UUID)?;
+    let selector = id_or_name.map(str::trim).filter(|s| !s.is_empty());
 
     let adapter = default_adapter().await?;
     adapter
@@ -97,54 +186,49 @@ pub async fn connect_ble(
         .await
         .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))?;
 
-    tokio::time::sleep(timeout).await;
-    let _ = adapter.stop_scan().await;
+    let deadline = Instant::now() + timeout;
+    let scan_res: Result<Option<RankedBleCandidate>, BulbError> = async {
+        let mut settle_deadline: Option<Instant> = None;
+        let mut best: Option<RankedBleCandidate> = None;
 
-    let peripherals = adapter
-        .peripherals()
-        .await
-        .map_err(|e| BulbError::Ble(format!("failed to list BLE peripherals: {e}")))?;
-
-    let mut candidates: Vec<(Peripheral, BulbDeviceInfo)> = Vec::new();
-    for p in peripherals {
-        let Ok(Some(props)) = p.properties().await else {
-            continue;
-        };
-        let has_service = props.services.contains(&service_uuid);
-        let id = p.id().to_string();
-        let local_name = props.local_name.clone();
-
-        let matches_selector = match id_or_name {
-            Some(sel) => {
-                let s = sel.trim();
-                id.eq_ignore_ascii_case(s)
-                    || local_name.as_deref().is_some_and(|n| {
-                        n.eq_ignore_ascii_case(s)
-                            || n.to_ascii_lowercase().contains(&s.to_ascii_lowercase())
-                    })
+        loop {
+            if let Some(found) = find_best_ble_candidate(&adapter, service_uuid, selector).await? {
+                let rank = found.2;
+                best = Some(found);
+                // Stop immediately on a verified exact ID or exact name match.
+                if rank.0 && rank.1 >= 2 {
+                    break;
+                }
+                let settle = *settle_deadline
+                    .get_or_insert_with(|| (Instant::now() + BLE_SETTLE_WINDOW).min(deadline));
+                if Instant::now() >= settle {
+                    break;
+                }
             }
-            None => has_service,
-        };
 
-        if (has_service || id_or_name.is_some()) && matches_selector {
-            let name = local_name
-                .unwrap_or_else(|| format!("Christmas Bulb ({})", &id[..id.len().min(8)]));
-            candidates.push((
-                p,
-                BulbDeviceInfo {
-                    id,
-                    name,
-                    rssi: props.rssi,
-                    kind: TransportKind::Ble,
-                },
-            ));
+            let now = Instant::now();
+            let target = settle_deadline.map_or(deadline, |s| s.min(deadline));
+            if now >= target {
+                break;
+            }
+            tokio::time::sleep(BLE_POLL_INTERVAL.min(target - now)).await;
         }
-    }
 
-    candidates.sort_by_key(|b| std::cmp::Reverse(b.1.rssi));
-    let (peripheral, info) = candidates.into_iter().next().ok_or_else(|| {
+        if let Some(found) = find_best_ble_candidate(&adapter, service_uuid, selector).await? {
+            if best.as_ref().is_none_or(|(_, _, cur)| found.2 > *cur) {
+                best = Some(found);
+            }
+        }
+        Ok(best)
+    }
+    .await;
+
+    let _ = adapter.stop_scan().await;
+    let best = scan_res?;
+
+    let (peripheral, info, _) = best.ok_or_else(|| {
         BulbError::DeviceNotFound(
-            id_or_name
+            selector
                 .map(|s| format!("BLE bulb matching '{s}'"))
                 .unwrap_or_else(|| "no Christmas Bulb advertising SERVICE_UUID found".into()),
         )
@@ -161,34 +245,47 @@ pub async fn connect_ble(
             .map_err(|e| BulbError::Ble(format!("BLE connect failed: {e}")))?;
     }
 
-    peripheral
-        .discover_services()
-        .await
-        .map_err(|e| BulbError::Ble(format!("GATT service discovery failed: {e}")))?;
+    let setup = async {
+        peripheral
+            .discover_services()
+            .await
+            .map_err(|e| BulbError::Ble(format!("GATT service discovery failed: {e}")))?;
 
-    let chars = peripheral.characteristics();
-    let find_char = |uuid: Uuid| chars.iter().find(|c| c.uuid == uuid).cloned();
+        let chars = peripheral.characteristics();
+        let find_char = |uuid: Uuid| chars.iter().find(|c| c.uuid == uuid).cloned();
 
-    let cmd_char = find_char(cmd_uuid).ok_or_else(|| {
-        BulbError::Ble(format!(
-            "missing GATT command characteristic {CHAR_COMMAND_UUID}"
-        ))
-    })?;
-    let state_char = find_char(state_uuid).ok_or_else(|| {
-        BulbError::Ble(format!(
-            "missing GATT state characteristic {CHAR_STATE_UUID}"
-        ))
-    })?;
-    let telemetry_char = find_char(telemetry_uuid).ok_or_else(|| {
-        BulbError::Ble(format!(
-            "missing GATT telemetry characteristic {CHAR_TELEMETRY_UUID}"
-        ))
-    })?;
-    let frame_char = find_char(frame_uuid);
+        let cmd_char = find_char(cmd_uuid).ok_or_else(|| {
+            BulbError::Ble(format!(
+                "missing GATT command characteristic {CHAR_COMMAND_UUID}"
+            ))
+        })?;
+        let state_char = find_char(state_uuid).ok_or_else(|| {
+            BulbError::Ble(format!(
+                "missing GATT state characteristic {CHAR_STATE_UUID}"
+            ))
+        })?;
+        let telemetry_char = find_char(telemetry_uuid).ok_or_else(|| {
+            BulbError::Ble(format!(
+                "missing GATT telemetry characteristic {CHAR_TELEMETRY_UUID}"
+            ))
+        })?;
+        let frame_char = find_char(frame_uuid);
+
+        Ok::<_, BulbError>((cmd_char, state_char, telemetry_char, frame_char))
+    }
+    .await;
+
+    let (cmd_char, state_char, telemetry_char, frame_char) = match setup {
+        Ok(chars) => chars,
+        Err(err) => {
+            let _ = peripheral.disconnect().await;
+            return Err(err);
+        }
+    };
 
     Ok(BtleplugTransport {
         peripheral,
-        info,
+        info: Mutex::new(info),
         cmd_char,
         state_char,
         telemetry_char,
@@ -199,7 +296,7 @@ pub async fn connect_ble(
 /// BLE GATT transport backed by `btleplug`.
 pub struct BtleplugTransport {
     peripheral: Peripheral,
-    info: BulbDeviceInfo,
+    info: Mutex<BulbDeviceInfo>,
     cmd_char: Characteristic,
     state_char: Characteristic,
     telemetry_char: Characteristic,
@@ -219,7 +316,10 @@ impl BtleplugTransport {
 #[async_trait]
 impl BulbTransport for BtleplugTransport {
     fn info(&self) -> BulbDeviceInfo {
-        self.info.clone()
+        self.info
+            .lock()
+            .map(|info| info.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError> {
@@ -235,10 +335,17 @@ impl BulbTransport for BtleplugTransport {
     }
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
-        self.peripheral
+        let bytes = self
+            .peripheral
             .read(&self.state_char)
             .await
-            .map_err(|e| BulbError::Ble(format!("GATT state read failed: {e}")))
+            .map_err(|e| BulbError::Ble(format!("GATT state read failed: {e}")))?;
+        if let Ok(state) = decode_state(&bytes) {
+            if let Ok(mut info) = self.info.lock() {
+                info.name = state.name.to_string();
+            }
+        }
+        Ok(bytes)
     }
 
     async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
@@ -258,5 +365,45 @@ impl BulbTransport for BtleplugTransport {
             .read(ch)
             .await
             .map_err(|e| BulbError::Ble(format!("GATT frame read failed: {e}")))
+    }
+
+    async fn disconnect(&self) -> Result<(), BulbError> {
+        BtleplugTransport::disconnect(self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rank_ble_candidate;
+
+    #[test]
+    fn ble_candidate_ranking_prioritizes_service_and_exact_matches() {
+        // Empty/whitespace selector falls back to service-advertising bulbs only.
+        assert!(
+            rank_ble_candidate(Some("   "), "id-1", Some("Random TV"), false, Some(-40)).is_none()
+        );
+        assert!(
+            rank_ble_candidate(Some("   "), "id-2", Some("Porch Left"), true, Some(-70)).is_some()
+        );
+
+        // Exact name beats stronger-RSSI substring match.
+        let exact = rank_ble_candidate(Some("Porch"), "id-1", Some("Porch"), true, Some(-75));
+        let substr = rank_ble_candidate(Some("Porch"), "id-2", Some("Porch Left"), true, Some(-45));
+        assert!(exact > substr);
+
+        // Exact ID beats exact name.
+        let exact_id = rank_ble_candidate(Some("id-2"), "id-2", Some("Other"), true, Some(-80));
+        let exact_name = rank_ble_candidate(Some("id-2"), "id-1", Some("id-2"), true, Some(-40));
+        assert!(exact_id > exact_name);
+
+        // Unrelated peripheral without SERVICE_UUID is not matched by loose substring.
+        assert!(
+            rank_ble_candidate(Some("bulb"), "id-9", Some("Hue Bulb"), false, Some(-30)).is_none()
+        );
+
+        // Verified bulb advertising SERVICE_UUID beats unverified cached peripheral even on exact name.
+        let verified = rank_ble_candidate(Some("Porch"), "id-1", Some("Porch"), true, Some(-80));
+        let cached = rank_ble_candidate(Some("Porch"), "id-2", Some("Porch"), false, Some(-30));
+        assert!(verified > cached);
     }
 }

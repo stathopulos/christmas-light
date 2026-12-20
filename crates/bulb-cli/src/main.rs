@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long, global = true, default_value = "ws://127.0.0.1:9753/ws")]
     ws_url: String,
 
+    /// BLE scan/connect timeout in seconds for `--transport ble`.
+    #[arg(long, global = true, default_value_t = 5)]
+    ble_timeout: u64,
+
     /// Emit structured JSON on stdout (NDJSON in `repl`).
     #[arg(long, global = true)]
     json: bool,
@@ -120,7 +124,7 @@ enum Commands {
     Pattern { args: Vec<String> },
     /// Configure custom sequence or 3x3 painted pattern.
     Custom { args: Vec<String> },
-    /// Configure sleep timer, fade-out, daily schedule, or low-battery cutoff.
+    /// Configure sleep timer, fade-out, daily schedule, low-battery cutoff, or wake options.
     Sleep { args: Vec<String> },
     /// Wake the bulb from sleep.
     Wake,
@@ -144,7 +148,7 @@ enum Commands {
     Powerlimit { args: Vec<String> },
     /// Configure Li-ion battery capacity in mAh (`500-30000`).
     Batterycap { args: Vec<String> },
-    /// Manually set the bulb's local wall clock (`HH:MM`).
+    /// Set the bulb's local wall clock (`HH:MM` or `sync`).
     Clock { args: Vec<String> },
 }
 
@@ -189,7 +193,9 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         }
         Commands::Repl => {
             let controller = connect_controller(&cli, true).await?;
-            return run_repl(&controller, cli.json).await;
+            let res = run_repl(&controller, cli.json).await;
+            let _ = controller.disconnect().await;
+            return res;
         }
         Commands::Watch {
             plain,
@@ -197,7 +203,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             step_ms,
         } => {
             let controller = connect_controller(&cli, false).await?;
-            return watch::run_watch(
+            let res = watch::run_watch(
                 &controller,
                 WatchOptions {
                     plain: *plain,
@@ -206,6 +212,8 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                 },
             )
             .await;
+            let _ = controller.disconnect().await;
+            return res;
         }
         _ => {}
     }
@@ -213,7 +221,13 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
     let line = command_to_text_line(&cli.command)
         .ok_or_else(|| BulbError::Command("no text command specified".into()))?;
     let controller = connect_controller(&cli, false).await?;
-    let result = controller.exec_text(&line).await?;
+    let exec_res = controller.exec_text(&line).await;
+    let _ = controller.disconnect().await;
+    let result = exec_res?;
+
+    if !result.ok {
+        return Err(BulbError::Command(result.message));
+    }
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -230,7 +244,8 @@ async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbControlle
             Box::new(SimTransport::open(path, cli.device.as_deref())?)
         }
         TransportArg::Ble => {
-            let t = connect_ble(cli.device.as_deref(), Duration::from_secs(5)).await?;
+            let t =
+                connect_ble(cli.device.as_deref(), Duration::from_secs(cli.ble_timeout)).await?;
             Box::new(t)
         }
         TransportArg::Ws => {
@@ -319,13 +334,31 @@ fn print_devices(devices: &[BulbDeviceInfo], json_mode: bool) -> Result<(), Bulb
         println!("No Christmas Bulbs found.");
         return Ok(());
     }
-    println!("{:<12} {:<24} {:<8} RSSI", "ID", "NAME", "KIND");
+    let id_width = devices
+        .iter()
+        .map(|d| d.id.len())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+    let name_width = devices
+        .iter()
+        .map(|d| d.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(24);
+    println!(
+        "{:<id_width$} {:<name_width$} {:<8} RSSI",
+        "ID", "NAME", "KIND"
+    );
     for d in devices {
         let rssi = d
             .rssi
             .map(|r| format!("{r} dBm"))
             .unwrap_or_else(|| "-".to_string());
-        println!("{:<12} {:<24} {:<8} {rssi}", d.id, d.name, d.kind);
+        println!(
+            "{:<id_width$} {:<name_width$} {:<8} {rssi}",
+            d.id, d.name, d.kind
+        );
     }
     Ok(())
 }
@@ -375,8 +408,10 @@ async fn run_repl(controller: &BulbController, json_mode: bool) -> Result<(), Bu
             Ok(result) => {
                 if json_mode {
                     println!("{}", serde_json::to_string(&result)?);
-                } else {
+                } else if result.ok {
                     println!("{}", result.message);
+                } else {
+                    eprintln!("error: {}", result.message);
                 }
             }
             Err(err) => {

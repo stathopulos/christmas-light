@@ -285,24 +285,21 @@ impl WsSimTransport {
         .await
         .map_err(|_| BulbError::WebSocket("timed out waiting for hub handshake".into()))??;
 
-        let selected = match device_selector {
-            Some(sel) => {
-                let needle = sel.trim();
-                devices
-                    .iter()
-                    .find(|d| d.id.eq_ignore_ascii_case(needle))
-                    .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case(needle)))
-                    .or_else(|| {
-                        let lower = needle.to_ascii_lowercase();
-                        devices
-                            .iter()
-                            .find(|d| d.name.to_ascii_lowercase().contains(&lower))
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        BulbError::DeviceNotFound(format!("WS hub bulb '{needle}' not found"))
-                    })?
-            }
+        let selected = match device_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(needle) => devices
+                .iter()
+                .find(|d| d.id.eq_ignore_ascii_case(needle))
+                .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case(needle)))
+                .or_else(|| {
+                    let lower = needle.to_ascii_lowercase();
+                    devices
+                        .iter()
+                        .find(|d| d.name.to_ascii_lowercase().contains(&lower))
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    BulbError::DeviceNotFound(format!("WS hub bulb '{needle}' not found"))
+                })?,
             None => devices
                 .iter()
                 .find(|d| d.name.eq_ignore_ascii_case("Porch Left") || d.id == "sim-1")
@@ -618,16 +615,33 @@ impl BulbTransport for WsSimTransport {
             st.pending_text = Some(tx);
         }
 
-        self.send_msg(&WsClientMessage::TextCmd {
+        if let Err(e) = self.send_msg(&WsClientMessage::TextCmd {
             device_id: self.device_id.clone(),
             line: line.to_string(),
-        })?;
+        }) {
+            if let Ok(mut st) = self.shared.lock() {
+                st.pending_text = None;
+            }
+            return Err(e);
+        }
 
-        let result = tokio::time::timeout(WS_REQUEST_TIMEOUT, rx)
-            .await
-            .map_err(|_| BulbError::WebSocket("timed out waiting for text_cmd result".into()))?
-            .map_err(|_| BulbError::WebSocket("websocket closed while awaiting text_cmd".into()))?
-            .map_err(BulbError::Command)?;
+        let result = match tokio::time::timeout(WS_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(Ok(res))) => res,
+            Ok(Ok(Err(err))) => return Err(BulbError::Command(err)),
+            Ok(Err(_)) => {
+                return Err(BulbError::WebSocket(
+                    "websocket closed while awaiting text_cmd".into(),
+                ))
+            }
+            Err(_) => {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.pending_text = None;
+                }
+                return Err(BulbError::WebSocket(
+                    "timed out waiting for text_cmd result".into(),
+                ));
+            }
+        };
 
         Ok(Some(result))
     }

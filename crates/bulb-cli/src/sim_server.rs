@@ -11,11 +11,11 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bulb_client::controller::execute_text_on_sim_ext;
 use bulb_client::{
     decode_hex, encode_hex, BulbController, BulbError, WsClientMessage, WsDeviceSnapshot,
     WsServerMessage,
 };
-use bulb_core::text_cmd::execute_text_on_sim;
 use bulb_core::{BuiltinPattern, Command, VirtualBulb, MAX_PACKET_LEN};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -363,11 +363,13 @@ async fn http_cmd(
         match find_entry_index(&guard, selector) {
             Some(idx) => {
                 let id = guard[idx].id.clone();
-                execute_text_on_sim(&mut guard[idx].bulb, &cmd_line).map(|res| (id, res))
+                execute_text_on_sim_ext(&mut guard[idx].bulb, &cmd_line)
+                    .map(|res| (id, res))
+                    .map_err(|err| (StatusCode::BAD_REQUEST, err))
             }
-            None => Err(format!(
-                "device '{}' not found",
-                selector.unwrap_or("sim-1")
+            None => Err((
+                StatusCode::NOT_FOUND,
+                format!("device '{}' not found", selector.unwrap_or("sim-1")),
             )),
         }
     };
@@ -377,10 +379,7 @@ async fn http_cmd(
             hub.broadcast_device_update(&device_id).await;
             (StatusCode::OK, Json(serde_json::to_value(result).unwrap()))
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        ),
+        Err((status, err)) => (status, Json(json!({ "ok": false, "error": err }))),
     }
 }
 
@@ -593,7 +592,7 @@ async fn process_ws_client_text(hub: &Arc<SimHub>, raw: &str) -> Vec<WsServerMes
                     }];
                 };
                 let id = guard[idx].id.clone();
-                execute_text_on_sim(&mut guard[idx].bulb, &line).map(|res| (id, res))
+                execute_text_on_sim_ext(&mut guard[idx].bulb, &line).map(|res| (id, res))
             };
 
             match exec_res {
