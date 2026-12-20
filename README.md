@@ -59,7 +59,8 @@ Install only the tools needed for the tasks you run.
 - Use cargo-nextest 0.9.111 and cargo-llvm-cov 0.6.21 for tests and coverage.
 - Use Trunk 0.22.2 and Node.js 26.13.1 for web builds. The [Trunk configuration](crates/bulb-web/Trunk.toml)
   pins wasm-bindgen and wasm-opt. Keep wasm-bindgen in sync with Cargo.lock.
-- Use Chrome for Testing 159.0.8154.112 for the smoke test. Set `CHROME` to
+- The web job runs Chrome for Testing 159.0.8154.112 on Ubuntu 22.04
+  so the pinned browser can start its sandbox. Set `CHROME` to
   the browser executable if it isn't available as `google-chrome` on PATH.
   On macOS the standard Chrome executable is
   `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
