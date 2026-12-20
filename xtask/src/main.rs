@@ -100,6 +100,10 @@ fn dispatch(task: &str) -> Result {
         "web" => web::build(),
         "smoke-web" => web::smoke(),
         "ios" => ios::framework(),
+        "xcode" => {
+            ios::framework()?;
+            run(Command::new("open").arg("apps/ios/ChristmasBulb.xcodeproj"))
+        }
         "ipa" => {
             ios::framework()?;
             ios::package_device()

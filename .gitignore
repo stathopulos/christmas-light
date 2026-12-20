@@ -46,3 +46,4 @@ apps/ios/.build
 apps/ios/DerivedData
 apps/ios/build
 *.xcuserdatad
+/apps/ios/Signing.local.xcconfig

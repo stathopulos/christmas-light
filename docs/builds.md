@@ -14,6 +14,7 @@ individual task, use `cargo xtask <task>`.
 | `web` | WASM Clippy, release bundle, JavaScript syntax and web assets |
 | `smoke-web` | Load the bundle built by `web` in headless Chrome and verify the bulb canvas mounts |
 | `ios` | Build the device, simulator and macOS libraries into `apps/ios/Frameworks/BulbFFI.xcframework` |
+| `xcode` | Build the framework and open the app in Xcode for local signing |
 | `ipa` | Build a release IPA for local signing at `target/ChristmasBulb-unsigned.ipa` |
 | `check-ios` | Build the framework, run Swift tests and build the unsigned simulator app |
 
@@ -58,7 +59,28 @@ which expire after 14 days.
 Extract the CLI archive and run `./bulb --help`. The simulator app cannot
 be installed on a physical iPhone.
 
-### Install on an iPhone
+### Run on your iPhone with Xcode
+
+Run `cargo xtask xcode` on an Apple silicon Mac. This builds the Rust
+framework and opens the app project. Add your Apple account in Xcode
+Settings, select the ChristmasBulb target under **Signing & Capabilities**,
+leave automatic signing enabled, and choose your team for **Debug**.
+If the bundle ID is unavailable, choose a unique one for Debug.
+Select the connected iPhone as the destination and press **⌘R**.
+Run the task again after changing Rust code.
+
+To keep personal settings out of the shared project, you can instead put
+these values in the Git-ignored `apps/ios/Signing.local.xcconfig` before
+opening Xcode. Replace both examples with your own values.
+
+```xcconfig
+DEVELOPMENT_TEAM = ABCDE12345
+PRODUCT_BUNDLE_IDENTIFIER = com.example.yourname.christmasbulb
+```
+
+Only Debug reads this file. The Release IPA stays unsigned.
+
+### Sideload a downloaded IPA
 
 Download `ChristmasBulb-unsigned.ipa` from a trusted build of `main` or
 build it locally with `cargo xtask ipa`. The IPA contains the device app.
