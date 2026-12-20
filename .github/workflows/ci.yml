@@ -9,8 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
 
 jobs:
   rust:
@@ -22,6 +28,11 @@ jobs:
         task: [test, fmt, lint, coverage, check-features]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        if: matrix.task != 'fmt'
+        with:
+          cache-bin: false
+          key: ${{ matrix.task }}
       - name: Refresh Linux packages
         if: matrix.task == 'test' || matrix.task == 'lint' || matrix.task == 'coverage'
         run: sudo apt-get update
@@ -36,7 +47,11 @@ jobs:
         if: matrix.task == 'coverage'
         with:
           tool: cargo-llvm-cov@0.6.21
-      - run: cargo xtask ${{ matrix.task }}
+      - name: Check formatting without compiling xtask
+        if: matrix.task == 'fmt'
+        run: cargo fmt --all -- --check
+      - if: matrix.task != 'fmt'
+        run: cargo xtask ${{ matrix.task }}
 
   web:
     name: WebAssembly app
@@ -44,6 +59,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-bin: false
+          key: web
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: trunk@0.22.2
@@ -58,6 +77,12 @@ jobs:
       - run: cargo xtask smoke-web
         env:
           CHROME: ${{ steps.chrome.outputs.chrome-path }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bulb-web
+          path: crates/bulb-web/dist
+          if-no-files-found: error
+          retention-days: 14
 
   ios:
     name: XCFramework, Swift tests and iOS app
@@ -66,5 +91,50 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-bin: false
+          key: ios-xcode-26.6
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - run: cargo xtask check-ios
+      - run: tar -czf target/bulb-apple.tar.gz -C apps/ios/Frameworks BulbFFI.xcframework -C "$GITHUB_WORKSPACE/apps/ios/build/CI/Build/Products/Debug-iphonesimulator" ChristmasBulb.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          archive: false
+          path: target/bulb-apple.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  cli:
+    name: CLI (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-26
+            developer-dir: /Applications/Xcode_26.6.app/Contents/Developer
+    runs-on: ${{ matrix.runner }}
+    env:
+      DEVELOPER_DIR: ${{ matrix.developer-dir }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-bin: false
+          key: ${{ matrix.platform }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: cargo build --locked --release -p bulb-cli
+      - run: target/release/bulb --help
+      - run: tar -czf target/bulb-${{ matrix.platform }}.tar.gz -C target/release bulb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          archive: false
+          path: target/bulb-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14

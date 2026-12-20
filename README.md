@@ -71,3 +71,20 @@ Install only the tools needed for the tasks you run.
 The [workflow](.github/workflows/ci.yml) pins CI tool versions and action
 commits. Local commands use installed tools. Hosted runner images and
 system packages can change within the selected OS release.
+
+### Download builds
+
+Open a successful [CI run](https://github.com/stathopulos/christmas-light/actions/workflows/ci.yml)
+for the commit you want and scroll to **Artifacts**. Sign in to GitHub to
+download them. Pull requests and pushes to `main` produce these builds,
+which expire after 14 days.
+
+| Artifact | Contents |
+| --- | --- |
+| `bulb-linux-x86_64.tar.gz` | Release CLI for x86-64 Linux, built on Ubuntu 24.04 |
+| `bulb-macos-arm64.tar.gz` | Release CLI for Apple silicon Macs |
+| `bulb-web` | Release WebAssembly bundle and static assets, ready to serve over HTTP |
+| `bulb-apple.tar.gz` | BulbFFI XCFramework and unsigned debug app for the Apple silicon iOS Simulator |
+
+Extract the CLI archive and run `./bulb --help`. The simulator app cannot
+be installed on a physical iPhone.

@@ -9,22 +9,21 @@ pub fn framework() -> Result {
     }
     let mut xcode = Command::new("xcodebuild");
     xcode.arg("-create-xcframework");
+    let mut build = cargo(&[
+        "build",
+        "--locked",
+        "-p",
+        "bulb-ffi",
+        "--release",
+        "--target-dir",
+        "target",
+    ]);
     for target in [
         "aarch64-apple-ios",
         "aarch64-apple-ios-sim",
         "aarch64-apple-darwin",
     ] {
-        run(&mut cargo(&[
-            "build",
-            "--locked",
-            "-p",
-            "bulb-ffi",
-            "--release",
-            "--target",
-            target,
-            "--target-dir",
-            "target",
-        ]))?;
+        build.args(["--target", target]);
         xcode.args([
             "-library",
             &format!("target/{target}/release/libbulb_ffi.a"),
@@ -32,6 +31,8 @@ pub fn framework() -> Result {
             "crates/bulb-ffi/include",
         ]);
     }
+
+    run(&mut build)?;
 
     // Keep the working framework until its replacement has been built.
     let dir = Path::new("apps/ios/Frameworks");
@@ -86,6 +87,10 @@ pub fn check() -> Result {
         "apps/ios/ChristmasBulb.xcodeproj",
         "-scheme",
         "ChristmasBulb",
+        "-derivedDataPath",
+        "apps/ios/build/CI",
+        "-configuration",
+        "Debug",
         "-destination",
         "generic/platform=iOS Simulator",
         "CODE_SIGNING_ALLOWED=NO",
