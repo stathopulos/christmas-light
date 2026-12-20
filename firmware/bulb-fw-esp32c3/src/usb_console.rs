@@ -1,0 +1,85 @@
+//! Interactive & DVT-automated USB Serial/JTAG Console (`IO18` / `IO19`).
+//!
+//! Because `RXD0`/`TXD0` are unconnected on the Rev A PCB, native USB Serial/JTAG is the
+//! sole wired bringup, flashing, and diagnostic interface. Plugging in USB-C immediately
+//! gives full access to `hw ...`, `dvt ...`, and every shared `bulb_core::text_cmd` command.
+
+use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer};
+use embassy_time::{Duration, Instant, Timer};
+use esp_hal::usb::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
+use esp_hal::Async;
+
+use crate::SharedApp;
+
+/// Async Embassy task serving line-oriented console I/O over native USB Serial/JTAG.
+#[embassy_executor::task]
+pub async fn usb_console_task(
+    mut rx: UsbSerialJtagRx<'static, Async>,
+    mut tx: UsbSerialJtagTx<'static, Async>,
+    app: &'static SharedApp,
+) -> ! {
+    let mut line_buf = LineBuffer::<256>::new();
+    let mut resp = FixedResponse::<1536>::new();
+    let mut read_chunk = [0u8; 64];
+
+    // Send an initial non-blocking boot banner if a host terminal is already listening.
+    let _ = write_with_timeout(
+        &mut tx,
+        b"\r\n[christmas-bulb] ESP32-C3 Rev A ready (type 'fwhelp' or 'dvt selfcheck')\r\n",
+    )
+    .await;
+
+    loop {
+        match rx.read_async(&mut read_chunk).await {
+            Ok(0) => {
+                Timer::after(Duration::from_millis(20)).await;
+            }
+            Ok(n) => {
+                // Receiving bytes proves a USB CDC host is actively attached
+                {
+                    let mut guard = app.lock().await;
+                    guard.hal_mut().set_usb_attached(true);
+                }
+                for &byte in &read_chunk[..n] {
+                    if let Some(line) = line_buf.push_byte(byte) {
+                        resp.clear();
+                        let now_ms = Instant::now().as_millis();
+                        {
+                            let mut guard = app.lock().await;
+                            execute_console_line(&mut guard, line, now_ms, &mut resp);
+                        }
+                        let _ = write_with_timeout(&mut tx, resp.as_str().as_bytes()).await;
+                    }
+                }
+            }
+            Err(_) => {
+                Timer::after(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// Write and flush bytes to USB Serial/JTAG with a bounded timeout so unplugged USB never stalls.
+async fn write_with_timeout(
+    tx: &mut UsbSerialJtagTx<'static, Async>,
+    data: &[u8],
+) -> Result<(), ()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let write_fut = async {
+        let mut rem = data;
+        while !rem.is_empty() {
+            match tx.write_async(rem).await {
+                Ok(0) => break,
+                Ok(n) => rem = &rem[n..],
+                Err(_) => return Err(()),
+            }
+        }
+        tx.flush_async().await.map_err(|_| ())
+    };
+    match embassy_time::with_timeout(Duration::from_millis(250), write_fut).await {
+        Ok(res) => res,
+        Err(_) => Err(()),
+    }
+}

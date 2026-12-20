@@ -1,0 +1,4 @@
+[wokwi]
+version = 1
+elf = "target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3"
+firmware = "target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3.bin"

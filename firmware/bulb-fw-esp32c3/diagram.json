@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "author": "Rechargeable RGB Christmas Bulb (Rev A)",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-c3-devkitm-1",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-neopixel-matrix",
+      "id": "leds",
+      "top": -180,
+      "left": 180,
+      "attrs": { "rows": "3", "cols": "3", "layout": "serpentine" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "boost_led",
+      "top": 40,
+      "left": 210,
+      "attrs": { "color": "green", "label": "BOOST_EN (IO6)" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "sw1",
+      "top": 140,
+      "left": 210,
+      "attrs": { "color": "blue", "label": "SW1 (IO9)" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "vbatt_pot",
+      "top": 140,
+      "left": -150,
+      "attrs": { "label": "VBATT/2 (IO4)" }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:7", "leds:DIN", "gold", [] ],
+    [ "esp:5V", "leds:VCC", "red", [] ],
+    [ "esp:GND.1", "leds:GND", "black", [] ],
+    [ "esp:6", "boost_led:A", "green", [] ],
+    [ "esp:GND.2", "boost_led:C", "black", [] ],
+    [ "esp:9", "sw1:1.l", "blue", [] ],
+    [ "esp:GND.3", "sw1:2.l", "black", [] ],
+    [ "esp:4", "vbatt_pot:SIG", "orange", [] ],
+    [ "esp:3V3", "vbatt_pot:VCC", "red", [] ],
+    [ "esp:GND.1", "vbatt_pot:GND", "black", [] ]
+  ]
+}

@@ -1,0 +1,62 @@
+name: Firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'firmware/**'
+      - 'crates/bulb-core/**'
+      - '.github/workflows/firmware.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'firmware/**'
+      - 'crates/bulb-core/**'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  firmware:
+    name: Pre-silicon tests, DVT & ESP32-C3 build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Linux BLE & USB serial headers (for bulb-dvt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: |
+            firmware -> target
+            firmware/bulb-fw-esp32c3 -> target
+          cache-bin: false
+          key: firmware-esp32c3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: espflash@4.3.0
+      - name: Verify formatting, no_std checks, Clippy, physics tests, ESP32-C3 build & DVT
+        run: bash firmware/scripts/verify-all.sh
+      - name: Upload ESP32-C3 flashable images and pre-silicon DVT reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bulb-fw-esp32c3
+          path: |
+            firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3
+            firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3-app.bin
+            firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3-merged.bin
+            firmware/bulb-fw-esp32c3/partitions.csv
+            firmware/dvt-reports/
+          if-no-files-found: error
+          retention-days: 14

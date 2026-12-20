@@ -1,0 +1,125 @@
+//! High-level `VirtualBoard` driver wrapping `FirmwareApp<VirtualPcbHal>` with time stepping,
+//! cold reboot simulation, BLE GATT loopback, and USB Serial/JTAG console execution.
+
+use bulb_core::{
+    decode_frame, decode_state, decode_telemetry, encode_command, BulbState, Command,
+    DeviceTelemetry, ProtocolError, Rgbw, LED_COUNT, MAX_PACKET_LEN,
+};
+use bulb_fw_core::{execute_console_line, FirmwareApp, FixedResponse, ResetReason, StepOutcome};
+
+use crate::nor_flash::VirtualNorFlash;
+use crate::virtual_pcb::{PcbTelemetrySnapshot, VirtualPcbHal};
+
+/// Complete virtual Rev A Christmas Bulb running the exact `bulb-fw-core` firmware.
+pub struct VirtualBoard {
+    pub app: FirmwareApp<VirtualPcbHal>,
+    now_ms: u64,
+}
+
+impl Default for VirtualBoard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualBoard {
+    /// Boot a fresh Virtual Rev A PCB with erased 16 KiB NOR flash (`bulb_cfg` partition).
+    pub fn new() -> Self {
+        Self::boot_with_hal(VirtualPcbHal::new(VirtualNorFlash::new(4)), 0)
+    }
+
+    /// Boot against a custom-configured [`VirtualPcbHal`].
+    pub fn boot_with_hal(mut hal: VirtualPcbHal, start_ms: u64) -> Self {
+        hal.now_ms = start_ms;
+        let app = FirmwareApp::boot(hal, start_ms);
+        Self {
+            app,
+            now_ms: start_ms,
+        }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Advance simulated wall time by `delta_ms` in increments of `step_ms`, running both
+    /// analog PCB physics and `FirmwareApp::step` at every tick.
+    pub fn advance(&mut self, delta_ms: u64, step_ms: u64) -> StepOutcome {
+        let step_ms = step_ms.max(1);
+        let mut remaining = delta_ms;
+        let mut last = StepOutcome::default();
+        while remaining > 0 {
+            let chunk = remaining.min(step_ms);
+            self.now_ms = self.now_ms.saturating_add(chunk);
+            self.app.hal_mut().advance_physics(chunk);
+            last = self.app.step(self.now_ms);
+            remaining -= chunk;
+        }
+        last
+    }
+
+    /// Step once without advancing time (useful right after injecting a command or pin change).
+    pub fn step_now(&mut self) -> StepOutcome {
+        self.app.step(self.now_ms)
+    }
+
+    /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
+    pub fn reboot(self, reason: ResetReason) -> Self {
+        let ocv_uv = self.app.hal().battery_ocv_uv;
+        let usb_vbus = self.app.hal().usb_vbus_present;
+        let usb_host = self.app.hal().usb_host_attached;
+        let cap = self.app.hal().battery_capacity_mah;
+        let now = self.now_ms;
+
+        // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
+        let flash = self.app.hal().flash_ref().clone();
+        let mut hal = VirtualPcbHal::new(flash);
+        hal.reset_reason = reason;
+        hal.battery_ocv_uv = ocv_uv;
+        hal.battery_capacity_mah = cap;
+        hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);
+        hal.usb_vbus_present = usb_vbus;
+        hal.usb_host_attached = usb_host;
+        Self::boot_with_hal(hal, now)
+    }
+
+    /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path.
+    pub fn send_ble_command(&mut self, cmd: &Command) -> Result<Vec<u8>, ProtocolError> {
+        let mut buf = [0u8; MAX_PACKET_LEN];
+        let n = encode_command(cmd, &mut buf)?;
+        self.app.handle_gatt_command(&buf[..n], self.now_ms)?;
+        Ok(buf[..n].to_vec())
+    }
+
+    /// Send raw bytes directly to `CHAR_COMMAND_UUID`.
+    pub fn write_gatt_raw(&mut self, bytes: &[u8]) -> Result<Command, ProtocolError> {
+        self.app.handle_gatt_command(bytes, self.now_ms)
+    }
+
+    /// Read and decode `CHAR_STATE_UUID` exactly as a BLE client would.
+    pub fn read_ble_state(&self) -> Result<BulbState, ProtocolError> {
+        decode_state(self.app.gatt_snapshot().state_bytes())
+    }
+
+    /// Read and decode `CHAR_TELEMETRY_UUID` exactly as a BLE client would.
+    pub fn read_ble_telemetry(&self) -> Result<DeviceTelemetry, ProtocolError> {
+        decode_telemetry(&self.app.gatt_snapshot().telemetry_buf)
+    }
+
+    /// Read and decode `CHAR_FRAME_UUID` exactly as a BLE client would.
+    pub fn read_ble_frame(&self) -> Result<[Rgbw; LED_COUNT], ProtocolError> {
+        decode_frame(&self.app.gatt_snapshot().frame_buf)
+    }
+
+    /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
+    pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
+        let mut out = FixedResponse::<4096>::new();
+        let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
+        (ok, out.as_str().to_string())
+    }
+
+    /// Snapshot physical PCB rail, LED, ADC, flash, and violation diagnostics.
+    pub fn pcb_snapshot(&self) -> PcbTelemetrySnapshot {
+        self.app.hal().snapshot()
+    }
+}
