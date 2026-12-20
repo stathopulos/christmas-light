@@ -7,12 +7,12 @@
 //! - `IO9`               -> `SW1` (active-LOW button with internal pull-up; light-sleep digital wakeup)
 //! - `IO18 / IO19`       -> Native USB Serial/JTAG (owned by `usb_console` task)
 
-#[cfg(not(feature = "qemu"))]
-use bulb_fw_core::SK6812_SPI_HZ;
 use bulb_fw_core::{
     BoardHal, HalError, ResetReason, SleepMode, SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN,
     SLEEP_RETENTION_BYTES,
 };
+#[cfg(not(feature = "qemu"))]
+use bulb_fw_core::{UsbSofTracker, SK6812_SPI_HZ};
 #[cfg(not(feature = "qemu"))]
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcConfig, AdcPin, Attenuation};
 use esp_hal::gpio::{Event, Input, InputConfig, Level, Output, OutputConfig, Pull};
@@ -69,9 +69,7 @@ pub struct Esp32C3Board<'d> {
     wdt: Wdt<TIMG1<'d>>,
     boot_reason: ResetReason,
     #[cfg(not(feature = "qemu"))]
-    last_usb_sof: u16,
-    #[cfg(not(feature = "qemu"))]
-    usb_attached: bool,
+    usb_sof: UsbSofTracker,
 }
 
 impl<'d> Esp32C3Board<'d> {
@@ -142,6 +140,11 @@ impl<'d> Esp32C3Board<'d> {
         wdt.set_timeout(MwdtStage::Stage0, Duration::from_secs(WDT_TIMEOUT_SECS));
         wdt.enable();
 
+        // Sample the raw SOF interrupt flag before clearing so an already-enumerated USB host
+        // is detected immediately on boot.
+        let mut usb_sof = UsbSofTracker::new();
+        usb_sof.observe(take_usb_sof_flag(), now_millis());
+
         Self {
             boost_en,
             boost_state: false,
@@ -153,8 +156,7 @@ impl<'d> Esp32C3Board<'d> {
             low_power,
             wdt,
             boot_reason,
-            last_usb_sof: read_usb_sof_frame(),
-            usb_attached: false,
+            usb_sof,
         }
     }
 
@@ -191,22 +193,26 @@ impl<'d> Esp32C3Board<'d> {
         }
     }
 
-    /// Refresh live USB host attachment by checking whether the USB Serial/JTAG SOF counter advanced.
+    /// Refresh live USB host attachment using the hardware SOF raw interrupt bit + hold window.
     #[cfg(not(feature = "qemu"))]
     fn poll_usb_sof(&mut self) {
-        let sof = read_usb_sof_frame();
-        self.usb_attached = sof != self.last_usb_sof;
-        self.last_usb_sof = sof;
+        self.usb_sof.observe(take_usb_sof_flag(), now_millis());
     }
 }
 
 #[cfg(not(feature = "qemu"))]
-fn read_usb_sof_frame() -> u16 {
-    USB_DEVICE::regs()
-        .fram_num()
-        .read()
-        .sof_frame_index()
-        .bits()
+fn now_millis() -> u64 {
+    Instant::now().duration_since_epoch().as_millis()
+}
+
+#[cfg(not(feature = "qemu"))]
+fn take_usb_sof_flag() -> bool {
+    let regs = USB_DEVICE::regs();
+    let seen = regs.int_raw().read().sof().bit_is_set();
+    if seen {
+        regs.int_clr().write(|w| w.sof().clear_bit_by_one());
+    }
+    seen
 }
 
 impl<'d> BoardHal for Esp32C3Board<'d> {
@@ -281,7 +287,8 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     fn is_usb_connected(&self) -> bool {
         #[cfg(not(feature = "qemu"))]
         {
-            self.usb_attached
+            let sof_now = USB_DEVICE::regs().int_raw().read().sof().bit_is_set();
+            self.usb_sof.is_connected(sof_now, now_millis())
         }
         #[cfg(feature = "qemu")]
         {
@@ -298,6 +305,8 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     }
 
     fn feed_watchdog(&mut self) {
+        #[cfg(not(feature = "qemu"))]
+        self.poll_usb_sof();
         self.wdt.feed();
     }
 

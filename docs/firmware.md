@@ -11,7 +11,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
 | `firmware/bulb-fw-test` | Host native CLI | Test CLI (`verify`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
 
-These tools run automated firmware, simulator, QEMU, and basic board checks. They are not a full hardware design validation test (DVT).
+These tools run automated firmware, simulator, QEMU, and basic board checks. They are not a full hardware validation test.
 
 ## Hardware Details (from Rev A KiCad Files)
 
@@ -48,8 +48,8 @@ These tools run automated firmware, simulator, QEMU, and basic board checks. The
 
 ### 6. Sleep Policy and `SW1` (`IO9`)
 - On ESP32-C3, only `GPIO0..=GPIO5` can wake the chip from Deep Sleep. `SW1` is on `GPIO9` with no external pull-up, so the firmware enables `Pull::Up`.
-- When `wake_on_button = true`, normal sleep uses **Light Sleep** (`GPIO9` low-level wake + RTC timer wake).
-- On low battery (`<= low_battery_mv`) or when `wake_on_button = false`, the firmware uses **Deep Sleep** (~45–50 µA, RTC timer or `SW2` reset wake).
+- When `wake_on_button = true`, the power policy requests **Light Sleep** (`GPIO9` low-level wake + RTC timer wake). Because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` and `esp-radio 1.0.0-rc.0`, `enter_sleep()` refuses hardware light sleep while those locks are held and normal sleep currently runs as active-idle standby (with the 5 V boost rail off and BLE advertising paused outside periodic wake windows). True light-sleep standby current will be enabled only after wake-lock release is validated on Rev A hardware.
+- On low battery (`<= low_battery_mv`) or when `wake_on_button = false`, the firmware uses **Deep Sleep** (~45–50 µA target, RTC timer or `SW2` reset wake).
 
 ## Running Automated Tests (No Hardware Needed)
 

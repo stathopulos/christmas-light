@@ -44,8 +44,9 @@ impl ResetReason {
 /// Hardware sleep mode selected by the power manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepMode {
-    /// ESP32-C3 light sleep: digital GPIO9 (`SW1`) wake + RTC timer wake (~150-250 uA).
+    /// ESP32-C3 light sleep: digital GPIO9 (`SW1`) wake + RTC timer wake.
     /// Required on Rev A whenever `wake_on_button` is enabled because GPIO9 is not an RTC pad.
+    /// Note: falls back to active-idle standby while USB Serial/JTAG or BLE holds a wake lock.
     Light {
         wake_on_button: bool,
         wake_after_ms: Option<u64>,
@@ -73,6 +74,7 @@ pub enum FlashError {
     OutOfBounds,
     Unaligned,
     NotErased,
+    NotInitialized,
     IoError,
     PowerLoss,
 }
@@ -167,6 +169,38 @@ impl SleepRetention {
     }
 }
 
+/// USB Full-Speed SOF activity window in milliseconds (host sends SOF every 1 ms).
+pub const USB_SOF_TIMEOUT_MS: u64 = 50;
+
+/// Tracks USB Serial/JTAG host attachment using the hardware SOF interrupt raw flag
+/// with a hold window so rapid reads between 1 ms SOF frames do not flicker `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsbSofTracker {
+    last_sof_ms: Option<u64>,
+}
+
+impl UsbSofTracker {
+    pub const fn new() -> Self {
+        Self { last_sof_ms: None }
+    }
+
+    /// Record whether `USB_DEVICE` raw SOF flag was set at `now_ms`, returning current attachment.
+    pub fn observe(&mut self, sof_seen: bool, now_ms: u64) -> bool {
+        if sof_seen {
+            self.last_sof_ms = Some(now_ms);
+        }
+        self.is_connected(false, now_ms)
+    }
+
+    /// True if a SOF is flagged right now or was observed within [`USB_SOF_TIMEOUT_MS`].
+    pub fn is_connected(&self, sof_seen_now: bool, now_ms: u64) -> bool {
+        sof_seen_now
+            || self
+                .last_sof_ms
+                .is_some_and(|ts| now_ms.saturating_sub(ts) <= USB_SOF_TIMEOUT_MS)
+    }
+}
+
 /// Complete Rev A Controller PCB hardware interface consumed by `FirmwareApp`.
 pub trait BoardHal {
     /// NOR flash backend for persistent state & presets.
@@ -225,4 +259,28 @@ pub trait BoardHal {
 
     /// Request immediate software chip reset (used by tests / factory reset).
     fn request_reboot(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_sof_tracker_detects_boot_holds_window_and_drops_on_unplug() {
+        let mut tracker = UsbSofTracker::new();
+        assert!(!tracker.is_connected(false, 0));
+
+        // Boot with an already-set SOF flag immediately reports connected.
+        assert!(tracker.observe(true, 10));
+        // Rapid reads within the 50 ms hold window do not flicker false.
+        assert!(tracker.observe(false, 10));
+        assert!(tracker.observe(false, 11));
+        assert!(tracker.observe(false, 10 + USB_SOF_TIMEOUT_MS));
+        // Past the hold window with no new SOF -> detached.
+        assert!(!tracker.observe(false, 10 + USB_SOF_TIMEOUT_MS + 1));
+        // Live SOF bit reports connected immediately even before observe().
+        assert!(tracker.is_connected(true, 500));
+        assert!(tracker.observe(true, 500));
+        assert!(tracker.is_connected(false, 525));
+    }
 }

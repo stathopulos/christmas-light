@@ -20,6 +20,8 @@ use bulb_fw_core::{FirmwareApp, LED_FRAME_INTERVAL_MS};
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+#[cfg(not(feature = "qemu"))]
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
@@ -42,6 +44,10 @@ esp_bootloader_esp_idf::esp_app_desc!();
 pub type SharedApp = Mutex<CriticalSectionRawMutex, FirmwareApp<Esp32C3Board<'static>>>;
 
 static SHARED_APP: StaticCell<SharedApp> = StaticCell::new();
+
+/// Wakes the BLE peripheral task when advertising should pause, resume, or refresh its local name.
+#[cfg(not(feature = "qemu"))]
+pub static BLE_ADV_CTRL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
@@ -136,11 +142,25 @@ async fn main(spawner: Spawner) -> ! {
 
 #[embassy_executor::task]
 async fn firmware_loop_task(app: &'static SharedApp) -> ! {
+    #[cfg(not(feature = "qemu"))]
+    let mut last_should_adv = true;
+
     loop {
         let now_ms = Instant::now().as_millis();
         let sleeping = {
             let mut guard = app.lock().await;
-            guard.step(now_ms);
+            let outcome = guard.step(now_ms);
+            #[cfg(not(feature = "qemu"))]
+            {
+                let should_adv = guard.should_ble_advertise(now_ms);
+                let connected = guard.ble_stats().connected;
+                if should_adv != last_should_adv || (!connected && outcome.adv_name_changed) {
+                    last_should_adv = should_adv;
+                    BLE_ADV_CTRL.signal(());
+                }
+            }
+            #[cfg(feature = "qemu")]
+            let _ = outcome;
             guard.is_sleeping()
         };
         let period_ms = if sleeping { 100 } else { LED_FRAME_INTERVAL_MS };

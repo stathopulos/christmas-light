@@ -331,6 +331,10 @@ pub fn espflash_available() -> bool {
 
 /// Execute the full verification pipeline and write JSON/Markdown test reports.
 pub async fn run_verify(opts: &VerifyOptions) -> Result<bool, Box<dyn std::error::Error>> {
+    if opts.skip_qemu && opts.require_qemu {
+        return Err("`--skip-qemu` and `--require-qemu` cannot be used together".into());
+    }
+
     let paths = FirmwarePaths::discover(opts.firmware_dir.as_deref(), opts.report_dir.as_deref())?;
     fs::create_dir_all(&paths.report_dir)?;
 
@@ -489,5 +493,19 @@ mod tests {
         assert!(!steps.iter().any(|s| s.stage == "build-esp32c3-qemu"));
         assert!(steps.iter().any(|s| s.stage == "clippy-esp32c3-qemu"));
         assert!(steps.iter().any(|s| s.stage == "build-esp32c3-prod"));
+    }
+
+    #[tokio::test]
+    async fn rejects_skip_qemu_and_require_qemu_together() {
+        let err = run_verify(&VerifyOptions {
+            firmware_dir: None,
+            report_dir: None,
+            qemu_bin: None,
+            require_qemu: true,
+            skip_qemu: true,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be used together"));
     }
 }

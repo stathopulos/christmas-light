@@ -54,11 +54,22 @@ impl SerialConsole {
                         std::thread::sleep(Duration::from_millis(40));
                     }
                 }
-                _ => {
+                Ok(_) => {
                     if !buf.is_empty() {
                         break;
                     }
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if !buf.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) => return Err(format!("serial read failed: {e}")),
             }
         }
         String::from_utf8(buf).map_err(|e| format!("non-UTF8 serial response: {e}"))
@@ -167,25 +178,47 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
     // 3. TPS61023 5V boost enable toggle (+ optional DMM check at J3)
     let t0 = Instant::now();
     let boost_res = console.exec("hw boost on", 800).and_then(|on_resp| {
-        let dmm_ok = if interactive {
-            prompt_yes_no("Measure J3 (+5V) vs J5 (GND): is rail within 4.85V - 5.10V?")
+        let dmm_on_ok = if interactive {
+            prompt_yes_no("Measure J3 (+5V) vs J5 (GND): is rail within 4.85 V - 5.05 V?")
         } else {
             true
         };
-        let off_resp = console.exec("hw boost auto", 800)?;
-        Ok((on_resp, off_resp, dmm_ok))
+        let off_resp = console.exec("hw boost off", 800)?;
+        // Allow BOOST_SHUTDOWN_DWELL_MS + one firmware tick for IO6 to reach Off.
+        std::thread::sleep(Duration::from_millis(40));
+        let off_status = console.exec("hw boost", 800)?;
+        let dmm_off_ok = if interactive {
+            prompt_yes_no("Measure J3 (+5V) vs J5 (GND): did rail drop below 0.2 V?")
+        } else {
+            true
+        };
+        let auto_resp = console.exec("hw boost auto", 800)?;
+        Ok((
+            on_resp,
+            off_resp,
+            off_status,
+            auto_resp,
+            dmm_on_ok && dmm_off_ok,
+        ))
     });
     match boost_res {
-        Ok((on_r, off_r, dmm_ok)) if on_r.contains("io6=1") && off_r.contains("OK") && dmm_ok => {
+        Ok((on_r, off_r, off_st, auto_r, dmm_ok))
+            if on_r.contains("io6=1")
+                && off_r.contains("OK boost=force_off")
+                && off_st.contains("io6=0")
+                && off_st.contains("rail=Off")
+                && auto_r.contains("OK boost=auto")
+                && dmm_ok =>
+        {
             cases.push(TestCaseResult {
                 id: "USB-03".into(),
                 name: "TPS61023 5V boost control (IO6)".into(),
                 passed: true,
                 duration_ms: t0.elapsed().as_millis() as u64,
                 detail: if interactive {
-                    "IO6 toggled and J3 +5V DMM check confirmed".into()
+                    "IO6 force_on -> force_off -> auto and J3 +5V DMM checks confirmed".into()
                 } else {
-                    "IO6 force_on -> auto confirmed".into()
+                    "IO6 force_on -> force_off (io6=0, rail=Off) -> auto confirmed".into()
                 },
                 metrics: None,
             });
@@ -233,15 +266,20 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
         name: "SKC6812RGBW channels & serpentine walk".into(),
         passed: led_ok,
         duration_ms: t0.elapsed().as_millis() as u64,
-        detail: if led_ok {
-            "R/G/B/W + LED9..LED1 serpentine walk passed".into()
-        } else {
+        detail: if !led_ok {
             "LED test command or visual confirmation failed".into()
+        } else if interactive {
+            "R/G/B/W + LED9..LED1 serpentine walk visual check passed".into()
+        } else {
+            "LED commands accepted; visual verification skipped (non-interactive mode)".into()
         },
-        metrics: None,
+        metrics: Some(json!({
+            "commands_acked": led_ok,
+            "visual_verified": interactive && led_ok
+        })),
     });
 
-    // 5. SW1 button test (automated read; interactive press count increment)
+    // 5. SW1 button test (automated idle check; interactive press count increment)
     let t0 = Instant::now();
     let btn_res = console.exec("hw button", 800).and_then(|before| {
         if interactive {
@@ -266,20 +304,25 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
                 metrics: None,
             });
         }
-        Ok((before, None)) if before.contains("OK ") => cases.push(TestCaseResult {
-            id: "USB-05".into(),
-            name: "SW1 tactile switch (IO9)".into(),
-            passed: true,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: before.trim().to_string(),
-            metrics: None,
-        }),
+        Ok((before, None)) if before.contains("OK ") && before.contains("raw_pressed=false") => {
+            cases.push(TestCaseResult {
+                id: "USB-05".into(),
+                name: "SW1 tactile switch (IO9)".into(),
+                passed: true,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                detail: format!(
+                    "{} (idle unpressed verified; actuation skipped in non-interactive mode)",
+                    before.trim()
+                ),
+                metrics: Some(json!({"raw_pressed": false, "actuation_verified": false})),
+            });
+        }
         other => cases.push(TestCaseResult {
             id: "USB-05".into(),
             name: "SW1 tactile switch (IO9)".into(),
             passed: false,
             duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("button check failed: {other:?}"),
+            detail: format!("button check failed (expected raw_pressed=false): {other:?}"),
             metrics: None,
         }),
     }
@@ -339,7 +382,7 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
     }
 
     Ok(TestReport::from_cases(
-        "USB Serial/JTAG Hardware test",
+        "USB Serial/JTAG Hardware Test",
         port_path,
         cases,
     ))

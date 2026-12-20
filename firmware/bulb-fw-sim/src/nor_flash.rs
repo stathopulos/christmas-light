@@ -18,6 +18,8 @@ pub enum FlashFault {
     PowerLossDuringErase,
     /// Inject a single-bit flip at `byte_offset` after the next write completes.
     BitFlipAfterWrite { byte_offset: usize, bit_mask: u8 },
+    /// Fail the next read call with `FlashError::IoError`.
+    ReadError,
 }
 
 /// Virtual SPI NOR flash region simulating the ESP32-C3 `bulb_cfg` partition.
@@ -106,6 +108,10 @@ impl NorFlash for VirtualNorFlash {
             .is_none_or(|end| end > self.data.len())
         {
             return Err(FlashError::OutOfBounds);
+        }
+        if matches!(self.pending_fault, Some(FlashFault::ReadError)) {
+            self.pending_fault = None;
+            return Err(FlashError::IoError);
         }
         self.read_ops = self.read_ops.saturating_add(1);
         out.copy_from_slice(&self.data[offset..offset + out.len()]);

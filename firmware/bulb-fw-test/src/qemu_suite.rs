@@ -5,7 +5,7 @@
 //! emulated SPI NOR flash image (`gd25q32`), exercising:
 //! - ESP32-C3 ROM bootloader & ESP-IDF 2nd-stage bootloader
 //! - Custom `partitions.csv` (`bulb_cfg` at `0x3f0000`, `64 KiB`)
-//! - Real `esp-hal` + `esp-rtos` + `TIMG1` WDT + `esp-storage` NOR flash persistence
+//! - Real `esp-hal` + `esp-rtos` + `TIMG1` WDT + `esp_hal::flash::Flash` NOR flash persistence
 //! - Live interactive `bulb-fw-core` diagnostic console over emulated `UART0`
 //! - Software reset (`reboot`) and verified NOR flash recovery across reset
 
@@ -88,9 +88,6 @@ pub fn validate_bootloader_log(log: &str) -> Result<(), String> {
     let required = [
         ("ESP-ROM:esp32c3", "ESP32-C3 ROM banner"),
         ("2nd stage bootloader", "ESP-IDF 2nd-stage bootloader"),
-        ("bulb_cfg", "bulb_cfg partition table entry"),
-        ("003f0000", "bulb_cfg offset 0x3f0000"),
-        ("00010000", "bulb_cfg size 0x10000"),
         (
             "Loaded app from partition at offset 0x10000",
             "factory app load at 0x10000",
@@ -101,7 +98,30 @@ pub fn validate_bootloader_log(log: &str) -> Result<(), String> {
             return Err(format!("missing {desc} ({needle:?}) in bootloader log"));
         }
     }
+
+    // Require name, data/undefined type+subtype, offset, and size on the same partition row.
+    let has_bulb_cfg_row = log.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(name_pos) = tokens.iter().position(|&t| t == "bulb_cfg") else {
+            return false;
+        };
+        tokens[name_pos + 1..]
+            .windows(4)
+            .any(|w| w == ["01", "06", "003f0000", "00010000"])
+    });
+    if !has_bulb_cfg_row {
+        return Err(
+            "missing `bulb_cfg` partition row (01 06 003f0000 00010000) in bootloader log".into(),
+        );
+    }
+
     Ok(())
+}
+
+/// Returns `true` when `text` contains a complete `\n`-terminated line matching `needle`.
+fn contains_complete_line(text: &str, needle: &str) -> bool {
+    text.split_inclusive('\n')
+        .any(|line| line.ends_with('\n') && line.contains(needle))
 }
 
 /// Extract and parse the JSON payload following a `DIAG_JSON ` marker line.
@@ -243,8 +263,8 @@ impl QemuSession {
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     let text = String::from_utf8_lossy(&buf);
-                    if text.contains(needle) {
-                        // Drain any trailing bytes on the same line/burst briefly.
+                    if contains_complete_line(&text, needle) {
+                        // Drain any trailing bytes on the same burst briefly.
                         let drain_end = Instant::now() + Duration::from_millis(60);
                         while Instant::now() < drain_end {
                             match self.stream.read(&mut chunk) {
@@ -330,7 +350,7 @@ pub fn run_qemu_tests(
                 metrics: None,
             });
             return Ok(TestReport::from_cases(
-                "ESP32-C3 QEMU Emulation test",
+                "ESP32-C3 QEMU Emulation Test",
                 qemu_bin.display().to_string(),
                 cases,
             ));
@@ -363,7 +383,7 @@ pub fn run_qemu_tests(
 
     if !booted {
         return Ok(TestReport::from_cases(
-            "ESP32-C3 QEMU Emulation test",
+            "ESP32-C3 QEMU Emulation Test",
             qemu_bin.display().to_string(),
             cases,
         ));
@@ -486,7 +506,7 @@ pub fn run_qemu_tests(
     });
 
     Ok(TestReport::from_cases(
-        "ESP32-C3 QEMU Emulation test",
+        "ESP32-C3 QEMU Emulation Test",
         qemu_bin.display().to_string(),
         cases,
     ))
@@ -523,6 +543,32 @@ I (40) boot: Loaded app from partition at offset 0x10000
 ";
         assert!(validate_bootloader_log(sample).is_ok());
         assert!(validate_bootloader_log("ESP-ROM:esp32c3 only").is_err());
+
+        // Independent substrings on different rows must fail validation.
+        let split_rows = "\
+ESP-ROM:esp32c3-api1-20210207
+I (0) boot: ESP-IDF v5.5.1 2nd stage bootloader
+I (11) boot:  2 other            Unknown data     01 06 003f0000 00010000
+I (12) boot:  3 bulb_cfg         Unknown data     01 06 003e0000 00008000
+I (40) boot: Loaded app from partition at offset 0x10000
+";
+        assert!(validate_bootloader_log(split_rows).is_err());
+    }
+
+    #[test]
+    fn requires_newline_terminated_line_for_needle_match() {
+        assert!(!contains_complete_line(
+            "DIAG_JSON {\"pass\":true}",
+            "DIAG_JSON "
+        ));
+        assert!(contains_complete_line(
+            "DIAG_JSON {\"pass\":true}\n",
+            "DIAG_JSON "
+        ));
+        assert!(contains_complete_line(
+            "noise\nDIAG_JSON {\"pass\":true}\r\n",
+            "DIAG_JSON "
+        ));
     }
 
     #[test]

@@ -29,8 +29,9 @@ pub use ble::{
 pub use button::{ButtonEvent, ButtonStateMachine};
 pub use console::{execute_console_line, FixedResponse, LineBuffer};
 pub use hal::{
-    BoardHal, FlashError, HalError, NorFlash, ResetReason, SleepMode, SleepRetention, WakeEvent,
-    FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A, SLEEP_RETENTION_BYTES,
+    BoardHal, FlashError, HalError, NorFlash, ResetReason, SleepMode, SleepRetention,
+    UsbSofTracker, WakeEvent, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
+    SLEEP_RETENTION_BYTES, USB_SOF_TIMEOUT_MS,
 };
 pub use power::{
     compute_next_wake_ms, select_sleep_mode, BoostOverride, BoostRailState, PowerAction,
@@ -38,7 +39,8 @@ pub use power::{
 };
 pub use runtime::{
     FirmwareApp, SelfCheckReport, StepOutcome, TestLedMode, BLE_SLEEP_FLUSH_GRACE_MS,
-    BLE_WAKE_WINDOW_MS, LED_FRAME_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
+    BLE_WAKE_WINDOW_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, LED_FRAME_INTERVAL_MS,
+    TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 pub use sk6812::{
     decode_and_verify_spi_waveform, encode_black_spi, encode_byte_to_spi, encode_frame_spi,

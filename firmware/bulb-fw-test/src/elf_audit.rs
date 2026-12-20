@@ -21,22 +21,38 @@ const MAX_FLASH_BYTES: u64 = (FACTORY_PARTITION_BYTES * 80) / 100;
 /// Minimum free stack/RAM headroom required for Embassy + BLE tasks.
 const MIN_STACK_HEADROOM_BYTES: u64 = 64 * 1024;
 
+fn rustc_host_triple() -> Option<String> {
+    let out = Command::new("rustc").arg("-vV").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("host:").map(|s| s.trim().to_string()))
+}
+
 fn find_llvm_size() -> Result<String, String> {
-    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output() {
+    if let (Ok(out), Some(host)) = (
+        Command::new("rustc").args(["--print", "sysroot"]).output(),
+        rustc_host_triple(),
+    ) {
         if out.status.success() {
-            let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let host = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-                "aarch64-apple-darwin"
-            } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
-                "x86_64-apple-darwin"
-            } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-                "x86_64-unknown-linux-gnu"
+            let sysroot_raw = String::from_utf8_lossy(&out.stdout);
+            let sysroot = sysroot_raw.trim();
+            let bin_name = if cfg!(windows) {
+                "llvm-size.exe"
             } else {
-                "aarch64-unknown-linux-gnu"
+                "llvm-size"
             };
-            let candidate = format!("{sysroot}/lib/rustlib/{host}/bin/llvm-size");
-            if Path::new(&candidate).exists() {
-                return Ok(candidate);
+            let candidate = Path::new(sysroot)
+                .join("lib")
+                .join("rustlib")
+                .join(&host)
+                .join("bin")
+                .join(bin_name);
+            if candidate.exists() {
+                return Ok(candidate.to_string_lossy().into_owned());
             }
         }
     }
@@ -64,6 +80,8 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
     let mut appdesc = 0u64;
     let mut text = 0u64;
     let mut rodata = 0u64;
+    let mut rwtext = 0u64;
+    let mut data = 0u64;
     let mut iram = 0u64;
     let mut dram_static = 0u64;
     let mut dram_reclaimed = 0u64;
@@ -82,16 +100,33 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
             ".flash.appdesc" => appdesc += sz,
             ".text" => text += sz,
             s if s.starts_with(".rodata") => rodata += sz,
-            ".trap" => iram += sz,
-            s if s.starts_with(".rwtext") => iram += sz,
-            s if s.starts_with(".data") || s == ".bss" => dram_static += sz,
+            ".trap" => {
+                iram += sz;
+                rwtext += sz;
+            }
+            s if s.starts_with(".rwtext") => {
+                iram += sz;
+                rwtext += sz;
+            }
+            s if s.starts_with(".data") => {
+                dram_static += sz;
+                data += sz;
+            }
+            s if s == ".bss"
+                || s == ".uninit"
+                || s == ".noinit"
+                || s.starts_with(".uninit.")
+                || s.starts_with(".noinit.") =>
+            {
+                dram_static += sz;
+            }
             ".dram2_uninit" => dram_reclaimed += sz,
             ".stack" => stack_free += sz,
             _ => {}
         }
     }
 
-    let flash_total = appdesc + text + rodata;
+    let flash_total = appdesc + text + rodata + rwtext + data;
     let flash_pct = (flash_total as f64 / FACTORY_PARTITION_BYTES as f64) * 100.0;
     let dur = t0.elapsed().as_millis() as u64;
 
@@ -110,12 +145,14 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
             passed: flash_total > 0 && flash_total <= MAX_FLASH_BYTES,
             duration_ms: dur,
             detail: format!(
-                "{flash_total} B (.text={text} B, .rodata={rodata} B) = {flash_pct:.2}% of factory partition"
+                "{flash_total} B (.text={text} B, .rodata={rodata} B, .rwtext={rwtext} B, .data={data} B) = {flash_pct:.2}% of factory partition"
             ),
             metrics: Some(json!({
                 "flash_total_bytes": flash_total,
                 "text_bytes": text,
                 "rodata_bytes": rodata,
+                "rwtext_bytes": rwtext,
+                "data_bytes": data,
                 "partition_pct": (flash_pct * 100.0).round() / 100.0
             })),
         },

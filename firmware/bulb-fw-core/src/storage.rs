@@ -1,7 +1,7 @@
 //! Crash-safe, wear-leveled NOR Flash persistence engine (`no_std`, zero heap).
 //!
 //! Uses two 4 KiB NOR sectors in an append-only A/B ring:
-//! - Each record is fixed-size (`RECORD_SIZE = 512` bytes, 4-byte aligned, 8 slots per 4 KiB sector).
+//! - Each record is fixed-size (`RECORD_SIZE = 1024` bytes, 4-byte aligned, 4 slots per 4 KiB sector).
 //! - Records carry a 4-byte magic, schema version, monotonic 32-bit sequence number, serialized
 //!   `PersistedConfig` (`BulbState` + all 8 `PresetSlot`s + boot counter + ADC trim + sleep flag),
 //!   and an IEEE 802.3 CRC32 trailer written last.
@@ -69,6 +69,7 @@ pub struct StorageStats {
     pub commits_this_boot: u32,
     pub erases_this_boot: u32,
     pub dirty: bool,
+    pub scan_ok: bool,
 }
 
 /// Wear-leveled A/B NOR flash persistence manager.
@@ -96,6 +97,7 @@ impl StorageManager {
                 commits_this_boot: 0,
                 erases_this_boot: 0,
                 dirty: false,
+                scan_ok: false,
             },
             dirty_since_ms: None,
         }
@@ -105,14 +107,25 @@ impl StorageManager {
         self.stats
     }
 
+    /// True after a boot scan (`load`) or explicit wipe (`erase_all`) established valid sector state.
+    pub const fn is_initialized(&self) -> bool {
+        self.stats.scan_ok
+    }
+
     /// Mark state as needing persistence (will commit after `SAVE_DEBOUNCE_MS`).
     pub fn mark_dirty(&mut self, now_ms: u64) {
+        if !self.stats.scan_ok {
+            return;
+        }
         self.stats.dirty = true;
         self.dirty_since_ms = Some(now_ms);
     }
 
     /// Returns `true` when deferred write debounce has elapsed and flash should be committed.
     pub fn should_flush(&self, now_ms: u64) -> bool {
+        if !self.stats.scan_ok {
+            return false;
+        }
         match self.dirty_since_ms {
             Some(ts) if self.stats.dirty => now_ms.saturating_sub(ts) >= SAVE_DEBOUNCE_MS,
             _ => false,
@@ -124,6 +137,7 @@ impl StorageManager {
         &mut self,
         flash: &mut F,
     ) -> Result<Option<PersistedConfig>, FlashError> {
+        self.stats.scan_ok = false;
         if flash.capacity() < MIN_STORAGE_BYTES {
             return Err(FlashError::OutOfBounds);
         }
@@ -177,6 +191,7 @@ impl StorageManager {
                 }
             }
             self.stats.next_slot = next;
+            self.stats.scan_ok = true;
             Ok(Some(cfg))
         } else {
             // Nothing valid found; start cleanly on sector 0 (erasing if dirty/corrupt)
@@ -187,6 +202,7 @@ impl StorageManager {
             } else {
                 0
             };
+            self.stats.scan_ok = true;
             Ok(None)
         }
     }
@@ -197,6 +213,9 @@ impl StorageManager {
         flash: &mut F,
         cfg: &PersistedConfig,
     ) -> Result<u32, FlashError> {
+        if !self.stats.scan_ok {
+            return Err(FlashError::NotInitialized);
+        }
         if flash.capacity() < MIN_STORAGE_BYTES {
             return Err(FlashError::OutOfBounds);
         }
@@ -260,6 +279,7 @@ impl StorageManager {
         self.stats.sequence = 0;
         self.stats.erases_this_boot = self.stats.erases_this_boot.saturating_add(2);
         self.stats.dirty = false;
+        self.stats.scan_ok = true;
         self.dirty_since_ms = None;
         Ok(())
     }
@@ -677,6 +697,7 @@ mod tests {
     fn roundtrips_worst_case_eight_custom_sequence_presets() {
         let mut flash = MemNorFlash::new();
         let mut mgr = StorageManager::new();
+        assert_eq!(mgr.load(&mut flash).unwrap(), None);
 
         let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
         for (i, s) in stops.iter_mut().enumerate() {

@@ -149,6 +149,9 @@ pub struct BleGattSnapshot {
     pub state_dirty: bool,
     pub telemetry_dirty: bool,
     pub frame_dirty: bool,
+    pub state_seq: u32,
+    pub telemetry_seq: u32,
+    pub frame_seq: u32,
     pub adv_name_dirty: bool,
 }
 
@@ -168,6 +171,9 @@ impl BleGattSnapshot {
             state_dirty: true,
             telemetry_dirty: true,
             frame_dirty: true,
+            state_seq: 0,
+            telemetry_seq: 0,
+            frame_seq: 0,
             adv_name_dirty: true,
         }
     }

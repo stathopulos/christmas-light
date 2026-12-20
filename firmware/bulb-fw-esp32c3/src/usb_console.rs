@@ -9,7 +9,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::usb::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
 use esp_hal::Async;
 
-use crate::SharedApp;
+use crate::{SharedApp, BLE_ADV_CTRL};
 
 /// Async Embassy task serving line-oriented console I/O over native USB Serial/JTAG.
 #[embassy_executor::task]
@@ -41,7 +41,15 @@ pub async fn usb_console_task(
                         let now_ms = Instant::now().as_millis();
                         let should_reboot = {
                             let mut guard = app.lock().await;
+                            let prev_adv = guard.should_ble_advertise(now_ms);
                             execute_console_line(&mut guard, line, now_ms, &mut resp);
+                            let now_adv = guard.should_ble_advertise(now_ms);
+                            if now_adv != prev_adv
+                                || (!guard.ble_stats().connected
+                                    && guard.gatt_snapshot().adv_name_dirty)
+                            {
+                                BLE_ADV_CTRL.signal(());
+                            }
                             guard.reboot_requested()
                         };
                         let _ = write_with_timeout(&mut tx, resp.as_str().as_bytes()).await;

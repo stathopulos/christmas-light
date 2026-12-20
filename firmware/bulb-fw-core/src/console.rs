@@ -148,10 +148,17 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
         return handle_diag_cmd(app, parts, now_ms, out);
     }
     if head.eq_ignore_ascii_case("reboot") {
-        let _ = app.flush_storage_now(true);
-        let _ = writeln!(out, "OK rebooting");
-        app.schedule_reboot();
-        return true;
+        return match app.flush_storage_now(true) {
+            Ok(_) => {
+                let _ = writeln!(out, "OK rebooting");
+                app.schedule_reboot();
+                true
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR flash_flush={e:?}");
+                false
+            }
+        };
     }
     if head.eq_ignore_ascii_case("fwhelp") {
         write_hw_help(out);
@@ -273,8 +280,9 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
                 app.step(now_ms);
                 let _ = writeln!(
                     out,
-                    "OK boost=force_on io6={}",
-                    u8::from(app.boost_enabled())
+                    "OK boost=force_on io6={} rail={:?}",
+                    u8::from(app.boost_enabled()),
+                    app.boost_rail_state()
                 );
                 true
             }
@@ -283,15 +291,21 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
                 app.step(now_ms);
                 let _ = writeln!(
                     out,
-                    "OK boost=force_off io6={}",
-                    u8::from(app.boost_enabled())
+                    "OK boost=force_off io6={} rail={:?}",
+                    u8::from(app.boost_enabled()),
+                    app.boost_rail_state()
                 );
                 true
             }
             Some(s) if s.eq_ignore_ascii_case("auto") => {
                 app.set_boost_override(BoostOverride::Auto);
                 app.step(now_ms);
-                let _ = writeln!(out, "OK boost=auto io6={}", u8::from(app.boost_enabled()));
+                let _ = writeln!(
+                    out,
+                    "OK boost=auto io6={} rail={:?}",
+                    u8::from(app.boost_enabled()),
+                    app.boost_rail_state()
+                );
                 true
             }
             _ => {
@@ -322,6 +336,10 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             }
         }
         let reading = app.sample_adc_now(now_ms);
+        if !reading.last_sample_ok {
+            let _ = writeln!(out, "ERR adc_read_failed errs={}", app.adc_errors());
+            return false;
+        }
         let _ = writeln!(
             out,
             "OK adc_mv={} batt_mv={} pct={} charging={} low_cutoff={} gain_permille={} samples={}",
@@ -456,7 +474,7 @@ fn handle_hw_flash<'a, H: BoardHal, W: core::fmt::Write>(
         let st = app.storage_stats();
         let _ = writeln!(
             out,
-            "OK sector={} next_slot={} seq={} valid={} corrupt={} commits={} erases={} dirty={} errs={}",
+            "OK sector={} next_slot={} seq={} valid={} corrupt={} commits={} erases={} dirty={} scan_ok={} errs={}",
             st.active_sector,
             st.next_slot,
             st.sequence,
@@ -465,6 +483,7 @@ fn handle_hw_flash<'a, H: BoardHal, W: core::fmt::Write>(
             st.commits_this_boot,
             st.erases_this_boot,
             st.dirty,
+            st.scan_ok,
             app.flash_errors()
         );
         true
@@ -502,9 +521,16 @@ fn handle_hw_flash<'a, H: BoardHal, W: core::fmt::Write>(
             }
         }
     } else if sub.eq_ignore_ascii_case("factory-reset") {
-        app.factory_reset(now_ms);
-        let _ = writeln!(out, "OK factory_reset");
-        true
+        match app.factory_reset(now_ms) {
+            Ok(seq) => {
+                let _ = writeln!(out, "OK factory_reset seq={seq}");
+                true
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR factory_reset={e:?}");
+                false
+            }
+        }
     } else {
         let _ = writeln!(
             out,
@@ -517,7 +543,7 @@ fn handle_hw_flash<'a, H: BoardHal, W: core::fmt::Write>(
 fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
     app: &mut FirmwareApp<H>,
     mut parts: impl Iterator<Item = &'a str>,
-    _now_ms: u64,
+    now_ms: u64,
     out: &mut W,
 ) -> bool {
     let sub = parts.next().unwrap_or("status");
@@ -539,10 +565,13 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5)
             .clamp(1, 3600);
-        app.schedule_test_sleep(SleepMode::Light {
-            wake_on_button: true,
-            wake_after_ms: Some(secs * 1000),
-        });
+        app.schedule_test_sleep(
+            SleepMode::Light {
+                wake_on_button: true,
+                wake_after_ms: Some(secs * 1000),
+            },
+            now_ms,
+        );
         let _ = writeln!(out, "OK sleep_scheduled=light wake_s={secs}");
         true
     } else if sub.eq_ignore_ascii_case("deep") {
@@ -551,10 +580,13 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5)
             .clamp(1, 3600);
-        app.schedule_test_sleep(SleepMode::Deep {
-            wake_after_ms: Some(secs * 1000),
-            low_battery_cutoff: false,
-        });
+        app.schedule_test_sleep(
+            SleepMode::Deep {
+                wake_after_ms: Some(secs * 1000),
+                low_battery_cutoff: false,
+            },
+            now_ms,
+        );
         let _ = writeln!(out, "OK sleep_scheduled=deep wake_s={secs}");
         true
     } else {

@@ -22,7 +22,7 @@ Do the steps in order. This helps you find assembly faults before you connect a 
 2. Disconnect the battery, USB cable, and LED board. With a multimeter in ohms mode, check that there is no short circuit (`> 1 kΩ` after capacitors charge) between `GND` (`J5`) and:
    - `VBUS`
    - `+BATT` (`J1`)
-   - `+4V` (anode of `D1` / `C9`)
+   - `+4V` (cathode of `D1` / `C9`)
    - `+3V3` (`TP3`)
    - `+5V` (`J3`)
 3. Measure the `R15` / `R16` divider:
@@ -58,7 +58,7 @@ Do the steps in order. This helps you find assembly faults before you connect a 
    - `hw info` prints `fw=0.1.0 hw_rev=1 chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
 
-Wait until after Step 5 (battery or bench supply and LED board connected) to run `bulb-fw-test flash-and-test --interactive` or `bulb-fw-test usb --interactive`. Test `USB-02` expects `2.4–4.35 V` on `IO4`, and `USB-04` checks the 9 LEDs.
+Wait until after Step 5 (battery or bench supply and LED board connected) to run `bulb-fw-test flash-and-test --interactive` or `bulb-fw-test usb --interactive`. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
 
 ## Step 3: Check the 5 V Boost Rail (No LED Board)
 
@@ -93,8 +93,9 @@ Wait until after Step 5 (battery or bench supply and LED board connected) to run
 
 ## Step 5: Battery, Charger, and ADC Calibration
 
-1. Connect a current-limited bench supply (`3.80 V`, `1.5 A` limit) to `J1` (`+BATT`) and `J2` (`-BATT`).
-   - `U6` (`XB7608AJ`) can start latched off. Connect USB `VBUS` briefly, or touch `J2` (`-BATT`) to `GND`, to wake it up.
+1. Connect a current-limited, isolated bench supply (`3.80 V`, `1.5 A` limit) to `J1` (`+BATT`) and `J2` (`-BATT`).
+   - **Warning:** Do not short `J2` (`-BATT`) to `GND`; they are on opposite sides of `U6` (`XB7608AJ`) and bridging them bypasses battery protection. If `U6` starts latched off, apply USB `VBUS` briefly to wake it.
+   - **Warning:** Before connecting USB-C charging power while a bench supply is connected to `J1`/`J2`, pull `TP5` (`/CH_EN`) to `3.3 V` to disable `BQ25302` charging, or use an isolated supply rated for reverse current (or a series blocking diode). Otherwise `U1` will try to push charge current back into the bench supply.
 2. Send `hw adc` over USB and compare `batt_mv` with your multimeter voltage across `J1`–`J5`.
    - If the error is more than `15 mV`, calculate `permille = round(1000 * dmm_mv / reported_mv)` and save it:
      ```text
@@ -128,7 +129,7 @@ Wait until after Step 5 (battery or bench supply and LED board connected) to run
 1. Disconnect USB-C and measure battery current in series with `J1` (`+BATT`):
    - **Solid warm white (default)**: ~150–450 mA (depends on brightness)
    - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~25–45 mA
-   - **Light sleep (`wake_on_button = true`)**: ~150–300 µA
+   - **Normal sleep (`wake_on_button = true`)**: currently active-idle standby (5 V boost rail off, BLE advertising paused outside wake windows) because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` / `esp-radio 1.0.0-rc.0`. Do not expect sub-milliamp light sleep until wake-lock release is validated on Rev A hardware.
    - **Deep sleep (`wake_on_button = false` or low battery)**: target `< 80 µA`
 2. Check `SW1` button actions:
    - Short press: toggle power, or wake from light sleep.
@@ -140,6 +141,6 @@ Wait until after Step 5 (battery or bench supply and LED board connected) to run
 
 These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
 
-1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. When `wake_on_button = true`, the firmware uses Light Sleep (~200 µA) instead. For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
+1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. When `wake_on_button = true`, the firmware requests Light Sleep (currently running active-idle standby with paused BLE advertising while `UsbSerialJtag` and `BleConnector` hold wake locks). For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
 2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware estimates charging from USB host presence and rising battery voltage. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
 3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.

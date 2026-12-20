@@ -10,7 +10,7 @@
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`bulb_fw_core::build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`bulb_fw_core::build_scan_response`).
 
-use bulb_core::MAX_PACKET_LEN;
+use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
 use bulb_fw_core::{build_adv_data, build_scan_response};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
@@ -19,7 +19,7 @@ use esp_radio::ble::controller::BleConnector;
 use heapless::Vec;
 use trouble_host::prelude::*;
 
-use crate::SharedApp;
+use crate::{SharedApp, BLE_ADV_CTRL};
 
 /// Maximum simultaneous BLE connections (1 control app at a time keeps SRAM lean).
 const CONNECTIONS_MAX: usize = 1;
@@ -66,14 +66,36 @@ pub async fn run_ble_peripheral(
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
-    let server = BulbGattServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: "Christmas Bulb",
-        appearance: &appearance::light_fixtures::GENERIC_LIGHT_FIXTURES,
-    }))
-    .expect("GATT server init");
+    let mut name_store = [0u8; MAX_NAME_LEN];
+    let initial_name = {
+        let guard = app.lock().await;
+        let mut v = Vec::<u8, MAX_NAME_LEN>::new();
+        let _ = v.extend_from_slice(guard.state().name.as_bytes());
+        v
+    };
+    let mut table = AttributeTable::new();
+    let device_name_char = {
+        let mut gap = table.add_service(Service::new(service::GAP));
+        let ch = gap
+            .add_characteristic(
+                characteristic::DEVICE_NAME,
+                [CharacteristicProp::Read],
+                initial_name,
+                &mut name_store,
+            )
+            .build();
+        gap.add_characteristic_ro(
+            characteristic::APPEARANCE,
+            &appearance::light_fixtures::GENERIC_LIGHT_FIXTURES,
+        );
+        gap.build();
+        ch
+    };
+    table.add_service(Service::new(service::GATT));
+    let server = BulbGattServer::new(table);
 
     // Seed initial characteristic values from booted FirmwareApp
-    sync_server_attributes(&server, app).await;
+    sync_server_attributes(&server, &device_name_char, app).await;
 
     let runner_fut = async {
         loop {
@@ -86,13 +108,33 @@ pub async fn run_ble_peripheral(
     let peripheral_fut = async {
         let adv_data = build_adv_data();
         loop {
-            // Rebuild scan response each advertising cycle so renames propagate cleanly
-            let (scan_buf, scan_len) = {
+            // Check whether advertising is allowed right now and capture the latest BulbName.
+            // Resetting BLE_ADV_CTRL inside the lock avoids missing a wake/sleep/rename signal.
+            let adv_prep = {
                 let mut guard = app.lock().await;
-                guard.set_ble_connection_state(false, true);
-                guard.acknowledge_adv_name_updated();
-                build_scan_response(&guard.state().name)
+                BLE_ADV_CTRL.reset();
+                let now_ms = Instant::now().as_millis();
+                if !guard.should_ble_advertise(now_ms) {
+                    guard.set_ble_connection_state(false, false);
+                    None
+                } else {
+                    guard.set_ble_connection_state(false, true);
+                    guard.acknowledge_adv_name_updated();
+                    let name = guard.state().name;
+                    let (scan_buf, scan_len) = build_scan_response(&name);
+                    let mut name_vec = Vec::<u8, MAX_NAME_LEN>::new();
+                    let _ = name_vec.extend_from_slice(name.as_bytes());
+                    Some((scan_buf, scan_len, name_vec))
+                }
             };
+
+            let Some((scan_buf, scan_len, name_vec)) = adv_prep else {
+                // Sleeping outside a BLE wake window: keep advertising paused until signaled.
+                BLE_ADV_CTRL.wait().await;
+                continue;
+            };
+
+            let _ = server.set(&device_name_char, &name_vec);
 
             let adv = Advertisement::ConnectableScannableUndirected {
                 adv_data: &adv_data,
@@ -111,10 +153,17 @@ pub async fn run_ble_peripheral(
                 }
             };
 
-            let conn = match advertiser.accept().await {
-                Ok(c) => c,
-                Err(err) => {
+            // Race connection accept against sleep-pause or live rename signals.
+            // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
+            let conn = match select(advertiser.accept(), BLE_ADV_CTRL.wait()).await {
+                Either::First(Ok(c)) => c,
+                Either::First(Err(err)) => {
                     log::warn!("BLE accept error: {:?}", err);
+                    continue;
+                }
+                Either::Second(()) => {
+                    let mut guard = app.lock().await;
+                    guard.set_ble_connection_state(false, false);
                     continue;
                 }
             };
@@ -131,9 +180,9 @@ pub async fn run_ble_peripheral(
                 let mut guard = app.lock().await;
                 guard.set_ble_connection_state(true, false);
             }
-            sync_server_attributes(&server, app).await;
+            sync_server_attributes(&server, &device_name_char, app).await;
 
-            handle_connection(&server, &gatt_conn, app).await;
+            handle_connection(&server, &device_name_char, &gatt_conn, app).await;
 
             {
                 let mut guard = app.lock().await;
@@ -146,23 +195,31 @@ pub async fn run_ble_peripheral(
     unreachable!()
 }
 
-async fn sync_server_attributes(server: &BulbGattServer<'_>, app: &'static SharedApp) {
-    let (state_vec, telemetry, frame_vec) = {
+async fn sync_server_attributes(
+    server: &BulbGattServer<'_>,
+    device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
+    app: &'static SharedApp,
+) {
+    let (state_vec, telemetry, frame_vec, name_vec) = {
         let guard = app.lock().await;
         let g = guard.gatt_snapshot();
         let mut sv = Vec::<u8, MAX_PACKET_LEN>::new();
         let _ = sv.extend_from_slice(g.state_bytes());
         let mut fv = Vec::<u8, 36>::new();
         let _ = fv.extend_from_slice(&g.frame_buf);
-        (sv, g.telemetry_buf, fv)
+        let mut nv = Vec::<u8, MAX_NAME_LEN>::new();
+        let _ = nv.extend_from_slice(guard.state().name.as_bytes());
+        (sv, g.telemetry_buf, fv, nv)
     };
     let _ = server.set(&server.bulb.state, &state_vec);
     let _ = server.set(&server.bulb.telemetry, &telemetry);
     let _ = server.set(&server.bulb.frame, &frame_vec);
+    let _ = server.set(device_name_char, &name_vec);
 }
 
 async fn handle_connection<P: PacketPool>(
     server: &BulbGattServer<'_>,
+    device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     conn: &GattConnection<'_, '_, P>,
     app: &'static SharedApp,
 ) {
@@ -170,6 +227,7 @@ async fn handle_connection<P: PacketPool>(
     let state_handle = server.bulb.state.handle;
     let telem_handle = server.bulb.telemetry.handle;
     let frame_handle = server.bulb.frame.handle;
+    let name_handle = device_name_char.handle;
 
     loop {
         match select(conn.next(), Timer::after(Duration::from_millis(120))).await {
@@ -182,8 +240,9 @@ async fn handle_connection<P: PacketPool>(
                         if handle == state_handle
                             || handle == telem_handle
                             || handle == frame_handle
+                            || handle == name_handle
                         {
-                            sync_server_attributes(server, app).await;
+                            sync_server_attributes(server, device_name_char, app).await;
                         }
                         if let Ok(reply) = read_ev.accept() {
                             reply.send().await;
@@ -203,7 +262,7 @@ async fn handle_connection<P: PacketPool>(
                                 guard.handle_gatt_command(&cmd_copy, now_ms)
                             };
                             if res.is_ok() {
-                                sync_server_attributes(server, app).await;
+                                sync_server_attributes(server, device_name_char, app).await;
                                 if let Ok(reply) = write_ev.accept() {
                                     reply.send().await;
                                 }
@@ -239,38 +298,52 @@ async fn push_dirty_notifications<P: PacketPool>(
     app: &'static SharedApp,
 ) {
     let (state_opt, telem_opt, frame_opt) = {
-        let mut guard = app.lock().await;
+        let guard = app.lock().await;
         let g = guard.gatt_snapshot();
         let s = if g.state_dirty {
             let mut v = Vec::<u8, MAX_PACKET_LEN>::new();
             let _ = v.extend_from_slice(g.state_bytes());
-            Some(v)
+            Some((v, g.state_seq))
         } else {
             None
         };
         let t = if g.telemetry_dirty {
-            Some(g.telemetry_buf)
+            Some((g.telemetry_buf, g.telemetry_seq))
         } else {
             None
         };
         let f = if g.frame_dirty {
             let mut fv = Vec::<u8, 36>::new();
             let _ = fv.extend_from_slice(&g.frame_buf);
-            Some(fv)
+            Some((fv, g.frame_seq))
         } else {
             None
         };
-        guard.acknowledge_gatt_notifications(s.is_some(), t.is_some(), f.is_some());
         (s, t, f)
     };
 
-    if let Some(sv) = state_opt {
-        let _ = server.bulb.state.notify(conn, &sv, true).await;
+    if let Some((sv, seq)) = state_opt {
+        let subscribed = server.bulb.state.should_notify(conn);
+        if server.bulb.state.notify(conn, &sv, true).await.is_ok() {
+            app.lock()
+                .await
+                .acknowledge_gatt_notifications(Some((seq, subscribed)), None, None);
+        }
     }
-    if let Some(tb) = telem_opt {
-        let _ = server.bulb.telemetry.notify(conn, &tb, true).await;
+    if let Some((tb, seq)) = telem_opt {
+        let subscribed = server.bulb.telemetry.should_notify(conn);
+        if server.bulb.telemetry.notify(conn, &tb, true).await.is_ok() {
+            app.lock()
+                .await
+                .acknowledge_gatt_notifications(None, Some((seq, subscribed)), None);
+        }
     }
-    if let Some(fb) = frame_opt {
-        let _ = server.bulb.frame.notify(conn, &fb, true).await;
+    if let Some((fb, seq)) = frame_opt {
+        let subscribed = server.bulb.frame.should_notify(conn);
+        if server.bulb.frame.notify(conn, &fb, true).await.is_ok() {
+            app.lock()
+                .await
+                .acknowledge_gatt_notifications(None, None, Some((seq, subscribed)));
+        }
     }
 }

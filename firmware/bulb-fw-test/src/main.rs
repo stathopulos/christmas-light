@@ -39,14 +39,14 @@ enum Commands {
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
         /// Fail verification if Espressif QEMU (`-M esp32c3`) is unavailable.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "skip_qemu")]
         require_qemu: bool,
         /// Skip the Espressif QEMU emulation stage.
         #[arg(long)]
         skip_qemu: bool,
     },
 
-    /// Build, audit, flash via USB-C, and run board test test against a physical Rev A board.
+    /// Build, audit, flash via USB-C, and run board tests against a physical Rev A board.
     FlashAndTest {
         /// Optional path to `firmware/` directory (auto-detected if omitted).
         #[arg(long)]

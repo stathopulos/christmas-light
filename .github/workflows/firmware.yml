@@ -6,12 +6,14 @@ on:
     paths:
       - 'firmware/**'
       - 'crates/bulb-core/**'
+      - 'crates/bulb-client/**'
       - '.github/workflows/firmware.yml'
   pull_request:
     branches: [main]
     paths:
       - 'firmware/**'
       - 'crates/bulb-core/**'
+      - 'crates/bulb-client/**'
       - '.github/workflows/firmware.yml'
   workflow_dispatch:
 

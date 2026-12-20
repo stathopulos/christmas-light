@@ -1,22 +1,23 @@
 //! Internal SPI NOR flash storage adapter for ESP32-C3-MINI-1-N4 (`bulb_cfg` partition).
 //!
-//! Reads the ESP-IDF partition table via `esp-bootloader-esp-idf` to locate our dedicated
-//! `bulb_cfg` raw data partition (falling back to the final 64 KiB at `0x3F0000` on 4 MiB flash
-//! if a stock default partition table was flashed during board test).
+//! Reads the ESP-IDF partition table via `esp-bootloader-esp-idf` to locate the dedicated
+//! `bulb_cfg` raw data partition (`type = 0x01`, `subtype = 0x06`). If the partition cannot be
+//! verified against the partition table and flash capacity, persistence is disabled (`capacity = 0`)
+//! so writes can never touch unrelated storage or application code.
 //!
 //! Uses a DRAM word bounce buffer so `esp_hal::flash::Flash`'s 4-byte alignment and DRAM
 //! requirements are always satisfied.
 
-use bulb_fw_core::{FlashError, NorFlash};
+use bulb_fw_core::{FlashError, NorFlash, MIN_STORAGE_BYTES};
 use esp_bootloader_esp_idf::partitions::{read_partition_table, PARTITION_TABLE_MAX_LEN};
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
 use esp_hal::Blocking;
 
-/// Fallback storage offset (`0x3F0000`, last 64 KiB of 4 MiB ESP32-C3-MINI-1-N4 flash).
-const FALLBACK_OFFSET: u32 = 0x3F_0000;
-/// Fallback storage capacity (16 KiB = 4 sectors, safely >= 2 * 4 KiB).
-const FALLBACK_LEN: usize = 0x4000;
+/// ESP-IDF partition type for `data` partitions.
+const PARTITION_TYPE_DATA: u8 = 0x01;
+/// ESP-IDF partition subtype for `undefined` raw data (`bulb_cfg` in `partitions.csv`).
+const PARTITION_SUBTYPE_UNDEFINED: u8 = 0x06;
 
 /// ESP32-C3 NOR flash region adapter implementing [`bulb_fw_core::NorFlash`].
 pub struct EspFlashStore<'d> {
@@ -31,20 +32,19 @@ impl<'d> EspFlashStore<'d> {
         let Ok(mut flash) = Flash::new(flash_periph, FlashConfig::default()) else {
             return Self {
                 flash: None,
-                region_offset: FALLBACK_OFFSET,
+                region_offset: 0,
                 region_len: 0,
             };
         };
 
-        let chip_cap = flash.capacity() as u32;
-        let (offset, len) = find_bulb_cfg_partition(&mut flash).unwrap_or_else(|| {
-            if chip_cap >= FALLBACK_OFFSET + (FALLBACK_LEN as u32) {
-                (FALLBACK_OFFSET, FALLBACK_LEN)
-            } else {
-                // Smaller flash variant safety: never touch mapped app code if < 4 MiB.
+        let chip_cap = flash.capacity();
+        let (offset, len) = match find_bulb_cfg_partition(&mut flash, chip_cap) {
+            Some(bounds) => bounds,
+            None => {
+                log::warn!("bulb_cfg partition not verified; NOR flash persistence disabled");
                 (0, 0)
             }
-        });
+        };
 
         Self {
             flash: Some(flash),
@@ -54,21 +54,30 @@ impl<'d> EspFlashStore<'d> {
     }
 }
 
-fn find_bulb_cfg_partition(flash: &mut Flash<'_, Blocking>) -> Option<(u32, usize)> {
+fn find_bulb_cfg_partition(
+    flash: &mut Flash<'_, Blocking>,
+    chip_cap: usize,
+) -> Option<(u32, usize)> {
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
     let pt = read_partition_table(flash, &mut pt_buf).ok()?;
 
-    // Locate our dedicated "bulb_cfg" data partition (subtype `undefined` = 0x06) from partitions.csv.
+    // Require exact label "bulb_cfg", data/undefined type+subtype, 4 KiB alignment, and valid chip bounds.
     for i in 0..pt.len() {
         let Ok(entry) = pt.get_partition(i) else {
             continue;
         };
         if entry.label_as_str() == "bulb_cfg"
-            || (entry.raw_type() == 0x01 && entry.raw_subtype() == 0x06)
+            && entry.raw_type() == PARTITION_TYPE_DATA
+            && entry.raw_subtype() == PARTITION_SUBTYPE_UNDEFINED
         {
             let offset = entry.offset();
             let len = entry.len() as usize;
-            if len >= 2 * 4096 && offset.is_multiple_of(4096) {
+            let end = (offset as usize).checked_add(len)?;
+            if len >= MIN_STORAGE_BYTES
+                && offset.is_multiple_of(4096)
+                && len.is_multiple_of(4096)
+                && end <= chip_cap
+            {
                 return Some((offset, len));
             }
         }
@@ -140,9 +149,9 @@ impl NorFlash for EspFlashStore<'_> {
                     u32::from_le_bytes([data[src], data[src + 1], data[src + 2], data[src + 3]]);
             }
             let addr = self.region_offset + (offset + done) as u32;
-            // SAFETY: `region_offset..region_offset+region_len` is the unmapped `bulb_cfg` data
-            // partition (outside `.text`/`.rodata`), verified against the partition table or
-            // fixed at the final 64 KiB of 4 MiB flash.
+            // SAFETY: `region_offset..region_offset+region_len` was verified against the
+            // ESP-IDF partition table as the dedicated unmapped `bulb_cfg` data partition
+            // (type 0x01, subtype 0x06, 4 KiB aligned, within flash capacity).
             unsafe { flash.write(addr, &word_buf[..words]) }.map_err(|_| FlashError::IoError)?;
             done += chunk_bytes;
         }

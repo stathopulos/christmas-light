@@ -5,7 +5,7 @@
 //! 2. Audit ELF flash & SRAM footprint before flashing
 //! 3. Flash via `espflash` over native USB-C Serial/JTAG (`IO18`/`IO19`)
 //! 4. Auto-detect ESP32-C3 USB Serial/JTAG port (preferring Espressif VID `0x303A`)
-//! 5. Run USB Serial/JTAG board test test and optional live BLE GATT tests
+//! 5. Run USB Serial/JTAG board tests and optional live BLE GATT tests
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Option<String> {
         .map(|p| p.port_name.clone())
 }
 
-/// Run the full physical board board test flow (build -> ELF audit -> flash -> USB test -> optional BLE test).
+/// Run the full physical board test flow (build -> ELF audit -> flash -> USB test -> optional BLE test).
 pub async fn run_flash_and_test(
     opts: &FlashAndTestOptions,
 ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -130,7 +130,7 @@ pub async fn run_flash_and_test(
 
     let mut all_passed = true;
     if let Some(port_name) = port {
-        println!("==> Running USB Serial/JTAG board test test on {port_name}...");
+        println!("==> Running USB Serial/JTAG board tests on {port_name}...");
         let usb_report = usb_suite::run_usb_tests(&port_name, 115_200, opts.interactive)?;
         usb_report.print_table();
         usb_report.write_outputs(

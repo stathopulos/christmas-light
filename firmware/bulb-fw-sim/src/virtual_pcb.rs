@@ -75,13 +75,18 @@ pub struct VirtualPcbHal {
     // Power & boost
     boost_en: bool,
     boost_enabled_at_ms: Option<u64>,
+    last_boost_disabled_at_ms: Option<u64>,
     led_data_idle_low: bool,
     // Physical SK6812RGBW LEDs latched from decoded SPI waveforms
     physical_leds: [Rgbw; LED_COUNT],
     last_decoded_waveform: Option<DecodedWaveform>,
+    last_black_frame_at_ms: Option<u64>,
     // Battery / power-path model
     /// Open-circuit battery voltage in microvolts (e.g. 4_050_000 = 4.05 V).
     pub battery_ocv_uv: u32,
+    /// Fractional microvolt accumulator so small 60 FPS ticks do not truncate to 0 uV.
+    battery_ocv_uv_rem: u64,
+    last_usb_vbus_present: bool,
     /// Battery pack capacity in mAh for charge and discharge calculation.
     pub battery_capacity_mah: u16,
     /// Cell + wire internal resistance in milliohms (sag under load).
@@ -128,10 +133,14 @@ impl VirtualPcbHal {
             reset_reason: ResetReason::PowerOn,
             boost_en: false,
             boost_enabled_at_ms: None,
+            last_boost_disabled_at_ms: None,
             led_data_idle_low: true,
             physical_leds: [Rgbw::BLACK; LED_COUNT],
             last_decoded_waveform: None,
+            last_black_frame_at_ms: None,
             battery_ocv_uv: 4_050_000,
+            battery_ocv_uv_rem: 0,
+            last_usb_vbus_present: false,
             battery_capacity_mah: 5_000,
             battery_internal_mohm: 120,
             adc_offset_mv: 0,
@@ -170,9 +179,18 @@ impl VirtualPcbHal {
         self.last_decoded_waveform
     }
 
+    pub fn last_black_frame_at_ms(&self) -> Option<u64> {
+        self.last_black_frame_at_ms
+    }
+
+    pub fn last_boost_disabled_at_ms(&self) -> Option<u64> {
+        self.last_boost_disabled_at_ms
+    }
+
     /// Set open-circuit battery voltage immediately (updates C15 RC cap to settled value).
     pub fn set_battery_ocv_mv(&mut self, mv: u16) {
         self.battery_ocv_uv = (mv.clamp(2_000, 4_250) as u32) * 1_000;
+        self.battery_ocv_uv_rem = 0;
         self.c15_voltage_mv = (self.battery_terminal_mv() as f64) / 2.0;
     }
 
@@ -220,19 +238,35 @@ impl VirtualPcbHal {
             return;
         }
 
-        // Integrate battery OCV
+        // Reset fractional remainder whenever charge/discharge direction changes.
+        if self.usb_vbus_present != self.last_usb_vbus_present {
+            self.battery_ocv_uv_rem = 0;
+            self.last_usb_vbus_present = self.usb_vbus_present;
+        }
+
+        // Integrate battery OCV with remainder accumulation so 60 FPS ticks do not truncate to 0 uV.
         let cap = self.battery_capacity_mah.max(500) as u128;
         let den = cap * 3_600_000;
         if self.usb_vbus_present {
             // BQ25302 2 A max charge (tapered near 4.2 V)
             let ocv_mv = self.battery_ocv_uv / 1000;
             let chg_ma: u128 = if ocv_mv > 4_100 { 600 } else { 1_800 };
-            let delta_uv = ((chg_ma * (delta_ms as u128) * 1_200_000) / den) as u32;
+            let num = chg_ma * (delta_ms as u128) * 1_200_000 + (self.battery_ocv_uv_rem as u128);
+            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
+            self.battery_ocv_uv_rem = (num % den) as u64;
             self.battery_ocv_uv = self.battery_ocv_uv.saturating_add(delta_uv).min(4_200_000);
+            if self.battery_ocv_uv == 4_200_000 {
+                self.battery_ocv_uv_rem = 0;
+            }
         } else {
             let draw_ma = self.total_battery_current_ma() as u128;
-            let delta_uv = ((draw_ma * (delta_ms as u128) * 1_200_000) / den) as u32;
+            let num = draw_ma * (delta_ms as u128) * 1_200_000 + (self.battery_ocv_uv_rem as u128);
+            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
+            self.battery_ocv_uv_rem = (num % den) as u64;
             self.battery_ocv_uv = self.battery_ocv_uv.saturating_sub(delta_uv).max(2_200_000);
+            if self.battery_ocv_uv == 2_200_000 {
+                self.battery_ocv_uv_rem = 0;
+            }
         }
 
         // Update C15 (100 nF) + R15||R16 (500 kΩ) RC low-pass filter (tau = 50 ms)
@@ -290,8 +324,8 @@ impl VirtualPcbHal {
             ^ (self.noise_lfsr >> 5))
             & 1;
         self.noise_lfsr = (self.noise_lfsr >> 1) | (bit << 31);
-        let span = (self.adc_noise_mv as i32) * 2 + 1;
-        ((self.noise_lfsr as i32).abs() % span) - (self.adc_noise_mv as i32)
+        let span = (self.adc_noise_mv as u32) * 2 + 1;
+        ((self.noise_lfsr % span) as i32) - (self.adc_noise_mv as i32)
     }
 }
 
@@ -309,6 +343,7 @@ impl BoardHal for VirtualPcbHal {
                     });
             }
             self.boost_enabled_at_ms = None;
+            self.last_boost_disabled_at_ms = Some(self.now_ms);
             self.physical_leds = [Rgbw::BLACK; LED_COUNT];
         }
         self.boost_en = enabled;
@@ -344,15 +379,24 @@ impl BoardHal for VirtualPcbHal {
             }
         }
 
+        let ends_high = spi_bytes.last().is_some_and(|&b| (b & 1) != 0);
         match decode_and_verify_spi_waveform(spi_bytes, SK6812_SPI_HZ) {
             Ok(decoded) => {
                 self.physical_leds = decoded.leds;
                 self.last_decoded_waveform = Some(decoded);
-                // SPI waveform ends with >= 300 us of zero bytes => MOSI rests LOW
-                self.led_data_idle_low = true;
+                let is_all_black = decoded.leds.iter().all(|&c| c == Rgbw::BLACK);
+                if is_all_black {
+                    self.last_black_frame_at_ms = Some(self.now_ms);
+                }
+                // Non-black frames (or a waveform ending HIGH) require an explicit blackout or
+                // `set_led_data_idle_low()` before cutting the 5 V boost rail.
+                self.led_data_idle_low = is_all_black && !ends_high;
                 Ok(())
             }
             Err(err) => {
+                if ends_high || matches!(err, WaveformError::LineNotIdleLowAtEnd) {
+                    self.led_data_idle_low = false;
+                }
                 self.violations
                     .push(HardwareViolation::Sk6812WaveformInvalid {
                         time_ms: self.now_ms,
@@ -439,5 +483,22 @@ fn format_waveform_error(err: WaveformError) -> String {
             format!("reset gap too short ({got_us}us < {min_us}us)")
         }
         WaveformError::LineNotIdleLowAtEnd => "MOSI line did not end LOW".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adc_noise_lfsr_handles_sign_bit_without_overflow_panic() {
+        // LFSR state 1 shifts into 0x8000_0000 (i32::MIN), which panicked with `.abs()`.
+        let mut hal = VirtualPcbHal {
+            adc_noise_mv: 15,
+            noise_lfsr: 1,
+            ..Default::default()
+        };
+        let sample = hal.next_noise_mv();
+        assert!((-15..=15).contains(&sample));
     }
 }

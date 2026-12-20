@@ -1,4 +1,4 @@
-//! Structured JSON & Markdown test test report model and formatters.
+//! Structured JSON & Markdown test report model and formatters.
 
 use std::fs;
 use std::path::Path;

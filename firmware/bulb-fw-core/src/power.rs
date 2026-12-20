@@ -11,7 +11,8 @@
 //! ## ESP32-C3 Rev A Sleep Hardware Constraint
 //! On the ESP32-C3, only `GPIO0..=GPIO5` are RTC low-power wake pads. `SW1` is routed to `GPIO9`.
 //! - When `sleep.wake_on_button == true` (normal user sleep), the sequencer selects **Light Sleep**
-//!   so `GPIO9` low-level digital wakeup wakes the bulb instantaneously (~150–250 µA standby).
+//!   so `GPIO9` low-level digital wakeup can wake the bulb (currently active-idle standby with
+//!   paused BLE advertising while USB Serial/JTAG or BLE holds a wake lock).
 //! - When `low_battery_cutoff == true` OR `sleep.wake_on_button == false`, the sequencer selects
 //!   **Deep Sleep** (~45–50 µA standby, timer/EN-reset wake only) to maximize battery protection.
 
@@ -107,11 +108,21 @@ impl PowerSequencer {
     }
 
     /// Advance the boost rail sequencer toward `need_leds_powered`.
-    pub fn step(&mut self, need_leds_powered: bool, now_ms: u64) -> PowerAction {
-        let want_on = match self.override_mode {
-            BoostOverride::Auto => need_leds_powered,
-            BoostOverride::ForceOn => true,
-            BoostOverride::ForceOff => false,
+    /// When `low_battery_cutoff` is true, the boost rail is forced off regardless of manual override.
+    pub fn step(
+        &mut self,
+        need_leds_powered: bool,
+        low_battery_cutoff: bool,
+        now_ms: u64,
+    ) -> PowerAction {
+        let want_on = if low_battery_cutoff {
+            false
+        } else {
+            match self.override_mode {
+                BoostOverride::Auto => need_leds_powered,
+                BoostOverride::ForceOn => true,
+                BoostOverride::ForceOff => false,
+            }
         };
 
         match self.state {
@@ -167,6 +178,7 @@ pub fn select_sleep_mode(
     cfg: &SleepConfig,
     clock_synced: bool,
     local_minute_of_day: u16,
+    sub_minute_ms: u16,
     low_battery_cutoff: bool,
 ) -> SleepMode {
     if low_battery_cutoff {
@@ -178,7 +190,7 @@ pub fn select_sleep_mode(
         };
     }
 
-    let wake_after_ms = compute_next_wake_ms(cfg, clock_synced, local_minute_of_day);
+    let wake_after_ms = compute_next_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms);
 
     if cfg.wake_on_button {
         // Rev A: SW1 is on GPIO9 (non-RTC pad), so Light Sleep is required for instant button wake.
@@ -199,6 +211,7 @@ pub fn compute_next_wake_ms(
     cfg: &SleepConfig,
     clock_synced: bool,
     local_minute_of_day: u16,
+    sub_minute_ms: u16,
 ) -> Option<u64> {
     let mut earliest: Option<u64> = None;
 
@@ -215,7 +228,8 @@ pub fn compute_next_wake_ms(
         } else {
             (1440 - now + target) as u64
         };
-        let sched_ms = delta_mins * 60_000;
+        let sub_ms = (sub_minute_ms as u64) % 60_000;
+        let sched_ms = (delta_mins * 60_000).saturating_sub(sub_ms);
         earliest = Some(match earliest {
             Some(cur) => cur.min(sched_ms),
             None => sched_ms,
@@ -234,18 +248,21 @@ mod tests {
     fn enforces_boost_settle_and_blackout_before_shutdown() {
         let mut seq = PowerSequencer::new();
         assert!(!seq.can_transmit_leds());
-        assert_eq!(seq.step(true, 100), PowerAction::EnableBoost);
+        assert_eq!(seq.step(true, false, 100), PowerAction::EnableBoost);
         assert!(!seq.can_transmit_leds());
-        assert_eq!(seq.step(true, 105), PowerAction::None);
+        assert_eq!(seq.step(true, false, 105), PowerAction::None);
         assert!(!seq.can_transmit_leds());
-        assert_eq!(seq.step(true, 108), PowerAction::None);
+        assert_eq!(seq.step(true, false, 108), PowerAction::None);
         assert!(seq.can_transmit_leds());
 
         // Turn off must blackout first, then disable boost after dwell
-        assert_eq!(seq.step(false, 200), PowerAction::BlackoutBeforeBoostOff);
+        assert_eq!(
+            seq.step(false, false, 200),
+            PowerAction::BlackoutBeforeBoostOff
+        );
         assert!(!seq.can_transmit_leds());
-        assert_eq!(seq.step(false, 201), PowerAction::None);
-        assert_eq!(seq.step(false, 202), PowerAction::DisableBoost);
+        assert_eq!(seq.step(false, false, 201), PowerAction::None);
+        assert_eq!(seq.step(false, false, 202), PowerAction::DisableBoost);
         assert!(seq.is_rail_off());
     }
 
@@ -256,7 +273,7 @@ mod tests {
             ble_wake_interval_secs: 30,
             ..SleepConfig::default()
         };
-        let mode = select_sleep_mode(&cfg, false, 0, false);
+        let mode = select_sleep_mode(&cfg, false, 0, 0, false);
         assert_eq!(
             mode,
             SleepMode::Light {
@@ -266,7 +283,7 @@ mod tests {
         );
 
         // Low battery always overrides to Deep Sleep
-        let mode_low = select_sleep_mode(&cfg, false, 0, true);
+        let mode_low = select_sleep_mode(&cfg, false, 0, 0, true);
         assert!(matches!(
             mode_low,
             SleepMode::Deep {
@@ -283,7 +300,7 @@ mod tests {
             on_minute: 7 * 60, // 07:00
             off_minute: 23 * 60,
         };
-        let mode_sched = select_sleep_mode(&cfg, true, 23 * 60 + 30, false);
+        let mode_sched = select_sleep_mode(&cfg, true, 23 * 60 + 30, 0, false);
         assert_eq!(
             mode_sched,
             SleepMode::Deep {
@@ -291,5 +308,32 @@ mod tests {
                 low_battery_cutoff: false,
             }
         );
+
+        // Sub-minute remainder is subtracted so sleeping at 16:59:55 for 17:00 wakes in 5 s.
+        cfg.schedule.on_minute = 17 * 60;
+        assert_eq!(
+            compute_next_wake_ms(&cfg, true, 16 * 60 + 59, 55_000),
+            Some(5_000)
+        );
+    }
+
+    #[test]
+    fn low_battery_cutoff_overrides_force_on() {
+        let mut seq = PowerSequencer::new();
+        seq.set_override(BoostOverride::ForceOn);
+        assert_eq!(seq.step(false, false, 0), PowerAction::EnableBoost);
+        assert_eq!(seq.step(false, false, BOOST_SETTLE_MS), PowerAction::None);
+        assert!(seq.can_transmit_leds());
+
+        // Low-battery cutoff forces blackout + disable even with ForceOn active.
+        assert_eq!(
+            seq.step(true, true, 20),
+            PowerAction::BlackoutBeforeBoostOff
+        );
+        assert_eq!(
+            seq.step(true, true, 20 + BOOST_SHUTDOWN_DWELL_MS),
+            PowerAction::DisableBoost
+        );
+        assert!(seq.is_rail_off());
     }
 }

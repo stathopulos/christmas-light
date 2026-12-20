@@ -44,6 +44,8 @@ pub struct BatteryReading {
     pub charging_detected: bool,
     /// True once `battery_mv <= low_battery_mv` for `LOW_BATT_DEBOUNCE_SAMPLES` consecutive samples.
     pub low_battery_cutoff: bool,
+    /// True if the most recent ADC conversion succeeded.
+    pub last_sample_ok: bool,
     /// Total valid samples taken since boot.
     pub sample_count: u32,
 }
@@ -58,7 +60,7 @@ pub struct BatteryMonitor {
     /// Fixed-point EMA (`mv * 16`) for smooth voltage readout.
     ema_fp4: u32,
     last_adc_mv: u16,
-    /// Optional per-board linear trim in parts-per-thousand (`1000` = unity, `900..=1100`).
+    /// Optional per-board linear trim in parts-per-thousand (`1000` = unity, `850..=1150`).
     gain_permille: u16,
     /// Consecutive samples at or below the configured low-battery cutoff threshold.
     low_streak: u8,
@@ -70,6 +72,7 @@ pub struct BatteryMonitor {
     trend_last_rise_ms: u64,
     trend_charging: bool,
     last_sample_ms: Option<u64>,
+    last_sample_ok: bool,
     sample_count: u32,
 }
 
@@ -104,6 +107,7 @@ impl BatteryMonitor {
             trend_last_rise_ms: 0,
             trend_charging: false,
             last_sample_ms: None,
+            last_sample_ok: false,
             sample_count: 0,
         }
     }
@@ -135,6 +139,7 @@ impl BatteryMonitor {
     ) -> BatteryReading {
         self.last_adc_mv = adc_mv;
         self.last_sample_ms = Some(now_ms);
+        self.last_sample_ok = true;
         self.sample_count = self.sample_count.saturating_add(1);
 
         let raw_batt_mv = adc_mv_to_battery_mv(adc_mv);
@@ -217,11 +222,13 @@ impl BatteryMonitor {
             battery_pct: battery_mv_to_percent(battery_mv),
             charging_detected: usb_connected || self.trend_charging,
             low_battery_cutoff: self.low_cutoff_latched,
+            last_sample_ok: self.last_sample_ok,
             sample_count: self.sample_count,
         }
     }
 
-    /// Reset low-battery cutoff latch (e.g., after wake or configuration update).
+    /// Reset low-battery cutoff latch (only on USB attachment, verified voltage recovery,
+    /// or explicit cutoff threshold reconfiguration).
     pub fn clear_low_cutoff(&mut self) {
         self.low_streak = 0;
         self.low_cutoff_latched = false;
@@ -237,6 +244,7 @@ impl BatteryMonitor {
     /// Record a failed ADC read timestamp so retries still honor the 1 Hz RC filter spacing.
     pub fn record_sample_error(&mut self, now_ms: u64) {
         self.last_sample_ms = Some(now_ms);
+        self.last_sample_ok = false;
     }
 }
 

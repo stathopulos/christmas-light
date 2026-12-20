@@ -36,6 +36,7 @@ pub struct ButtonStateMachine {
     press_started_at_ms: Option<u64>,
     long_hold_fired: bool,
     factory_reset_fired: bool,
+    suppress_until_release: bool,
     press_count: u32,
 }
 
@@ -54,6 +55,7 @@ impl ButtonStateMachine {
             press_started_at_ms: None,
             long_hold_fired: false,
             factory_reset_fired: false,
+            suppress_until_release: false,
             press_count: 0,
         }
     }
@@ -64,6 +66,22 @@ impl ButtonStateMachine {
 
     pub const fn press_count(&self) -> u32 {
         self.press_count
+    }
+
+    /// Consume the physical press that woke the device from GPIO sleep so releasing `SW1`
+    /// does not emit a second short-press toggle.
+    pub fn consume_wake_press(&mut self, raw_pressed: bool, now_ms: u64) {
+        self.raw_state = raw_pressed;
+        self.raw_changed_at_ms = now_ms;
+        self.press_started_at_ms = None;
+        self.long_hold_fired = false;
+        self.factory_reset_fired = false;
+        if raw_pressed || self.debounced_pressed {
+            self.debounced_pressed = true;
+            self.suppress_until_release = true;
+        } else {
+            self.suppress_until_release = false;
+        }
     }
 
     /// Feed the current raw button reading (`true` = `SW1` pressed / `IO9` LOW) at `now_ms`.
@@ -85,12 +103,16 @@ impl ButtonStateMachine {
                 self.press_count = self.press_count.saturating_add(1);
                 return None;
             } else {
-                // Released: emit short or medium release event if long hold hasn't already fired
+                // Released: suppress if this press was already consumed by a GPIO wake
                 let held_ms = self
                     .press_started_at_ms
                     .take()
                     .map(|start| now_ms.saturating_sub(start))
                     .unwrap_or(0);
+                if self.suppress_until_release {
+                    self.suppress_until_release = false;
+                    return None;
+                }
                 if self.factory_reset_fired || self.long_hold_fired {
                     return None;
                 }

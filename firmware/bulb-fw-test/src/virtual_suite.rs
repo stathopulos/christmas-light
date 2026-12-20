@@ -9,7 +9,7 @@ use bulb_core::{
 use bulb_fw_core::{
     build_adv_data, build_scan_response, parse_advertising_packets, BoardHal, ResetReason,
     SleepMode, WakeEvent, ADV_FLAGS_LE_ONLY, BLE_SLEEP_FLUSH_GRACE_MS, BOOST_SETTLE_MS,
-    MAX_LEGACY_ADV_LEN, SAVE_DEBOUNCE_MS,
+    BOOST_SHUTDOWN_DWELL_MS, MAX_LEGACY_ADV_LEN, SAVE_DEBOUNCE_MS,
 };
 use bulb_fw_sim::{FlashFault, VirtualBoard};
 use serde_json::json;
@@ -87,6 +87,7 @@ pub fn run_virtual_tests() -> TestReport {
                 if board.app.frames_transmitted() == 0 {
                     return Err("no LED frames transmitted after settle window".into());
                 }
+                let power_off_ms = board.now_ms();
                 board
                     .send_ble_command(&Command::SetPower { on: false })
                     .map_err(|e| e.to_string())?;
@@ -94,12 +95,40 @@ pub fn run_virtual_tests() -> TestReport {
                 if board.app.boost_enabled() {
                     return Err("BOOST_EN remained HIGH after power-off".into());
                 }
+                let black_ts = board
+                    .app
+                    .hal()
+                    .last_black_frame_at_ms()
+                    .ok_or("no black LED frame transmitted before boost shutdown")?;
+                let boost_off_ts = board
+                    .app
+                    .hal()
+                    .last_boost_disabled_at_ms()
+                    .ok_or("boost disable timestamp not recorded")?;
+                if black_ts < power_off_ms {
+                    return Err(format!(
+                        "black frame timestamp ({black_ts}ms) preceded power-off ({power_off_ms}ms)"
+                    ));
+                }
+                if boost_off_ts < black_ts.saturating_add(BOOST_SHUTDOWN_DWELL_MS) {
+                    return Err(format!(
+                        "boost disabled at {boost_off_ts}ms before blackout dwell completed (black={black_ts}ms, dwell={BOOST_SHUTDOWN_DWELL_MS}ms)"
+                    ));
+                }
                 if !board.app.hal().violations.is_empty() {
                     return Err(format!("rail violations: {:?}", board.app.hal().violations));
                 }
                 Ok((
-                    format!("settle={}ms vout=4950mV violations=0", BOOST_SETTLE_MS),
-                    Some(json!({"settle_ms": BOOST_SETTLE_MS, "violations": 0})),
+                    format!(
+                        "settle={}ms blackout={}ms boost_off={}ms vout=4950mV violations=0",
+                        BOOST_SETTLE_MS, black_ts, boost_off_ts
+                    ),
+                    Some(json!({
+                        "settle_ms": BOOST_SETTLE_MS,
+                        "blackout_ms": black_ts,
+                        "boost_off_ms": boost_off_ts,
+                        "violations": 0
+                    })),
                 ))
             },
         ),
@@ -139,7 +168,7 @@ pub fn run_virtual_tests() -> TestReport {
             for y in 0..3u8 {
                 for x in 0..3u8 {
                     let idx = xy_to_index(x, y).ok_or("bad coord")?;
-                    grid[idx] = Rgbw::new(30 + x * 45, 25 + y * 45, (idx as u8) * 20, 0);
+                    grid[idx] = Rgbw::new(10 + x * 40, 15 + y * 40, (idx as u8) * 10, 0);
                 }
             }
             board
@@ -156,8 +185,23 @@ pub fn run_virtual_tests() -> TestReport {
                 .map_err(|e| e.to_string())?;
             board.advance(25, 5);
             let phys = board.app.hal().physical_leds();
-            if phys != board.app.last_rendered_frame() {
-                return Err("decoded wire frame diverged from rendered frame".into());
+            // Independent literal wire order from pcb/leds/leds.kicad_pcb:
+            // LED9(2,2) -> LED8(2,1) -> LED7(2,0) -> LED6(1,0) -> LED5(1,1) -> LED4(1,2) -> LED3(0,2) -> LED2(0,1) -> LED1(0,0).
+            let expected_wire = [
+                Rgbw::new(90, 95, 0, 0),
+                Rgbw::new(90, 55, 10, 0),
+                Rgbw::new(90, 15, 20, 0),
+                Rgbw::new(50, 15, 30, 0),
+                Rgbw::new(50, 55, 40, 0),
+                Rgbw::new(50, 95, 50, 0),
+                Rgbw::new(10, 95, 60, 0),
+                Rgbw::new(10, 55, 70, 0),
+                Rgbw::new(10, 15, 80, 0),
+            ];
+            if phys != expected_wire {
+                return Err(format!(
+                    "decoded wire frame diverged from expected serpentine literals: got {phys:?}, expected {expected_wire:?}"
+                ));
             }
             Ok((
                 "LED9(2,2)..LED5(1,1)..LED1(0,0) verified bit-for-bit on wire".into(),
@@ -247,7 +291,7 @@ pub fn run_virtual_tests() -> TestReport {
                 board.advance(20, 4);
                 board
                     .send_ble_command(&Command::SetName {
-                        name: BulbName::from_str_trunc("test Persist"),
+                        name: BulbName::from_str_trunc("Test Persist"),
                     })
                     .map_err(|e| e.to_string())?;
                 board.advance(SAVE_DEBOUNCE_MS + 100, 100);
@@ -267,7 +311,7 @@ pub fn run_virtual_tests() -> TestReport {
                 let _ = board.app.flush_storage_now(false);
 
                 let rebooted = board.reboot(ResetReason::Brownout);
-                if rebooted.app.state().name.as_str() != "test Persist"
+                if rebooted.app.state().name.as_str() != "Test Persist"
                     || rebooted.app.storage_stats().sequence != good_seq
                 {
                     return Err(
