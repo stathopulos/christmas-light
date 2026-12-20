@@ -9,22 +9,21 @@ pub fn framework() -> Result {
     }
     let mut xcode = Command::new("xcodebuild");
     xcode.arg("-create-xcframework");
+    let mut build = cargo(&[
+        "build",
+        "--locked",
+        "-p",
+        "bulb-ffi",
+        "--release",
+        "--target-dir",
+        "target",
+    ]);
     for target in [
         "aarch64-apple-ios",
         "aarch64-apple-ios-sim",
         "aarch64-apple-darwin",
     ] {
-        run(&mut cargo(&[
-            "build",
-            "--locked",
-            "-p",
-            "bulb-ffi",
-            "--release",
-            "--target",
-            target,
-            "--target-dir",
-            "target",
-        ]))?;
+        build.args(["--target", target]);
         xcode.args([
             "-library",
             &format!("target/{target}/release/libbulb_ffi.a"),
@@ -32,6 +31,8 @@ pub fn framework() -> Result {
             "crates/bulb-ffi/include",
         ]);
     }
+
+    run(&mut build)?;
 
     // Keep the working framework until its replacement has been built.
     let dir = Path::new("apps/ios/Frameworks");
@@ -80,15 +81,52 @@ fn failed_install_restores_previous_framework() {
 
 pub fn check() -> Result {
     framework()?;
-    run(Command::new("swift").args(["test", "--package-path", "apps/ios"]))?;
+    // SwiftPM and Xcode read the same framework but use separate build directories.
+    let mut tests = Command::new("swift")
+        .args(["test", "--package-path", "apps/ios"])
+        .spawn()?;
+    let build = build_app(
+        "apps/ios/build/CI",
+        "Debug",
+        "generic/platform=iOS Simulator",
+    );
+    // Reap the test process even when the simulator build fails.
+    let status = tests.wait()?;
+    if !status.success() {
+        return Err(format!("swift test exited with {status}").into());
+    }
+    build
+}
+
+fn build_app(derived_data: &str, configuration: &str, destination: &str) -> Result {
     run(Command::new("xcodebuild").args([
         "-project",
         "apps/ios/ChristmasBulb.xcodeproj",
         "-scheme",
         "ChristmasBulb",
+        "-derivedDataPath",
+        derived_data,
+        "-configuration",
+        configuration,
         "-destination",
-        "generic/platform=iOS Simulator",
+        destination,
         "CODE_SIGNING_ALLOWED=NO",
+        "COMPILER_INDEX_STORE_ENABLE=NO",
         "build",
     ]))
+}
+
+pub fn package_device() -> Result {
+    let dir = "apps/ios/build/Device";
+    build_app(dir, "Release", "generic/platform=iOS")?;
+    let app = Path::new(dir).join("Build/Products/Release-iphoneos/ChristmasBulb.app");
+    let stage = tempfile::tempdir_in("target")?;
+    let payload = stage.path().join("Payload/ChristmasBulb.app");
+    run(Command::new("ditto").arg("--norsrc").arg(app).arg(&payload))?;
+    let name = "ChristmasBulb-unsigned.ipa";
+    run(Command::new("zip")
+        .current_dir(stage.path())
+        .args(["-qry", name, "Payload"]))?;
+    fs::rename(stage.path().join(name), Path::new("target").join(name))?;
+    Ok(())
 }

@@ -15,6 +15,7 @@
 		AA0000030000000000000001 /* ChristmasBulbApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChristmasBulbApp.swift; sourceTree = "<group>"; };
 		AA0000030000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000030000000000000003 /* ChristmasBulb.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ChristmasBulb.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000030000000000000004 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -32,6 +33,7 @@
 		AA0000050000000000000001 = {
 			isa = PBXGroup;
 			children = (
+				AA0000030000000000000004 /* Debug.xcconfig */,
 				AA0000050000000000000002 /* App */,
 				AA0000050000000000000003 /* Products */,
 			);
@@ -181,6 +183,7 @@
 		};
 		AA00000D0000000000000003 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = AA0000030000000000000004 /* Debug.xcconfig */;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -193,7 +196,6 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.christmasbulb.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
