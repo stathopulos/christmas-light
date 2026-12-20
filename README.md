@@ -18,7 +18,7 @@ Choose the bulb name to switch simulators, connect over Bluetooth or join a simu
 
 Use **Presets → Save current** to store a look in one of eight slots. **Timer** includes a sleep countdown, fade and daily schedule. Open settings next to the power button to rename or identify a bulb, check its battery or run a command.
 
-To run the web controller locally, build with `cargo xtask web`, then serve the bundle with `python3 -m http.server 8080 --bind 127.0.0.1 --directory crates/bulb-web/dist`. Open [the controller](http://127.0.0.1:8080/). See [builds and downloads](docs/builds.md) for prerequisites and iPhone setup.
+Try the hosted [web controller](https://stathopulos.github.io/christmas-light/) in your browser (supports simulated bulbs and Web Bluetooth over HTTPS). To run it locally instead, build with `cargo xtask web`, then serve the bundle with `python3 -m http.server 8080 --bind 127.0.0.1 --directory crates/bulb-web/dist` and open [http://127.0.0.1:8080/](http://127.0.0.1:8080/). See [builds and downloads](docs/builds.md) for prerequisites and iPhone setup.
 
 ## Build requirements
 
