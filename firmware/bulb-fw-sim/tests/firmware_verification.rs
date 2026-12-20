@@ -306,7 +306,7 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
     board
         .send_ble_command(&Command::SyncClock {
             local_minute_of_day: 16 * 60 + 59,
-            unix_secs: 1_766_200_000,
+            unix_secs: 1_766_199_960, // exact minute boundary (:00)
         })
         .unwrap();
     board
@@ -740,7 +740,7 @@ fn scheduled_wake_subtracts_sub_minute_time() {
     board
         .send_ble_command(&Command::SyncClock {
             local_minute_of_day: 16 * 60 + 59,
-            unix_secs: 1_766_200_000,
+            unix_secs: 1_766_200_000, // :40 past the minute
         })
         .unwrap();
     board
@@ -760,8 +760,17 @@ fn scheduled_wake_subtracts_sub_minute_time() {
         })
         .unwrap();
 
-    // Advance 55 s to 16:59:55, then check planned wake interval (~5 s, not 60 s).
-    board.advance(55_000, 500);
+    // Immediately at 16:59:40, planned wake interval is 20 s (not 60 s).
+    assert_eq!(
+        board.app.planned_sleep_mode(),
+        SleepMode::Deep {
+            wake_after_ms: Some(20_000),
+            low_battery_cutoff: false,
+        }
+    );
+
+    // Advance 15 s to 16:59:55 -> planned wake interval is 5 s.
+    board.advance(15_000, 500);
     assert_eq!(
         board.app.planned_sleep_mode(),
         SleepMode::Deep {
@@ -825,9 +834,13 @@ fn console_hw_boost_off_reports_rail_state_and_hw_sleep_deep_waits_for_tx_flush(
     let (ok, status_out) = board.console_cmd("hw boost");
     assert!(ok && status_out.contains("io6=0") && status_out.contains("rail=Off"));
 
-    // With LEDs already off, `hw sleep deep` waits CONSOLE_SLEEP_FLUSH_GRACE_MS before sleeping.
+    // With LEDs already off, `hw sleep deep` refreshes cached GATT State immediately and waits
+    // CONSOLE_SLEEP_FLUSH_GRACE_MS before entering hardware sleep.
     let (ok, sleep_out) = board.console_cmd("hw sleep deep 5");
     assert!(ok && sleep_out.contains("OK sleep_scheduled=deep"));
+    assert!(!board.read_ble_state().unwrap().power);
+    assert!(board.read_ble_telemetry().unwrap().is_sleeping);
+    assert!(board.app.gatt_snapshot().state_dirty);
     board.advance(CONSOLE_SLEEP_FLUSH_GRACE_MS / 2, 5);
     assert!(
         board.app.hal().sleep_log.is_empty(),
@@ -870,6 +883,47 @@ fn gatt_notification_ack_preserves_newer_dirty_flag() {
         .acknowledge_gatt_notifications(Some((new_seq, false)), None, None);
     assert!(!board.app.gatt_snapshot().state_dirty);
     assert_eq!(board.app.ble_stats().state_notifications, 1);
+}
+
+#[test]
+fn changing_ble_wake_interval_while_sleeping_clears_standby_deadline() {
+    let mut board = VirtualBoard::new();
+    board.app.hal_mut().next_light_sleep_wake = WakeEvent::BleOrConsole;
+    board.advance(20, 4);
+
+    let mut cfg = board.app.state().sleep;
+    cfg.wake_on_button = true;
+    cfg.ble_wake_interval_secs = 30;
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep: cfg })
+        .unwrap();
+    board
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
+        .unwrap();
+    board.advance(20, 4);
+    assert!(board.app.is_sleeping());
+    assert!(!board.app.should_ble_advertise(board.now_ms()));
+
+    // Setting ble_wake_interval_secs to 0 cancels the previously queued 30 s standby window.
+    cfg.ble_wake_interval_secs = 0;
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep: cfg })
+        .unwrap();
+    board.advance(40_000, 1_000);
+    assert!(
+        !board.app.should_ble_advertise(board.now_ms()),
+        "queued standby BLE wake window fired after interval was set to 0"
+    );
+
+    // Changing to a non-zero interval recalculates from now_ms and opens a fresh wake window.
+    cfg.ble_wake_interval_secs = 5;
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep: cfg })
+        .unwrap();
+    board.advance(20, 10);
+    assert!(!board.app.should_ble_advertise(board.now_ms()));
+    board.advance(5_000, 500);
+    assert!(board.app.should_ble_advertise(board.now_ms()));
 }
 
 #[test]

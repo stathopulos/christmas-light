@@ -45,7 +45,8 @@ pub async fn usb_console_task(
                             execute_console_line(&mut guard, line, now_ms, &mut resp);
                             let now_adv = guard.should_ble_advertise(now_ms);
                             if now_adv != prev_adv
-                                || (!guard.ble_stats().connected
+                                || (now_adv
+                                    && !guard.ble_stats().connected
                                     && guard.gatt_snapshot().adv_name_dirty)
                             {
                                 BLE_ADV_CTRL.signal(());

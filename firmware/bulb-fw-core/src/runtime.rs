@@ -536,6 +536,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn apply_command(&mut self, cmd: Command, now_ms: u64) {
         let prev_name = self.bulb.state.name;
         let prev_low_mv = self.bulb.state.sleep.low_battery_mv;
+        let prev_ble_wake_secs = self.bulb.state.sleep.ble_wake_interval_secs;
         let persists = !matches!(
             cmd,
             Command::RequestState | Command::Identify | Command::SyncClock { .. }
@@ -546,8 +547,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             self.test_led_override = None;
         }
 
-        if matches!(cmd, Command::SyncClock { .. }) {
-            self.clock_sub_minute_ms = 0;
+        if let Command::SyncClock { unix_secs, .. } = cmd {
+            self.clock_sub_minute_ms = ((unix_secs % 60) * 1000) as u16;
         }
         if matches!(cmd, Command::SleepNow { .. }) {
             self.ble_wake_window = BleWakeWindow::Inactive;
@@ -563,6 +564,12 @@ impl<H: BoardHal> FirmwareApp<H> {
         if let Command::SetSleepConfig { sleep } = cmd {
             if sleep.low_battery_mv != prev_low_mv {
                 self.battery.clear_low_cutoff();
+            }
+            if sleep.ble_wake_interval_secs != prev_ble_wake_secs {
+                self.standby_next_ble_wake_ms = None;
+                if sleep.ble_wake_interval_secs == 0 {
+                    self.ble_wake_window = BleWakeWindow::Inactive;
+                }
             }
         }
 
@@ -688,6 +695,10 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.standby_next_ble_wake_ms = None;
         self.bulb
             .apply_command(Command::SleepNow { fade_out_secs: 0 });
+        self.force_frame_tx = true;
+        self.refresh_gatt_state();
+        self.refresh_gatt_telemetry();
+        self.refresh_gatt_frame_at(now_ms);
     }
 
     /// Execute one deterministic firmware loop iteration at monotonic timestamp `now_ms`.
@@ -845,7 +856,7 @@ impl<H: BoardHal> FirmwareApp<H> {
 
             // In active-idle standby (WakeEvent::BleOrConsole), periodically open the BLE wake
             // advertising window on the configured `ble_wake_interval_secs` cadence.
-            if !urgent {
+            if !urgent && self.bulb.state.sleep.ble_wake_interval_secs > 0 {
                 if let Some(wake_at) = self.standby_next_ble_wake_ms {
                     if now_ms >= wake_at {
                         self.standby_next_ble_wake_ms = None;

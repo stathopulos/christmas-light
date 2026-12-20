@@ -154,7 +154,9 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
             {
                 let should_adv = guard.should_ble_advertise(now_ms);
                 let connected = guard.ble_stats().connected;
-                if should_adv != last_should_adv || (!connected && outcome.adv_name_changed) {
+                if should_adv != last_should_adv
+                    || (should_adv && !connected && outcome.adv_name_changed)
+                {
                     last_should_adv = should_adv;
                     BLE_ADV_CTRL.signal(());
                 }
@@ -163,7 +165,8 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
             let _ = outcome;
             guard.is_sleeping()
         };
-        let period_ms = if sleeping { 100 } else { LED_FRAME_INTERVAL_MS };
+        // Poll at 20 ms during active-idle standby so short SW1 presses pass 30 ms debounce cleanly.
+        let period_ms = if sleeping { 20 } else { LED_FRAME_INTERVAL_MS };
         Timer::after(Duration::from_millis(period_ms)).await;
     }
 }

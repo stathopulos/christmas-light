@@ -76,6 +76,20 @@ impl SerialConsole {
     }
 }
 
+fn parse_button_response(resp: &str) -> Option<(bool, u32)> {
+    let line = resp.lines().find(|l| l.trim_start().starts_with("OK "))?;
+    let mut raw_pressed = None;
+    let mut press_count = None;
+    for tok in line.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("raw_pressed=") {
+            raw_pressed = v.parse::<bool>().ok();
+        } else if let Some(v) = tok.strip_prefix("press_count=") {
+            press_count = v.parse::<u32>().ok();
+        }
+    }
+    Some((raw_pressed?, press_count?))
+}
+
 fn prompt_yes_no(question: &str) -> bool {
     print!("[INTERACTIVE] {question} [y/N]: ");
     let _ = io::stdout().flush();
@@ -294,17 +308,20 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
     });
     match btn_res {
         Ok((before, Some(after))) => {
-            let changed = before.trim() != after.trim() && after.contains("OK ");
+            let passed = matches!(
+                (parse_button_response(&before), parse_button_response(&after)),
+                (Some((_, c0)), Some((false, c1))) if c1 > c0
+            );
             cases.push(TestCaseResult {
                 id: "USB-05".into(),
                 name: "SW1 tactile switch (IO9)".into(),
-                passed: changed,
+                passed,
                 duration_ms: t0.elapsed().as_millis() as u64,
                 detail: format!("before='{}' after='{}'", before.trim(), after.trim()),
                 metrics: None,
             });
         }
-        Ok((before, None)) if before.contains("OK ") && before.contains("raw_pressed=false") => {
+        Ok((before, None)) if matches!(parse_button_response(&before), Some((false, _))) => {
             cases.push(TestCaseResult {
                 id: "USB-05".into(),
                 name: "SW1 tactile switch (IO9)".into(),
@@ -386,4 +403,22 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
         port_path,
         cases,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hw_button_response_fields() {
+        assert_eq!(
+            parse_button_response("OK raw_pressed=false debounced_pressed=false press_count=3\n"),
+            Some((false, 3))
+        );
+        assert_eq!(
+            parse_button_response("OK raw_pressed=true debounced_pressed=true press_count=4\n"),
+            Some((true, 4))
+        );
+        assert_eq!(parse_button_response("ERR bad"), None);
+    }
 }

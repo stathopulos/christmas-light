@@ -93,20 +93,22 @@ Wait until after Step 5 (battery or bench supply and LED board connected) to run
 
 ## Step 5: Battery, Charger, and ADC Calibration
 
-1. Connect a current-limited, isolated bench supply (`3.80 V`, `1.5 A` limit) to `J1` (`+BATT`) and `J2` (`-BATT`).
-   - **Warning:** Do not short `J2` (`-BATT`) to `GND`; they are on opposite sides of `U6` (`XB7608AJ`) and bridging them bypasses battery protection. If `U6` starts latched off, apply USB `VBUS` briefly to wake it.
-   - **Warning:** Before connecting USB-C charging power while a bench supply is connected to `J1`/`J2`, pull `TP5` (`/CH_EN`) to `3.3 V` to disable `BQ25302` charging, or use an isolated supply rated for reverse current (or a series blocking diode). Otherwise `U1` will try to push charge current back into the bench supply.
-2. Send `hw adc` over USB and compare `batt_mv` with your multimeter voltage across `J1`–`J5`.
+1. Disconnect USB-C first.
+   - **Warning:** Do not connect USB-C charging power while a bench supply is connected to `J1`/`J2` unless you pull `TP5` (`/CH_EN`) to `3.3 V` to disable `BQ25302` charging, or use an isolated supply rated for reverse current (or a series blocking diode). Otherwise `U1` will try to push charge current back into the bench supply.
+   - **Warning:** Do not short `J2` (`-BATT`) to `GND`; they are on opposite sides of `U6` (`XB7608AJ`) and bridging them bypasses battery protection.
+   - Connect a current-limited, isolated bench supply (`3.80 V`, `1.5 A` limit) to `J1` (`+BATT`) and `J2` (`-BATT`). If `U6` starts latched off, apply USB `VBUS` briefly (with `/CH_EN` pulled to `3.3 V` or reverse-current protection in place) to wake it.
+2. Reconnect USB-C (keeping `/CH_EN` at `3.3 V` or reverse-current protection active). Send `hw adc` over USB and compare `batt_mv` with your multimeter voltage across `J1`–`J5`.
    - If the error is more than `15 mV`, calculate `permille = round(1000 * dmm_mv / reported_mv)` and save it:
      ```text
      hw adc cal <permille>
      hw flash save
      ```
 3. Check low-battery shutdown:
-   - Disconnect USB. Lower the bench supply to `3.15 V` and wait about 8 seconds (5 samples).
+   - Disconnect USB-C. Lower the bench supply to `3.15 V` and wait about 15 seconds (filter settling plus 5 samples).
    - Check that the LEDs turn off (`BOOST_EN = LOW`) and the ESP32-C3 enters Deep Sleep above the `XB7608AJ` cutoff (`~2.4 V`).
 4. Check charging and power path:
-   - Connect a partly discharged Li-ion cell (`~3.7 V`) to `J1`/`J2`. Plug in USB-C (`5 V`).
+   - Disconnect the bench supply and USB-C.
+   - Connect a partly discharged Li-ion cell (`~3.7 V`) to `J1`/`J2`. Plug in USB-C (`5 V`) and release `TP5` (`/CH_EN`) so `R7` pulls it LOW.
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
 5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
    ```bash

@@ -161,7 +161,7 @@ impl<'d> Esp32C3Board<'d> {
     }
 
     /// Construct the ESP32-C3 board bundle for Espressif QEMU (`-M esp32c3`), using real
-    /// GPIO, SPI NOR flash (`bulb_cfg`), RTC-FAST retention, LowPower, and TIMG1 WDT while
+    /// GPIO, SPI NOR flash (`bulb_cfg`), LowPower, and TIMG1 WDT while
     /// bypassing GP-SPI2 and analog ADC peripherals not modeled by QEMU.
     #[cfg(feature = "qemu")]
     pub fn init_qemu(

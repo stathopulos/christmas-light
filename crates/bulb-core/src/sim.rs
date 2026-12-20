@@ -139,10 +139,10 @@ impl VirtualBulb {
             }
             Command::SyncClock {
                 local_minute_of_day,
-                unix_secs: _,
+                unix_secs,
             } => {
                 self.local_minute_of_day = local_minute_of_day % 1440;
-                self.clock_ms_acc = 0;
+                self.clock_ms_acc = (unix_secs % 60) * 1000;
                 self.clock_synced = true;
                 self.last_schedule_minute = None;
             }

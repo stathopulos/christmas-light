@@ -254,6 +254,26 @@ mod tests {
     }
 
     #[test]
+    fn sync_clock_preserves_sub_minute_seconds() {
+        let mut sim = VirtualBulb::default();
+        sim.apply_command(Command::SetPower { on: false });
+        sim.state.sleep.schedule = DailySchedule {
+            enabled: true,
+            on_minute: 17 * 60,
+            off_minute: 23 * 60,
+        };
+        sim.apply_command(Command::SyncClock {
+            local_minute_of_day: 16 * 60 + 59,
+            unix_secs: 1_766_200_000, // :40 past the minute
+        });
+        sim.tick(19_000);
+        assert!(!sim.state.power);
+        sim.tick(1_000);
+        assert!(sim.state.power);
+        assert_eq!(sim.local_minute_of_day, 17 * 60);
+    }
+
+    #[test]
     fn fire_pattern_has_spatial_variation_across_rows() {
         let mut state = BulbState {
             mode: LightMode::Builtin {
