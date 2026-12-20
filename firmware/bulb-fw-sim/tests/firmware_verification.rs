@@ -1,89 +1,30 @@
-//! Comprehensive pre-silicon verification suite for the Rev A Christmas Bulb firmware.
+//! Deep host-simulated verification tests for the Rev A Christmas Bulb firmware.
 //!
-//! Exercises the exact `bulb-fw-core` firmware runtime against the physics-level `VirtualPcbHal`,
-//! including SKC6812RGBW-WS waveform decoding, TPS61023 boost rail interlock checking,
-//! NOR flash power-loss injection, ADC RC filtering, switch contact bounce, BLE GATT & advertising
-//! conformance, USB DVT console, WebSocket `bulb-client` end-to-end interop, and a 24h soak test.
+//! Complements the 12-case `bulb-dvt virtual` suite with deep sweeps and regression checks:
+//! all-9-pattern wire timing/power-cap sweep, all-16-opcode GATT + malformed fuzzing + immediate
+//! frame freshness, multi-offset & mid-erase NOR power-loss recovery, all-4-button gestures,
+//! deep-sleep reset-and-wake clock/schedule/BLE-window recovery, USB console + deferred reboot,
+//! live WebSocket `bulb-client` interop, and a 24-hour soak test.
 
 use bulb_client::{BulbController, WsSimTransport};
 use bulb_core::{
-    estimate_led_current_ma, index_to_xy, xy_to_index, BuiltinPattern, BulbName, Command,
-    CustomPattern, CustomStop, DailySchedule, LightMode, PaintMotion, Rgbw, SleepConfig,
-    TransitionMode, LED_COUNT, MAX_CUSTOM_STOPS,
+    estimate_led_current_ma, BuiltinPattern, BulbName, Command, CustomPattern, CustomStop,
+    DailySchedule, LightMode, Rgbw, SleepConfig, TransitionMode, LED_COUNT, MAX_CUSTOM_STOPS,
 };
 use bulb_fw_core::{
-    build_adv_data, build_scan_response, parse_advertising_packets, BoardHal, ResetReason,
-    SleepMode, WakeEvent, ADV_FLAGS_LE_ONLY, BOOST_SETTLE_MS, MAX_LEGACY_ADV_LEN, SAVE_DEBOUNCE_MS,
+    BoardHal, ResetReason, SleepMode, WakeEvent, BLE_SLEEP_FLUSH_GRACE_MS, BLE_WAKE_WINDOW_MS,
+    SAVE_DEBOUNCE_MS,
 };
 use bulb_fw_sim::{build_router, FirmwareSimServer, FlashFault, VirtualBoard};
 
 #[test]
-fn boost_rail_sequencing_and_zero_interlock_violations() {
-    let mut board = VirtualBoard::new();
-
-    // Immediately after boot, boost must be OFF until step() initiates sequencing
-    assert!(!board.app.boost_enabled());
-    assert_eq!(board.app.hal().physical_leds(), [Rgbw::BLACK; LED_COUNT]);
-
-    // Step 1 ms: boost turns on, but LEDs must NOT transmit yet (TPS61023 settling)
-    board.advance(1, 1);
-    assert!(board.app.boost_enabled());
-    assert_eq!(board.app.frames_transmitted(), 0);
-    assert!(board.app.hal().violations.is_empty());
-
-    // Advance past BOOST_SETTLE_MS (8 ms): first SK6812 frame transmits cleanly
-    board.advance(BOOST_SETTLE_MS + 2, 1);
-    assert!(board.app.frames_transmitted() >= 1);
-    assert!(board.app.hal().violations.is_empty());
-    let phys = board.app.hal().physical_leds();
-    assert!(phys.iter().all(|p| p.w > 100)); // default WARM_WHITE
-
-    // Turn bulb OFF: must send black frame, dwell, then cut BOOST_EN with zero violations
-    board
-        .send_ble_command(&Command::SetPower { on: false })
-        .unwrap();
-    board.advance(10, 1);
-    assert!(!board.app.boost_enabled());
-    assert_eq!(board.app.hal().physical_leds(), [Rgbw::BLACK; LED_COUNT]);
-    assert!(board.app.hal().violations.is_empty());
-}
-
-#[test]
-fn sk6812_electrical_timing_serpentine_mapping_and_power_cap_across_all_patterns() {
+fn sk6812_power_cap_and_wire_timing_across_all_builtin_patterns() {
     let mut board = VirtualBoard::new();
     board.advance(20, 2);
-
-    // Paint distinct color on each (x, y) grid cell and verify physical wire decoding
-    let mut grid = [Rgbw::BLACK; LED_COUNT];
-    for y in 0..3u8 {
-        for x in 0..3u8 {
-            let idx = xy_to_index(x, y).unwrap();
-            grid[idx] = Rgbw::new(40 + x * 40, 20 + y * 50, (idx as u8) * 15, 10);
-        }
-    }
     board
         .send_ble_command(&Command::SetBrightness { brightness: 255 })
         .unwrap();
-    board
-        .send_ble_command(&Command::SetCustomPattern {
-            custom: CustomPattern::Paint3x3 {
-                leds: grid,
-                motion: PaintMotion::Static,
-                speed: 128,
-            },
-        })
-        .unwrap();
-    board.advance(20, 4);
 
-    let decoded_wave = board.app.hal().last_decoded_waveform().unwrap();
-    assert_eq!(decoded_wave.bit_count, 288);
-    assert!(decoded_wave.reset_low_us >= 300);
-    assert_eq!(decoded_wave.leds, board.app.last_rendered_frame());
-    // Center LED5 is wire index 4 -> (1, 1)
-    assert_eq!(index_to_xy(4), Some((1, 1)));
-    assert!(decoded_wave.leds[4].r > decoded_wave.leds[8].r); // x=1 > x=0
-
-    // Exercise every built-in pattern at max brightness and assert 5V current cap holds on wire
     for pat in BuiltinPattern::ALL {
         board
             .send_ble_command(&Command::SetBuiltinPattern {
@@ -98,36 +39,32 @@ fn sk6812_electrical_timing_serpentine_mapping_and_power_cap_across_all_patterns
             "pattern {pat:?} exceeded power cap on physical SK6812 wire"
         );
     }
-
-    // Max-draw full white (255,255,255,255) must still obey 450 mA cap on physical wire
-    board
-        .send_ble_command(&Command::SetSolidColor {
-            color: Rgbw::new(255, 255, 255, 255),
-        })
-        .unwrap();
-    board.advance(20, 4);
-    assert!(estimate_led_current_ma(&board.app.hal().physical_leds()) <= 450);
     assert!(board.app.hal().violations.is_empty());
 }
 
 #[test]
-fn ble_gatt_all_opcodes_advertising_packets_and_malformed_fuzzing() {
+fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
 
-    // Verify legacy advertising + scan response packet conformance
-    let adv = build_adv_data();
-    assert!(adv.len() <= MAX_LEGACY_ADV_LEN);
-    let (sr, sr_len) = build_scan_response(&board.app.state().name);
-    assert!(sr_len <= MAX_LEGACY_ADV_LEN);
-    let parsed = parse_advertising_packets(&adv, &sr[..sr_len]).unwrap();
-    assert_eq!(parsed.flags, Some(ADV_FLAGS_LE_ONLY));
-    assert_eq!(
-        parsed.service_uuid_be,
-        Some(bulb_core::protocol::SERVICE_UUID_BYTES)
-    );
+    // CHAR_FRAME_UUID must immediately reflect new color/power before the next 16 ms LED tick (S6)
+    board
+        .send_ble_command(&Command::SetBrightness { brightness: 255 })
+        .unwrap();
+    board
+        .send_ble_command(&Command::SetSolidColor {
+            color: Rgbw::new(0, 0, 220, 0),
+        })
+        .unwrap();
+    let immediate_blue = board.read_ble_frame().unwrap();
+    assert!(immediate_blue.iter().all(|c| c.b > 150 && c.r == 0));
 
-    // Exercise all 16 command opcodes through real binary encoding -> GATT write -> GATT read
+    board
+        .send_ble_command(&Command::SetPower { on: false })
+        .unwrap();
+    assert_eq!(board.read_ble_frame().unwrap(), [Rgbw::BLACK; LED_COUNT]);
+
+    // Sweep all 16 command opcodes through real binary encode -> GATT write -> GATT read
     let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
     stops[0] = CustomStop {
         color: Rgbw::rgb(255, 0, 0),
@@ -196,24 +133,17 @@ fn ble_gatt_all_opcodes_advertising_packets_and_malformed_fuzzing() {
     assert_eq!(decoded_state.name.as_str(), "Front Porch Giant Bulb");
     assert_eq!(decoded_state.power_limit_ma, 400);
     assert_eq!(decoded_state.battery_capacity_mah, 6000);
-    assert!(board.app.gatt_snapshot().adv_name_dirty);
 
-    // Dynamic Scan Response reflects renamed bulb and fits in 31 bytes
-    let (sr2, sr2_len) = build_scan_response(&decoded_state.name);
-    let parsed2 = parse_advertising_packets(&adv, &sr2[..sr2_len]).unwrap();
-    assert_eq!(parsed2.local_name, Some(decoded_state.name));
-
-    // Malformed, truncated, wrong-version, and invalid-opcode packets must cleanly fail without panics
     let malformed: &[&[u8]] = &[
         &[],
         &[0x01],
-        &[0x02, 0x01, 0x01],           // unsupported protocol version
-        &[0x01, 0xFF],                 // invalid opcode
-        &[0x01, 0x03, 10, 20],         // truncated RGBW
-        &[0x01, 0x0B, 99],             // out-of-range preset slot
-        &[0x01, 0x0A, 25, b'a', b'b'], // name > 24 bytes
-        &[0x01, 0x0A, 2, 0xFF, 0xFE],  // invalid UTF-8
-        &[0x01, 0x09, 0xFF, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0], // minute >= 1440
+        &[0x02, 0x01, 0x01],
+        &[0x01, 0xFF],
+        &[0x01, 0x03, 10, 20],
+        &[0x01, 0x0B, 99],
+        &[0x01, 0x0A, 25, b'a', b'b'],
+        &[0x01, 0x0A, 2, 0xFF, 0xFE],
+        &[0x01, 0x09, 0xFF, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0],
     ];
     for pkt in malformed {
         assert!(board.write_gatt_raw(pkt).is_err());
@@ -226,41 +156,21 @@ fn ble_gatt_all_opcodes_advertising_packets_and_malformed_fuzzing() {
 }
 
 #[test]
-fn nor_flash_persistence_wear_leveling_and_power_loss_crash_recovery() {
+fn nor_flash_wear_leveling_multi_offset_torn_writes_and_mid_erase_recovery() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
 
-    // Configure custom state + preset and wait past deferred save debounce (2s)
     board
         .send_ble_command(&Command::SetName {
             name: BulbName::from_str_trunc("Garage Roof"),
         })
         .unwrap();
     board
-        .send_ble_command(&Command::SetSolidColor {
-            color: Rgbw::new(200, 50, 10, 80),
-        })
-        .unwrap();
-    board
         .send_ble_command(&Command::SavePreset { slot: 7 })
         .unwrap();
     board.advance(SAVE_DEBOUNCE_MS + 100, 100);
-    assert!(board.app.storage_stats().sequence >= 1);
-    assert_eq!(board.app.hal().flash_ref().nor_violations(), 0);
 
-    // Cold reboot must restore exact state, preset slot 7, and increment boot_count
-    let mut board = board.reboot(ResetReason::PowerOn);
-    assert_eq!(board.app.boot_count(), 2);
-    assert_eq!(board.app.state().name.as_str(), "Garage Roof");
-    assert_eq!(
-        board.app.state().mode,
-        LightMode::Solid {
-            color: Rgbw::new(200, 50, 10, 80)
-        }
-    );
-    assert!(board.app.presets()[7].occupied);
-
-    // Stress wear-leveling across 25 saves (wraps sectors A -> B -> A -> B)
+    // Wrap across A/B sectors repeatedly (25 commits -> >= 6 sector erases at 4 slots/sector)
     for i in 0..25u8 {
         board
             .send_ble_command(&Command::SetBrightness {
@@ -271,11 +181,11 @@ fn nor_flash_persistence_wear_leveling_and_power_loss_crash_recovery() {
     }
     let last_good_brightness = board.app.state().brightness;
     let last_good_seq = board.app.storage_stats().sequence;
-    assert!(board.app.hal().flash_ref().total_erases() >= 2);
+    assert!(board.app.hal().flash_ref().total_erases() >= 4);
     assert_eq!(board.app.hal().flash_ref().nor_violations(), 0);
 
-    // Power-loss injection at MULTIPLE byte offsets mid-write: previous valid record must survive!
-    for cut_at in [0usize, 8, 64, 256, 509] {
+    // Power-loss mid-write across representative offsets (header, payload, CRC)
+    for cut_at in [0usize, 16, 256, 512, 1021] {
         board
             .send_ble_command(&Command::SetBrightness { brightness: 13 })
             .unwrap();
@@ -288,14 +198,13 @@ fn nor_flash_persistence_wear_leveling_and_power_loss_crash_recovery() {
             });
         assert!(board.app.flush_storage_now(false).is_err());
 
-        // Reboot immediately after torn write
         board = board.reboot(ResetReason::Brownout);
         assert_eq!(board.app.state().brightness, last_good_brightness);
         assert_eq!(board.app.storage_stats().sequence, last_good_seq);
+        assert!(board.app.presets()[7].occupied);
     }
 
-    // Power-loss injection during sector erase when wrapping to peer sector: current sector survives!
-    // Fill remaining slots in active sector until next save triggers peer erase
+    // Power-loss mid-erase on peer sector when active sector fills up: current sector survives
     while board.app.storage_stats().next_slot < bulb_fw_core::SLOTS_PER_SECTOR {
         board.app.flush_storage_now(true).unwrap();
     }
@@ -313,22 +222,12 @@ fn nor_flash_persistence_wear_leveling_and_power_loss_crash_recovery() {
 }
 
 #[test]
-fn button_bounce_rejection_and_all_four_gestures() {
+fn button_all_four_gestures_and_debounce_timing() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
     assert!(board.app.state().power);
 
-    // 18 ms of rapid mechanical chatter must be ignored
-    for i in 0..9 {
-        board.app.hal_mut().button_pressed = i % 2 == 0;
-        board.advance(2, 1);
-    }
-    board.app.hal_mut().button_pressed = false;
-    board.advance(40, 4);
-    assert!(board.app.state().power);
-    assert_eq!(board.app.button_press_count(), 0);
-
-    // Clean short press (120 ms) toggles power OFF; allow 30 ms debounce + 2 ms boost shutdown dwell
+    // Clean short press toggles power OFF (30 ms debounce + 2 ms boost shutdown dwell)
     board.app.hal_mut().button_pressed = true;
     board.advance(120, 10);
     board.app.hal_mut().button_pressed = false;
@@ -344,17 +243,23 @@ fn button_bounce_rejection_and_all_four_gestures() {
     assert!(board.app.state().power);
     assert_eq!(board.app.state().active_preset, Some(0));
 
-    // Long hold (3.2 s) triggers Identify flash
+    // Long hold (3.2 s) triggers Identify flash (verified by distinct white flash pulse on wire)
+    board
+        .send_ble_command(&Command::SetSolidColor {
+            color: Rgbw::new(10, 0, 0, 0),
+        })
+        .unwrap();
+    board.advance(20, 4);
     board.app.hal_mut().button_pressed = true;
-    board.advance(3_200, 50);
+    board.advance(3_050, 10);
     assert!(
-        board.app.hal().physical_leds().iter().any(|c| c.w == 255)
-            || board.app.frames_transmitted() > 0
+        board.app.hal().physical_leds().iter().any(|c| c.w > 100),
+        "long-hold identify flash never appeared on physical SK6812 wire"
     );
     board.app.hal_mut().button_pressed = false;
     board.advance(50, 10);
 
-    // Customize name, then hold 8.2 s for Factory Reset
+    // Very long hold (8.2 s) performs Factory Reset
     board
         .send_ble_command(&Command::SetName {
             name: BulbName::from_str_trunc("Custom Temp Name"),
@@ -369,83 +274,244 @@ fn button_bounce_rejection_and_all_four_gestures() {
 }
 
 #[test]
-fn low_battery_hysteresis_and_rev_a_light_vs_deep_sleep_policies() {
+fn low_battery_debounce_does_not_trip_on_single_sample() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
-
-    // Normal SleepNow with wake_on_button=true must pick LIGHT SLEEP on Rev A (GPIO9 non-RTC!)
-    board.app.hal_mut().next_light_sleep_wake = WakeEvent::Button;
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
-    board.advance(20, 2);
-    assert!(!board.app.hal().sleep_log.is_empty());
-    assert!(matches!(
-        board.app.hal().sleep_log[0].mode,
-        SleepMode::Light {
-            wake_on_button: true,
-            ..
-        }
-    ));
-    // Button wake immediately woke the bulb back up!
-    assert!(!board.app.is_sleeping());
-    assert!(board.app.state().power);
-
-    // Now simulate battery draining to 3.12 V (below default 3.20 V cutoff)
     board.app.hal_mut().set_battery_ocv_mv(3_120);
     board.advance(2_000, 100);
-    // Still within debounce window -> shouldn't insta-trip on 1 sample
-    let tripped_early = board.app.is_sleeping();
-    // Advance 12 more seconds so EMA settles and 5-sample debounce completes
+    assert!(
+        !board.app.is_sleeping(),
+        "low-battery cutoff tripped before 5-sample debounce completed"
+    );
     board.advance(12_000, 250);
-    assert!(!tripped_early || board.app.is_sleeping());
     assert!(board.app.is_sleeping());
     assert!(!board.app.boost_enabled());
-
-    // Low-battery cutoff MUST override to DEEP SLEEP (not light sleep!) to protect Li-ion cell
-    let last_sleep = board.app.hal().sleep_log.last().unwrap();
     assert!(matches!(
-        last_sleep.mode,
+        board.app.hal().sleep_log.last().unwrap().mode,
         SleepMode::Deep {
             low_battery_cutoff: true,
             ..
         }
     ));
-    assert!(board.app.hal().violations.is_empty());
 }
 
 #[test]
-fn usb_bringup_and_dvt_console_commands() {
+fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
+    let mut board = VirtualBoard::new();
+    board.advance(20, 4);
+
+    // 1. Multi-wake 30 s deep-sleep cycle: clock at 16:59:00, schedule ON at 17:00, 30 s BLE wake.
+    //    Each wake adds 30 s sleep + 5 s BLE window; two cycles (30+5+30 = 65 s) must cross 17:00
+    //    AND write ZERO times to NOR flash (volatile state lives in RTC RAM).
+    board
+        .send_ble_command(&Command::SyncClock {
+            local_minute_of_day: 16 * 60 + 59,
+            unix_secs: 1_766_200_000,
+        })
+        .unwrap();
+    board
+        .send_ble_command(&Command::SetSleepConfig {
+            sleep: SleepConfig {
+                timer_mins: 0,
+                fade_out_secs: 0,
+                schedule: DailySchedule {
+                    enabled: true,
+                    on_minute: 17 * 60,
+                    off_minute: 23 * 60,
+                },
+                low_battery_mv: 3200,
+                wake_on_button: false,
+                ble_wake_interval_secs: 30,
+            },
+        })
+        .unwrap();
+    board
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
+        .unwrap();
+    board.advance(20, 4);
+    assert!(matches!(
+        board.app.hal().sleep_log.last().unwrap().mode,
+        SleepMode::Deep {
+            wake_after_ms: Some(30_000),
+            low_battery_cutoff: false
+        }
+    ));
+    let flash_writes_before_wakes = board.app.hal().flash_ref().write_ops();
+
+    // Wake #1 (16:59:30): still sleeping, stays awake for 5 s BLE window, then re-enters Deep sleep
+    // with ZERO NOR flash writes!
+    let mut board = board.reboot(ResetReason::DeepSleepWakeTimer);
+    assert!(board.app.is_sleeping());
+    assert!(board.app.telemetry().clock_synced);
+    assert_eq!(board.app.telemetry().local_minute_of_day, 16 * 60 + 59);
+
+    board.advance(BLE_WAKE_WINDOW_MS / 2, 100);
+    assert!(
+        board.app.hal().sleep_log.is_empty(),
+        "re-slept before BLE wake window expired"
+    );
+
+    board.advance(BLE_WAKE_WINDOW_MS, 200);
+    assert!(
+        matches!(
+            board.app.hal().sleep_log.last().map(|r| r.mode),
+            Some(SleepMode::Deep { .. })
+        ),
+        "periodic deep-sleep timer wake did not return to Deep sleep after BLE window"
+    );
+    assert_eq!(
+        board.app.hal().flash_ref().write_ops(),
+        flash_writes_before_wakes,
+        "periodic deep-sleep wake cycle must not wear NOR flash"
+    );
+
+    // Wake #2 (16:59:30 + 5 s window + 30 s sleep = 17:00:05): crosses on_minute and wakes bulb!
+    let board = board.reboot(ResetReason::DeepSleepWakeTimer);
+    assert!(
+        !board.app.is_sleeping() && board.app.state().power,
+        "multi-wake 30 s deep-sleep cycle failed to accumulate sub-minute remainder across 17:00"
+    );
+    assert_eq!(board.app.telemetry().local_minute_of_day, 17 * 60);
+
+    // 2. Low-battery deep-sleep wake on still-dead cell (3.10 V) crossing schedule on_minute:
+    //    Must re-latch cutoff immediately, never energize BOOST_EN, and never arm 5 s BLE window (N2).
+    let mut dead = VirtualBoard::new();
+    dead.advance(20, 4);
+    dead.send_ble_command(&Command::SyncClock {
+        local_minute_of_day: 16 * 60 + 45,
+        unix_secs: 1_766_200_000,
+    })
+    .unwrap();
+    dead.send_ble_command(&Command::SetSleepConfig {
+        sleep: SleepConfig {
+            timer_mins: 0,
+            fade_out_secs: 0,
+            schedule: DailySchedule {
+                enabled: true,
+                on_minute: 17 * 60,
+                off_minute: 23 * 60,
+            },
+            low_battery_mv: 3200,
+            wake_on_button: true,
+            ble_wake_interval_secs: 30,
+        },
+    })
+    .unwrap();
+    dead.app.hal_mut().set_battery_ocv_mv(3_100);
+    dead.advance(14_000, 250);
+    assert!(dead.app.is_sleeping());
+
+    let mut dead = dead.reboot(ResetReason::DeepSleepWakeTimer);
+    assert!(dead.app.is_sleeping());
+    assert!(dead.app.battery_reading().low_battery_cutoff);
+    assert!(!dead.app.state().power);
+    // Mirror ESP32-C3 main(): immediate zero-delta step() before BT/RF init must re-enter deep sleep (M1).
+    let outcome = dead.step_now();
+    assert!(!dead.app.boost_enabled());
+    assert!(matches!(
+        outcome.sleep_entered,
+        Some(SleepMode::Deep {
+            low_battery_cutoff: true,
+            ..
+        })
+    ));
+
+    // 2b. After recovering past low-batt hysteresis (3.34 V) across a 30-min deep sleep that
+    //     crosses schedule on_minute with 20 min remaining on a small pack, VirtualBulb's
+    //     synthetic discharge must not swallow the scheduled wake (M2).
+    let mut recovered = VirtualBoard::new();
+    recovered.advance(20, 4);
+    recovered
+        .send_ble_command(&Command::SetBatteryCapacity { capacity_mah: 2000 })
+        .unwrap();
+    recovered
+        .send_ble_command(&Command::SyncClock {
+            local_minute_of_day: 16 * 60 + 50,
+            unix_secs: 1_766_200_000,
+        })
+        .unwrap();
+    recovered
+        .send_ble_command(&Command::SetSleepConfig {
+            sleep: SleepConfig {
+                timer_mins: 0,
+                fade_out_secs: 0,
+                schedule: DailySchedule {
+                    enabled: true,
+                    on_minute: 17 * 60,
+                    off_minute: 23 * 60,
+                },
+                low_battery_mv: 3200,
+                wake_on_button: true,
+                ble_wake_interval_secs: 30,
+            },
+        })
+        .unwrap();
+    recovered
+        .send_ble_command(&Command::SetBrightness { brightness: 255 })
+        .unwrap();
+    recovered.app.hal_mut().set_battery_ocv_mv(3_100);
+    recovered.advance(14_000, 250);
+    assert!(recovered.app.is_sleeping());
+    // Simulate wall-charging back to 3.34 V during the 30-min low-battery deep sleep
+    recovered.app.hal_mut().set_battery_ocv_mv(3_340);
+    let recovered = recovered.reboot(ResetReason::DeepSleepWakeTimer);
+    assert!(
+        !recovered.app.is_sleeping() && recovered.app.state().power,
+        "30-min deep sleep crossing on_minute after battery recovery must wake bulb (M2)"
+    );
+
+    // 3. Light-sleep WakeEvent::Timer with a 30 s post-wake timestamp jump still honors full 5 s BLE window (N1),
+    //    and an explicit SleepNow from a connected BLE client clears the wake window and sleeps after grace (M5).
+    let mut light = VirtualBoard::new();
+    light.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
+    light.advance(20, 4);
+    light
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
+        .unwrap();
+    // Advance one tick at a time until enter_sleep() just returned WakeEvent::Timer (Pending window)
+    while light.app.hal().sleep_log.is_empty() {
+        light.advance(2, 2);
+    }
+    assert_eq!(light.app.hal().sleep_log.len(), 1);
+    // Simulate hardware light sleep advancing wall clock by 30 s before the very next step()
+    light.advance(30_000, 30_000);
+    assert_eq!(
+        light.app.hal().sleep_log.len(),
+        1,
+        "post-sleep jump must arm BLE window from post-wake now_ms instead of expiring immediately"
+    );
+    light.advance(BLE_WAKE_WINDOW_MS / 2, 100);
+    assert_eq!(light.app.hal().sleep_log.len(), 1);
+    light.advance(BLE_WAKE_WINDOW_MS, 200);
+    let sleeps_after_natural = light.app.hal().sleep_log.len();
+    assert!(sleeps_after_natural >= 2);
+    // On the next wake window, a connected BLE client explicitly commands SleepNow (M5)
+    light.app.set_ble_connection_state(true, false);
+    light
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
+        .unwrap();
+    light.advance(BLE_SLEEP_FLUSH_GRACE_MS + 100, 50);
+    assert!(
+        light.app.hal().sleep_log.len() > sleeps_after_natural,
+        "explicit SleepNow from connected BLE client must clear active wake window and sleep after grace"
+    );
+}
+
+#[test]
+fn usb_console_commands_and_deferred_reboot() {
     let mut board = VirtualBoard::new();
     board.advance(25, 5);
 
     let (ok, info) = board.console_cmd("hw info");
     assert!(ok, "hw info failed: {info}");
     assert!(info.contains("ESP32-C3-MINI-1-N4"));
-    assert!(info.contains("vbatt_adc=IO4"));
 
-    // Run built-in machine-readable DVT selfcheck and parse its JSON payload
-    let (ok, sc) = board.console_cmd("dvt selfcheck");
-    assert!(ok, "dvt selfcheck failed: {sc}");
-    let json_line = sc.lines().find(|l| l.starts_with("DVT_JSON ")).unwrap();
-    let val: serde_json::Value =
-        serde_json::from_str(json_line.trim_start_matches("DVT_JSON ")).unwrap();
-    assert_eq!(val["pass"], true);
-    assert_eq!(val["adc_plausible"], true);
-    assert_eq!(val["led_encoder_ok"], true);
-    assert_eq!(val["protocol_ok"], true);
-    assert_eq!(val["storage_ok"], true);
-    assert_eq!(val["adv_packet_ok"], true);
-
-    // Exercise serpentine walk and single-LED raw diagnostic mode
     let (ok, _) = board.console_cmd("hw led raw 4 0 200 0 0");
     assert!(ok);
     board.advance(20, 4);
     let phys = board.app.hal().physical_leds();
-    assert!(phys[4].g > 150);
-    assert_eq!(phys[0], Rgbw::BLACK);
+    assert!(phys[4].g > 150 && phys[0] == Rgbw::BLACK);
 
-    // Resume normal mode and run shared bulb_core::text_cmd
     let (ok, _) = board.console_cmd("hw led resume");
     assert!(ok);
     let (ok, msg) = board.console_cmd("pattern fire speed=150");
@@ -458,11 +524,17 @@ fn usb_bringup_and_dvt_console_commands() {
         }
     ));
 
-    // Verify flash roundtrip via console
     let (ok, verify_out) = board.console_cmd("hw flash verify");
     assert!(ok, "{verify_out}");
     assert!(verify_out.contains("OK flash_verify"));
-    assert!(board.app.hal().violations.is_empty());
+
+    // Deferred reboot: command writes response first without triggering hardware reset yet (S7)
+    let (ok, reb) = board.console_cmd("reboot");
+    assert!(ok && reb.contains("OK rebooting"));
+    assert!(board.app.reboot_requested());
+    assert_eq!(board.app.hal().reboot_count, 0);
+    board.app.execute_pending_reboot();
+    assert_eq!(board.app.hal().reboot_count, 1);
 }
 
 #[tokio::test]
@@ -508,7 +580,6 @@ fn accelerated_24_hour_soak_and_schedule_endurance() {
     board.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
     board.advance(20, 4);
 
-    // Sync clock to 16:50, schedule ON at 17:00, OFF at 23:00 with 10s fade-out
     board
         .send_ble_command(&Command::SyncClock {
             local_minute_of_day: 16 * 60 + 50,
@@ -537,14 +608,12 @@ fn accelerated_24_hour_soak_and_schedule_endurance() {
             params: BuiltinPattern::Christmas.default_params(),
         })
         .unwrap();
-    // Put into sleep before 17:00
     board
         .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
         .unwrap();
     board.advance(20, 4);
     assert!(board.app.is_sleeping());
 
-    // Simulate 24 hours in 15-second steps (5760 steps)
     let mut saw_active = false;
     let mut saw_sleep_after_23 = false;
     for step in 0..5_760u64 {
@@ -552,7 +621,6 @@ fn accelerated_24_hour_soak_and_schedule_endurance() {
         if !board.app.is_sleeping() && board.app.state().power {
             saw_active = true;
         }
-        // After ~7 hours (past 23:00), it should have entered sleep again
         if step > 1_800 && board.app.is_sleeping() {
             saw_sleep_after_23 = true;
         }
@@ -565,6 +633,5 @@ fn accelerated_24_hour_soak_and_schedule_endurance() {
     );
     assert!(board.app.hal().violations.is_empty());
     assert_eq!(board.app.hal().flash_ref().nor_violations(), 0);
-    // Ensure flash wasn't thrashed during a full 24h day
     assert!(board.app.hal().flash_ref().total_erases() <= 2);
 }

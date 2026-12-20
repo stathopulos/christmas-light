@@ -3,7 +3,7 @@
 //! Enforces real ESP32-C3 SPI NOR flash constraints:
 //! - Erased bytes are `0xFF`.
 //! - Programming can only clear bits (`1 -> 0` via bitwise AND). Attempting to set a `0` bit
-//!   back to `1` without erasing either flags `strict_nor_violation` or leaves it `0` just like silicon.
+//!   back to `1` without erasing either flags `strict_nor_violation` or leaves it `0` just like real NOR flash.
 //! - Read/write offsets and lengths must be 4-byte aligned (matching `esp_hal::flash::Flash`).
 //! - Power-loss faults can be injected at any exact byte offset during a write or mid-erase.
 

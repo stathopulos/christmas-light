@@ -7,9 +7,13 @@
 
 extern crate alloc;
 
+#[cfg(not(feature = "qemu"))]
 mod ble_gatt;
 mod board;
 mod flash_store;
+#[cfg(feature = "qemu")]
+mod qemu_console;
+#[cfg(not(feature = "qemu"))]
 mod usb_console;
 
 use bulb_fw_core::{FirmwareApp, LED_FRAME_INTERVAL_MS};
@@ -19,9 +23,14 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
+#[cfg(not(feature = "qemu"))]
 use esp_hal::efuse::{interface_mac_address, InterfaceMacAddress};
 use esp_hal::timer::timg::TimerGroup;
+#[cfg(feature = "qemu")]
+use esp_hal::uart::{Config as UartConfig, RxConfig, Uart};
+#[cfg(not(feature = "qemu"))]
 use esp_hal::usb::usb_serial_jtag::{Config as UsbConfig, UsbSerialJtag};
+#[cfg(not(feature = "qemu"))]
 use esp_radio::ble::controller::BleConnector;
 use static_cell::StaticCell;
 
@@ -29,7 +38,7 @@ use crate::board::Esp32C3Board;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-/// Shared thread-safe firmware runtime accessed by the 60 Hz core loop, BLE GATT, and USB console.
+/// Shared thread-safe firmware runtime accessed by the 60 Hz core loop, BLE GATT, and console.
 pub type SharedApp = Mutex<CriticalSectionRawMutex, FirmwareApp<Esp32C3Board<'static>>>;
 
 static SHARED_APP: StaticCell<SharedApp> = StaticCell::new();
@@ -48,6 +57,7 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0);
 
     // 4. Initialize Rev A board peripherals safely (IO6 BOOST_EN = LOW, IO7 idle LOW)
+    #[cfg(not(feature = "qemu"))]
     let board = Esp32C3Board::init(
         peripherals.GPIO4,
         peripherals.GPIO6,
@@ -60,37 +70,68 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.LPWR,
         peripherals.TIMG1,
     );
+    #[cfg(feature = "qemu")]
+    let board = Esp32C3Board::init_qemu(
+        peripherals.GPIO6,
+        peripherals.GPIO9,
+        peripherals.FLASH,
+        peripherals.LPWR,
+        peripherals.TIMG1,
+    );
 
     // 5. Boot portable FirmwareApp (loads CRC-verified NOR flash config + initial ADC sample)
     let now_ms = Instant::now().as_millis();
-    let app = SHARED_APP.init(Mutex::new(FirmwareApp::boot(board, now_ms)));
+    let mut fw = FirmwareApp::boot(board, now_ms);
 
-    // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for bringup & DVT
-    if let Ok(usb) = UsbSerialJtag::new(
-        peripherals.USB_DEVICE,
-        peripherals.GPIO19,
-        peripherals.GPIO18,
-        UsbConfig::default(),
-    ) {
-        let (rx, tx) = usb.into_async().split();
-        if let Ok(token) = usb_console::usb_console_task(rx, tx, app) {
-            spawner.spawn(token);
-        }
+    // If waking from low-battery deep sleep with a still-depleted cell, immediately re-enter
+    // deep sleep BEFORE initializing BT/RF PHY so peak RF current cannot trigger SysBrownOut.
+    if fw.is_sleeping() && fw.battery_reading().low_battery_cutoff {
+        fw.step(now_ms);
     }
 
-    // 7. Launch 60 Hz core firmware loop (patterns, SPI2-DMA SK6812, ADC, SW1, boost, flash, sleep)
-    spawner.spawn(firmware_loop_task(app).expect("spawn firmware_loop_task"));
+    let app = SHARED_APP.init(Mutex::new(fw));
 
-    // 8. Derive a stable static-random BLE address from the ESP32-C3 factory eFuse Bluetooth MAC
-    let mac = interface_mac_address(InterfaceMacAddress::Bluetooth);
-    let mut bd_addr = [0u8; 6];
-    bd_addr.copy_from_slice(&mac.as_bytes()[..6]);
-    bd_addr[5] |= 0xC0; // Bluetooth static random address requires top 2 MSB bits set
+    #[cfg(feature = "qemu")]
+    {
+        spawner.spawn(firmware_loop_task(app).expect("spawn firmware_loop_task"));
+        let uart_cfg =
+            UartConfig::default().with_rx(RxConfig::default().with_fifo_full_threshold(1));
+        let uart = Uart::new(peripherals.UART0, uart_cfg).expect("UART0 init");
+        let (rx, tx) = uart.into_async().split();
+        qemu_console::run_uart_console(rx, tx, app).await
+    }
 
-    // 9. Start ESP32-C3 BLE 5.0 controller + trouble-host GATT peripheral server
-    let connector =
-        BleConnector::new(peripherals.BT, Default::default()).expect("BLE controller init");
-    ble_gatt::run_ble_peripheral(connector, app, bd_addr).await
+    #[cfg(not(feature = "qemu"))]
+    {
+        // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for bringup & DVT
+        if let Ok(usb) = UsbSerialJtag::new(
+            peripherals.USB_DEVICE,
+            peripherals.GPIO19,
+            peripherals.GPIO18,
+            UsbConfig::default(),
+        ) {
+            let (rx, tx) = usb.into_async().split();
+            if let Ok(token) = usb_console::usb_console_task(rx, tx, app) {
+                spawner.spawn(token);
+            }
+        }
+
+        // 7. Launch 60 Hz core firmware loop (patterns, SPI2-DMA SK6812, ADC, SW1, boost, flash, sleep)
+        spawner.spawn(firmware_loop_task(app).expect("spawn firmware_loop_task"));
+
+        // 8. Derive a stable static-random BLE address (little-endian) from the factory eFuse BT MAC
+        let mac = interface_mac_address(InterfaceMacAddress::Bluetooth);
+        let mac_be = mac.as_bytes();
+        let mut bd_addr = [
+            mac_be[5], mac_be[4], mac_be[3], mac_be[2], mac_be[1], mac_be[0],
+        ];
+        bd_addr[5] |= 0xC0; // Static random address requires top 2 MSB bits of OUI byte set
+
+        // 9. Start ESP32-C3 BLE 5.0 controller + trouble-host GATT peripheral server
+        let connector =
+            BleConnector::new(peripherals.BT, Default::default()).expect("BLE controller init");
+        ble_gatt::run_ble_peripheral(connector, app, bd_addr).await
+    }
 }
 
 #[embassy_executor::task]

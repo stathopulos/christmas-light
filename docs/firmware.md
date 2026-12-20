@@ -1,4 +1,4 @@
-# ESP32-C3 Firmware & Pre-Silicon Verification Architecture
+# ESP32-C3 Firmware & Off-Target Verification Architecture
 
 The `firmware/` directory contains the draft bare-metal Rust firmware for the Rev A `ESP32-C3-MINI-1-N4` controller PCB alongside a physics-level virtual hardware simulator and DVT verification suite. It is intentionally isolated in its own Cargo workspaces under `firmware/` so RISC-V embedded target settings (`riscv32imc-unknown-none-elf`) never interfere with the host, WebAssembly, or iOS builds.
 
@@ -7,9 +7,9 @@ The `firmware/` directory contains the draft bare-metal Rust firmware for the Re
 | Path | Target | Purpose |
 | --- | --- | --- |
 | `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Portable firmware state machine, HAL traits, 3.2 MHz SPI-DMA SKC6812RGBW waveform encoder/verifier, RC-safe battery ADC monitor, `SW1` debouncer & gesture recognizer, TPS61023 boost/sleep sequencer, crash-safe dual-sector A/B NOR flash store, BLE advertising/GATT snapshot adapter, and USB Serial/JTAG console shell. |
-| `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | Bare-metal ESP32-C3 binary built on `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv`, `wokwi.toml`, and `diagram.json`. |
+| `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | Bare-metal ESP32-C3 binary built on `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and an opt-in `--features qemu` build profile for Espressif's open-source `qemu-system-riscv32 -M esp32c3`. |
 | `firmware/bulb-fw-sim` | Host native | Physics-level Virtual Rev A PCB (`VirtualPcbHal`), authentic NOR flash simulator with mid-write/mid-erase power-loss injection, SKC6812RGBW pulse-width decoder, boost rail interlock checker, `bulb-client`-compatible WebSocket bridge, and full integration/soak tests. |
-| `firmware/bulb-dvt` | Host native CLI | Unified pre-silicon & post-silicon DVT test runner (`virtual`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`) emitting console tables plus JSON and Markdown reports. |
+| `firmware/bulb-dvt` | Host native CLI | Unified host-simulated, Espressif QEMU, and hardware bench DVT runner (`verify`, `bringup`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`) emitting console tables plus JSON and Markdown reports. |
 
 ## Hardware Design Decisions (Derived from Rev A KiCad PCBs)
 
@@ -33,7 +33,7 @@ The `firmware/` directory contains the draft bare-metal Rust firmware for the Re
 
 ### 4. Crash-Safe Dual-Sector A/B NOR Flash Persistence (`bulb_cfg`)
 - Custom 4 MiB `partitions.csv` allocates a dedicated 64 KiB `bulb_cfg` partition at `0x3F0000` (leaving 3.875 MiB for the `factory` app).
-- `StorageManager` appends 512-byte CRC32-protected records across two alternating 4 KiB NOR sectors (8 slots/sector), erasing the peer sector only before wrapping so a power failure mid-write or mid-erase always falls back cleanly to the previous valid record.
+- `StorageManager` appends 1024-byte CRC32-protected records across two alternating 4 KiB NOR sectors (4 slots/sector, sized to hold worst-case `BulbState` + 8 custom-sequence presets), erasing the peer sector only before wrapping so a power failure mid-write or mid-erase always falls back cleanly to the previous valid record. Volatile deep-sleep metadata (sleep state, low-battery latch, wall clock + sub-minute ms) lives in CRC32-checked ESP32-C3 RTC-FAST persistent RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so periodic 30 s deep-sleep wakes never wear NOR flash.
 - Writes are debounced by 2 seconds (`SAVE_DEBOUNCE_MS`) so live BLE slider drags do not wear flash.
 
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
@@ -42,19 +42,28 @@ The `firmware/` directory contains the draft bare-metal Rust firmware for the Re
 - Scan Response carries the dynamic UTF-8 `BulbName` (<= 26 B), automatically refreshed after `SetName`.
 - Before entering sleep while a BLE central is connected, `FirmwareApp` waits `250 ms` (`BLE_SLEEP_FLUSH_GRACE_MS`) so the ATT write response and final `is_sleeping = true` notification flush cleanly over the air.
 
-### 6. Rev A Sleep Policy & `SW1` (`IO9`) Silicon Constraint
-- On ESP32-C3 silicon, only `GPIO0..=GPIO5` are RTC low-power wakeup pads; `SW1` is wired to `GPIO9` (with no external pull-up, so firmware enables `Pull::Up`).
+### 6. Rev A Sleep Policy & `SW1` (`IO9`) Pin Constraint
+- On the ESP32-C3, only `GPIO0..=GPIO5` are RTC low-power wakeup pads; `SW1` is wired to `GPIO9` (with no external pull-up, so firmware enables `Pull::Up`).
 - Therefore:
   - **Normal sleep with `wake_on_button = true`** uses **Light Sleep** (digital `GPIO9` low-level wake + RTC timer wake) so `SW1` wakes the bulb immediately.
   - **Low-battery cutoff (`<= low_battery_mv`)** or **`wake_on_button = false`** always uses **Deep Sleep** (~45–50 µA, RTC timer / `SW2` reset wake) to protect the Li-ion cell.
 
-## Pre-Silicon Verification Commands (No Hardware Required)
+## Host-Simulated & QEMU Verification Commands (No Hardware Required)
 
-Run the full automated verification pipeline (formatting, `no_std` matrix, Clippy, unit/physics/NOR-crash/24h-soak tests, ESP32-C3 release build, `espflash` image packaging, 12-case virtual DVT, ELF memory budget audit, and live WS-bridge GATT conformance):
+Run the full automated Rust verification pipeline (formatting, `no_std` matrix, Clippy, unit/physics/NOR-crash/24h-soak tests, ESP32-C3 release build, `espflash` image packaging, 12-case virtual PCB DVT, ELF memory budget audit, in-process WS-bridge GATT conformance, and Espressif QEMU emulation DVT when `qemu-system-riscv32 -M esp32c3` is installed):
 
 ```bash
-bash firmware/scripts/verify-all.sh
+cd firmware && cargo run --bin bulb-dvt -- verify
 ```
+
+To require and run the open-source Espressif QEMU (`espressif/qemu`, `qemu-system-riscv32 -M esp32c3`) emulation suite explicitly:
+
+```bash
+# Install an official release from https://github.com/espressif/qemu/releases
+cd firmware && cargo run --bin bulb-dvt -- verify --require-qemu --qemu-bin /path/to/qemu-system-riscv32
+```
+
+The QEMU suite boots both the unmodified production merged image (verifying ESP32-C3 ROM, ESP-IDF 2nd-stage bootloader, and `bulb_cfg` partition loading) and the `--no-default-features --features qemu` RV32IMC runtime image (verifying `esp-hal`, `esp-rtos`, live `UART0` DVT console, `esp-storage` GD25Q32 SPI NOR flash writes/erases, and state persistence across `software_reset()`).
 
 Run the live physics-backed virtual firmware hub and control it with the real `bulb` CLI:
 
@@ -70,14 +79,12 @@ cargo run -p bulb-cli -- --transport ws --ws-url ws://127.0.0.1:9754/ws status
 curl -s http://127.0.0.1:9754/api/hardware | jq
 ```
 
-Wokwi instruction-level simulation is pre-configured in `firmware/bulb-fw-esp32c3/wokwi.toml` and `firmware/bulb-fw-esp32c3/diagram.json`.
-
 ## Flashing & USB Console Commands
 
-Flash a physical Rev A board over USB-C:
+Build, audit, flash a physical Rev A board over USB-C, and run the guided bench DVT suites:
 
 ```bash
-bash firmware/scripts/flash-and-bringup.sh --interactive --ble
+cd firmware && cargo run --bin bulb-dvt -- bringup --interactive --ble
 ```
 
 Or flash manually with `espflash`:

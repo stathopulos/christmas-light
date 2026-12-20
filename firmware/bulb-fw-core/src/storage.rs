@@ -23,8 +23,10 @@ use crate::hal::{FlashError, NorFlash};
 pub const RECORD_MAGIC: [u8; 4] = *b"BLB1";
 /// Current persisted schema version.
 pub const SCHEMA_VERSION: u16 = 1;
-/// Fixed slot size in bytes (divides 4096 evenly: 8 slots per sector, 16 slots across A/B sectors).
-pub const RECORD_SIZE: usize = 512;
+/// Fixed slot size in bytes (divides 4096 evenly: 4 slots per sector, 8 slots across A/B sectors).
+/// Sized at 1024 B so worst-case `BulbState` + 8 occupied 8-stop custom-sequence presets (~540 B)
+/// always fit with generous margin.
+pub const RECORD_SIZE: usize = 1024;
 /// Number of record slots per 4 KiB NOR flash sector.
 pub const SLOTS_PER_SECTOR: usize = 4096 / RECORD_SIZE;
 /// Minimum flash region required (2 sectors = 8 KiB).
@@ -32,7 +34,8 @@ pub const MIN_STORAGE_BYTES: usize = 2 * 4096;
 /// Deferred flash commit debounce window (ms) to avoid flash wear during live BLE slider drags.
 pub const SAVE_DEBOUNCE_MS: u64 = 2_000;
 
-/// Full persistent firmware snapshot saved in NOR flash.
+/// Full persistent firmware snapshot saved in NOR flash (durable user settings only;
+/// volatile deep-sleep/clock metadata lives in RTC RAM to prevent flash wear).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedConfig {
     pub state: BulbState,
@@ -41,8 +44,6 @@ pub struct PersistedConfig {
     pub adc_gain_permille: u16,
     /// True if the previous shutdown was an intentional sleep/reboot (false implies crash/power-loss).
     pub clean_shutdown: bool,
-    /// Stored last fault code (`0` = none).
-    pub last_fault_code: u16,
 }
 
 impl Default for PersistedConfig {
@@ -53,7 +54,6 @@ impl Default for PersistedConfig {
             boot_count: 0,
             adc_gain_permille: 1000,
             clean_shutdown: true,
-            last_fault_code: 0,
         }
     }
 }
@@ -296,19 +296,18 @@ pub const fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-// Record layout (512 bytes total):
-// [0..4]     magic = "BLB1"
-// [4..6]     schema_version (u16 LE)
-// [6..8]     payload_len (u16 LE)
-// [8..12]    sequence (u32 LE)
-// [12..16]   boot_count (u32 LE)
-// [16..18]   adc_gain_permille (u16 LE)
-// [18]       flags (bit0 = clean_shutdown)
-// [19]       reserved (0)
-// [20..22]   last_fault_code (u16 LE)
-// [22..22+N] payload = [state_len:u8][encoded BulbState][8 * encoded PresetSlot]
-// [508..512] crc32 over bytes [0..508] (written last!)
-const HEADER_LEN: usize = 22;
+// Record layout (1024 bytes total):
+// [0..4]      magic = "BLB1"
+// [4..6]      schema_version (u16 LE)
+// [6..8]      payload_len (u16 LE)
+// [8..12]     sequence (u32 LE)
+// [12..16]    boot_count (u32 LE)
+// [16..18]    adc_gain_permille (u16 LE)
+// [18]        flags (bit0=clean_shutdown)
+// [19]        reserved (0)
+// [20..20+N]  payload = [state_len:u8][encoded BulbState][8 * encoded PresetSlot]
+// [1020..1024] crc32 over bytes [0..1020] (written last!)
+const HEADER_LEN: usize = 20;
 const CRC_OFFSET: usize = RECORD_SIZE - 4;
 const MAX_PAYLOAD_LEN: usize = CRC_OFFSET - HEADER_LEN;
 
@@ -347,7 +346,6 @@ fn encode_record(
     out[16..18].copy_from_slice(&cfg.adc_gain_permille.to_le_bytes());
     out[18] = u8::from(cfg.clean_shutdown);
     out[19] = 0;
-    out[20..22].copy_from_slice(&cfg.last_fault_code.to_le_bytes());
     out[HEADER_LEN..HEADER_LEN + pos].copy_from_slice(&payload[..pos]);
 
     let checksum = crc32(&out[..CRC_OFFSET]);
@@ -359,7 +357,12 @@ fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
     if raw[0..4] != RECORD_MAGIC {
         return None;
     }
-    let expected_crc = u32::from_le_bytes([raw[508], raw[509], raw[510], raw[511]]);
+    let expected_crc = u32::from_le_bytes([
+        raw[CRC_OFFSET],
+        raw[CRC_OFFSET + 1],
+        raw[CRC_OFFSET + 2],
+        raw[CRC_OFFSET + 3],
+    ]);
     if crc32(&raw[..CRC_OFFSET]) != expected_crc {
         return None;
     }
@@ -375,7 +378,6 @@ fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
     let boot_count = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
     let adc_gain_permille = u16::from_le_bytes([raw[16], raw[17]]).clamp(850, 1150);
     let clean_shutdown = (raw[18] & 0x01) != 0;
-    let last_fault_code = u16::from_le_bytes([raw[20], raw[21]]);
 
     let payload = &raw[HEADER_LEN..HEADER_LEN + payload_len];
     let state_len = *payload.first()? as usize;
@@ -400,7 +402,6 @@ fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
             boot_count,
             adc_gain_permille,
             clean_shutdown,
-            last_fault_code,
         },
     ))
 }
@@ -670,5 +671,39 @@ mod tests {
         let mut next = loaded;
         next.boot_count = 21;
         assert_eq!(rebooted.save(&mut flash, &next).unwrap(), 21);
+    }
+
+    #[test]
+    fn roundtrips_worst_case_eight_custom_sequence_presets() {
+        let mut flash = MemNorFlash::new();
+        let mut mgr = StorageManager::new();
+
+        let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
+        for (i, s) in stops.iter_mut().enumerate() {
+            *s = CustomStop {
+                color: Rgbw::new((i as u8) * 30, 120, 255 - (i as u8) * 20, 40),
+                duration_ds: 10 + (i as u16) * 5,
+            };
+        }
+        let max_custom = LightMode::Custom {
+            custom: CustomPattern::Sequence {
+                stops,
+                len: MAX_CUSTOM_STOPS as u8,
+                transition: TransitionMode::Ripple,
+                speed: 200,
+            },
+        };
+        let mut cfg = PersistedConfig::default();
+        cfg.state.name = bulb_core::BulbName::from_str_trunc("123456789012345678901234");
+        cfg.state.mode = max_custom;
+        cfg.presets = [PresetSlot {
+            occupied: true,
+            mode: max_custom,
+            brightness: 250,
+        }; PRESET_COUNT];
+
+        mgr.save(&mut flash, &cfg).unwrap();
+        let mut reloader = StorageManager::new();
+        assert_eq!(reloader.load(&mut flash).unwrap(), Some(cfg));
     }
 }

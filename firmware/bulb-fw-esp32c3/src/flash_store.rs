@@ -52,10 +52,6 @@ impl<'d> EspFlashStore<'d> {
             region_len: len,
         }
     }
-
-    pub fn region_offset(&self) -> u32 {
-        self.region_offset
-    }
 }
 
 fn find_bulb_cfg_partition(flash: &mut Flash<'_, Blocking>) -> Option<(u32, usize)> {

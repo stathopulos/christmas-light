@@ -39,19 +39,19 @@ This checklist is derived directly from `pcb/controller/controller.kicad_pcb` (R
    ```
    *(If a brand-new chip resets continuously before first flash, hold `SW1` (`IO9`), tap `SW2` (`EN`), then release `SW1` to enter ROM download mode.)*
 
-## Stage 2: First Flash & Automated USB Bringup Self-Check
+## Stage 2: First Flash & USB Console Smoke Check (LEDs & Battery Still Disconnected)
 
-1. Build, audit, flash, and run the automated USB bringup suite:
+1. Build and flash the release firmware over USB-C:
    ```bash
-   bash firmware/scripts/flash-and-bringup.sh --interactive
+   cd firmware/bulb-fw-esp32c3 && cargo run --release
    ```
-2. Or manually open a serial terminal to `/dev/cu.usbmodem*` and run:
+2. Open a serial terminal to `/dev/cu.usbmodem*` (or run `espflash monitor`) and verify the controller boots cleanly:
    ```text
    hw info
-   dvt selfcheck
    hw flash verify
    ```
 3. Confirm `hw info` reports `fw=0.1.0 hw_rev=1 chip=ESP32-C3-MINI-1-N4` and `hw flash verify` succeeds (`OK flash_verify seq=...`).
+   *(Note: wait until after Stage 5 — once both the LED board and bench PSU/battery are connected — to run the full `bulb-dvt bringup --interactive` / `bulb-dvt usb --interactive` suite, since `USB-02` checks `2.4–4.35 V` on `IO4` and `USB-04` verifies the 9 LEDs.)*
 
 ## Stage 3: TPS61023 5 V Boost Rail Verification (LED Board Still Disconnected)
 
@@ -99,6 +99,10 @@ This checklist is derived directly from `pcb/controller/controller.kicad_pcb` (R
    - Unplug USB (or disconnect host), dial bench PSU down to `3.15 V`, wait ~8 seconds (5-sample debounce), and confirm the LEDs cut off cleanly (`BOOST_EN = LOW`) and the ESP32-C3 enters Deep Sleep **well above** `XB7608AJ`'s ~2.4 V hard cutoff.
 4. Verify **BQ25302 charging & Q1/D1 power-path**:
    - Attach a partially discharged Li-ion cell (`~3.7 V`) to `J1`/`J2`, plug in USB-C (`5 V`), confirm `D3` green charge LED illuminates, battery current flows in (up to ~2 A per `R4 = 20 kΩ`), and `+4V` switches cleanly to `VBUS` via `D1` without browning out `+3V3`.
+5. Now that both the LED board and battery/bench PSU are connected, run the full guided USB bringup & DVT suite:
+   ```bash
+   cd firmware && cargo run --bin bulb-dvt -- bringup --interactive --ble
+   ```
 
 ## Stage 6: BLE RF Conformance & 3.3 V LDO Droop Audit
 

@@ -5,6 +5,7 @@
 //! with the actual `bulb-fw-core` firmware running on the physics-simulated Rev A PCB!
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use bulb_fw_core::{FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::board::VirtualBoard;
 
@@ -29,6 +30,7 @@ const DEVICE_ID: &str = "fw-sim-1";
 pub struct FirmwareSimServer {
     board: RwLock<VirtualBoard>,
     broadcast_tx: broadcast::Sender<String>,
+    connected_clients: AtomicUsize,
 }
 
 impl FirmwareSimServer {
@@ -41,6 +43,7 @@ impl FirmwareSimServer {
         Arc::new(Self {
             board: RwLock::new(board),
             broadcast_tx,
+            connected_clients: AtomicUsize::new(0),
         })
     }
 
@@ -99,6 +102,54 @@ pub fn build_router(hub: Arc<FirmwareSimServer>) -> Router {
         .route("/api/hardware", get(http_hardware))
         .route("/api/console", post(http_console))
         .with_state(hub)
+}
+
+/// Handle to an in-process ephemeral `FirmwareSimServer` bound on `127.0.0.1:0`.
+/// Aborts background server and physics-ticker tasks automatically on drop.
+pub struct EphemeralSimServer {
+    pub addr: SocketAddr,
+    server_task: tokio::task::JoinHandle<()>,
+    ticker_task: tokio::task::JoinHandle<()>,
+}
+
+impl EphemeralSimServer {
+    pub fn ws_url(&self) -> String {
+        format!("ws://{}/ws", self.addr)
+    }
+}
+
+impl Drop for EphemeralSimServer {
+    fn drop(&mut self) {
+        self.server_task.abort();
+        self.ticker_task.abort();
+    }
+}
+
+/// Start an in-process `FirmwareSimServer` on an OS-assigned loopback port (`127.0.0.1:0`).
+pub async fn spawn_ephemeral_sim_server() -> Result<EphemeralSimServer, std::io::Error> {
+    let hub = FirmwareSimServer::new();
+    let ticker = Arc::clone(&hub);
+    let ticker_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        loop {
+            interval.tick().await;
+            let mut guard = ticker.board.write().await;
+            guard.advance(33, 16);
+        }
+    });
+
+    let app = build_router(hub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    Ok(EphemeralSimServer {
+        addr,
+        server_task,
+        ticker_task,
+    })
 }
 
 /// Run the live virtual Rev A firmware server on `host:port` until Ctrl-C.
@@ -173,23 +224,39 @@ async fn ws_handler(
 async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
     let (mut sender, mut receiver) = socket.split();
     let mut bcast_rx = hub.broadcast_tx.subscribe();
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<String>();
 
-    // Send initial device list upon connect
+    let send_direct = |msg: &WsServerMessage| {
+        if let Ok(txt) = serde_json::to_string(msg) {
+            let _ = direct_tx.send(txt);
+        }
+    };
+
+    // Track active WS clients and send initial device snapshot only to this socket
+    hub.connected_clients.fetch_add(1, Ordering::AcqRel);
     {
         let mut guard = hub.board.write().await;
         guard.app.set_ble_connection_state(true, false);
-        let init = WsServerMessage::Devices {
+        send_direct(&WsServerMessage::Devices {
             devices: vec![FirmwareSimServer::snapshot_from_board(&guard)],
-        };
-        if let Ok(txt) = serde_json::to_string(&init) {
-            let _ = sender.send(Message::Text(txt.into())).await;
-        }
+        });
     }
 
     let send_task = tokio::spawn(async move {
-        while let Ok(msg) = bcast_rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                direct = direct_rx.recv() => {
+                    let Some(msg) = direct else { break };
+                    if sender.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                bcast = bcast_rx.recv() => {
+                    let Ok(msg) = bcast else { continue };
+                    if sender.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -201,7 +268,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
         };
         match client_msg {
             WsClientMessage::Ping => {
-                hub.broadcast_msg(&WsServerMessage::Pong);
+                send_direct(&WsServerMessage::Pong);
             }
             WsClientMessage::Select {
                 device_id: _,
@@ -212,13 +279,13 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
                     let g = guard.app.gatt_snapshot();
                     (encode_hex(g.state_bytes()), encode_hex(&g.telemetry_buf))
                 };
-                hub.broadcast_msg(&WsServerMessage::GattNotify {
+                send_direct(&WsServerMessage::GattNotify {
                     device_id: DEVICE_ID.to_string(),
                     characteristic: "state".to_string(),
                     hex: state_hex,
                     req_id,
                 });
-                hub.broadcast_msg(&WsServerMessage::GattNotify {
+                send_direct(&WsServerMessage::GattNotify {
                     device_id: DEVICE_ID.to_string(),
                     characteristic: "telemetry".to_string(),
                     hex: telem_hex,
@@ -249,7 +316,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
                             let guard = hub.board.read().await;
                             encode_hex(guard.app.gatt_snapshot().state_bytes())
                         };
-                        hub.broadcast_msg(&WsServerMessage::GattNotify {
+                        send_direct(&WsServerMessage::GattNotify {
                             device_id,
                             characteristic: "state".to_string(),
                             hex: state_hex,
@@ -258,7 +325,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
                         hub.broadcast_updates().await;
                     }
                     Err(message) => {
-                        hub.broadcast_msg(&WsServerMessage::Error {
+                        send_direct(&WsServerMessage::Error {
                             device_id: Some(device_id),
                             message,
                             req_id,
@@ -283,7 +350,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
                 };
                 match hex_res {
                     Ok(hex) => {
-                        hub.broadcast_msg(&WsServerMessage::GattNotify {
+                        send_direct(&WsServerMessage::GattNotify {
                             device_id,
                             characteristic,
                             hex,
@@ -291,7 +358,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
                         });
                     }
                     Err(message) => {
-                        hub.broadcast_msg(&WsServerMessage::Error {
+                        send_direct(&WsServerMessage::Error {
                             device_id: Some(device_id),
                             message,
                             req_id,
@@ -313,13 +380,16 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
                         frame: guard.app.hal().physical_leds(),
                     }
                 };
-                hub.broadcast_msg(&WsServerMessage::TextResult { device_id, result });
+                send_direct(&WsServerMessage::TextResult { device_id, result });
                 hub.broadcast_updates().await;
             }
         }
     }
 
     send_task.abort();
+    hub.connected_clients.fetch_sub(1, Ordering::AcqRel);
     let mut guard = hub.board.write().await;
-    guard.app.set_ble_connection_state(false, true);
+    if hub.connected_clients.load(Ordering::Acquire) == 0 {
+        guard.app.set_ble_connection_state(false, true);
+    }
 }

@@ -3,7 +3,7 @@
 //! Implemented by both the real ESP32-C3-MINI-1-N4 driver layer (`bulb-fw-esp32c3`)
 //! and the physics-based Virtual Rev A PCB simulator (`bulb-fw-sim`).
 
-use bulb_core::LED_COUNT;
+use crate::storage::crc32;
 
 /// Hardware revision identifier reported in `DeviceTelemetry::hw_rev`.
 pub const HW_REV_A: u8 = 1;
@@ -108,6 +108,65 @@ pub enum HalError {
     SleepUnsupported,
 }
 
+/// Volatile deep-sleep state retained across ESP32-C3 deep-sleep resets in RTC-FAST RAM
+/// (avoids wearing NOR flash on periodic `ble_wake_interval_secs` wake cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SleepRetention {
+    pub is_sleeping: bool,
+    pub low_battery_cutoff: bool,
+    pub clock_synced: bool,
+    /// Local minute of day (`0..1440`) recorded when entering deep sleep.
+    pub local_minute_of_day: u16,
+    /// Sub-minute millisecond remainder (`0..60_000`) accumulated prior to deep sleep.
+    pub sub_minute_ms: u16,
+    /// Armed deep-sleep RTC timer duration in ms (0 if none).
+    pub sleep_duration_ms: u32,
+}
+
+/// Magic bytes tagging a valid RTC-retained [`SleepRetention`] slot.
+const RETENTION_MAGIC: [u8; 4] = *b"BLBR";
+/// Encoded byte length of [`SleepRetention`] (`magic[4] + payload[12] + crc32[4]`).
+pub const SLEEP_RETENTION_BYTES: usize = 20;
+
+impl SleepRetention {
+    /// Encode into 20 bytes with magic header and IEEE 802.3 CRC32.
+    pub fn encode(&self) -> [u8; SLEEP_RETENTION_BYTES] {
+        let mut buf = [0u8; SLEEP_RETENTION_BYTES];
+        buf[0..4].copy_from_slice(&RETENTION_MAGIC);
+        buf[4] = u8::from(self.is_sleeping)
+            | (u8::from(self.low_battery_cutoff) << 1)
+            | (u8::from(self.clock_synced) << 2);
+        buf[5] = 0;
+        buf[6..8].copy_from_slice(&(self.local_minute_of_day % 1440).to_le_bytes());
+        buf[8..10].copy_from_slice(&(self.sub_minute_ms % 60_000).to_le_bytes());
+        buf[10..12].copy_from_slice(&[0, 0]);
+        buf[12..16].copy_from_slice(&self.sleep_duration_ms.to_le_bytes());
+        let sum = crc32(&buf[..16]);
+        buf[16..20].copy_from_slice(&sum.to_le_bytes());
+        buf
+    }
+
+    /// Decode and verify CRC32 from 20 RTC RAM bytes.
+    pub fn decode(raw: &[u8; SLEEP_RETENTION_BYTES]) -> Option<Self> {
+        if raw[0..4] != RETENTION_MAGIC {
+            return None;
+        }
+        let expected = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        if crc32(&raw[..16]) != expected {
+            return None;
+        }
+        let flags = raw[4];
+        Some(Self {
+            is_sleeping: (flags & 0x01) != 0,
+            low_battery_cutoff: (flags & 0x02) != 0,
+            clock_synced: (flags & 0x04) != 0,
+            local_minute_of_day: u16::from_le_bytes([raw[6], raw[7]]) % 1440,
+            sub_minute_ms: u16::from_le_bytes([raw[8], raw[9]]) % 60_000,
+            sleep_duration_ms: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        })
+    }
+}
+
 /// Complete Rev A Controller PCB hardware interface consumed by `FirmwareApp`.
 pub trait BoardHal {
     /// NOR flash backend for persistent state & presets.
@@ -123,12 +182,8 @@ pub trait BoardHal {
     fn set_led_data_idle_low(&mut self);
 
     /// Transmit an encoded SKC6812RGBW-WS SPI-DMA waveform over `IO7` at 3.2 MHz.
-    fn transmit_led_spi(
-        &mut self,
-        spi_bytes: &[u8],
-        expected_led_count: usize,
-    ) -> Result<(), HalError> {
-        let _ = (spi_bytes, expected_led_count);
+    fn transmit_led_spi(&mut self, spi_bytes: &[u8]) -> Result<(), HalError> {
+        let _ = spi_bytes;
         Ok(())
     }
 
@@ -160,11 +215,14 @@ pub trait BoardHal {
         }
     }
 
+    /// Load RTC-retained deep-sleep metadata (survives deep-sleep resets, cleared on power-on).
+    fn load_sleep_retention(&self) -> Option<SleepRetention> {
+        None
+    }
+
+    /// Save (or clear with `None`) RTC-retained deep-sleep metadata.
+    fn save_sleep_retention(&mut self, _data: Option<SleepRetention>) {}
+
     /// Request immediate software chip reset (used by DVT tests / factory reset).
     fn request_reboot(&mut self) {}
-
-    /// Optional helper: expected LED count for sanity checks.
-    fn led_count(&self) -> usize {
-        LED_COUNT
-    }
 }

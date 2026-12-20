@@ -11,7 +11,7 @@
 use bulb_core::{estimate_led_current_ma, estimate_total_current_ma, Rgbw, LED_COUNT};
 use bulb_fw_core::{
     decode_and_verify_spi_waveform, BoardHal, DecodedWaveform, HalError, ResetReason, SleepMode,
-    WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
+    SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,9 +102,10 @@ pub struct VirtualPcbHal {
     pub inject_led_tx_error: bool,
     // Button IO9
     pub button_pressed: bool,
-    // Sleep behavior
+    // Sleep behavior & RTC-retained RAM
     pub next_light_sleep_wake: WakeEvent,
     pub sleep_log: Vec<SleepRecord>,
+    pub rtc_retention: Option<SleepRetention>,
     // Flash
     flash: VirtualNorFlash,
     // Counters & violations
@@ -143,17 +144,13 @@ impl VirtualPcbHal {
             button_pressed: false,
             next_light_sleep_wake: WakeEvent::Timer,
             sleep_log: Vec::new(),
+            rtc_retention: None,
             flash,
             watchdog_feeds: 0,
             reboot_count: 0,
             violations: Vec::new(),
             noise_lfsr: 0xACE1_1234,
         }
-    }
-
-    /// Take ownership of the backing NOR flash (for simulating cold reboot across `VirtualBoard` instances).
-    pub fn into_flash(self) -> VirtualNorFlash {
-        self.flash
     }
 
     pub fn flash_ref(&self) -> &VirtualNorFlash {
@@ -325,11 +322,7 @@ impl BoardHal for VirtualPcbHal {
         self.led_data_idle_low = true;
     }
 
-    fn transmit_led_spi(
-        &mut self,
-        spi_bytes: &[u8],
-        _expected_led_count: usize,
-    ) -> Result<(), HalError> {
+    fn transmit_led_spi(&mut self, spi_bytes: &[u8]) -> Result<(), HalError> {
         if self.inject_led_tx_error {
             self.inject_led_tx_error = false;
             return Err(HalError::LedTransferFailed);
@@ -407,12 +400,23 @@ impl BoardHal for VirtualPcbHal {
             SleepMode::Light { .. } => self.next_light_sleep_wake,
             SleepMode::Deep { .. } => WakeEvent::DeepSleepEntered,
         };
+        if self.sleep_log.len() >= 64 {
+            self.sleep_log.remove(0);
+        }
         self.sleep_log.push(SleepRecord {
             time_ms: self.now_ms,
             mode,
             wake_event: wake,
         });
         wake
+    }
+
+    fn load_sleep_retention(&self) -> Option<SleepRetention> {
+        self.rtc_retention
+    }
+
+    fn save_sleep_retention(&mut self, data: Option<SleepRetention>) {
+        self.rtc_retention = data;
     }
 
     fn request_reboot(&mut self) {

@@ -7,43 +7,76 @@
 //! - `IO9`               -> `SW1` (active-LOW button with internal pull-up; light-sleep digital wakeup)
 //! - `IO18 / IO19`       -> Native USB Serial/JTAG (owned by `usb_console` task)
 
+#[cfg(not(feature = "qemu"))]
+use bulb_fw_core::SK6812_SPI_HZ;
 use bulb_fw_core::{
-    BoardHal, HalError, ResetReason, SleepMode, WakeEvent, SK6812_SPI_BUF_LEN, SK6812_SPI_HZ,
+    BoardHal, HalError, ResetReason, SleepMode, SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN,
+    SLEEP_RETENTION_BYTES,
 };
-use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation};
+#[cfg(not(feature = "qemu"))]
+use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcConfig, AdcPin, Attenuation};
 use esp_hal::gpio::{Event, Input, InputConfig, Level, Output, OutputConfig, Pull};
-use esp_hal::peripherals::{ADC1, DMA_CH0, FLASH, GPIO4, GPIO6, GPIO7, GPIO9, LPWR, SPI2, TIMG1};
+#[cfg(not(feature = "qemu"))]
+use esp_hal::peripherals::{ADC1, DMA_CH0, GPIO4, GPIO7, SPI2, USB_DEVICE};
+use esp_hal::peripherals::{FLASH, GPIO6, GPIO9, LPWR, TIMG1};
 use esp_hal::rtc_cntl::sleep::{LightSleep, LowPower, RtcSleepConfig};
-use esp_hal::rtc_cntl::{reset_reason, wakeup_cause, SocResetReason, WakeupSource};
+use esp_hal::rtc_cntl::{reset_reason, wakeup_cause, SocResetReason, WakeLock, WakeupSource};
+#[cfg(not(feature = "qemu"))]
 use esp_hal::spi::master::{Config as SpiConfig, Spi, SpiDma};
+#[cfg(not(feature = "qemu"))]
 use esp_hal::spi::Mode as SpiMode;
 use esp_hal::system::{software_reset, Cpu};
-use esp_hal::time::{Duration, Instant, Rate};
+#[cfg(not(feature = "qemu"))]
+use esp_hal::time::Rate;
+use esp_hal::time::{Duration, Instant};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
+#[cfg(not(feature = "qemu"))]
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 
 use crate::flash_store::EspFlashStore;
 
 /// Hardware watchdog timeout (seconds). Main loop feeds at ~60 Hz.
 const WDT_TIMEOUT_SECS: u64 = 10;
+/// Fallback deep-sleep RTC timer (24 h) so `LowPower::sleep_deep` always has a valid wakeup source.
+const DEEP_SLEEP_FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// CRC32-protected deep-sleep retention slot in ESP32-C3 RTC-FAST persistent RAM.
+/// Survives deep sleep and software resets without wearing SPI NOR flash.
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut RTC_SLEEP_RETENTION: [u8; SLEEP_RETENTION_BYTES] = [0; SLEEP_RETENTION_BYTES];
+
+/// Battery ADC pin wrapper: prefers ESP32-C3 eFuse curve calibration and falls back to linear
+/// scaling (`raw * 2500 / 4095`) on uncalibrated boards.
+#[cfg(not(feature = "qemu"))]
+enum VbattPin<'d> {
+    Calibrated(AdcPin<GPIO4<'d>, ADC1<'d>, AdcCalCurve<ADC1<'d>>>),
+    Raw(AdcPin<GPIO4<'d>, ADC1<'d>>),
+}
 
 /// Physical Rev A ESP32-C3 hardware bundle implementing [`bulb_fw_core::BoardHal`].
 pub struct Esp32C3Board<'d> {
     boost_en: Output<'d>,
     boost_state: bool,
     button_sw1: Input<'d>,
+    #[cfg(not(feature = "qemu"))]
     adc1: Adc<'d, ADC1<'d>, Blocking>,
-    vbatt_pin: AdcPin<GPIO4<'d>, ADC1<'d>, AdcCalCurve<ADC1<'d>>>,
+    #[cfg(not(feature = "qemu"))]
+    vbatt_pin: VbattPin<'d>,
+    #[cfg(not(feature = "qemu"))]
     led_spi: SpiDma<'d, Blocking>,
     flash: EspFlashStore<'d>,
     low_power: LowPower<'d>,
     wdt: Wdt<TIMG1<'d>>,
     boot_reason: ResetReason,
+    #[cfg(not(feature = "qemu"))]
+    last_usb_sof: u16,
+    #[cfg(not(feature = "qemu"))]
     usb_attached: bool,
 }
 
 impl<'d> Esp32C3Board<'d> {
     /// Construct and safely initialize all Rev A board peripherals.
+    #[cfg(not(feature = "qemu"))]
     #[allow(clippy::too_many_arguments)]
     pub fn init(
         gpio4: GPIO4<'d>,
@@ -65,11 +98,21 @@ impl<'d> Esp32C3Board<'d> {
         // IO9: SW1 tactile button — active-LOW, internal pull-up required (no external pull-up on Rev A)
         let button_sw1 = Input::new(gpio9, InputConfig::default().with_pull(Pull::Up));
 
-        // IO4: /VBATT_ADC — 11 dB attenuation covers 1.4 V..2.1 V cleanly with eFuse curve calibration
+        // IO4: /VBATT_ADC — 11 dB attenuation covers 1.4 V..2.1 V cleanly. Use eFuse curve
+        // calibration when burned on the module, falling back cleanly if calibration is absent.
         let mut adc_cfg = AdcConfig::new();
-        let vbatt_pin = adc_cfg
-            .enable_pin_with_cal::<GPIO4<'d>, AdcCalCurve<ADC1<'d>>>(gpio4, Attenuation::_11dB)
-            .expect("ADC1_CH4 cal init failed");
+        let vbatt_pin = if AdcCalCurve::<ADC1<'d>>::new_cal_with_channel(Attenuation::_11dB, 4)
+            .is_ok()
+        {
+            match adc_cfg
+                .enable_pin_with_cal::<GPIO4<'d>, AdcCalCurve<ADC1<'d>>>(gpio4, Attenuation::_11dB)
+            {
+                Ok(pin) => VbattPin::Calibrated(pin),
+                Err(_) => unreachable!("calibration pre-checked"),
+            }
+        } else {
+            VbattPin::Raw(adc_cfg.enable_pin(gpio4, Attenuation::_11dB))
+        };
         let adc1 = Adc::new(adc1, adc_cfg).expect("ADC1 init failed");
 
         // IO7: /LED_OUT_3V3 — SPI2 MOSI + GDMA at exact 3.2 MHz (80 MHz / 25)
@@ -110,14 +153,60 @@ impl<'d> Esp32C3Board<'d> {
             low_power,
             wdt,
             boot_reason,
+            last_usb_sof: read_usb_sof_frame(),
             usb_attached: false,
         }
     }
 
-    /// Update USB Serial/JTAG host attachment hint from the console task.
-    pub fn set_usb_attached(&mut self, attached: bool) {
-        self.usb_attached = attached;
+    /// Construct the ESP32-C3 board bundle for Espressif QEMU (`-M esp32c3`), using real
+    /// GPIO, SPI NOR flash (`bulb_cfg`), RTC-FAST retention, LowPower, and TIMG1 WDT while
+    /// bypassing GP-SPI2 and analog ADC peripherals not modeled by QEMU.
+    #[cfg(feature = "qemu")]
+    pub fn init_qemu(
+        gpio6: GPIO6<'d>,
+        gpio9: GPIO9<'d>,
+        flash_periph: FLASH<'d>,
+        lpwr: LPWR<'d>,
+        timg1: TIMG1<'d>,
+    ) -> Self {
+        let boot_reason = map_reset_reason();
+        let boost_en = Output::new(gpio6, Level::Low, OutputConfig::default());
+        let button_sw1 = Input::new(gpio9, InputConfig::default().with_pull(Pull::Up));
+        let flash = EspFlashStore::new(flash_periph);
+        let low_power = LowPower::new(lpwr);
+
+        let timg1 = TimerGroup::new(timg1);
+        let mut wdt = timg1.wdt;
+        wdt.set_timeout(MwdtStage::Stage0, Duration::from_secs(WDT_TIMEOUT_SECS));
+        wdt.enable();
+
+        Self {
+            boost_en,
+            boost_state: false,
+            button_sw1,
+            flash,
+            low_power,
+            wdt,
+            boot_reason,
+        }
     }
+
+    /// Refresh live USB host attachment by checking whether the USB Serial/JTAG SOF counter advanced.
+    #[cfg(not(feature = "qemu"))]
+    fn poll_usb_sof(&mut self) {
+        let sof = read_usb_sof_frame();
+        self.usb_attached = sof != self.last_usb_sof;
+        self.last_usb_sof = sof;
+    }
+}
+
+#[cfg(not(feature = "qemu"))]
+fn read_usb_sof_frame() -> u16 {
+    USB_DEVICE::regs()
+        .fram_num()
+        .read()
+        .sof_frame_index()
+        .bits()
 }
 
 impl<'d> BoardHal for Esp32C3Board<'d> {
@@ -137,22 +226,52 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     }
 
     fn set_led_data_idle_low(&mut self) {
-        // Send 4 zero bytes over SPI MOSI so IO7 rests cleanly LOW before/after boost transitions.
-        let _ = self.led_spi.write(&[0u8; 4]);
+        #[cfg(not(feature = "qemu"))]
+        {
+            // Send 4 zero bytes over SPI MOSI so IO7 rests cleanly LOW before/after boost transitions.
+            let _ = self.led_spi.write(&[0u8; 4]);
+        }
     }
 
-    fn transmit_led_spi(
-        &mut self,
-        spi_bytes: &[u8],
-        _expected_led_count: usize,
-    ) -> Result<(), HalError> {
-        self.led_spi
-            .write(spi_bytes)
-            .map_err(|_| HalError::LedTransferFailed)
+    fn transmit_led_spi(&mut self, spi_bytes: &[u8]) -> Result<(), HalError> {
+        #[cfg(not(feature = "qemu"))]
+        {
+            self.led_spi
+                .write(spi_bytes)
+                .map_err(|_| HalError::LedTransferFailed)
+        }
+        #[cfg(feature = "qemu")]
+        {
+            if spi_bytes.len() == SK6812_SPI_BUF_LEN {
+                Ok(())
+            } else {
+                Err(HalError::LedTransferFailed)
+            }
+        }
     }
 
     fn read_vbatt_adc_mv(&mut self) -> Result<u16, HalError> {
-        nb::block!(self.adc1.read_oneshot(&mut self.vbatt_pin)).map_err(|_| HalError::AdcReadFailed)
+        #[cfg(not(feature = "qemu"))]
+        {
+            // Called at 1 Hz; piggyback live USB SOF check so plug-in/unplug updates automatically.
+            self.poll_usb_sof();
+            match &mut self.vbatt_pin {
+                VbattPin::Calibrated(pin) => {
+                    nb::block!(self.adc1.read_oneshot(pin)).map_err(|_| HalError::AdcReadFailed)
+                }
+                VbattPin::Raw(pin) => {
+                    let raw = nb::block!(self.adc1.read_oneshot(pin))
+                        .map_err(|_| HalError::AdcReadFailed)?;
+                    // ESP32-C3 11 dB full-scale is ~2500 mV across 12-bit 0..=4095.
+                    Ok(((raw as u32 * 2500) / 4095) as u16)
+                }
+            }
+        }
+        #[cfg(feature = "qemu")]
+        {
+            // Nominal 4.05 V Li-ion cell through 1 MΩ / 1 MΩ divider (QEMU has no analog ADC model).
+            Ok(2_025)
+        }
     }
 
     fn is_button_pressed(&self) -> bool {
@@ -160,7 +279,14 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     }
 
     fn is_usb_connected(&self) -> bool {
-        self.usb_attached
+        #[cfg(not(feature = "qemu"))]
+        {
+            self.usb_attached
+        }
+        #[cfg(feature = "qemu")]
+        {
+            false
+        }
     }
 
     fn flash(&mut self) -> &mut Self::Flash {
@@ -176,16 +302,23 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     }
 
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
-        // Ensure 5V rail is strictly off and watchdog paused before hardware sleep.
+        // Ensure 5V rail is strictly off before any sleep transition.
         self.boost_en.set_low();
         self.boost_state = false;
-        self.wdt.disable();
 
         match mode {
             SleepMode::Light {
                 wake_on_button,
                 wake_after_ms,
             } => {
+                // `LowPower::sleep_light()` ignores `WakeLock` and would power down PLL/XTAL out
+                // from under active `esp-radio` BLE or USB Serial/JTAG. Stay in responsive Embassy
+                // idle whenever a hardware wake lock is held.
+                if WakeLock::is_active() {
+                    return WakeEvent::BleOrConsole;
+                }
+
+                self.wdt.disable();
                 if wake_on_button {
                     // GPIO9 is a digital pad on ESP32-C3 (not an RTC pad); listening on LowLevel
                     // arms the digital light-sleep wakeup path cleanly.
@@ -209,8 +342,6 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
                 self.wdt.feed();
 
                 if matches!(sleep_result, LightSleep::Refused) {
-                    // BLE radio or USB peripheral refused hardware light sleep; stay in low-duty idle
-                    // so BLE Wake / USB console / SW1 polling remain immediately responsive.
                     return WakeEvent::BleOrConsole;
                 }
 
@@ -225,15 +356,34 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
                 low_battery_cutoff: _,
             } => {
                 // Deep sleep resets the ESP32-C3 on wake. R14 (100 kΩ) holds BOOST_EN LOW.
-                if let Some(ms) = wake_after_ms {
-                    let deadline = Instant::now() + Duration::from_millis(ms.max(100));
-                    self.low_power.set_wakeup_deadline(deadline);
-                } else {
-                    self.low_power.clear_wakeup_deadline();
-                }
+                // Always arm an RTC timer deadline (24 h fallback if none requested) so `esp-hal`
+                // never panics with "no wakeup source is enabled".
+                self.wdt.disable();
+                let delay_ms = wake_after_ms.unwrap_or(DEEP_SLEEP_FALLBACK_MS).max(100);
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                self.low_power.set_wakeup_deadline(deadline);
                 self.low_power.sleep_deep(RtcSleepConfig::deep());
             }
         }
+    }
+
+    fn load_sleep_retention(&self) -> Option<SleepRetention> {
+        let raw = critical_section::with(|_| {
+            // SAFETY: Single-core ESP32-C3 accessed exclusively inside a critical section.
+            unsafe { core::ptr::read_volatile(core::ptr::addr_of!(RTC_SLEEP_RETENTION)) }
+        });
+        SleepRetention::decode(&raw)
+    }
+
+    fn save_sleep_retention(&mut self, data: Option<SleepRetention>) {
+        let raw = match data {
+            Some(ret) => ret.encode(),
+            None => [0u8; SLEEP_RETENTION_BYTES],
+        };
+        critical_section::with(|_| {
+            // SAFETY: Single-core ESP32-C3 accessed exclusively inside a critical section.
+            unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(RTC_SLEEP_RETENTION), raw) };
+        });
     }
 
     fn request_reboot(&mut self) {

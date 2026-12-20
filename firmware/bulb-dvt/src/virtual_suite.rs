@@ -1,4 +1,4 @@
-//! Pre-silicon Virtual Rev A PCB DVT verification suite (12 automated test cases).
+//! Virtual Rev A PCB DVT verification suite (12 automated test cases).
 
 use std::time::Instant;
 
@@ -41,7 +41,7 @@ where
     }
 }
 
-/// Run the full 12-case automated pre-silicon DVT suite against `VirtualBoard`.
+/// Run the full 12-case automated virtual PCB DVT suite against `VirtualBoard`.
 pub fn run_virtual_dvt() -> DvtReport {
     let cases = vec![
         run_case("FW-01", "Cold boot & built-in selfcheck", || {
@@ -469,5 +469,5 @@ pub fn run_virtual_dvt() -> DvtReport {
         ),
     ];
 
-    DvtReport::from_cases("Pre-Silicon Virtual Rev A PCB DVT", "bulb-fw-sim", cases)
+    DvtReport::from_cases("Virtual Rev A PCB DVT", "bulb-fw-sim", cases)
 }

@@ -69,12 +69,23 @@ impl VirtualBoard {
         let usb_vbus = self.app.hal().usb_vbus_present;
         let usb_host = self.app.hal().usb_host_attached;
         let cap = self.app.hal().battery_capacity_mah;
+        let rtc_retention = if matches!(
+            reason,
+            ResetReason::DeepSleepWakeTimer
+                | ResetReason::DeepSleepWakeGpio
+                | ResetReason::Software
+        ) {
+            self.app.hal().rtc_retention
+        } else {
+            None
+        };
         let now = self.now_ms;
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
         let flash = self.app.hal().flash_ref().clone();
         let mut hal = VirtualPcbHal::new(flash);
         hal.reset_reason = reason;
+        hal.rtc_retention = rtc_retention;
         hal.battery_ocv_uv = ocv_uv;
         hal.battery_capacity_mah = cap;
         hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);

@@ -150,7 +150,7 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
     if head.eq_ignore_ascii_case("reboot") {
         let _ = app.flush_storage_now(true);
         let _ = writeln!(out, "OK rebooting");
-        app.request_reboot();
+        app.schedule_reboot();
         return true;
     }
     if head.eq_ignore_ascii_case("fwhelp") {
@@ -233,7 +233,7 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let t = app.telemetry();
         let _ = writeln!(
             out,
-            "OK fw={}.{}.{} hw_rev={} chip=ESP32-C3-MINI-1-N4 boot_count={} reset={} clean_prev={} uptime_s={} fault={}",
+            "OK fw={}.{}.{} hw_rev={} chip=ESP32-C3-MINI-1-N4 boot_count={} reset={} clean_prev={} uptime_s={}",
             FW_VERSION_MAJOR,
             FW_VERSION_MINOR,
             FW_VERSION_PATCH,
@@ -241,8 +241,7 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             app.boot_count(),
             app.reset_reason().as_str(),
             app.clean_prev_shutdown(),
-            t.uptime_secs,
-            app.last_fault_code()
+            t.uptime_secs
         );
         let _ = writeln!(
             out,

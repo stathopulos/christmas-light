@@ -63,9 +63,11 @@ pub struct BatteryMonitor {
     /// Consecutive samples at or below the configured low-battery cutoff threshold.
     low_streak: u8,
     low_cutoff_latched: bool,
-    /// Charging trend tracker: baseline voltage sampled every 15s.
+    /// Charging trend tracker: baseline voltage sampled every 15s + peak decay clearing.
     trend_ref_mv: u16,
     trend_ref_ms: u64,
+    trend_peak_mv: u16,
+    trend_last_rise_ms: u64,
     trend_charging: bool,
     last_sample_ms: Option<u64>,
     sample_count: u32,
@@ -98,6 +100,8 @@ impl BatteryMonitor {
             low_cutoff_latched: false,
             trend_ref_mv: 4050,
             trend_ref_ms: 0,
+            trend_peak_mv: 4050,
+            trend_last_rise_ms: 0,
             trend_charging: false,
             last_sample_ms: None,
             sample_count: 0,
@@ -148,6 +152,8 @@ impl BatteryMonitor {
             self.ema_fp4 = (median as u32) << 4;
             self.trend_ref_mv = median;
             self.trend_ref_ms = now_ms;
+            self.trend_peak_mv = median;
+            self.trend_last_rise_ms = now_ms;
         } else {
             // alpha = 1/4 => fast enough to track real sag/charge, smooth against LSB jitter
             let target = (median as u32) << 4;
@@ -156,23 +162,37 @@ impl BatteryMonitor {
 
         let filtered_mv = ((self.ema_fp4 + 8) >> 4) as u16;
 
-        // Charging trend detection over 15-second windows
-        if now_ms.saturating_sub(self.trend_ref_ms) >= 15_000 {
-            if filtered_mv >= self.trend_ref_mv.saturating_add(25) {
-                self.trend_charging = true;
-            } else if filtered_mv.saturating_add(10) < self.trend_ref_mv {
+        // Charging trend detection over 15-second windows, with peak-drop and flat-timeout clearing
+        // so load-sag rebound or slow real-world discharge (~0.7 mV / 15 s) never latches forever.
+        if self.trend_charging {
+            if filtered_mv >= self.trend_peak_mv.saturating_add(5) {
+                self.trend_peak_mv = filtered_mv;
+                self.trend_last_rise_ms = now_ms;
+            } else if filtered_mv.saturating_add(15) <= self.trend_peak_mv
+                || (filtered_mv < 4_150
+                    && now_ms.saturating_sub(self.trend_last_rise_ms) >= 120_000)
+            {
                 self.trend_charging = false;
+            }
+        }
+        if now_ms.saturating_sub(self.trend_ref_ms) >= 15_000 {
+            if !self.trend_charging && filtered_mv >= self.trend_ref_mv.saturating_add(25) {
+                self.trend_charging = true;
+                self.trend_peak_mv = filtered_mv;
+                self.trend_last_rise_ms = now_ms;
             }
             self.trend_ref_mv = filtered_mv;
             self.trend_ref_ms = now_ms;
         }
-        let charging = usb_connected || self.trend_charging;
 
-        // Low-battery debounce + hysteresis (disabled when low_battery_mv == 0 or while charging)
-        if low_battery_mv == 0 || charging {
+        // Low-battery debounce + hysteresis.
+        // Never allow heuristic `trend_charging` to suppress low-battery cell protection; only
+        // live USB host attachment suppresses cutoff (and disables when `low_battery_mv == 0`).
+        if low_battery_mv == 0 || usb_connected {
             self.low_streak = 0;
             self.low_cutoff_latched = false;
         } else if filtered_mv <= low_battery_mv {
+            self.trend_charging = false;
             self.low_streak = self.low_streak.saturating_add(1);
             if self.low_streak >= LOW_BATT_DEBOUNCE_SAMPLES {
                 self.low_cutoff_latched = true;
@@ -185,7 +205,7 @@ impl BatteryMonitor {
             self.low_streak = self.low_streak.saturating_sub(1);
         }
 
-        self.reading(charging)
+        self.reading(usb_connected)
     }
 
     /// Return the latest reading without taking a new sample.
@@ -205,6 +225,18 @@ impl BatteryMonitor {
     pub fn clear_low_cutoff(&mut self) {
         self.low_streak = 0;
         self.low_cutoff_latched = false;
+    }
+
+    /// Immediately re-latch low-battery cutoff (used when waking from low-battery deep sleep
+    /// with the cell still below recovery hysteresis).
+    pub fn latch_low_cutoff(&mut self) {
+        self.low_streak = LOW_BATT_DEBOUNCE_SAMPLES;
+        self.low_cutoff_latched = true;
+    }
+
+    /// Record a failed ADC read timestamp so retries still honor the 1 Hz RC filter spacing.
+    pub fn record_sample_error(&mut self, now_ms: u64) {
+        self.last_sample_ms = Some(now_ms);
     }
 }
 
@@ -272,5 +304,43 @@ mod tests {
             assert!(r.charging_detected);
             assert!(!r.low_battery_cutoff);
         }
+    }
+
+    #[test]
+    fn voltage_rebound_then_slow_discharge_clears_trend_and_triggers_cutoff() {
+        let mut mon = BatteryMonitor::default();
+        // Start under load at 3.24 V (ADC = 1620 mV)
+        for s in 0..5u64 {
+            mon.push_sample(1620, s * 1000, 3200, false);
+        }
+        // Load-sag rebound (+40 mV -> 3.28 V) trips trend_charging heuristic
+        for s in 5..25u64 {
+            mon.push_sample(1640, s * 1000, 3200, false);
+        }
+        assert!(mon.reading(false).charging_detected);
+
+        // Realistic slow discharge (~1 mV per 15 s = ~0.24 V/h) down past 3.20 V cutoff
+        let mut cleared_trend = false;
+        let mut tripped_cutoff = false;
+        for step in 0..1500u64 {
+            let now_ms = (25 + step) * 1000;
+            let batt_mv = 3280u16.saturating_sub((step / 15) as u16);
+            let r = mon.push_sample(batt_mv / 2, now_ms, 3200, false);
+            if !r.charging_detected {
+                cleared_trend = true;
+            }
+            if r.low_battery_cutoff {
+                tripped_cutoff = true;
+                break;
+            }
+        }
+        assert!(
+            cleared_trend,
+            "trend_charging never cleared on slow discharge"
+        );
+        assert!(
+            tripped_cutoff,
+            "low_battery_cutoff stayed suppressed after load-sag rebound"
+        );
     }
 }

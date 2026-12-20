@@ -3,7 +3,7 @@
 //! Runs identically on:
 //! - Physical ESP32-C3-MINI-1-N4 Rev A hardware (`bulb-fw-esp32c3`, `riscv32imc-unknown-none-elf`)
 //! - Physics-level Virtual Rev A PCB simulator (`bulb-fw-sim`, host native)
-//! - Automated pre-silicon & post-silicon DVT suites (`bulb-dvt`)
+//! - Automated host-simulated & hardware bench DVT suites (`bulb-dvt`)
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -29,8 +29,8 @@ pub use ble::{
 pub use button::{ButtonEvent, ButtonStateMachine};
 pub use console::{execute_console_line, FixedResponse, LineBuffer};
 pub use hal::{
-    BoardHal, FlashError, HalError, NorFlash, ResetReason, SleepMode, WakeEvent, FW_VERSION_MAJOR,
-    FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
+    BoardHal, FlashError, HalError, NorFlash, ResetReason, SleepMode, SleepRetention, WakeEvent,
+    FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A, SLEEP_RETENTION_BYTES,
 };
 pub use power::{
     compute_next_wake_ms, select_sleep_mode, BoostOverride, BoostRailState, PowerAction,
@@ -38,7 +38,7 @@ pub use power::{
 };
 pub use runtime::{
     DvtLedMode, FirmwareApp, SelfCheckReport, StepOutcome, BLE_SLEEP_FLUSH_GRACE_MS,
-    LED_FRAME_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
+    BLE_WAKE_WINDOW_MS, LED_FRAME_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 pub use sk6812::{
     decode_and_verify_spi_waveform, encode_black_spi, encode_byte_to_spi, encode_frame_spi,

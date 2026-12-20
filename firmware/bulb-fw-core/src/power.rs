@@ -9,7 +9,7 @@
 //!   -> deassert `BOOST_EN = LOW`.
 //!
 //! ## ESP32-C3 Rev A Sleep Hardware Constraint
-//! On ESP32-C3 silicon, only `GPIO0..=GPIO5` are RTC low-power wake pads. `SW1` is routed to `GPIO9`.
+//! On the ESP32-C3, only `GPIO0..=GPIO5` are RTC low-power wake pads. `SW1` is routed to `GPIO9`.
 //! - When `sleep.wake_on_button == true` (normal user sleep), the sequencer selects **Light Sleep**
 //!   so `GPIO9` low-level digital wakeup wakes the bulb instantaneously (~150–250 µA standby).
 //! - When `low_battery_cutoff == true` OR `sleep.wake_on_button == false`, the sequencer selects

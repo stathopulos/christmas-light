@@ -3,7 +3,7 @@ name = "bulb-dvt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pre-silicon and post-silicon hardware bringup & DVT verification runner for Rechargeable RGB Christmas Bulb"
+description = "Simulated, QEMU, and hardware bench bringup & DVT verification runner for Rechargeable RGB Christmas Bulb"
 
 [[bin]]
 name = "bulb-dvt"

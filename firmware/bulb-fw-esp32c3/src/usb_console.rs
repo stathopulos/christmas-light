@@ -19,7 +19,7 @@ pub async fn usb_console_task(
     app: &'static SharedApp,
 ) -> ! {
     let mut line_buf = LineBuffer::<256>::new();
-    let mut resp = FixedResponse::<1536>::new();
+    let mut resp = FixedResponse::<2560>::new();
     let mut read_chunk = [0u8; 64];
 
     // Send an initial non-blocking boot banner if a host terminal is already listening.
@@ -35,20 +35,22 @@ pub async fn usb_console_task(
                 Timer::after(Duration::from_millis(20)).await;
             }
             Ok(n) => {
-                // Receiving bytes proves a USB CDC host is actively attached
-                {
-                    let mut guard = app.lock().await;
-                    guard.hal_mut().set_usb_attached(true);
-                }
                 for &byte in &read_chunk[..n] {
                     if let Some(line) = line_buf.push_byte(byte) {
                         resp.clear();
                         let now_ms = Instant::now().as_millis();
-                        {
+                        let should_reboot = {
                             let mut guard = app.lock().await;
                             execute_console_line(&mut guard, line, now_ms, &mut resp);
-                        }
+                            guard.reboot_requested()
+                        };
                         let _ = write_with_timeout(&mut tx, resp.as_str().as_bytes()).await;
+                        if should_reboot {
+                            // Give host USB CDC a moment to read "OK rebooting" before resetting.
+                            Timer::after(Duration::from_millis(50)).await;
+                            let mut guard = app.lock().await;
+                            guard.execute_pending_reboot();
+                        }
                     }
                 }
             }

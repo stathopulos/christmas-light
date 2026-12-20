@@ -18,9 +18,6 @@ use bulb_core::{Rgbw, LED_COUNT};
 /// Exact SPI clock frequency in Hz (`80 MHz / 25 = 3.2 MHz`).
 pub const SK6812_SPI_HZ: u32 = 3_200_000;
 
-/// Duration of one SPI bit at `3.2 MHz` in tenths of a nanosecond (`312.5 ns = 3125`).
-pub const SPI_BIT_TENTH_NS: u32 = 3_125;
-
 /// Leading zero bytes to guarantee a clean LOW idle preamble before the first rising edge (`10 µs`).
 pub const LEAD_ZERO_BYTES: usize = 4;
 
