@@ -43,7 +43,7 @@ impl VirtualBoard {
     }
 
     /// Advance simulated wall time by `delta_ms` in increments of `step_ms`, running both
-    /// analog PCB physics and `FirmwareApp::step` at every tick.
+    /// analog board model and `FirmwareApp::step` at every tick.
     pub fn advance(&mut self, delta_ms: u64, step_ms: u64) -> StepOutcome {
         let step_ms = step_ms.max(1);
         let mut remaining = delta_ms;
@@ -51,7 +51,7 @@ impl VirtualBoard {
         while remaining > 0 {
             let chunk = remaining.min(step_ms);
             self.now_ms = self.now_ms.saturating_add(chunk);
-            self.app.hal_mut().advance_physics(chunk);
+            self.app.hal_mut().advance_model(chunk);
             last = self.app.step(self.now_ms);
             remaining -= chunk;
         }

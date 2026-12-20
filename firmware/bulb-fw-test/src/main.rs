@@ -1,8 +1,8 @@
-//! `bulb-dvt` — Firmware Verification, Emulation, and Hardware Bench Bringup/DVT Runner.
+//! `bulb-fw-test` — Firmware test runner for simulator, QEMU, USB, and BLE checks.
 
 mod ble_suite;
-mod bringup;
 mod elf_audit;
+mod flash_and_test;
 mod qemu_suite;
 mod report;
 mod usb_suite;
@@ -16,9 +16,9 @@ use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "bulb-dvt",
+    name = "bulb-fw-test",
     version,
-    about = "Simulator, Espressif QEMU, hardware bringup, and DVT runner for the ESP32-C3 Christmas Bulb"
+    about = "Simulator, QEMU, USB, and BLE test runner for the ESP32-C3 Christmas bulb"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,12 +27,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the full automated firmware verification pipeline (fmt, no_std, clippy, tests, builds, DVT, QEMU).
+    /// Run the full automated firmware verification pipeline (fmt, no_std, clippy, tests, builds, test, QEMU).
     Verify {
         /// Optional path to `firmware/` directory (auto-detected if omitted).
         #[arg(long)]
         firmware_dir: Option<PathBuf>,
-        /// Optional directory for JSON/Markdown DVT reports (defaults to `firmware/dvt-reports`).
+        /// Optional directory for JSON/Markdown test reports (defaults to `firmware/test-reports`).
         #[arg(long)]
         report_dir: Option<PathBuf>,
         /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
@@ -46,39 +46,39 @@ enum Commands {
         skip_qemu: bool,
     },
 
-    /// Build, audit, flash via USB-C, and run bringup DVT against a physical Rev A board.
-    Bringup {
+    /// Build, audit, flash via USB-C, and run board test test against a physical Rev A board.
+    FlashAndTest {
         /// Optional path to `firmware/` directory (auto-detected if omitted).
         #[arg(long)]
         firmware_dir: Option<PathBuf>,
-        /// Optional directory for JSON/Markdown DVT reports.
+        /// Optional directory for JSON/Markdown test reports.
         #[arg(long)]
         report_dir: Option<PathBuf>,
         /// Optional explicit serial port path (auto-detects Espressif VID 0x303A if omitted).
         #[arg(long)]
         port: Option<String>,
-        /// Skip building and flashing; run DVT directly against the already-flashed board.
+        /// Skip building and flashing; run test directly against the already-flashed board.
         #[arg(long)]
         skip_flash: bool,
         /// Enable guided interactive prompts for DMM, LED visual, and SW1 checks.
         #[arg(long)]
         interactive: bool,
-        /// Also run the live BLE GATT conformance suite after USB DVT.
+        /// Also run the live BLE GATT test suite after USB test.
         #[arg(long)]
         ble: bool,
     },
 
-    /// Run the 12-case automated DVT suite against the physics-simulated Virtual Rev A PCB.
+    /// Run the 12-case automated test suite against the simulated Rev A board.
     Virtual {
         /// Optional path to write structured JSON report.
         #[arg(long)]
         json_report: Option<PathBuf>,
-        /// Optional path to write Markdown DVT report.
+        /// Optional path to write Markdown test report.
         #[arg(long)]
         md_report: Option<PathBuf>,
     },
 
-    /// Run automated RV32IMC emulation DVT in Espressif's open-source QEMU (`-M esp32c3`).
+    /// Run automated RV32IMC emulation test in Espressif's open-source QEMU (`-M esp32c3`).
     Qemu {
         /// Path to the 4 MiB merged QEMU-profile flash image (`bulb-fw-esp32c3-qemu-merged.bin`).
         #[arg(long)]
@@ -95,7 +95,7 @@ enum Commands {
         md_report: Option<PathBuf>,
     },
 
-    /// Run live USB Serial/JTAG bringup & DVT tests against a physical Rev A board.
+    /// Run live USB Serial/JTAG tests against a physical Rev A board.
     Usb {
         /// Serial port device path (e.g., /dev/cu.usbmodem1101 or /dev/ttyACM0).
         #[arg(long)]
@@ -112,12 +112,12 @@ enum Commands {
         md_report: Option<PathBuf>,
     },
 
-    /// Run automated BLE GATT conformance DVT (real BLE or `--ws-url` against virtual firmware).
+    /// Run automated BLE GATT tests (real BLE or `--ws-url` against virtual firmware).
     Ble {
         /// Optional BLE device name or ID filter.
         #[arg(long)]
         device: Option<String>,
-        /// Optional WebSocket bridge URL (dry-run against `bulb-dvt sim-server` without BLE hardware).
+        /// Optional WebSocket bridge URL (dry-run against `bulb-fw-test sim-server` without BLE hardware).
         #[arg(long)]
         ws_url: Option<String>,
         /// BLE scan timeout in seconds.
@@ -139,7 +139,7 @@ enum Commands {
         md_report: Option<PathBuf>,
     },
 
-    /// Start the live physics-simulated Rev A Firmware Bridge (compatible with `bulb --transport ws`).
+    /// Start the live simulated Rev A firmware bridge (compatible with `bulb --transport ws`).
     SimServer {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -182,7 +182,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             })
             .await
         }
-        Commands::Bringup {
+        Commands::FlashAndTest {
             firmware_dir,
             report_dir,
             port,
@@ -190,7 +190,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             interactive,
             ble,
         } => {
-            bringup::run_bringup(&bringup::BringupOptions {
+            flash_and_test::run_flash_and_test(&flash_and_test::FlashAndTestOptions {
                 firmware_dir,
                 report_dir,
                 port,
@@ -204,7 +204,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             json_report,
             md_report,
         } => {
-            let report = virtual_suite::run_virtual_dvt();
+            let report = virtual_suite::run_virtual_tests();
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
@@ -217,7 +217,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             md_report,
         } => {
             let bin = qemu_suite::find_esp_qemu(qemu_bin.as_deref())?;
-            let report = qemu_suite::run_qemu_dvt(&bin, &merged_bin, prod_merged_bin.as_deref())?;
+            let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, prod_merged_bin.as_deref())?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
@@ -229,7 +229,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             json_report,
             md_report,
         } => {
-            let report = usb_suite::run_usb_dvt(&port, baud, interactive)?;
+            let report = usb_suite::run_usb_tests(&port, baud, interactive)?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
@@ -242,7 +242,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             md_report,
         } => {
             let report =
-                ble_suite::run_ble_dvt(device.as_deref(), ws_url.as_deref(), timeout).await?;
+                ble_suite::run_ble_tests(device.as_deref(), ws_url.as_deref(), timeout).await?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)

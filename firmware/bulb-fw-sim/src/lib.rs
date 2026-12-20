@@ -1,4 +1,4 @@
-//! `bulb-fw-sim` — Physics-level Virtual Rev A PCB simulator, fault-injection testbed,
+//! `bulb-fw-sim` — Rev A board simulator, flash fault-injection helper,
 //! and `bulb-client`-compatible WebSocket firmware bridge.
 
 pub mod board;

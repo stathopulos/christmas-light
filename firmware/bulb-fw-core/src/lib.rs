@@ -2,8 +2,8 @@
 //!
 //! Runs identically on:
 //! - Physical ESP32-C3-MINI-1-N4 Rev A hardware (`bulb-fw-esp32c3`, `riscv32imc-unknown-none-elf`)
-//! - Physics-level Virtual Rev A PCB simulator (`bulb-fw-sim`, host native)
-//! - Automated host-simulated & hardware bench DVT suites (`bulb-dvt`)
+//! - Simulated Virtual Rev A PCB simulator (`bulb-fw-sim`, host native)
+//! - Automated host-simulated & hardware bench test suites (`bulb-fw-test`)
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -37,7 +37,7 @@ pub use power::{
     PowerSequencer, BOOST_SETTLE_MS, BOOST_SHUTDOWN_DWELL_MS,
 };
 pub use runtime::{
-    DvtLedMode, FirmwareApp, SelfCheckReport, StepOutcome, BLE_SLEEP_FLUSH_GRACE_MS,
+    FirmwareApp, SelfCheckReport, StepOutcome, TestLedMode, BLE_SLEEP_FLUSH_GRACE_MS,
     BLE_WAKE_WINDOW_MS, LED_FRAME_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 pub use sk6812::{

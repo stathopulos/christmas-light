@@ -1,4 +1,4 @@
-//! Live BLE GATT (or WebSocket dry-run) conformance DVT suite using `bulb-client`.
+//! Live BLE GATT (or WebSocket dry-run) protocol test suite using `bulb-client`.
 
 use std::time::{Duration, Instant};
 
@@ -6,14 +6,14 @@ use bulb_client::{connect_ble, BulbController, BulbTransport, WsSimTransport};
 use bulb_core::{BuiltinPattern, Command, LightMode, Rgbw};
 use serde_json::json;
 
-use crate::report::{DvtCaseResult, DvtReport};
+use crate::report::{TestCaseResult, TestReport};
 
-/// Run automated GATT protocol conformance checks over real BLE (`btleplug`) or a WS firmware bridge.
-pub async fn run_ble_dvt(
+/// Run automated GATT protocol checks over real BLE (`btleplug`) or a WS firmware bridge.
+pub async fn run_ble_tests(
     device: Option<&str>,
     ws_url: Option<&str>,
     timeout_secs: u64,
-) -> Result<DvtReport, String> {
+) -> Result<TestReport, String> {
     let (transport, target_label): (Box<dyn BulbTransport>, String) = if let Some(url) = ws_url {
         let t = WsSimTransport::connect(url, device)
             .await
@@ -32,7 +32,7 @@ pub async fn run_ble_dvt(
         .await
         .map_err(|e| format!("initial SyncClock failed: {e}"))?;
 
-    // Save initial state so the bulb is restored cleanly after DVT finishes
+    // Save initial state so the bulb is restored cleanly after test finishes
     let orig_state = ctrl
         .read_state()
         .await
@@ -44,7 +44,7 @@ pub async fn run_ble_dvt(
     let t0 = Instant::now();
     match ctrl.read_telemetry().await {
         Ok(telem) if telem.hw_rev == 1 && telem.clock_synced && telem.battery_mv >= 2400 => {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "GATT-01".into(),
                 name: "Telemetry read & SyncClock verification".into(),
                 passed: true,
@@ -65,7 +65,7 @@ pub async fn run_ble_dvt(
                 })),
             });
         }
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "GATT-01".into(),
             name: "Telemetry read & SyncClock verification".into(),
             passed: false,
@@ -90,7 +90,7 @@ pub async fn run_ble_dvt(
                 && st.brightness == 215
                 && st.mode == LightMode::Solid { color: test_color } =>
         {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "GATT-02".into(),
                 name: "SetBrightness & SetSolidColor roundtrip".into(),
                 passed: true,
@@ -99,7 +99,7 @@ pub async fn run_ble_dvt(
                 metrics: None,
             });
         }
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "GATT-02".into(),
             name: "SetBrightness & SetSolidColor roundtrip".into(),
             passed: false,
@@ -129,7 +129,7 @@ pub async fn run_ble_dvt(
                 }
             ) && frame.iter().any(|c| c.r > 0 || c.w > 0) =>
         {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "GATT-03".into(),
                 name: "SetBuiltinPattern & 36B Frame characteristic".into(),
                 passed: true,
@@ -138,7 +138,7 @@ pub async fn run_ble_dvt(
                 metrics: None,
             });
         }
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "GATT-03".into(),
             name: "SetBuiltinPattern & 36B Frame characteristic".into(),
             passed: false,
@@ -163,7 +163,7 @@ pub async fn run_ble_dvt(
     }
     .await;
     match res {
-        Ok(st) if st.power_limit_ma == 400 => cases.push(DvtCaseResult {
+        Ok(st) if st.power_limit_ma == 400 => cases.push(TestCaseResult {
             id: "GATT-04".into(),
             name: "SetPowerLimit & Identify".into(),
             passed: true,
@@ -171,7 +171,7 @@ pub async fn run_ble_dvt(
             detail: "power_limit_ma=400 applied, identify sent, original limit restored".into(),
             metrics: None,
         }),
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "GATT-04".into(),
             name: "SetPowerLimit & Identify".into(),
             passed: false,
@@ -198,8 +198,8 @@ pub async fn run_ble_dvt(
     }
     let _ = ctrl.set_power(orig_state.power).await;
 
-    Ok(DvtReport::from_cases(
-        "BLE GATT Conformance DVT",
+    Ok(TestReport::from_cases(
+        "BLE GATT Tests",
         target_label,
         cases,
     ))

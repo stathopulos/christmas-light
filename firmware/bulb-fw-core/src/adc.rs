@@ -27,7 +27,7 @@ pub const LOW_BATT_DEBOUNCE_SAMPLES: u8 = 5;
 /// Hysteresis margin in mV above `low_battery_mv` required to clear low-battery warning.
 pub const LOW_BATT_HYSTERESIS_MV: u16 = 120;
 
-/// Valid plausible battery pack voltage range (mV) for sanity / DVT checking.
+/// Valid plausible battery pack voltage range (mV) for sanity / test checking.
 pub const BATT_PLAUSIBLE_MIN_MV: u16 = 2_400;
 pub const BATT_PLAUSIBLE_MAX_MV: u16 = 4_350;
 

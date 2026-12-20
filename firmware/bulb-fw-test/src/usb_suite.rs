@@ -1,4 +1,4 @@
-//! Live USB Serial/JTAG hardware bringup & DVT runner (`bulb-dvt usb --port ...`).
+//! Live USB Serial/JTAG hardware test runner (`bulb-fw-test usb --port ...`).
 //!
 //! Talks directly to the ESP32-C3 Rev A native USB Serial/JTAG console (`IO18`/`IO19`)
 //! to execute automated hardware self-checks, rail checks, ADC validation, LED walk tests,
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::report::{DvtCaseResult, DvtReport};
+use crate::report::{TestCaseResult, TestReport};
 
 struct SerialConsole {
     port: Box<dyn serialport::SerialPort>,
@@ -77,7 +77,7 @@ fn prompt_yes_no(question: &str) -> bool {
     }
 }
 
-/// List available host serial ports for quick bringup discovery.
+/// List available host serial ports for quick board test discovery.
 pub fn list_serial_ports() -> Result<(), Box<dyn std::error::Error>> {
     let ports = serialport::available_ports()?;
     if ports.is_empty() {
@@ -91,8 +91,8 @@ pub fn list_serial_ports() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Run live USB Serial/JTAG bringup & DVT checks against a physical Rev A board.
-pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtReport, String> {
+/// Run live USB Serial/JTAG test checks against a physical Rev A board.
+pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<TestReport, String> {
     let mut console = SerialConsole::open(port_path, baud)?;
     let mut cases = Vec::new();
 
@@ -100,7 +100,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
     let t0 = Instant::now();
     match console.exec("hw info", 1_200) {
         Ok(resp) if resp.contains("OK fw=") && resp.contains("ESP32-C3-MINI-1-N4") => {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "USB-01".into(),
                 name: "USB Serial/JTAG identity & pinout".into(),
                 passed: true,
@@ -110,7 +110,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
             });
         }
         other => {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "USB-01".into(),
                 name: "USB Serial/JTAG identity & pinout".into(),
                 passed: false,
@@ -123,17 +123,17 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
 
     // 2. Built-in firmware selfcheck
     let t0 = Instant::now();
-    match console.exec("dvt selfcheck", 1_500) {
+    match console.exec("diag selfcheck", 1_500) {
         Ok(resp) => {
             let parsed = resp
                 .lines()
-                .find(|l| l.starts_with("DVT_JSON "))
+                .find(|l| l.starts_with("DIAG_JSON "))
                 .and_then(|l| {
-                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DVT_JSON "))
+                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DIAG_JSON "))
                         .ok()
                 });
             match parsed {
-                Some(val) if val["pass"] == true => cases.push(DvtCaseResult {
+                Some(val) if val["pass"] == true => cases.push(TestCaseResult {
                     id: "USB-02".into(),
                     name: "Firmware built-in selfcheck".into(),
                     passed: true,
@@ -144,7 +144,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
                     ),
                     metrics: Some(val),
                 }),
-                other => cases.push(DvtCaseResult {
+                other => cases.push(TestCaseResult {
                     id: "USB-02".into(),
                     name: "Firmware built-in selfcheck".into(),
                     passed: false,
@@ -154,7 +154,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
                 }),
             }
         }
-        Err(e) => cases.push(DvtCaseResult {
+        Err(e) => cases.push(TestCaseResult {
             id: "USB-02".into(),
             name: "Firmware built-in selfcheck".into(),
             passed: false,
@@ -177,7 +177,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
     });
     match boost_res {
         Ok((on_r, off_r, dmm_ok)) if on_r.contains("io6=1") && off_r.contains("OK") && dmm_ok => {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "USB-03".into(),
                 name: "TPS61023 5V boost control (IO6)".into(),
                 passed: true,
@@ -190,7 +190,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
                 metrics: None,
             });
         }
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "USB-03".into(),
             name: "TPS61023 5V boost control (IO6)".into(),
             passed: false,
@@ -228,7 +228,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
         );
     }
     let _ = console.exec("hw led resume", 800);
-    cases.push(DvtCaseResult {
+    cases.push(TestCaseResult {
         id: "USB-04".into(),
         name: "SKC6812RGBW channels & serpentine walk".into(),
         passed: led_ok,
@@ -257,7 +257,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
     match btn_res {
         Ok((before, Some(after))) => {
             let changed = before.trim() != after.trim() && after.contains("OK ");
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "USB-05".into(),
                 name: "SW1 tactile switch (IO9)".into(),
                 passed: changed,
@@ -266,7 +266,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
                 metrics: None,
             });
         }
-        Ok((before, None)) if before.contains("OK ") => cases.push(DvtCaseResult {
+        Ok((before, None)) if before.contains("OK ") => cases.push(TestCaseResult {
             id: "USB-05".into(),
             name: "SW1 tactile switch (IO9)".into(),
             passed: true,
@@ -274,7 +274,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
             detail: before.trim().to_string(),
             metrics: None,
         }),
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "USB-05".into(),
             name: "SW1 tactile switch (IO9)".into(),
             passed: false,
@@ -287,7 +287,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
     // 6. NOR flash persistence verify
     let t0 = Instant::now();
     match console.exec("hw flash verify", 1_500) {
-        Ok(r) if r.contains("OK flash_verify") => cases.push(DvtCaseResult {
+        Ok(r) if r.contains("OK flash_verify") => cases.push(TestCaseResult {
             id: "USB-06".into(),
             name: "Internal NOR flash A/B CRC32 verify".into(),
             passed: true,
@@ -295,7 +295,7 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
             detail: r.trim().to_string(),
             metrics: None,
         }),
-        other => cases.push(DvtCaseResult {
+        other => cases.push(TestCaseResult {
             id: "USB-06".into(),
             name: "Internal NOR flash A/B CRC32 verify".into(),
             passed: false,
@@ -305,20 +305,20 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
         }),
     }
 
-    // 7. Capture final DVT state JSON
+    // 7. Capture final test state JSON
     let t0 = Instant::now();
-    match console.exec("dvt state", 1_000) {
+    match console.exec("diag state", 1_000) {
         Ok(resp) => {
             let metrics = resp
                 .lines()
-                .find(|l| l.starts_with("DVT_JSON "))
+                .find(|l| l.starts_with("DIAG_JSON "))
                 .and_then(|l| {
-                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DVT_JSON "))
+                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DIAG_JSON "))
                         .ok()
                 });
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "USB-07".into(),
-                name: "Live DVT state telemetry capture".into(),
+                name: "Live test state telemetry capture".into(),
                 passed: metrics.is_some(),
                 duration_ms: t0.elapsed().as_millis() as u64,
                 detail: metrics
@@ -328,9 +328,9 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
                 metrics: metrics.or_else(|| Some(json!({"raw": resp}))),
             });
         }
-        Err(e) => cases.push(DvtCaseResult {
+        Err(e) => cases.push(TestCaseResult {
             id: "USB-07".into(),
-            name: "Live DVT state telemetry capture".into(),
+            name: "Live test state telemetry capture".into(),
             passed: false,
             duration_ms: t0.elapsed().as_millis() as u64,
             detail: e,
@@ -338,8 +338,8 @@ pub fn run_usb_dvt(port_path: &str, baud: u32, interactive: bool) -> Result<DvtR
         }),
     }
 
-    Ok(DvtReport::from_cases(
-        "USB Serial/JTAG Hardware DVT",
+    Ok(TestReport::from_cases(
+        "USB Serial/JTAG Hardware test",
         port_path,
         cases,
     ))

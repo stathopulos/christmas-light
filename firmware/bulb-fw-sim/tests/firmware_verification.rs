@@ -1,10 +1,10 @@
 //! Deep host-simulated verification tests for the Rev A Christmas Bulb firmware.
 //!
-//! Complements the 12-case `bulb-dvt virtual` suite with deep sweeps and regression checks:
+//! Complements the 12-case `bulb-fw-test virtual` suite with deep sweeps and regression checks:
 //! all-9-pattern wire timing/power-cap sweep, all-16-opcode GATT + malformed fuzzing + immediate
 //! frame freshness, multi-offset & mid-erase NOR power-loss recovery, all-4-button gestures,
 //! deep-sleep reset-and-wake clock/schedule/BLE-window recovery, USB console + deferred reboot,
-//! live WebSocket `bulb-client` interop, and a 24-hour soak test.
+//! live WebSocket `bulb-client` interop, and a 24-hour 24-hour simulated run.
 
 use bulb_client::{BulbController, WsSimTransport};
 use bulb_core::{
@@ -575,7 +575,7 @@ async fn bulb_client_websocket_end_to_end_against_virtual_firmware() {
 }
 
 #[test]
-fn accelerated_24_hour_soak_and_schedule_endurance() {
+fn simulated_24_hour_schedule_and_flash_wear() {
     let mut board = VirtualBoard::new();
     board.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
     board.advance(20, 4);

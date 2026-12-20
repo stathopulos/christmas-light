@@ -26,7 +26,7 @@ pub const BOOST_SETTLE_MS: u64 = 8;
 /// Brief dwell after sending a black frame + pulling `IO7` LOW before cutting `BOOST_EN`.
 pub const BOOST_SHUTDOWN_DWELL_MS: u64 = 2;
 
-/// Manual override mode for hardware bringup & DVT (`hw boost on|off|auto`).
+/// Manual override mode for hardware test (`hw boost on|off|auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoostOverride {
     #[default]
@@ -63,7 +63,7 @@ pub enum PowerAction {
     DisableBoost,
 }
 
-/// Deterministic state machine guarding the TPS61023 5 V rail and LED data interlock.
+/// Deterministic state machine guarding the TPS61023 5 V rail and LED data enable sequence.
 #[derive(Debug, Clone)]
 pub struct PowerSequencer {
     state: BoostRailState,

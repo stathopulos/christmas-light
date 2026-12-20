@@ -2,7 +2,7 @@
 //!
 //! Reads the ESP-IDF partition table via `esp-bootloader-esp-idf` to locate our dedicated
 //! `bulb_cfg` raw data partition (falling back to the final 64 KiB at `0x3F0000` on 4 MiB flash
-//! if a stock default partition table was flashed during bringup).
+//! if a stock default partition table was flashed during board test).
 //!
 //! Uses a DRAM word bounce buffer so `esp_hal::flash::Flash`'s 4-byte alignment and DRAM
 //! requirements are always satisfied.

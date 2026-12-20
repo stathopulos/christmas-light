@@ -1,13 +1,13 @@
-//! Interactive USB Serial/JTAG Bringup, Production, and DVT Console (`no_std`).
+//! USB Serial/JTAG console (`no_std`).
 //!
 //! Runs identically on:
 //! - ESP32-C3 USB Serial/JTAG (`IO18`/`IO19`)
 //! - Virtual Rev A Board simulator (`bulb-fw-sim`)
-//! - Automated bench DVT runner (`bulb-dvt usb`)
+//! - USB test runner (`bulb-fw-test usb`)
 //!
 //! Supports:
-//! - `hw ...` hardware bringup & direct peripheral diagnostics
-//! - `dvt ...` machine-readable self-checks and bench automation
+//! - `hw ...` hardware direct peripheral diagnostics
+//! - `diag ...` machine-readable self-checks and bench automation
 //! - All shared `bulb_core::text_cmd` commands (when `alloc` is enabled)
 
 use bulb_core::hardware::MAX_POWER_LIMIT_MA;
@@ -17,7 +17,7 @@ use crate::hal::{
     BoardHal, SleepMode, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
 };
 use crate::power::BoostOverride;
-use crate::runtime::{DvtLedMode, FirmwareApp};
+use crate::runtime::{FirmwareApp, TestLedMode};
 
 /// Fixed-capacity line buffer for incoming USB Serial/JTAG characters (no_std, zero alloc).
 pub struct LineBuffer<const N: usize = 256> {
@@ -144,8 +144,8 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
     if head.eq_ignore_ascii_case("hw") {
         return handle_hw_cmd(app, parts, now_ms, out);
     }
-    if head.eq_ignore_ascii_case("dvt") {
-        return handle_dvt_cmd(app, parts, now_ms, out);
+    if head.eq_ignore_ascii_case("diag") {
+        return handle_diag_cmd(app, parts, now_ms, out);
     }
     if head.eq_ignore_ascii_case("reboot") {
         let _ = app.flush_storage_now(true);
@@ -167,14 +167,14 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
     {
         let _ = writeln!(
             out,
-            "ERR unknown command '{head}' (enable 'alloc' for bulb text_cmd; try 'hw help' or 'dvt selfcheck')"
+            "ERR unknown command '{head}' (enable 'alloc' for bulb text_cmd; try 'hw help' or 'diag selfcheck')"
         );
         false
     }
 }
 
 fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
-    let _ = writeln!(out, "Firmware Bringup & DVT Commands:");
+    let _ = writeln!(out, "Firmware Check Commands:");
     let _ = writeln!(
         out,
         "  hw info                         - Firmware/HW rev, boot count, reset reason, pinout"
@@ -204,9 +204,9 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
     let _ = writeln!(out, "  hw sleep <status|light [s]|deep [s]>");
     let _ = writeln!(
         out,
-        "  dvt selfcheck                   - Machine-readable JSON firmware/HW self-check"
+        "  diag selfcheck                   - Machine-readable JSON firmware/HW self-check"
     );
-    let _ = writeln!(out, "  dvt state                       - Machine-readable JSON state + telemetry + pin snapshot");
+    let _ = writeln!(out, "  diag state                       - Machine-readable JSON state + telemetry + pin snapshot");
     let _ = writeln!(
         out,
         "  reboot                          - Flush flash cleanly and reset ESP32-C3"
@@ -384,7 +384,7 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
         let _ = writeln!(
             out,
             "OK override={:?} frames_tx={} tx_errs={} est_5v_ma={} cap_ma={}",
-            app.dvt_led_override(),
+            app.test_led_override(),
             app.frames_transmitted(),
             app.led_tx_errors(),
             ma,
@@ -392,21 +392,21 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
         );
         return true;
     } else if mode.eq_ignore_ascii_case("resume") {
-        app.set_dvt_led_override(None);
+        app.set_test_led_override(None);
         let _ = writeln!(out, "OK led_override=none");
         return true;
     } else if mode.eq_ignore_ascii_case("off") {
-        DvtLedMode::All(Rgbw::BLACK)
+        TestLedMode::All(Rgbw::BLACK)
     } else if mode.eq_ignore_ascii_case("red") {
-        DvtLedMode::All(Rgbw::new(160, 0, 0, 0))
+        TestLedMode::All(Rgbw::new(160, 0, 0, 0))
     } else if mode.eq_ignore_ascii_case("green") {
-        DvtLedMode::All(Rgbw::new(0, 160, 0, 0))
+        TestLedMode::All(Rgbw::new(0, 160, 0, 0))
     } else if mode.eq_ignore_ascii_case("blue") {
-        DvtLedMode::All(Rgbw::new(0, 0, 160, 0))
+        TestLedMode::All(Rgbw::new(0, 0, 160, 0))
     } else if mode.eq_ignore_ascii_case("white") {
-        DvtLedMode::All(Rgbw::new(0, 0, 0, 160))
+        TestLedMode::All(Rgbw::new(0, 0, 0, 160))
     } else if mode.eq_ignore_ascii_case("walk") || mode.eq_ignore_ascii_case("serpentine") {
-        DvtLedMode::SerpentineWalk { started_ms: now_ms }
+        TestLedMode::SerpentineWalk { started_ms: now_ms }
     } else if mode.eq_ignore_ascii_case("raw") {
         let idx = parts.next().and_then(|s| s.parse::<usize>().ok());
         let r = parts.next().and_then(|s| s.parse::<u8>().ok());
@@ -421,7 +421,7 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
                     out,
                     "OK led_raw idx={i} ({des} @{x},{y}) rgbw=({r},{g},{b},{w})"
                 );
-                app.set_dvt_led_override(Some(DvtLedMode::Single {
+                app.set_test_led_override(Some(TestLedMode::Single {
                     index: i,
                     color: Rgbw::new(r, g, b, w),
                 }));
@@ -440,7 +440,7 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
         return false;
     };
 
-    app.set_dvt_led_override(Some(parsed));
+    app.set_test_led_override(Some(parsed));
     let _ = writeln!(out, "OK led_override={parsed:?}");
     true
 }
@@ -563,7 +563,7 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
     }
 }
 
-fn handle_dvt_cmd<'a, H: BoardHal, W: core::fmt::Write>(
+fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
     app: &mut FirmwareApp<H>,
     mut parts: impl Iterator<Item = &'a str>,
     now_ms: u64,
@@ -574,7 +574,7 @@ fn handle_dvt_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let report = app.run_selfcheck(now_ms);
         let _ = writeln!(
             out,
-            "DVT_JSON {{\"kind\":\"selfcheck\",\"pass\":{},\"fw\":\"{}.{}.{}\",\"hw_rev\":{},\"boot_count\":{},\"reset\":\"{}\",\"adc_mv\":{},\"battery_mv\":{},\"adc_plausible\":{},\"led_encoder_ok\":{},\"protocol_ok\":{},\"power_limit_ok\":{},\"storage_ok\":{},\"adv_packet_ok\":{},\"tx_errs\":{},\"adc_errs\":{},\"flash_errs\":{}}}",
+            "DIAG_JSON {{\"kind\":\"selfcheck\",\"pass\":{},\"fw\":\"{}.{}.{}\",\"hw_rev\":{},\"boot_count\":{},\"reset\":\"{}\",\"adc_mv\":{},\"battery_mv\":{},\"adc_plausible\":{},\"led_encoder_ok\":{},\"protocol_ok\":{},\"power_limit_ok\":{},\"storage_ok\":{},\"adv_packet_ok\":{},\"tx_errs\":{},\"adc_errs\":{},\"flash_errs\":{}}}",
             report.all_passed(),
             FW_VERSION_MAJOR,
             FW_VERSION_MINOR,
@@ -603,7 +603,7 @@ fn handle_dvt_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let led_5v_ma = estimate_led_current_ma(&frame);
         let _ = writeln!(
             out,
-            "DVT_JSON {{\"kind\":\"state\",\"power\":{},\"brightness\":{},\"sleeping\":{},\"boost_en\":{},\"battery_mv\":{},\"battery_pct\":{},\"charging\":{},\"led_5v_ma\":{},\"power_limit_ma\":{},\"max_power_limit_ma\":{},\"uptime_s\":{},\"boot_count\":{},\"flash_seq\":{},\"ble_connected\":{},\"ble_cmds\":{},\"frames_tx\":{},\"button_presses\":{}}}",
+            "DIAG_JSON {{\"kind\":\"state\",\"power\":{},\"brightness\":{},\"sleeping\":{},\"boost_en\":{},\"battery_mv\":{},\"battery_pct\":{},\"charging\":{},\"led_5v_ma\":{},\"power_limit_ma\":{},\"max_power_limit_ma\":{},\"uptime_s\":{},\"boot_count\":{},\"flash_seq\":{},\"ble_connected\":{},\"ble_cmds\":{},\"frames_tx\":{},\"button_presses\":{}}}",
             app.state().power,
             app.state().brightness,
             t.is_sleeping,
@@ -624,7 +624,7 @@ fn handle_dvt_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         );
         true
     } else {
-        let _ = writeln!(out, "ERR usage: dvt <selfcheck|state>");
+        let _ = writeln!(out, "ERR usage: diag <selfcheck|state>");
         false
     }
 }

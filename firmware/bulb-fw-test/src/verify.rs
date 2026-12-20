@@ -1,14 +1,14 @@
-//! Typed, testable Rust firmware verification pipeline (`bulb-dvt verify`).
+//! Typed, testable Rust firmware verification pipeline (`bulb-fw-test verify`).
 //!
 //! Replaces brittle shell scripts with a structured verification runner covering:
 //! 1. Rust formatting (`cargo fmt --all -- --check`) on host & ESP32-C3 crates
 //! 2. `bulb-fw-core` `no_std` feature matrix (host + `riscv32imc-unknown-none-elf`)
 //! 3. Clippy (`-D warnings`) on host workspace, production ESP32-C3, and QEMU ESP32-C3 builds
-//! 4. Unit, simulated PCB physics, NOR crash-recovery, GATT, and 24-hour soak tests
+//! 4. Unit, simulated board, NOR crash-recovery, GATT, and 24-hour simulated runs
 //! 5. Release ESP32-C3 ELF builds + `espflash save-image` packaging (production + QEMU)
-//! 6. In-process 12-case Virtual Rev A PCB DVT + 3-case ESP32-C3 ELF Memory Audit
-//! 7. In-process 4-case live WebSocket BLE/GATT DVT against an ephemeral `FirmwareSimServer`
-//! 8. Espressif open-source QEMU (`qemu-system-riscv32 -M esp32c3`) emulation DVT
+//! 6. In-process 12-case Virtual Rev A PCB Tests + 3-case ESP32-C3 ELF Memory Audit
+//! 7. In-process 4-case live WebSocket BLE/GATT test against an ephemeral `FirmwareSimServer`
+//! 8. Espressif open-source QEMU (`qemu-system-riscv32 -M esp32c3`) emulation test
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ impl FirmwarePaths {
             .join("release");
         let report_dir = explicit_report_dir
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| firmware_dir.join("dvt-reports"));
+            .unwrap_or_else(|| firmware_dir.join("test-reports"));
 
         Ok(Self {
             partitions_csv: esp_dir.join("partitions.csv"),
@@ -80,7 +80,7 @@ fn detect_firmware_dir() -> Result<PathBuf, String> {
     Err("could not locate `firmware/` directory; pass `--firmware-dir <path>`".into())
 }
 
-/// Configuration options for `bulb-dvt verify`.
+/// Configuration options for `bulb-fw-test verify`.
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
     pub firmware_dir: Option<PathBuf>,
@@ -329,7 +329,7 @@ pub fn espflash_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Execute the full verification pipeline and write JSON/Markdown DVT reports.
+/// Execute the full verification pipeline and write JSON/Markdown test reports.
 pub async fn run_verify(opts: &VerifyOptions) -> Result<bool, Box<dyn std::error::Error>> {
     let paths = FirmwarePaths::discover(opts.firmware_dir.as_deref(), opts.report_dir.as_deref())?;
     fs::create_dir_all(&paths.report_dir)?;
@@ -371,14 +371,14 @@ pub async fn run_verify(opts: &VerifyOptions) -> Result<bool, Box<dyn std::error
         println!("note: `espflash` not installed; skipped .bin image packaging");
     }
 
-    // In-process 12-case Virtual Rev A PCB DVT
+    // In-process 12-case Virtual Rev A PCB Tests
     step_idx += 1;
-    println!("==> [{step_idx}/{total_steps}] Running 12-case Virtual Rev A PCB DVT");
-    let virtual_report = virtual_suite::run_virtual_dvt();
+    println!("==> [{step_idx}/{total_steps}] Running 12-case Virtual Rev A PCB Tests");
+    let virtual_report = virtual_suite::run_virtual_tests();
     virtual_report.print_table();
     virtual_report.write_outputs(
-        Some(&paths.report_dir.join("virtual-dvt.json")),
-        Some(&paths.report_dir.join("virtual-dvt.md")),
+        Some(&paths.report_dir.join("virtual-test.json")),
+        Some(&paths.report_dir.join("virtual-test.md")),
     )?;
     if !virtual_report.passed {
         return Ok(false);
@@ -386,7 +386,7 @@ pub async fn run_verify(opts: &VerifyOptions) -> Result<bool, Box<dyn std::error
 
     // In-process 3-case ESP32-C3 ELF Memory Audit (on production ELF)
     step_idx += 1;
-    println!("==> [{step_idx}/{total_steps}] Running ESP32-C3 ELF Memory Budget Audit");
+    println!("==> [{step_idx}/{total_steps}] Running ESP32-C3 ELF Memory Audit");
     let elf_report = elf_audit::run_elf_audit(&paths.prod_elf)?;
     elf_report.print_table();
     elf_report.write_outputs(
@@ -397,37 +397,37 @@ pub async fn run_verify(opts: &VerifyOptions) -> Result<bool, Box<dyn std::error
         return Ok(false);
     }
 
-    // In-process 4-case live WebSocket BLE/GATT Conformance DVT against an ephemeral server
+    // In-process 4-case live WebSocket BLE/GATT Protocol test against an ephemeral server
     step_idx += 1;
     println!(
-        "==> [{step_idx}/{total_steps}] Running live BLE/GATT Conformance DVT against in-process virtual firmware bridge"
+        "==> [{step_idx}/{total_steps}] Running live BLE/GATT Protocol test against in-process virtual firmware bridge"
     );
     let sim_server = bulb_fw_sim::spawn_ephemeral_sim_server().await?;
     let ws_url = sim_server.ws_url();
-    let ble_report = ble_suite::run_ble_dvt(None, Some(&ws_url), 6).await?;
+    let ble_report = ble_suite::run_ble_tests(None, Some(&ws_url), 6).await?;
     drop(sim_server);
     ble_report.print_table();
     ble_report.write_outputs(
-        Some(&paths.report_dir.join("gatt-ws-dvt.json")),
-        Some(&paths.report_dir.join("gatt-ws-dvt.md")),
+        Some(&paths.report_dir.join("gatt-ws-test.json")),
+        Some(&paths.report_dir.join("gatt-ws-test.md")),
     )?;
     if !ble_report.passed {
         return Ok(false);
     }
 
-    // Espressif open-source QEMU (`qemu-system-riscv32 -M esp32c3`) emulation DVT
+    // Espressif open-source QEMU (`qemu-system-riscv32 -M esp32c3`) emulation test
     if let Some(qemu) = &qemu_bin {
         step_idx += 1;
         println!(
-            "==> [{step_idx}/{total_steps}] Running Espressif QEMU (esp32c3) Emulation DVT ({})",
+            "==> [{step_idx}/{total_steps}] Running Espressif QEMU (esp32c3) Emulation test ({})",
             qemu.display()
         );
         let qemu_report =
-            qemu_suite::run_qemu_dvt(qemu, &paths.qemu_merged_bin, Some(&paths.prod_merged_bin))?;
+            qemu_suite::run_qemu_tests(qemu, &paths.qemu_merged_bin, Some(&paths.prod_merged_bin))?;
         qemu_report.print_table();
         qemu_report.write_outputs(
-            Some(&paths.report_dir.join("qemu-dvt.json")),
-            Some(&paths.report_dir.join("qemu-dvt.md")),
+            Some(&paths.report_dir.join("qemu-test.json")),
+            Some(&paths.report_dir.join("qemu-test.md")),
         )?;
         if !qemu_report.passed {
             return Ok(false);
@@ -436,7 +436,7 @@ pub async fn run_verify(opts: &VerifyOptions) -> Result<bool, Box<dyn std::error
         println!(
             "\nnote: Espressif QEMU (`qemu-system-riscv32 -M esp32c3`) not found on PATH; \
              install from https://github.com/espressif/qemu/releases and pass `--qemu-bin` or set `ESP_QEMU_BIN` \
-             to include RV32IMC emulation DVT."
+             to include RV32IMC emulation test."
         );
     }
 

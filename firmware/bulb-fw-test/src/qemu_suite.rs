@@ -1,4 +1,4 @@
-//! Automated ESP32-C3 QEMU emulation DVT suite (`bulb-dvt qemu`).
+//! Automated ESP32-C3 QEMU emulation test suite (`bulb-fw-test qemu`).
 //!
 //! Runs the compiled `riscv32imc-unknown-none-elf` firmware inside Espressif's open-source
 //! QEMU fork (`espressif/qemu`, `qemu-system-riscv32 -M esp32c3`) against a real 4 MiB
@@ -6,7 +6,7 @@
 //! - ESP32-C3 ROM bootloader & ESP-IDF 2nd-stage bootloader
 //! - Custom `partitions.csv` (`bulb_cfg` at `0x3f0000`, `64 KiB`)
 //! - Real `esp-hal` + `esp-rtos` + `TIMG1` WDT + `esp-storage` NOR flash persistence
-//! - Live interactive `bulb-fw-core` DVT console over emulated `UART0`
+//! - Live interactive `bulb-fw-core` diagnostic console over emulated `UART0`
 //! - Software reset (`reboot`) and verified NOR flash recovery across reset
 
 use std::env;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::report::{DvtCaseResult, DvtReport};
+use crate::report::{TestCaseResult, TestReport};
 
 /// Required SPI flash image size for `qemu-system-riscv32 -M esp32c3` (4 MiB).
 pub const QEMU_FLASH_SIZE_BYTES: usize = 4 * 1024 * 1024;
@@ -104,13 +104,13 @@ pub fn validate_bootloader_log(log: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract and parse the JSON payload following a `DVT_JSON ` marker line.
-pub fn parse_dvt_json_line(output: &str) -> Result<Value, String> {
+/// Extract and parse the JSON payload following a `DIAG_JSON ` marker line.
+pub fn parse_diag_json_line(output: &str) -> Result<Value, String> {
     let line = output
         .lines()
-        .find_map(|l| l.trim().strip_prefix("DVT_JSON "))
-        .ok_or_else(|| format!("missing `DVT_JSON` line in response: {output:?}"))?;
-    serde_json::from_str(line).map_err(|e| format!("invalid DVT_JSON payload ({e}): {line}"))
+        .find_map(|l| l.trim().strip_prefix("DIAG_JSON "))
+        .ok_or_else(|| format!("missing `DIAG_JSON` line in response: {output:?}"))?;
+    serde_json::from_str(line).map_err(|e| format!("invalid DIAG_JSON payload ({e}): {line}"))
 }
 
 /// Copy a merged ESP32-C3 image into a 4 MiB raw flash file padded with erased `0xFF` bytes.
@@ -154,8 +154,11 @@ impl Drop for QemuSession {
 
 impl QemuSession {
     fn spawn(qemu_bin: &Path, merged_bin: &Path, tag: &str) -> Result<Self, String> {
-        let temp_flash =
-            env::temp_dir().join(format!("bulb-dvt-qemu-{}-{}.bin", std::process::id(), tag));
+        let temp_flash = env::temp_dir().join(format!(
+            "bulb-fw-test-qemu-{}-{}.bin",
+            std::process::id(),
+            tag
+        ));
         prepare_4mb_flash_image(merged_bin, &temp_flash)?;
         let flash_guard = TempFileGuard(temp_flash.clone());
 
@@ -280,12 +283,12 @@ impl QemuSession {
     }
 }
 
-/// Run the full automated ESP32-C3 QEMU emulation DVT suite.
-pub fn run_qemu_dvt(
+/// Run the full automated ESP32-C3 QEMU emulation test suite.
+pub fn run_qemu_tests(
     qemu_bin: &Path,
     qemu_merged_bin: &Path,
     prod_merged_bin: Option<&Path>,
-) -> Result<DvtReport, Box<dyn std::error::Error>> {
+) -> Result<TestReport, Box<dyn std::error::Error>> {
     let mut cases = Vec::new();
 
     // QEMU-01: Verify the unmodified production hardware image boots through ROM + ESP-IDF
@@ -301,7 +304,7 @@ pub fn run_qemu_dvt(
             validate_bootloader_log(&log)?;
             Ok("ESP-ROM + ESP-IDF 2nd-stage bootloader + bulb_cfg (0x3f0000) + production app loaded".to_string())
         })();
-        cases.push(DvtCaseResult {
+        cases.push(TestCaseResult {
             id: "QEMU-01".into(),
             name: "Production image ROM & partition boot".into(),
             passed: res.is_ok(),
@@ -318,7 +321,7 @@ pub fn run_qemu_dvt(
     let mut session = match QemuSession::spawn(qemu_bin, qemu_merged_bin, "runtime") {
         Ok(s) => s,
         Err(err) => {
-            cases.push(DvtCaseResult {
+            cases.push(TestCaseResult {
                 id: "QEMU-02".into(),
                 name: "QEMU runtime boot & UART0 banner".into(),
                 passed: false,
@@ -326,8 +329,8 @@ pub fn run_qemu_dvt(
                 detail: err,
                 metrics: None,
             });
-            return Ok(DvtReport::from_cases(
-                "ESP32-C3 QEMU Emulation DVT",
+            return Ok(TestReport::from_cases(
+                "ESP32-C3 QEMU Emulation test",
                 qemu_bin.display().to_string(),
                 cases,
             ));
@@ -346,7 +349,7 @@ pub fn run_qemu_dvt(
             )
         });
     let booted = boot_res.is_ok();
-    cases.push(DvtCaseResult {
+    cases.push(TestCaseResult {
         id: "QEMU-02".into(),
         name: "QEMU runtime boot & UART0 banner".into(),
         passed: booted,
@@ -359,22 +362,22 @@ pub fn run_qemu_dvt(
     });
 
     if !booted {
-        return Ok(DvtReport::from_cases(
-            "ESP32-C3 QEMU Emulation DVT",
+        return Ok(TestReport::from_cases(
+            "ESP32-C3 QEMU Emulation test",
             qemu_bin.display().to_string(),
             cases,
         ));
     }
 
-    // QEMU-03: `info` + `dvt selfcheck` executing on RV32IMC machine code
+    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code
     let t0 = Instant::now();
     let sc_res = (|| -> Result<(String, Value), String> {
         let info = session.exec_until("info", "Christmas Bulb [ON]", Duration::from_secs(4))?;
         if !info.contains("bri=78% (200)") {
             return Err(format!("unexpected default info output: {info:?}"));
         }
-        let raw = session.exec_until("dvt selfcheck", "DVT_JSON ", Duration::from_secs(4))?;
-        let val = parse_dvt_json_line(&raw)?;
+        let raw = session.exec_until("diag selfcheck", "DIAG_JSON ", Duration::from_secs(4))?;
+        let val = parse_diag_json_line(&raw)?;
         let ok = val["pass"].as_bool() == Some(true)
             && val["hw_rev"].as_u64() == Some(1)
             && val["boot_count"].as_u64() == Some(1)
@@ -398,7 +401,7 @@ pub fn run_qemu_dvt(
             val,
         ))
     })();
-    cases.push(DvtCaseResult {
+    cases.push(TestCaseResult {
         id: "QEMU-03".into(),
         name: "RV32IMC firmware selfcheck & info".into(),
         passed: sc_res.is_ok(),
@@ -432,7 +435,7 @@ pub fn run_qemu_dvt(
         let _ = (b, c);
         Ok(format!("{} | {}", save.trim(), verify.trim()))
     })();
-    cases.push(DvtCaseResult {
+    cases.push(TestCaseResult {
         id: "QEMU-04".into(),
         name: "GD25Q32 SPI NOR flash save & verify".into(),
         passed: flash_res.is_ok(),
@@ -460,8 +463,8 @@ pub fn run_qemu_dvt(
                 "state did not persist across QEMU software reset: {info:?}"
             ));
         }
-        let raw = session.exec_until("dvt selfcheck", "DVT_JSON ", Duration::from_secs(4))?;
-        let val = parse_dvt_json_line(&raw)?;
+        let raw = session.exec_until("diag selfcheck", "DIAG_JSON ", Duration::from_secs(4))?;
+        let val = parse_diag_json_line(&raw)?;
         if val["boot_count"].as_u64() != Some(2) || val["reset"].as_str() != Some("software") {
             return Err(format!("unexpected post-reboot metadata: {val}"));
         }
@@ -470,7 +473,7 @@ pub fn run_qemu_dvt(
             val,
         ))
     })();
-    cases.push(DvtCaseResult {
+    cases.push(TestCaseResult {
         id: "QEMU-05".into(),
         name: "Software reboot & NOR persistence".into(),
         passed: reboot_res.is_ok(),
@@ -482,8 +485,8 @@ pub fn run_qemu_dvt(
         metrics: reboot_res.ok().map(|(_, v)| v),
     });
 
-    Ok(DvtReport::from_cases(
-        "ESP32-C3 QEMU Emulation DVT",
+    Ok(TestReport::from_cases(
+        "ESP32-C3 QEMU Emulation test",
         qemu_bin.display().to_string(),
         cases,
     ))
@@ -523,9 +526,9 @@ I (40) boot: Loaded app from partition at offset 0x10000
     }
 
     #[test]
-    fn parses_dvt_json_selfcheck_line() {
-        let raw = "noise\nDVT_JSON {\"pass\":true,\"boot_count\":2,\"reset\":\"software\"}\n";
-        let v = parse_dvt_json_line(raw).unwrap();
+    fn parses_diag_json_selfcheck_line() {
+        let raw = "noise\nDIAG_JSON {\"pass\":true,\"boot_count\":2,\"reset\":\"software\"}\n";
+        let v = parse_diag_json_line(raw).unwrap();
         assert_eq!(v["pass"].as_bool(), Some(true));
         assert_eq!(v["boot_count"].as_u64(), Some(2));
         assert_eq!(v["reset"].as_str(), Some("software"));
@@ -533,7 +536,7 @@ I (40) boot: Loaded app from partition at offset 0x10000
 
     #[test]
     fn pads_smaller_flash_image_to_exact_4mb() {
-        let base = env::temp_dir().join(format!("bulb-dvt-pad-test-{}", std::process::id()));
+        let base = env::temp_dir().join(format!("bulb-fw-test-pad-test-{}", std::process::id()));
         let src = base.with_extension("src.bin");
         let dst = base.with_extension("dst.bin");
         fs::write(&src, [0x11u8, 0x22, 0x33]).unwrap();

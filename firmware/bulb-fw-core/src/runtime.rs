@@ -3,7 +3,7 @@
 //! Connects `bulb_core::VirtualBulb` (canonical state machine + `PatternEngine` + binary GATT
 //! protocol) to Rev A board peripherals: TPS61023 boost sequencer, SPI-DMA SK6812RGBW encoder,
 //! IO4 RC-filtered battery ADC monitor, IO9 `SW1` debouncer/gestures, A/B CRC32 NOR flash store,
-//! BLE advertising/GATT snapshot manager, and USB Serial/JTAG bringup/DVT console.
+//! BLE advertising/GATT snapshot manager, and USB Serial/JTAG board test/diagnostic console.
 
 use bulb_core::{
     apply_power_limit, decode_command, decode_state, encode_command, encode_frame, encode_state,
@@ -36,7 +36,7 @@ pub const LED_FRAME_INTERVAL_MS: u64 = 16;
 /// Telemetry GATT notification refresh cadence (1 Hz).
 pub const TELEMETRY_NOTIFY_INTERVAL_MS: u64 = 1_000;
 /// Step interval for the `hw led walk` serpentine verification pattern.
-pub const DVT_WALK_STEP_MS: u64 = 350;
+pub const TEST_WALK_STEP_MS: u64 = 350;
 /// Grace window (ms) after entering sleep while a BLE central is connected so final
 /// ATT write responses and `is_sleeping = true` notifications flush over the air before radio sleep.
 pub const BLE_SLEEP_FLUSH_GRACE_MS: u64 = 250;
@@ -44,9 +44,9 @@ pub const BLE_SLEEP_FLUSH_GRACE_MS: u64 = 250;
 /// discover, connect, and send `Command::Wake` before the bulb returns to sleep.
 pub const BLE_WAKE_WINDOW_MS: u64 = 5_000;
 
-/// Built-in DVT LED override modes for board bringup (`hw led ...`).
+/// Built-in test LED override modes for board board test (`hw led ...`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DvtLedMode {
+pub enum TestLedMode {
     /// Set all 9 LEDs to a constant RGBW color (power-limited).
     All(Rgbw),
     /// Light one specific wire index (`0..9` = LED9..LED1) to verify soldering & coordinates.
@@ -68,7 +68,7 @@ pub struct StepOutcome {
     pub button_event: Option<ButtonEvent>,
 }
 
-/// Structured firmware/hardware self-check result returned by `dvt selfcheck`.
+/// Structured firmware/hardware self-check result returned by `diag selfcheck`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelfCheckReport {
     pub adc_mv: u16,
@@ -112,7 +112,7 @@ pub struct FirmwareApp<H: BoardHal> {
     storage: StorageManager,
     gatt: BleGattSnapshot,
     ble_stats: BleStats,
-    dvt_led_override: Option<DvtLedMode>,
+    test_led_override: Option<TestLedMode>,
     boot_count: u32,
     clean_prev_shutdown: bool,
     last_tick_ms: u64,
@@ -270,7 +270,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             storage,
             gatt: BleGattSnapshot::new(),
             ble_stats: BleStats::default(),
-            dvt_led_override: None,
+            test_led_override: None,
             boot_count,
             clean_prev_shutdown,
             last_tick_ms: now_ms,
@@ -346,12 +346,12 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.force_frame_tx = true;
     }
 
-    pub fn dvt_led_override(&self) -> Option<DvtLedMode> {
-        self.dvt_led_override
+    pub fn test_led_override(&self) -> Option<TestLedMode> {
+        self.test_led_override
     }
 
-    pub fn set_dvt_led_override(&mut self, mode: Option<DvtLedMode>) {
-        self.dvt_led_override = mode;
+    pub fn set_test_led_override(&mut self, mode: Option<TestLedMode>) {
+        self.test_led_override = mode;
         self.force_frame_tx = true;
     }
 
@@ -499,9 +499,9 @@ impl<H: BoardHal> FirmwareApp<H> {
             Command::RequestState | Command::Identify | Command::SyncClock { .. }
         );
 
-        // User-initiated command cancels any DVT LED test override so normal lighting responds
+        // User-initiated command cancels any LED test override so normal lighting responds
         if !matches!(cmd, Command::RequestState | Command::SyncClock { .. }) {
-            self.dvt_led_override = None;
+            self.test_led_override = None;
         }
 
         if matches!(cmd, Command::SyncClock { .. }) {
@@ -592,7 +592,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.bulb.presets = bulb_core::default_presets();
         self.bulb.is_sleeping = false;
         self.bulb.state.power = true;
-        self.dvt_led_override = None;
+        self.test_led_override = None;
         self.battery.set_gain_permille(1000);
         self.battery.clear_low_cutoff();
         let _ = self.storage.erase_all(self.hal.flash());
@@ -612,7 +612,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         )
     }
 
-    /// Schedule a one-shot DVT hardware sleep test (`hw sleep light|deep <secs>`).
+    /// Schedule a one-shot hardware sleep test (`hw sleep light|deep <secs>`).
     pub fn schedule_test_sleep(&mut self, mode: SleepMode) {
         self.pending_sleep_test = Some(mode);
         self.bulb
@@ -824,7 +824,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         outcome
     }
 
-    /// Run a non-destructive built-in hardware & firmware self-check (exposed as `dvt selfcheck`).
+    /// Run a non-destructive built-in hardware & firmware self-check (exposed as `diag selfcheck`).
     pub fn run_selfcheck(&mut self, now_ms: u64) -> SelfCheckReport {
         let batt = self.sample_adc_now(now_ms);
         let adc_plausible =
@@ -896,8 +896,8 @@ impl<H: BoardHal> FirmwareApp<H> {
     }
 
     fn needs_led_rail(&self) -> bool {
-        if let Some(override_mode) = self.dvt_led_override {
-            return !matches!(override_mode, DvtLedMode::All(c) if c == Rgbw::BLACK);
+        if let Some(override_mode) = self.test_led_override {
+            return !matches!(override_mode, TestLedMode::All(c) if c == Rgbw::BLACK);
         }
         if self.bulb.is_sleeping {
             return false;
@@ -909,18 +909,18 @@ impl<H: BoardHal> FirmwareApp<H> {
     }
 
     fn compute_active_frame(&self, now_ms: u64) -> [Rgbw; LED_COUNT] {
-        if let Some(mode) = self.dvt_led_override {
+        if let Some(mode) = self.test_led_override {
             let mut frame = match mode {
-                DvtLedMode::All(color) => [color; LED_COUNT],
-                DvtLedMode::Single { index, color } => {
+                TestLedMode::All(color) => [color; LED_COUNT],
+                TestLedMode::Single { index, color } => {
                     let mut f = [Rgbw::BLACK; LED_COUNT];
                     if index < LED_COUNT {
                         f[index] = color;
                     }
                     f
                 }
-                DvtLedMode::SerpentineWalk { started_ms } => {
-                    let step = ((now_ms.saturating_sub(started_ms)) / DVT_WALK_STEP_MS) as usize
+                TestLedMode::SerpentineWalk { started_ms } => {
+                    let step = ((now_ms.saturating_sub(started_ms)) / TEST_WALK_STEP_MS) as usize
                         % LED_COUNT;
                     let mut f = [Rgbw::BLACK; LED_COUNT];
                     f[step] = Rgbw::new(0, 180, 0, 120);

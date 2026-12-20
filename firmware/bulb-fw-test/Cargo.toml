@@ -1,12 +1,12 @@
 [package]
-name = "bulb-dvt"
+name = "bulb-fw-test"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Simulated, QEMU, and hardware bench bringup & DVT verification runner for Rechargeable RGB Christmas Bulb"
+description = "Simulator, QEMU, USB, and BLE test runner for the ESP32-C3 Christmas bulb"
 
 [[bin]]
-name = "bulb-dvt"
+name = "bulb-fw-test"
 path = "src/main.rs"
 
 [dependencies]

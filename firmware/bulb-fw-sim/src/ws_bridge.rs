@@ -2,7 +2,7 @@
 //!
 //! Speaks the exact `bulb_client::{WsClientMessage, WsServerMessage, WsDeviceSnapshot}` schema
 //! so `bulb --transport ws --ws-url ws://127.0.0.1:9754/ws` (and the web app) can interact live
-//! with the actual `bulb-fw-core` firmware running on the physics-simulated Rev A PCB!
+//! with the actual `bulb-fw-core` firmware running on the simulated Rev A PCB!
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -105,7 +105,7 @@ pub fn build_router(hub: Arc<FirmwareSimServer>) -> Router {
 }
 
 /// Handle to an in-process ephemeral `FirmwareSimServer` bound on `127.0.0.1:0`.
-/// Aborts background server and physics-ticker tasks automatically on drop.
+/// Aborts background server and simulator ticker tasks automatically on drop.
 pub struct EphemeralSimServer {
     pub addr: SocketAddr,
     server_task: tokio::task::JoinHandle<()>,
@@ -159,7 +159,7 @@ pub async fn run_firmware_sim_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let hub = FirmwareSimServer::new();
 
-    // Background 30 Hz firmware tick loop advancing simulated PCB physics + SK6812 waveforms
+    // Background 30 Hz firmware tick loop updating the board model and SK6812 waveforms
     let ticker = Arc::clone(&hub);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(33));

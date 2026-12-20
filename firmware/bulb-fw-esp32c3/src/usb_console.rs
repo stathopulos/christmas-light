@@ -1,8 +1,8 @@
-//! Interactive & DVT-automated USB Serial/JTAG Console (`IO18` / `IO19`).
+//! Interactive & automated USB Serial/JTAG Console (`IO18` / `IO19`).
 //!
 //! Because `RXD0`/`TXD0` are unconnected on the Rev A PCB, native USB Serial/JTAG is the
-//! sole wired bringup, flashing, and diagnostic interface. Plugging in USB-C immediately
-//! gives full access to `hw ...`, `dvt ...`, and every shared `bulb_core::text_cmd` command.
+//! sole wired flashing, and diagnostic interface. Plugging in USB-C immediately
+//! gives full access to `hw ...`, `diag ...`, and every shared `bulb_core::text_cmd` command.
 
 use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer};
 use embassy_time::{Duration, Instant, Timer};
@@ -25,7 +25,7 @@ pub async fn usb_console_task(
     // Send an initial non-blocking boot banner if a host terminal is already listening.
     let _ = write_with_timeout(
         &mut tx,
-        b"\r\n[christmas-bulb] ESP32-C3 Rev A ready (type 'fwhelp' or 'dvt selfcheck')\r\n",
+        b"\r\n[christmas-bulb] ESP32-C3 Rev A ready (type 'fwhelp' or 'diag selfcheck')\r\n",
     )
     .await;
 

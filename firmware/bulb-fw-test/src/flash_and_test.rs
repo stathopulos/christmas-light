@@ -1,11 +1,11 @@
-//! Typed, testable Rust hardware bench bringup orchestrator (`bulb-dvt bringup`).
+//! Typed, testable Rust hardware bench board test orchestrator (`bulb-fw-test flash-and-test`).
 //!
-//! Replaces shell bringup scripts with a reproducible Rust command:
+//! Replaces shell board test scripts with a reproducible Rust command:
 //! 1. Build ESP32-C3-MINI-1-N4 production release ELF
 //! 2. Audit ELF flash & SRAM footprint before flashing
 //! 3. Flash via `espflash` over native USB-C Serial/JTAG (`IO18`/`IO19`)
 //! 4. Auto-detect ESP32-C3 USB Serial/JTAG port (preferring Espressif VID `0x303A`)
-//! 5. Run USB Serial/JTAG bringup DVT and optional live BLE GATT conformance DVT
+//! 5. Run USB Serial/JTAG board test test and optional live BLE GATT tests
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,9 +23,9 @@ pub const ESPRESSIF_USB_VID: u16 = 0x303A;
 /// ESP32-C3 native USB Serial/JTAG Product ID.
 pub const ESP32C3_USB_JTAG_PID: u16 = 0x1001;
 
-/// Configuration options for `bulb-dvt bringup`.
+/// Configuration options for `bulb-fw-test flash-and-test`.
 #[derive(Debug, Clone)]
-pub struct BringupOptions {
+pub struct FlashAndTestOptions {
     pub firmware_dir: Option<PathBuf>,
     pub report_dir: Option<PathBuf>,
     pub port: Option<String>,
@@ -78,8 +78,10 @@ pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Option<String> {
         .map(|p| p.port_name.clone())
 }
 
-/// Run the full physical board bringup flow (build -> ELF audit -> flash -> USB DVT -> optional BLE DVT).
-pub async fn run_bringup(opts: &BringupOptions) -> Result<bool, Box<dyn std::error::Error>> {
+/// Run the full physical board board test flow (build -> ELF audit -> flash -> USB test -> optional BLE test).
+pub async fn run_flash_and_test(
+    opts: &FlashAndTestOptions,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let paths = FirmwarePaths::discover(opts.firmware_dir.as_deref(), opts.report_dir.as_deref())?;
     fs::create_dir_all(&paths.report_dir)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -128,28 +130,28 @@ pub async fn run_bringup(opts: &BringupOptions) -> Result<bool, Box<dyn std::err
 
     let mut all_passed = true;
     if let Some(port_name) = port {
-        println!("==> Running USB Serial/JTAG bringup DVT on {port_name}...");
-        let usb_report = usb_suite::run_usb_dvt(&port_name, 115_200, opts.interactive)?;
+        println!("==> Running USB Serial/JTAG board test test on {port_name}...");
+        let usb_report = usb_suite::run_usb_tests(&port_name, 115_200, opts.interactive)?;
         usb_report.print_table();
         usb_report.write_outputs(
-            Some(&paths.report_dir.join(format!("usb-dvt-{stamp}.json"))),
-            Some(&paths.report_dir.join(format!("usb-dvt-{stamp}.md"))),
+            Some(&paths.report_dir.join(format!("usb-test-{stamp}.json"))),
+            Some(&paths.report_dir.join(format!("usb-test-{stamp}.md"))),
         )?;
         all_passed &= usb_report.passed;
     } else {
         println!(
-            "warn: no ESP32-C3 USB Serial/JTAG port auto-detected; run `bulb-dvt ports` and `bulb-dvt usb --port <PORT>`"
+            "warn: no ESP32-C3 USB Serial/JTAG port auto-detected; run `bulb-fw-test ports` and `bulb-fw-test usb --port <PORT>`"
         );
         all_passed = false;
     }
 
     if opts.run_ble {
-        println!("==> Running live BLE GATT conformance DVT...");
-        let ble_report = ble_suite::run_ble_dvt(None, None, 6).await?;
+        println!("==> Running live BLE GATT tests...");
+        let ble_report = ble_suite::run_ble_tests(None, None, 6).await?;
         ble_report.print_table();
         ble_report.write_outputs(
-            Some(&paths.report_dir.join(format!("ble-dvt-{stamp}.json"))),
-            Some(&paths.report_dir.join(format!("ble-dvt-{stamp}.md"))),
+            Some(&paths.report_dir.join(format!("ble-test-{stamp}.json"))),
+            Some(&paths.report_dir.join(format!("ble-test-{stamp}.md"))),
         )?;
         all_passed &= ble_report.passed;
     }

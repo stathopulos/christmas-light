@@ -1,4 +1,4 @@
-//! UART0 interactive & DVT console used only under `--features qemu` with Espressif's
+//! UART0 interactive & diagnostic console used only under `--features qemu` with Espressif's
 //! open-source `qemu-system-riscv32 -M esp32c3` emulator (`-serial stdio` or `-serial tcp:...`).
 
 use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer};
@@ -8,7 +8,7 @@ use esp_hal::Async;
 
 use crate::SharedApp;
 
-/// Serve the portable `bulb-fw-core` DVT console over QEMU's emulated `UART0`.
+/// Serve the portable `bulb-fw-core` diagnostic console over QEMU's emulated `UART0`.
 pub async fn run_uart_console(
     mut rx: UartRx<'static, Async>,
     mut tx: UartTx<'static, Async>,
@@ -20,7 +20,7 @@ pub async fn run_uart_console(
 
     let _ = write_all(
         &mut tx,
-        b"\r\n[christmas-bulb] ESP32-C3 Rev A (QEMU) ready (type 'fwhelp' or 'dvt selfcheck')\r\n",
+        b"\r\n[christmas-bulb] ESP32-C3 Rev A (QEMU) ready (type 'fwhelp' or 'diag selfcheck')\r\n",
     )
     .await;
 

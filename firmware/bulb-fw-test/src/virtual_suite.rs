@@ -1,4 +1,4 @@
-//! Virtual Rev A PCB DVT verification suite (12 automated test cases).
+//! Virtual Rev A PCB Tests verification suite (12 automated test cases).
 
 use std::time::Instant;
 
@@ -14,15 +14,15 @@ use bulb_fw_core::{
 use bulb_fw_sim::{FlashFault, VirtualBoard};
 use serde_json::json;
 
-use crate::report::{DvtCaseResult, DvtReport};
+use crate::report::{TestCaseResult, TestReport};
 
-fn run_case<F>(id: &str, name: &str, f: F) -> DvtCaseResult
+fn run_case<F>(id: &str, name: &str, f: F) -> TestCaseResult
 where
     F: FnOnce() -> Result<(String, Option<serde_json::Value>), String>,
 {
     let t0 = Instant::now();
     match f() {
-        Ok((detail, metrics)) => DvtCaseResult {
+        Ok((detail, metrics)) => TestCaseResult {
             id: id.into(),
             name: name.into(),
             passed: true,
@@ -30,7 +30,7 @@ where
             detail,
             metrics,
         },
-        Err(detail) => DvtCaseResult {
+        Err(detail) => TestCaseResult {
             id: id.into(),
             name: name.into(),
             passed: false,
@@ -41,22 +41,23 @@ where
     }
 }
 
-/// Run the full 12-case automated virtual PCB DVT suite against `VirtualBoard`.
-pub fn run_virtual_dvt() -> DvtReport {
+/// Run the full 12-case automated virtual PCB test suite against `VirtualBoard`.
+pub fn run_virtual_tests() -> TestReport {
     let cases = vec![
         run_case("FW-01", "Cold boot & built-in selfcheck", || {
             let mut board = VirtualBoard::new();
             board.advance(25, 5);
-            let (ok, out) = board.console_cmd("dvt selfcheck");
+            let (ok, out) = board.console_cmd("diag selfcheck");
             if !ok {
-                return Err(format!("dvt selfcheck returned error: {out}"));
+                return Err(format!("diag selfcheck returned error: {out}"));
             }
             let line = out
                 .lines()
-                .find(|l| l.starts_with("DVT_JSON "))
-                .ok_or("missing DVT_JSON line")?;
-            let val: serde_json::Value = serde_json::from_str(line.trim_start_matches("DVT_JSON "))
-                .map_err(|e| e.to_string())?;
+                .find(|l| l.starts_with("DIAG_JSON "))
+                .ok_or("missing DIAG_JSON line")?;
+            let val: serde_json::Value =
+                serde_json::from_str(line.trim_start_matches("DIAG_JSON "))
+                    .map_err(|e| e.to_string())?;
             if val["pass"] != true {
                 return Err(format!("selfcheck failed: {val}"));
             }
@@ -246,7 +247,7 @@ pub fn run_virtual_dvt() -> DvtReport {
                 board.advance(20, 4);
                 board
                     .send_ble_command(&Command::SetName {
-                        name: BulbName::from_str_trunc("DVT Persist"),
+                        name: BulbName::from_str_trunc("test Persist"),
                     })
                     .map_err(|e| e.to_string())?;
                 board.advance(SAVE_DEBOUNCE_MS + 100, 100);
@@ -266,7 +267,7 @@ pub fn run_virtual_dvt() -> DvtReport {
                 let _ = board.app.flush_storage_now(false);
 
                 let rebooted = board.reboot(ResetReason::Brownout);
-                if rebooted.app.state().name.as_str() != "DVT Persist"
+                if rebooted.app.state().name.as_str() != "test Persist"
                     || rebooted.app.storage_stats().sequence != good_seq
                 {
                     return Err(
@@ -311,47 +312,43 @@ pub fn run_virtual_dvt() -> DvtReport {
                 ))
             },
         ),
-        run_case(
-            "BLE-02",
-            "GATT command conformance & fuzz resilience",
-            || {
-                let mut board = VirtualBoard::new();
-                board.advance(20, 4);
-                for pat in [
-                    BuiltinPattern::Fire,
-                    BuiltinPattern::Aurora,
-                    BuiltinPattern::Snowfall,
-                ] {
-                    board
-                        .send_ble_command(&Command::SetBuiltinPattern {
-                            pattern: pat,
-                            params: pat.default_params(),
-                        })
-                        .map_err(|e| e.to_string())?;
+        run_case("BLE-02", "GATT command protocol & fuzz resilience", || {
+            let mut board = VirtualBoard::new();
+            board.advance(20, 4);
+            for pat in [
+                BuiltinPattern::Fire,
+                BuiltinPattern::Aurora,
+                BuiltinPattern::Snowfall,
+            ] {
+                board
+                    .send_ble_command(&Command::SetBuiltinPattern {
+                        pattern: pat,
+                        params: pat.default_params(),
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            // Send invalid packets
+            let bad_packets: &[&[u8]] = &[&[], &[0x01], &[0x99, 0x01, 0x01], &[0x01, 0xFE]];
+            for p in bad_packets {
+                if board.write_gatt_raw(p).is_ok() {
+                    return Err(format!("malformed packet {p:02x?} unexpectedly accepted"));
                 }
-                // Send invalid packets
-                let bad_packets: &[&[u8]] = &[&[], &[0x01], &[0x99, 0x01, 0x01], &[0x01, 0xFE]];
-                for p in bad_packets {
-                    if board.write_gatt_raw(p).is_ok() {
-                        return Err(format!("malformed packet {p:02x?} unexpectedly accepted"));
-                    }
-                }
-                let st = board.read_ble_state().map_err(|e| e.to_string())?;
-                let tl = board.read_ble_telemetry().map_err(|e| e.to_string())?;
-                if tl.hw_rev != 1 || !st.power {
-                    return Err("unexpected state/telemetry after GATT roundtrip".into());
-                }
-                Ok((
-                    format!(
-                        "cmds={} rejected_bad={} hw_rev={}",
-                        board.app.ble_stats().commands_received,
-                        board.app.ble_stats().command_errors,
-                        tl.hw_rev
-                    ),
-                    None,
-                ))
-            },
-        ),
+            }
+            let st = board.read_ble_state().map_err(|e| e.to_string())?;
+            let tl = board.read_ble_telemetry().map_err(|e| e.to_string())?;
+            if tl.hw_rev != 1 || !st.power {
+                return Err("unexpected state/telemetry after GATT roundtrip".into());
+            }
+            Ok((
+                format!(
+                    "cmds={} rejected_bad={} hw_rev={}",
+                    board.app.ble_stats().commands_received,
+                    board.app.ble_stats().command_errors,
+                    tl.hw_rev
+                ),
+                None,
+            ))
+        }),
         run_case(
             "SLP-01",
             "Rev A GPIO9 light-sleep policy & BLE grace flush",
@@ -402,8 +399,8 @@ pub fn run_virtual_dvt() -> DvtReport {
             },
         ),
         run_case(
-            "SOAK-01",
-            "Accelerated 6-hour schedule & flash wear soak",
+            "SCHED-01",
+            "Simulated 6-hour schedule and flash wear test",
             || {
                 let mut board = VirtualBoard::new();
                 board.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
@@ -457,7 +454,7 @@ pub fn run_virtual_dvt() -> DvtReport {
                 }
                 Ok((
                     format!(
-                        "6h soak ok: flash_erases={} violations=0",
+                        "6h simulation ok: flash_erases={} violations=0",
                         board.app.hal().flash_ref().total_erases()
                     ),
                     Some(json!({
@@ -469,5 +466,5 @@ pub fn run_virtual_dvt() -> DvtReport {
         ),
     ];
 
-    DvtReport::from_cases("Virtual Rev A PCB DVT", "bulb-fw-sim", cases)
+    TestReport::from_cases("Virtual Rev A PCB Tests", "bulb-fw-sim", cases)
 }

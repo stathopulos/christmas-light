@@ -1,4 +1,4 @@
-//! Physics-level Virtual Rev A Controller + LED PCB Hardware Abstraction (`VirtualPcbHal`).
+//! Rev A board simulator HAL (`VirtualPcbHal`).
 //!
 //! Models the real Rev A schematic (`pcb/controller/controller.kicad_pcb` & `pcb/leds/leds.kicad_pcb`):
 //! - `IO6` (`/BOOST_EN`) -> `U5` (`TPS61023` 5 V boost with 8 ms soft-start settle verification)
@@ -67,7 +67,7 @@ pub struct PcbTelemetrySnapshot {
     pub violations: Vec<HardwareViolation>,
 }
 
-/// Physics-based Virtual Rev A PCB HAL implementation.
+/// Simulated Rev A PCB HAL implementation.
 #[derive(Debug, Clone)]
 pub struct VirtualPcbHal {
     pub now_ms: u64,
@@ -79,10 +79,10 @@ pub struct VirtualPcbHal {
     // Physical SK6812RGBW LEDs latched from decoded SPI waveforms
     physical_leds: [Rgbw; LED_COUNT],
     last_decoded_waveform: Option<DecodedWaveform>,
-    // Battery / power-path physics
+    // Battery / power-path model
     /// Open-circuit battery voltage in microvolts (e.g. 4_050_000 = 4.05 V).
     pub battery_ocv_uv: u32,
-    /// Battery pack capacity in mAh for physics discharge/charge integration.
+    /// Battery pack capacity in mAh for charge and discharge calculation.
     pub battery_capacity_mah: u16,
     /// Cell + wire internal resistance in milliohms (sag under load).
     pub battery_internal_mohm: u16,
@@ -213,8 +213,8 @@ impl VirtualPcbHal {
         estimate_total_current_ma(&leds, true)
     }
 
-    /// Advance analog PCB physics (battery charge/discharge + C15 RC filter) by `delta_ms`.
-    pub fn advance_physics(&mut self, delta_ms: u64) {
+    /// Advance the board model (battery charge/discharge + C15 RC filter) by `delta_ms`.
+    pub fn advance_model(&mut self, delta_ms: u64) {
         self.now_ms = self.now_ms.saturating_add(delta_ms);
         if delta_ms == 0 {
             return;

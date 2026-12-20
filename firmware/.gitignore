@@ -1,4 +1,4 @@
 target/
 bulb-fw-esp32c3/target/
-dvt-reports/
+test-reports/
 !bulb-fw-esp32c3/partitions.csv

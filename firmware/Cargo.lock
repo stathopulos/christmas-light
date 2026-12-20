@@ -257,22 +257,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulb-dvt"
-version = "0.1.0"
-dependencies = [
- "bulb-client",
- "bulb-core",
- "bulb-fw-core",
- "bulb-fw-sim",
- "chrono",
- "clap",
- "serde",
- "serde_json",
- "serialport",
- "tokio",
-]
-
-[[package]]
 name = "bulb-fw-core"
 version = "0.1.0"
 dependencies = [
@@ -290,6 +274,22 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bulb-fw-test"
+version = "0.1.0"
+dependencies = [
+ "bulb-client",
+ "bulb-core",
+ "bulb-fw-core",
+ "bulb-fw-sim",
+ "chrono",
+ "clap",
+ "serde",
+ "serde_json",
+ "serialport",
  "tokio",
 ]
 

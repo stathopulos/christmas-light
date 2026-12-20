@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use crate::report::{DvtCaseResult, DvtReport};
+use crate::report::{TestCaseResult, TestReport};
 
 /// `factory` app partition size from `firmware/bulb-fw-esp32c3/partitions.csv` (3.875 MiB).
 const FACTORY_PARTITION_BYTES: u64 = 0x3E_0000;
@@ -43,7 +43,7 @@ fn find_llvm_size() -> Result<String, String> {
     Ok("llvm-size".into())
 }
 
-pub fn run_elf_audit(elf_path: &Path) -> Result<DvtReport, String> {
+pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
     if !elf_path.exists() {
         return Err(format!("ELF file not found: {}", elf_path.display()));
     }
@@ -96,7 +96,7 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<DvtReport, String> {
     let dur = t0.elapsed().as_millis() as u64;
 
     let cases = vec![
-        DvtCaseResult {
+        TestCaseResult {
             id: "ELF-01".into(),
             name: "ESP-IDF app descriptor (.flash.appdesc)".into(),
             passed: appdesc == 256,
@@ -104,7 +104,7 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<DvtReport, String> {
             detail: format!(".flash.appdesc = {appdesc} bytes (expected 256)"),
             metrics: Some(json!({"appdesc_bytes": appdesc})),
         },
-        DvtCaseResult {
+        TestCaseResult {
             id: "ELF-02".into(),
             name: "Flash partition budget (< 80% of 3.875 MiB)".into(),
             passed: flash_total > 0 && flash_total <= MAX_FLASH_BYTES,
@@ -119,7 +119,7 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<DvtReport, String> {
                 "partition_pct": (flash_pct * 100.0).round() / 100.0
             })),
         },
-        DvtCaseResult {
+        TestCaseResult {
             id: "ELF-03".into(),
             name: "ESP32-C3 400 KiB SRAM & stack headroom".into(),
             passed: stack_free >= MIN_STACK_HEADROOM_BYTES,
@@ -136,8 +136,8 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<DvtReport, String> {
         },
     ];
 
-    Ok(DvtReport::from_cases(
-        "ESP32-C3 ELF Memory Budget Audit",
+    Ok(TestReport::from_cases(
+        "ESP32-C3 ELF Memory Audit",
         elf_path.display().to_string(),
         cases,
     ))

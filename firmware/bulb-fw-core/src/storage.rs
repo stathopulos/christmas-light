@@ -58,7 +58,7 @@ impl Default for PersistedConfig {
     }
 }
 
-/// Diagnostic summary of the flash store (reported by `hw flash info` and DVT).
+/// Diagnostic summary of the flash store (reported by `hw flash info` and test).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StorageStats {
     pub active_sector: usize,
@@ -248,7 +248,7 @@ impl StorageManager {
         Ok(next_seq)
     }
 
-    /// Erase both persistence sectors (factory reset / DVT wipe).
+    /// Erase both persistence sectors (factory reset / test wipe).
     pub fn erase_all<F: NorFlash>(&mut self, flash: &mut F) -> Result<(), FlashError> {
         if flash.capacity() < MIN_STORAGE_BYTES {
             return Err(FlashError::OutOfBounds);
@@ -621,7 +621,7 @@ mod tests {
                 if i >= limit {
                     return Err(FlashError::PowerLoss);
                 }
-                // Authentic NOR physics: programming only clears bits (1 -> 0)
+                // NOR flash behavior: programming only clears bits (1 -> 0)
                 self.bytes[offset + i] &= b;
             }
             Ok(())

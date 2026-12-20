@@ -1,4 +1,4 @@
-//! Authentic NOR flash physics simulator with wear counters and power-loss fault injection.
+//! NOR flash simulator with wear counters and power-loss fault injection.
 //!
 //! Enforces real ESP32-C3 SPI NOR flash constraints:
 //! - Erased bytes are `0xFF`.

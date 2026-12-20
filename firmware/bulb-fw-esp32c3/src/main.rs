@@ -103,7 +103,7 @@ async fn main(spawner: Spawner) -> ! {
 
     #[cfg(not(feature = "qemu"))]
     {
-        // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for bringup & DVT
+        // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for test
         if let Ok(usb) = UsbSerialJtag::new(
             peripherals.USB_DEVICE,
             peripherals.GPIO19,

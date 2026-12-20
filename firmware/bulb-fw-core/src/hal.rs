@@ -1,7 +1,7 @@
 //! Board Hardware Abstraction Layer (HAL) traits and platform metadata.
 //!
 //! Implemented by both the real ESP32-C3-MINI-1-N4 driver layer (`bulb-fw-esp32c3`)
-//! and the physics-based Virtual Rev A PCB simulator (`bulb-fw-sim`).
+//! and the simulated Rev A board (`bulb-fw-sim`).
 
 use crate::storage::crc32;
 
@@ -223,6 +223,6 @@ pub trait BoardHal {
     /// Save (or clear with `None`) RTC-retained deep-sleep metadata.
     fn save_sleep_retention(&mut self, _data: Option<SleepRetention>) {}
 
-    /// Request immediate software chip reset (used by DVT tests / factory reset).
+    /// Request immediate software chip reset (used by tests / factory reset).
     fn request_reboot(&mut self) {}
 }

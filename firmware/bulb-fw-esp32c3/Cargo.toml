@@ -12,7 +12,7 @@ description = "Bare-metal ESP32-C3-MINI-1-N4 firmware for the Rechargeable RGB C
 default = ["ble"]
 ble = ["dep:bt-hci", "dep:esp-radio", "dep:trouble-host", "esp-rtos/esp-radio"]
 # Opt-in build profile for Espressif's open-source QEMU (`qemu-system-riscv32 -M esp32c3`):
-# routes the DVT console over QEMU's UART0 (`-serial`) and stubs only GP-SPI2, analog ADC, and
+# routes the diagnostic console over QEMU's UART0 (`-serial`) and stubs only GP-SPI2, analog ADC, and
 # BLE RF PHY (not modeled in QEMU) while exercising real ESP-ROM, bootloader, SPI NOR flash,
 # partition table, GPIO, WDT, RTC-FAST retention, and esp-rtos on RV32IMC machine code.
 qemu = []

@@ -178,7 +178,7 @@ impl BleGattSnapshot {
     }
 }
 
-/// Live BLE link & protocol counters reported by `hw ble` and DVT suites.
+/// Live BLE link & protocol counters reported by `hw ble` and test suites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BleStats {
     pub connected: bool,

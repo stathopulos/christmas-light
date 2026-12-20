@@ -58,12 +58,12 @@ jobs:
             -o "${RUNNER_TEMP}/esp-qemu/${ESP_QEMU_ARCHIVE}"
           echo "${ESP_QEMU_SHA256}  ${RUNNER_TEMP}/esp-qemu/${ESP_QEMU_ARCHIVE}" | sha256sum -c -
           tar -xf "${RUNNER_TEMP}/esp-qemu/${ESP_QEMU_ARCHIVE}" -C "${RUNNER_TEMP}/esp-qemu"
-      - name: Run full Rust verification pipeline (fmt, no_std, Clippy, tests, ESP32-C3 build, DVT & QEMU)
+      - name: Run firmware checks (fmt, no_std, Clippy, tests, ESP32-C3 build, and QEMU)
         run: |
-          cargo run --manifest-path firmware/Cargo.toml --bin bulb-dvt -- verify \
+          cargo run --manifest-path firmware/Cargo.toml --bin bulb-fw-test -- verify \
             --require-qemu \
             --qemu-bin "${RUNNER_TEMP}/esp-qemu/qemu/bin/qemu-system-riscv32"
-      - name: Upload ESP32-C3 flashable images and DVT reports
+      - name: Upload ESP32-C3 flash images and test reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bulb-fw-esp32c3
@@ -72,6 +72,6 @@ jobs:
             firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3-app.bin
             firmware/bulb-fw-esp32c3/target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3-merged.bin
             firmware/bulb-fw-esp32c3/partitions.csv
-            firmware/dvt-reports/
+            firmware/test-reports/
           if-no-files-found: error
           retention-days: 14

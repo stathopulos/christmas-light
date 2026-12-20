@@ -1,4 +1,4 @@
-//! Structured JSON & Markdown DVT test report model and formatters.
+//! Structured JSON & Markdown test test report model and formatters.
 
 use std::fs;
 use std::path::Path;
@@ -6,9 +6,9 @@ use std::path::Path;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-/// Outcome of one individual DVT check.
+/// Outcome of one individual test check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DvtCaseResult {
+pub struct TestCaseResult {
     pub id: String,
     pub name: String,
     pub passed: bool,
@@ -18,9 +18,9 @@ pub struct DvtCaseResult {
     pub metrics: Option<serde_json::Value>,
 }
 
-/// Complete DVT suite report serializable to JSON or Markdown.
+/// Complete test suite report serializable to JSON or Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DvtReport {
+pub struct TestReport {
     pub suite: String,
     pub target: String,
     pub timestamp_utc: String,
@@ -28,14 +28,14 @@ pub struct DvtReport {
     pub total_cases: usize,
     pub passed_cases: usize,
     pub failed_cases: usize,
-    pub cases: Vec<DvtCaseResult>,
+    pub cases: Vec<TestCaseResult>,
 }
 
-impl DvtReport {
+impl TestReport {
     pub fn from_cases(
         suite: impl Into<String>,
         target: impl Into<String>,
-        cases: Vec<DvtCaseResult>,
+        cases: Vec<TestCaseResult>,
     ) -> Self {
         let total_cases = cases.len();
         let passed_cases = cases.iter().filter(|c| c.passed).count();
@@ -55,7 +55,7 @@ impl DvtReport {
     pub fn print_table(&self) {
         println!();
         println!(
-            "=== DVT Report: {} ({}) [{}] ===",
+            "=== Test Report: {} ({}) [{}] ===",
             self.suite,
             self.target,
             if self.passed { "PASS" } else { "FAIL" }
@@ -76,7 +76,7 @@ impl DvtReport {
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
         md.push_str(&format!(
-            "# DVT Report: {} ({})\n\n",
+            "# Test Report: {} ({})\n\n",
             self.suite, self.target
         ));
         md.push_str(&format!(

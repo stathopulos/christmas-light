@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "bulb-fw-core",
     "bulb-fw-sim",
-    "bulb-dvt",
+    "bulb-fw-test",
 ]
 exclude = [
     "bulb-fw-esp32c3",
