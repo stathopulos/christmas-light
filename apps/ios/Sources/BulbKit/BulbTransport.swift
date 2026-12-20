@@ -997,6 +997,12 @@ public final class WsSimTransport: BulbTransport {
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
         failPendingTextRequest(message: "WebSocket disconnected")
+        // Device IDs are scoped to one server. A new hub may reuse the same IDs.
+        activeDeviceId = nil
+        snapshotsById.removeAll()
+        latestStates.removeAll()
+        latestTelemetry.removeAll()
+        onDevicesChanged?([])
         updateStatus(.disconnected)
     }
 

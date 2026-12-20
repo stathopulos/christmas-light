@@ -1,14 +1,24 @@
-# Rechargable RGB Christmas Bulb
+# Rechargeable RGB Christmas Bulb
 > [!NOTE]
-> This is a work-in-progress. I haven't recieved boards yet. There is no firmware, bringup, or control software yet
+> The hardware is a work in progress. You can try the web and iOS controllers with simulated bulbs.
 
-A set of replacement boards for modifying the *Home Depot 3ft LED Bulb* to replace the monochrome LEDs and D Cell batteries with programmable RGB LEDs and rechargable Li-ion batteries, controllable via BLE
+These replacement boards give the *Home Depot 3ft LED Bulb* programmable RGBW LEDs, rechargeable Li-ion batteries and Bluetooth control.
 
 
 | Front | Back |
 | ----- | ----- |
 | ![3d render of the front of the Controller PCB](img/controller-front.png) | ![3d render of the back of the Contoller PCB](img/controller-back.png)|
 | ![3d render of the front of the LED PCB](img/leds-front.png) | ![3d render of the back of the LED PCB](img/leds-back.png)|
+
+## Control a bulb
+
+<img src="img/bulb-web.png" alt="Aurora pattern and live preview in the web controller" width="74%"> <img src="img/bulb-ios.png" alt="Warm white controls on iPhone" width="21%">
+
+Choose the bulb name to switch simulators, connect over Bluetooth or join a simulator hub. Tap the preview to see the nine LEDs in board order. Browsing **White**, **Color**, **Patterns** and **Custom** leaves the light alone until you change a setting or press **Play**.
+
+Use **Presets → Save current** to store a look in one of eight slots. **Timer** includes a sleep countdown, fade and daily schedule. Open settings next to the power button to rename or identify a bulb, check its battery or run a command.
+
+To run the web controller locally, build with `cargo xtask web`, then serve the bundle with `python3 -m http.server 8080 --bind 127.0.0.1 --directory crates/bulb-web/dist`. Open [the controller](http://127.0.0.1:8080/). See [builds and downloads](docs/builds.md) for prerequisites and iPhone setup.
 
 ## Build requirements
 

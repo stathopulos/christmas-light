@@ -1,0 +1,258 @@
+import SwiftUI
+
+struct BulbSheet: View {
+    @ObservedObject var viewModel: BulbViewModel
+    let selection: BulbRootView.Sheet
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let error = viewModel.lastError {
+                        Text(error).font(.callout).foregroundStyle(.orange)
+                    }
+                    switch selection {
+                    case .bulbs: BulbPicker(viewModel: viewModel)
+                    case .settings: SettingsView(viewModel: viewModel)
+                    case .timer: TimerView(viewModel: viewModel)
+                    case .presets: PresetsView(viewModel: viewModel)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(BulbTheme.surface.ignoresSafeArea())
+            .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
+                }
+            }
+        }
+        .tint(BulbTheme.accent)
+        .preferredColorScheme(.dark)
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(height), .large])
+        .onDisappear { viewModel.lastError = nil }
+    }
+
+    private var height: CGFloat {
+        switch selection {
+        case .bulbs: return 420
+        case .settings: return 580
+        case .timer: return viewModel.state.sleep.schedule.enabled ? 484 : 384
+        case .presets: return 350
+        }
+    }
+
+    private var title: String {
+        switch selection {
+        case .bulbs: return "Bulbs"
+        case .settings: return "Bulb settings"
+        case .timer: return "Sleep timer"
+        case .presets: return "Presets"
+        }
+    }
+}
+
+private struct BulbPicker: View {
+    @ObservedObject var viewModel: BulbViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var hubExpanded = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ForEach(viewModel.simDevices) { device in
+                row(device, detail: "Simulator") {
+                    viewModel.selectSimDevice(device.id)
+                    dismiss()
+                }
+            }
+            if viewModel.wsStatus == .connected {
+                ForEach(viewModel.wsDevices) { device in
+                    row(device, detail: "Simulator hub") { viewModel.selectWSDevice(device.id) }
+                }
+            }
+            ForEach(viewModel.bleDevices) { device in
+                row(device, detail: device.rssi.map { "Bluetooth · \($0) dBm" } ?? "Bluetooth") {
+                    viewModel.connectBLEDevice(device.id)
+                }
+            }
+        }
+
+        if case let .unavailable(reason) = viewModel.bleStatus {
+            Text(reason).font(.subheadline).foregroundStyle(BulbTheme.muted)
+        }
+        if viewModel.bleTransport.isConnected {
+            Button("Disconnect Bluetooth", role: .destructive) {
+                viewModel.disconnectBLEDevice()
+            }
+        }
+        Button {
+            if viewModel.isScanningBLE { viewModel.stopBLEScan() } else { viewModel.startBLEScan() }
+        } label: {
+            Label(scanLabel, systemImage: "antenna.radiowaves.left.and.right")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(ControlButtonStyle())
+        .disabled(viewModel.bleStatus == .connecting)
+        .onDisappear { if viewModel.isScanningBLE { viewModel.stopBLEScan() } }
+
+        Divider()
+        DisclosureGroup("Simulator hub", isExpanded: $hubExpanded) {
+            VStack(spacing: 12) {
+                TextField("WebSocket address", text: $viewModel.wsURLString)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .padding(12)
+                    .background(BulbTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+                    .disabled(viewModel.wsStatus == .connected || viewModel.wsStatus == .connecting)
+                Button {
+                    if viewModel.wsStatus == .connected {
+                        viewModel.disconnectWSHub()
+                    } else {
+                        viewModel.connectWSHub()
+                    }
+                } label: {
+                    Text(hubAction).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(ControlButtonStyle())
+                .disabled(viewModel.wsStatus == .connecting || (viewModel.wsStatus != .connected && !validAddress))
+            }
+            .padding(.top, 12)
+        }
+        .onAppear { hubExpanded = viewModel.wsStatus == .connected }
+    }
+
+    private var validAddress: Bool {
+        guard let url = URL(string: viewModel.wsURLString), let scheme = url.scheme?.lowercased() else { return false }
+        return ["ws", "wss"].contains(scheme) && url.host != nil
+    }
+
+    private var scanLabel: String {
+        if viewModel.bleStatus == .connecting { return "Connecting…" }
+        return viewModel.isScanningBLE ? "Stop scanning" : "Find Bluetooth bulbs"
+    }
+
+    private var hubAction: String {
+        switch viewModel.wsStatus {
+        case .connected: return "Disconnect hub"
+        case .connecting: return "Connecting…"
+        default: return "Connect"
+        }
+    }
+
+    private func row(_ device: BulbDeviceDescriptor, detail: String, select: @escaping () -> Void) -> some View {
+        let active = viewModel.readyForCommands && device.kind == viewModel.activeTransportKind && device.id == viewModel.activeDeviceId
+        return Button {
+            if active { dismiss() } else { select() }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(active ? viewModel.activeDeviceLabel : device.name).font(.body.weight(.medium))
+                    Text(detail).font(.subheadline).foregroundStyle(BulbTheme.muted)
+                }
+                Spacer()
+                if active { Image(systemName: "checkmark").foregroundStyle(BulbTheme.accent) }
+            }
+            .frame(minHeight: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(device.name)
+        .accessibilityValue(detail)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct SettingsView: View {
+    @ObservedObject var viewModel: BulbViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+
+    var body: some View {
+        let telemetry = viewModel.telemetry
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Bulb name").font(.subheadline)
+            HStack {
+                TextField("Bulb name", text: $name)
+                    .textFieldStyle(.plain)
+                    .padding(12)
+                    .background(BulbTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+                    .onSubmit { save() }
+                Button("Save") { save() }
+                    .buttonStyle(ControlButtonStyle())
+                    .disabled(!validName)
+            }
+            if name.utf8.count > 24 {
+                Text("Names can use up to 24 bytes.").font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .onAppear { name = viewModel.state.name }
+
+        Button {
+            viewModel.identify()
+            dismiss()
+        } label: {
+            Label("Identify bulb", systemImage: "lightbulb").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(ControlButtonStyle())
+
+        Divider()
+        Group {
+            LabeledContent("Battery", value: String(format: "%d%% · %.2f V", telemetry.batteryPct, Double(telemetry.batteryMv) / 1000))
+            LabeledContent("Estimated runtime", value: runtime)
+            LabeledContent("Current draw", value: "\(telemetry.estimatedMa) mA")
+        }
+        .font(.subheadline)
+        .monospacedDigit()
+        .foregroundStyle(.white, BulbTheme.muted)
+        BulbSlider("Current limit", value: Double(viewModel.state.powerLimitMa),
+                   in: Double(BulbHardware.minPowerLimitMa)...Double(BulbHardware.maxPowerLimitMa),
+                   step: 10, readout: "\(viewModel.state.powerLimitMa) mA") {
+            viewModel.setPowerLimit(UInt16($0))
+        }
+        if viewModel.activeTransportKind == .simulator {
+            Toggle("Simulate charging", isOn: Binding(
+                get: { viewModel.telemetry.charging },
+                set: { charging in
+                    viewModel.simTransport.bulb()?.setCharging(charging)
+                    viewModel.telemetry.charging = charging
+                }
+            ))
+        }
+        NavigationLink {
+            TextConsoleSheet(viewModel: viewModel)
+        } label: {
+            Label("Command console", systemImage: "terminal").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(ControlButtonStyle())
+    }
+
+    private var validName: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.utf8.count <= 24
+    }
+
+    private func save() {
+        guard validName else { return }
+        viewModel.setName(name)
+        dismiss()
+    }
+
+    private var runtime: String {
+        let minutes = Int(viewModel.telemetry.estimatedRuntimeMins)
+        if viewModel.telemetry.isSleeping || minutes == UInt16.max { return "—" }
+        return minutes >= 60 ? "~\((minutes + 30) / 60)h" : "~\(minutes)m"
+    }
+}

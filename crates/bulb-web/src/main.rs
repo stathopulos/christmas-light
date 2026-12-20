@@ -7,6 +7,7 @@ mod canvas;
 mod icons;
 mod model;
 mod ui;
+mod view;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

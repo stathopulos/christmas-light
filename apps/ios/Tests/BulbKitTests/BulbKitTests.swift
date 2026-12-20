@@ -324,6 +324,28 @@ final class BulbKitTests: XCTestCase {
     }
 
     @MainActor
+    func testWhiteChannelPreservesRGBAndPresetRecallSupersedesPendingEdits() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        var warm = Rgbw.warmWhite
+        warm.w = 37
+        await vm.sendCommandNow(.setSolidColor(color: warm))
+        await vm.sendCommandNow(.savePreset(slot: 7))
+        await vm.sendCommandNow(.setSolidColor(color: Rgbw(r: 12, g: 80, b: 49)))
+        XCTAssertEqual(vm.selectedTab, .color)
+        vm.setWhiteChannel(92)
+        XCTAssertEqual(vm.state.mode, .solid(color: Rgbw(r: 12, g: 80, b: 49, w: 92)))
+        vm.setBrightness(3)
+        vm.recallPreset(7)
+        try await Task.sleep(for: .milliseconds(150))
+        let actual = try await vm.simTransport.readState()
+        XCTAssertEqual(actual.mode, .solid(color: warm))
+        XCTAssertEqual(actual.brightness, vm.presets[7].brightness)
+        XCTAssertEqual(vm.selectedTab, .white)
+        XCTAssertEqual(vm.selectedKelvin, 2800)
+        XCTAssertEqual(vm.whiteModeWhiteCh, 37)
+    }
+
+    @MainActor
     func testSwitchCancelsQueuedBrightness() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
         let second = try XCTUnwrap(vm.simTransport.bulb(for: "sim-2"))
@@ -332,6 +354,7 @@ final class BulbKitTests: XCTestCase {
         vm.selectSimDevice("sim-2")
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(vm.activeDeviceId, "sim-2")
+        XCTAssertEqual(vm.selectedTab, .patterns)
         XCTAssertEqual(vm.state.brightness, initial)
         XCTAssertEqual(try second.state().brightness, initial)
     }

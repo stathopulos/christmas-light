@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		AA0000010000000000000001 /* ChristmasBulbApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000030000000000000001 /* ChristmasBulbApp.swift */; };
+		AA0000010000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000030000000000000005 /* Assets.xcassets */; };
 		AA0000020000000000000001 /* BulbKit in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000C0000000000000001 /* BulbKit */; };
 /* End PBXBuildFile section */
 
@@ -16,6 +17,7 @@
 		AA0000030000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000030000000000000003 /* ChristmasBulb.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ChristmasBulb.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000030000000000000004 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		AA0000030000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -43,6 +45,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000030000000000000001 /* ChristmasBulbApp.swift */,
+				AA0000030000000000000005 /* Assets.xcassets */,
 				AA0000030000000000000002 /* Info.plist */,
 			);
 			path = App;
@@ -120,6 +123,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000010000000000000002 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -185,6 +189,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = AA0000030000000000000004 /* Debug.xcconfig */;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
@@ -208,8 +213,10 @@
 		AA00000D0000000000000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEPLOYMENT_POSTPROCESSING = YES;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;

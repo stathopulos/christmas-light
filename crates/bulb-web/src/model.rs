@@ -2,7 +2,7 @@
 //! and shared `bulb_core::text_cmd` execution.
 
 use bulb_core::{
-    decode_frame, decode_state, decode_telemetry, default_presets, encode_command,
+    decode_frame, decode_state, decode_telemetry, encode_command,
     text_cmd::{
         bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
         parse_text_command, TextAction, TextResult, HELP_TEXT,
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_WS_URL: &str = "ws://127.0.0.1:9753/ws";
 
-/// The 8 animated built-in patterns displayed in the 2×4 Patterns grid.
+/// Built-in patterns in display order.
 pub const ANIMATED_PATTERNS: [BuiltinPattern; 8] = [
     BuiltinPattern::Fire,
     BuiltinPattern::Candle,
@@ -45,47 +45,28 @@ impl TransportKind {
         }
     }
 
-    pub const fn badge(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Sim => "SIM",
-            Self::Ble => "BLE",
-            Self::Ws => "WS",
+            Self::Sim => "Simulator",
+            Self::Ble => "Bluetooth",
+            Self::Ws => "Simulator hub",
         }
     }
 }
 
-/// Active primary tab in the 4-icon segmented bar.
+/// The editor can be browsed without changing the mode running on the bulb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
+    White,
     Color,
     Patterns,
-    Build,
-    Sleep,
+    Custom,
 }
 
-/// Active sub-mode inside the Color tab (`Color` wheel+sliders vs `White` temperature).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ColorSubMode {
-    Color,
-    White,
-}
-
-/// Active sub-mode inside the Build tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildSubMode {
     Sequence,
     Paint3x3,
-}
-
-/// Pure RGB from Hue (`0..360`) and Saturation (`0..=255`) at full value (`255`).
-/// Unlike `Rgbw::from_hsv`, `sat == 0` stays pure RGB `(255, 255, 255)` so the independent `W`
-/// mix slider never fights the center of the wheel.
-pub fn rgb_from_hs(hue: u16, sat: u8) -> (u8, u8, u8) {
-    if sat == 0 {
-        return (255, 255, 255);
-    }
-    let c = Rgbw::from_hsv(hue % 360, sat, 255);
-    (c.r, c.g, c.b)
 }
 
 /// Extract `(hue, sat)` purely from RGB channels (ignoring `w`), returning `None` if RGB is black.
@@ -180,7 +161,8 @@ impl BulbDevice {
                 transport,
                 state,
                 telemetry: DeviceTelemetry::default(),
-                presets: default_presets(),
+                // GATT exposes only the active slot. Cache previews for saves we make.
+                presets: [PresetSlot::default(); PRESET_COUNT],
                 identify_until_ms: 0.0,
                 remote_frame: None,
                 remote_frame_ms: 0.0,
@@ -354,16 +336,12 @@ pub struct AppModel {
     pub ws_status: WsStatus,
     pub ws_url: String,
     pub active_tab: ActiveTab,
-    pub color_sub_mode: ColorSubMode,
     pub build_sub_mode: BuildSubMode,
     pub show_pcb_overlay: bool,
-    pub pcb_overlay_alpha: f64,
-    pub console_open: bool,
-    pub device_menu_open: bool,
     pub preset_save_mode: bool,
     /// Independent Color-mode HSV + W mix values (never clobbered by White/Kelvin mode).
-    pub wheel_hue: u16,
-    pub wheel_sat: u8,
+    pub hue: u16,
+    pub saturation: u8,
     pub white_ch: u8,
     /// Independent White-mode Kelvin temperature + W balance.
     pub kelvin: u16,
@@ -426,11 +404,11 @@ impl AppModel {
         let mut paint_leds = [Rgbw::BLACK; LED_COUNT];
         for (i, slot) in paint_leds.iter_mut().enumerate() {
             *slot = if i == 4 {
-                Rgbw::new(255, 190, 10, 80)
+                PALETTE_SWATCHES[5]
             } else if i % 2 == 0 {
-                Rgbw::new(255, 24, 16, 0)
+                PALETTE_SWATCHES[3]
             } else {
-                Rgbw::new(12, 230, 36, 0)
+                PALETTE_SWATCHES[6]
             };
         }
 
@@ -440,16 +418,12 @@ impl AppModel {
             ble_supported,
             ws_status: WsStatus::Disconnected,
             ws_url: DEFAULT_WS_URL.to_string(),
-            active_tab: ActiveTab::Color,
-            color_sub_mode: ColorSubMode::White,
+            active_tab: ActiveTab::White,
             build_sub_mode: BuildSubMode::Sequence,
             show_pcb_overlay: false,
-            pcb_overlay_alpha: 0.0,
-            console_open: false,
-            device_menu_open: false,
             preset_save_mode: false,
-            wheel_hue: 22,
-            wheel_sat: 220,
+            hue: 22,
+            saturation: 220,
             white_ch: 0,
             kelvin: 2800,
             kelvin_white_ch: 255,
@@ -464,12 +438,12 @@ impl AppModel {
             paint_brush: PALETTE_SWATCHES[3],
             console_dirty: true,
             tick_remainder_ms: 0.0,
-            console_lines: vec!["type 'help' or 'pattern fire'".to_string()],
+            console_lines: Vec::new(),
             last_gatt_hex: String::new(),
             cmd_history: Vec::new(),
             history_cursor: None,
         };
-        model.sync_drafts_from_active();
+        model.open_active_mode();
         model
     }
 
@@ -500,16 +474,14 @@ impl AppModel {
     pub fn select_device(&mut self, id: &str) -> bool {
         if self.devices.iter().any(|d| d.id == id) {
             self.active_id = id.to_string();
-            self.device_menu_open = false;
-            self.preset_save_mode = false;
-            self.sync_drafts_from_active();
+            self.open_active_mode();
             true
         } else {
             false
         }
     }
 
-    /// Tick all in-WASM `VirtualBulb` simulators forward by `delta_ms` and ease PCB overlay alpha.
+    /// Tick all in-WASM `VirtualBulb` simulators forward by `delta_ms`.
     pub fn tick(&mut self, delta_ms: f64) {
         // Carry fractional milliseconds across frames, including gaps when the tab is hidden.
         let elapsed = delta_ms.max(0.0) + self.tick_remainder_ms;
@@ -522,53 +494,68 @@ impl AppModel {
                 }
             }
         }
-        let target = if self.show_pcb_overlay { 1.0 } else { 0.0 };
-        let step = (delta_ms / 180.0).clamp(0.02, 0.35);
-        self.pcb_overlay_alpha += (target - self.pcb_overlay_alpha) * step;
-        if (target - self.pcb_overlay_alpha).abs() < 0.01 {
-            self.pcb_overlay_alpha = target;
-        }
     }
 
-    /// Build the solid `Rgbw` from the current `Color` sub-mode `(wheel_hue, wheel_sat, white_ch)`.
+    /// Apply the Color editor's hue and saturation at full value.
     pub fn current_color_mode_rgbw(&self) -> Rgbw {
-        let (r, g, b) = rgb_from_hs(self.wheel_hue, self.wheel_sat);
-        Rgbw::new(r, g, b, self.white_ch)
-    }
-
-    /// Build the solid `Rgbw` from the current `White` sub-mode `(kelvin, kelvin_white_ch)`.
-    pub fn current_white_mode_rgbw(&self) -> Rgbw {
-        let mut c = Rgbw::from_kelvin(self.kelvin);
-        c.w = self.kelvin_white_ch;
-        c
-    }
-
-    /// Sync Color controls from an externally chosen solid color (swatch, preset, device switch).
-    pub fn sync_color_from_solid(&mut self, color: Rgbw) {
-        if let Some((h, s)) = rgb_only_hs(color.r, color.g, color.b) {
-            if s > 4 {
-                self.wheel_hue = h;
-            }
-            self.wheel_sat = s;
-            self.white_ch = color.w;
-            // Pure/warm white presets have high W and low RGB tint; otherwise Color mode
-            let rgb_max = color.r.max(color.g).max(color.b);
-            if color.w >= 170 && rgb_max <= 170 && (color.r <= 150 || color.b >= 150) {
-                self.kelvin_white_ch = color.w;
-            }
-        } else if color.w > 0 {
-            self.kelvin_white_ch = color.w;
-            self.color_sub_mode = ColorSubMode::White;
+        Rgbw {
+            w: self.white_ch,
+            ..Rgbw::from_hsv(self.hue, self.saturation, 255)
         }
     }
 
-    /// Sync Color wheel & Build drafts whenever switching devices or receiving external state.
-    pub fn sync_drafts_from_active(&mut self) {
-        let state = self.active_state();
-        match state.mode {
-            LightMode::Solid { color } => {
-                self.sync_color_from_solid(color);
+    /// Keep the exact RGB bytes from a preset or board when adjusting only W.
+    pub fn mix_white(&mut self, w: u8) -> Rgbw {
+        let white = self.active_tab == ActiveTab::White;
+        if white {
+            self.kelvin_white_ch = w;
+        } else {
+            self.white_ch = w;
+        }
+        let rgb = match self.active_state().mode {
+            LightMode::Solid { color } if white_temperature(color).is_some() == white => color,
+            _ if white => Rgbw::from_kelvin(self.kelvin),
+            _ => self.current_color_mode_rgbw(),
+        };
+        Rgbw { w, ..rgb }
+    }
+
+    /// Restore the matching editor on device selection or preset recall.
+    pub fn open_active_mode(&mut self) {
+        self.preset_save_mode = false;
+        self.sync_drafts_from_active();
+        self.active_tab = match self.active_state().mode {
+            LightMode::Solid { color } if white_temperature(color).is_some() => ActiveTab::White,
+            LightMode::Solid { .. } => ActiveTab::Color,
+            LightMode::Builtin { .. } => ActiveTab::Patterns,
+            LightMode::Custom { custom } => {
+                self.build_sub_mode = match custom {
+                    CustomPattern::Sequence { .. } => BuildSubMode::Sequence,
+                    CustomPattern::Paint3x3 { .. } => BuildSubMode::Paint3x3,
+                };
+                ActiveTab::Custom
             }
+        };
+    }
+
+    pub fn sync_color_from_solid(&mut self, color: Rgbw) {
+        if let Some(k) = white_temperature(color) {
+            self.kelvin = k;
+            self.kelvin_white_ch = color.w;
+        } else {
+            if let Some((h, s)) = rgb_only_hs(color.r, color.g, color.b) {
+                if s > 0 {
+                    self.hue = h;
+                }
+                self.saturation = s;
+            }
+            self.white_ch = color.w;
+        }
+    }
+
+    fn sync_drafts_from_active(&mut self) {
+        match self.active_state().mode {
+            LightMode::Solid { color } => self.sync_color_from_solid(color),
             LightMode::Custom { custom } => match custom {
                 CustomPattern::Sequence {
                     stops,
@@ -636,8 +623,8 @@ impl AppModel {
             }
         };
 
-        if !matches!(cmd, Command::SetSolidColor { .. }) {
-            self.sync_drafts_from_active();
+        if matches!(cmd, Command::RecallPreset { .. }) {
+            self.open_active_mode();
         }
         Ok((hex, out))
     }
@@ -673,7 +660,7 @@ impl AppModel {
                 .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
         }
         self.active_id = key;
-        self.sync_drafts_from_active();
+        self.open_active_mode();
     }
 
     /// Remove a disconnected BLE bulb and fall back safely if it was selected.
@@ -682,7 +669,7 @@ impl AppModel {
             .retain(|d| !(d.remote_id == remote_id && d.transport() == TransportKind::Ble));
         if !self.devices.iter().any(|d| d.id == self.active_id) {
             self.active_id = self.devices[0].id.clone();
-            self.sync_drafts_from_active();
+            self.open_active_mode();
         }
     }
 
@@ -710,9 +697,11 @@ impl AppModel {
         {
             match char_kind {
                 "state" => {
-                    *state = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
-                    if is_active {
-                        self.sync_drafts_from_active();
+                    let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
+                    let mode_changed = state.mode != next.mode;
+                    *state = next;
+                    if is_active && mode_changed {
+                        self.open_active_mode();
                     }
                     return Ok(true);
                 }
@@ -740,7 +729,7 @@ impl AppModel {
             self.devices.retain(|d| d.transport() != TransportKind::Ws);
             if !self.devices.iter().any(|d| d.id == self.active_id) {
                 self.active_id = self.devices[0].id.clone();
-                self.sync_drafts_from_active();
+                self.open_active_mode();
             }
         }
     }
@@ -749,12 +738,13 @@ impl AppModel {
     pub fn on_ws_devices_json(&mut self, json: &str) -> Result<usize, String> {
         let env: WsDevicesEnvelope =
             serde_json::from_str(json).map_err(|e| format!("ws devices json: {e}"))?;
+        let previous_id = self.active_id.clone();
+        let previous_mode = self.active_state().mode;
         let had_ws_before = self
             .devices
             .iter()
             .any(|d| d.transport() == TransportKind::Ws);
         let mut incoming_keys = Vec::with_capacity(env.devices.len());
-        let mut active_updated = false;
 
         for info in env.devices {
             let remote_id = info.effective_id();
@@ -783,9 +773,6 @@ impl AppModel {
                 } = &mut existing.backend
                 {
                     if let Some(s) = decoded_state {
-                        if *state != s && self.active_id == key {
-                            active_updated = true;
-                        }
                         *state = s;
                     } else if let Some(n) = info.name {
                         state.name = BulbName::from_str_trunc(&n);
@@ -825,15 +812,13 @@ impl AppModel {
         if !had_ws_before {
             if let Some(first_key) = incoming_keys.first() {
                 self.active_id = first_key.clone();
-                active_updated = true;
             }
         } else if !self.devices.iter().any(|d| d.id == self.active_id) {
             self.active_id = self.devices[0].id.clone();
-            active_updated = true;
         }
 
-        if active_updated {
-            self.sync_drafts_from_active();
+        if self.active_id != previous_id || self.active_state().mode != previous_mode {
+            self.open_active_mode();
         }
         Ok(incoming_keys.len())
     }
@@ -844,6 +829,7 @@ impl AppModel {
             if let Some(result) = env.result {
                 if let Some(remote_id) = env.device_id {
                     let key = format!("ws:{remote_id}");
+                    let previous_mode = self.active_state().mode;
                     if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
                         if let BulbBackend::Remote {
                             state, telemetry, ..
@@ -853,8 +839,11 @@ impl AppModel {
                             *telemetry = result.telemetry;
                         }
                     }
-                    if self.active_id == key {
-                        self.sync_drafts_from_active();
+                    if self.active_id != key {
+                        return;
+                    }
+                    if previous_mode != self.active_state().mode {
+                        self.open_active_mode();
                     }
                 }
                 if let Some(hex) = result.gatt_hex {
@@ -890,6 +879,7 @@ impl AppModel {
 
         let transport = self.active_device().transport();
         if transport == TransportKind::Sim {
+            let previous_mode = self.active_state().mode;
             let res = {
                 let dev = self.active_device_mut();
                 match &mut dev.backend {
@@ -900,7 +890,9 @@ impl AppModel {
             if let Some(ref hex) = res.gatt_hex {
                 self.last_gatt_hex = hex.clone();
             }
-            self.sync_drafts_from_active();
+            if self.active_state().mode != previous_mode {
+                self.open_active_mode();
+            }
             self.push_console_log(trimmed, &res.message);
             return Ok((res, None));
         }
@@ -932,7 +924,7 @@ impl AppModel {
                             slot.brightness
                         ));
                     } else {
-                        lines.push(format!("  [{}] <empty>", i + 1));
+                        lines.push(format!("  [{}] <on bulb>", i + 1));
                     }
                 }
                 format!("presets:\n{}", lines.join("\n"))
@@ -953,6 +945,14 @@ impl AppModel {
             }
             TextAction::Command(cmd) => {
                 let (hex, out) = self.dispatch_command(cmd, now_ms)?;
+                if matches!(
+                    cmd,
+                    Command::SetSolidColor { .. }
+                        | Command::SetBuiltinPattern { .. }
+                        | Command::SetCustomPattern { .. }
+                ) {
+                    self.open_active_mode();
+                }
                 gatt_hex = Some(hex);
                 out_action = out;
                 format_status(&self.active_state(), &self.active_telemetry())
@@ -1088,6 +1088,24 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Kelvin isn't transmitted. Match the RGB tint produced by the temperature slider,
+/// allowing the independent white channel to be adjusted separately.
+pub fn white_temperature(color: Rgbw) -> Option<u16> {
+    let same_tint = |c: Rgbw| (color.r, color.g, color.b) == (c.r, c.g, c.b);
+    if same_tint(Rgbw::WARM_WHITE) {
+        return Some(2800);
+    }
+    if same_tint(Rgbw::COOL_WHITE) {
+        return Some(6500);
+    }
+    if let Some(index) = PALETTE_SWATCHES[..3].iter().position(|&c| same_tint(c)) {
+        return Some([2400, 3000, 6000][index]);
+    }
+    (1800..=6500)
+        .step_by(50)
+        .find(|&k| same_tint(Rgbw::from_kelvin(k)))
+}
+
 pub fn rgbw_to_css(c: Rgbw) -> String {
     let (r, g, b) = c.to_srgb_preview();
     format!("rgb({r}, {g}, {b})")
@@ -1137,23 +1155,6 @@ pub fn preset_preview_css(slot: &PresetSlot) -> String {
     }
 }
 
-/// Signature visual gradient for each built-in pattern tile.
-pub const fn pattern_tile_gradient(pattern: BuiltinPattern) -> &'static str {
-    match pattern {
-        BuiltinPattern::Fire => "linear-gradient(135deg, #ff3b14, #ffb703)",
-        BuiltinPattern::Candle => "linear-gradient(135deg, #ff922b, #ffe8a3)",
-        BuiltinPattern::Breathe => "linear-gradient(135deg, #ff5d5d, #ff9b85)",
-        BuiltinPattern::Twinkle => "linear-gradient(135deg, #3b82f6, #e2e8f0)",
-        BuiltinPattern::Rainbow => {
-            "linear-gradient(135deg, #ff3b30, #ffd60a, #34c759, #0a84ff, #bf5af2)"
-        }
-        BuiltinPattern::Aurora => "linear-gradient(135deg, #00e599, #22b8cf, #9d4edd)",
-        BuiltinPattern::Christmas => "linear-gradient(135deg, #ef233c, #ffd166, #16db65)",
-        BuiltinPattern::Snowfall => "linear-gradient(135deg, #2563eb, #dbeafe)",
-        BuiltinPattern::Solid => "linear-gradient(135deg, #ffd166, #fff4d6)",
-    }
-}
-
 /// Short 1-word label for pattern tiles.
 pub const fn pattern_label(pattern: BuiltinPattern) -> &'static str {
     match pattern {
@@ -1198,10 +1199,10 @@ pub fn format_countdown(secs: u32) -> String {
 
 pub fn format_runtime(mins: u16, is_sleeping: bool) -> String {
     if is_sleeping || mins == u16::MAX {
-        return "ZZZ".to_string();
+        return "—".to_string();
     }
     if mins >= 60 {
-        let h = (mins + 30) / 60;
+        let h = (u32::from(mins) + 30) / 60;
         format!("~{h}h")
     } else {
         format!("~{mins}m")
@@ -1241,6 +1242,38 @@ mod tests {
         assert!(model.console_dirty);
         assert_eq!(model.console_lines.len(), 80);
         assert_eq!(model.console_lines.last().unwrap(), "new");
+    }
+
+    #[test]
+    fn preset_restores_the_white_editor_and_preserves_the_boards_rgb_tint() {
+        let mut model = AppModel::new(false);
+        let color = model.mix_white(37);
+        assert_eq!(
+            color,
+            Rgbw {
+                w: 37,
+                ..Rgbw::WARM_WHITE
+            }
+        );
+        for command in [
+            Command::SetSolidColor { color },
+            Command::SavePreset { slot: 7 },
+            Command::SetSolidColor {
+                color: Rgbw::rgb(12, 80, 49),
+            },
+        ] {
+            model.dispatch_command(command, 0.0).unwrap();
+        }
+        model.select_device("local-2");
+        assert_eq!(model.active_tab, ActiveTab::Patterns);
+        model.select_device("local-1");
+        assert_eq!(model.active_tab, ActiveTab::Color);
+        assert_eq!(model.mix_white(92), Rgbw::new(12, 80, 49, 92));
+        model
+            .dispatch_command(Command::RecallPreset { slot: 7 }, 0.0)
+            .unwrap();
+        assert_eq!(model.active_tab, ActiveTab::White);
+        assert_eq!((model.kelvin, model.kelvin_white_ch), (2800, 37));
     }
 
     #[test]
@@ -1305,6 +1338,11 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(m.active_id, "ws:sim-1");
         assert_eq!(m.active_device().transport(), TransportKind::Ws);
+        assert!(m
+            .active_device()
+            .presets()
+            .iter()
+            .all(|slot| !slot.occupied));
 
         // Switching back to local-1 is NOT clobbered by subsequent periodic WS devices broadcasts
         assert!(m.select_device("local-1"));
@@ -1338,6 +1376,13 @@ mod tests {
             .on_gatt_notify(TransportKind::Ws, "sim-1", "state", &buf[..sn], 200.0)
             .unwrap());
         assert_eq!(m.active_state().mode, sim.state.mode);
+        assert_eq!(m.active_tab, ActiveTab::Color);
+
+        // Repeated snapshots should leave the editor the user is browsing open.
+        m.active_tab = ActiveTab::Custom;
+        m.on_gatt_notify(TransportKind::Ws, "sim-1", "state", &buf[..sn], 220.0)
+            .unwrap();
+        assert_eq!(m.active_tab, ActiveTab::Custom);
 
         let tn = encode_telemetry(&sim.telemetry(), &mut buf).unwrap();
         assert!(m
@@ -1415,6 +1460,6 @@ mod tests {
         assert_eq!(format_countdown(3661), "1:01:01");
         assert_eq!(format_runtime(1440, false), "~24h");
         assert_eq!(format_runtime(45, false), "~45m");
-        assert_eq!(format_runtime(100, true), "ZZZ");
+        assert_eq!(format_runtime(100, true), "—");
     }
 }
