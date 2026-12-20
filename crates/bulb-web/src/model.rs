@@ -334,6 +334,7 @@ pub struct AppModel {
     pub active_id: String,
     pub ble_supported: bool,
     pub ws_status: WsStatus,
+    select_first_ws: bool,
     pub ws_url: String,
     pub active_tab: ActiveTab,
     pub build_sub_mode: BuildSubMode,
@@ -417,6 +418,7 @@ impl AppModel {
             active_id: "local-1".to_string(),
             ble_supported,
             ws_status: WsStatus::Disconnected,
+            select_first_ws: false,
             ws_url: DEFAULT_WS_URL.to_string(),
             active_tab: ActiveTab::White,
             build_sub_mode: BuildSubMode::Sequence,
@@ -473,6 +475,7 @@ impl AppModel {
 
     pub fn select_device(&mut self, id: &str) -> bool {
         if self.devices.iter().any(|d| d.id == id) {
+            self.select_first_ws = false;
             self.active_id = id.to_string();
             self.open_active_mode();
             true
@@ -662,6 +665,7 @@ impl AppModel {
             self.devices
                 .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
         }
+        self.select_first_ws = false;
         self.active_id = key;
         self.open_active_mode();
     }
@@ -727,6 +731,10 @@ impl AppModel {
 
     /// Handle WebSocket status transition.
     pub fn on_ws_status(&mut self, status: WsStatus) {
+        // A choice made while connecting takes precedence over the first hub listing.
+        if matches!(self.ws_status, WsStatus::Disconnected | WsStatus::Error) {
+            self.select_first_ws = matches!(status, WsStatus::Connecting | WsStatus::Connected);
+        }
         self.ws_status = status;
         if matches!(status, WsStatus::Disconnected | WsStatus::Error) {
             self.devices.retain(|d| d.transport() != TransportKind::Ws);
@@ -743,10 +751,6 @@ impl AppModel {
             serde_json::from_str(json).map_err(|e| format!("ws devices json: {e}"))?;
         let previous_id = self.active_id.clone();
         let previous_mode = self.active_state().mode;
-        let had_ws_before = self
-            .devices
-            .iter()
-            .any(|d| d.transport() == TransportKind::Ws);
         let mut incoming_keys = Vec::with_capacity(env.devices.len());
 
         for info in env.devices {
@@ -811,9 +815,9 @@ impl AppModel {
             d.transport() != TransportKind::Ws || incoming_keys.iter().any(|k| k == &d.id)
         });
 
-        // Auto-select the first WS device only on initial WS discovery (never override user switches).
-        if !had_ws_before {
+        if self.select_first_ws {
             if let Some(first_key) = incoming_keys.first() {
+                self.select_first_ws = false;
                 self.active_id = first_key.clone();
             }
         } else if !self.devices.iter().any(|d| d.id == self.active_id) {
@@ -1335,12 +1339,9 @@ mod tests {
     #[test]
     fn ws_devices_and_gatt_notifications_decode_cleanly() {
         let mut m = AppModel::new(false);
+        let listing = r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#;
         m.on_ws_status(WsStatus::Connected);
-        let count = m
-            .on_ws_devices_json(
-                r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#,
-            )
-            .unwrap();
+        let count = m.on_ws_devices_json(listing).unwrap();
         assert_eq!(count, 1);
         assert_eq!(m.active_id, "ws:sim-1");
         assert_eq!(m.active_device().transport(), TransportKind::Ws);
@@ -1352,10 +1353,7 @@ mod tests {
 
         // Switching back to local-1 is NOT clobbered by subsequent periodic WS devices broadcasts
         assert!(m.select_device("local-1"));
-        m.on_ws_devices_json(
-            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#,
-        )
-        .unwrap();
+        m.on_ws_devices_json(listing).unwrap();
         assert_eq!(m.active_id, "local-1");
         assert!(m.select_device("ws:sim-1"));
 
@@ -1405,6 +1403,13 @@ mod tests {
         m.on_ws_status(WsStatus::Disconnected);
         assert_eq!(m.active_id, "local-1");
         assert_eq!(m.devices.len(), 2);
+
+        // A slow reconnect must not redirect the next command to another bulb.
+        m.on_ws_status(WsStatus::Connecting);
+        assert!(m.select_device("local-2"));
+        m.on_ws_status(WsStatus::Connected);
+        m.on_ws_devices_json(listing).unwrap();
+        assert_eq!(m.active_id, "local-2");
     }
 
     #[test]
