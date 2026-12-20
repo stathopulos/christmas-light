@@ -81,8 +81,11 @@ fn failed_install_restores_previous_framework() {
 
 pub fn check() -> Result {
     framework()?;
-    run(Command::new("swift").args(["test", "--package-path", "apps/ios"]))?;
-    run(Command::new("xcodebuild").args([
+    // SwiftPM and Xcode read the same framework but use separate build directories.
+    let mut tests = Command::new("swift")
+        .args(["test", "--package-path", "apps/ios"])
+        .spawn()?;
+    let build = run(Command::new("xcodebuild").args([
         "-project",
         "apps/ios/ChristmasBulb.xcodeproj",
         "-scheme",
@@ -94,6 +97,13 @@ pub fn check() -> Result {
         "-destination",
         "generic/platform=iOS Simulator",
         "CODE_SIGNING_ALLOWED=NO",
+        "COMPILER_INDEX_STORE_ENABLE=NO",
         "build",
-    ]))
+    ]));
+    // Reap the test process even when the simulator build fails.
+    let status = tests.wait()?;
+    if !status.success() {
+        return Err(format!("swift test exited with {status}").into());
+    }
+    build
 }
