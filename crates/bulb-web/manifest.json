@@ -2,6 +2,7 @@
   "name": "Christmas Bulb",
   "short_name": "Bulb",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#111113",
   "theme_color": "#111113",
