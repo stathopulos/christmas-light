@@ -356,6 +356,12 @@ pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<Tex
 
     if head.eq_ignore_ascii_case("ble") {
         let inner = trimmed[head.len()..].trim();
+        // Allow a quoted command while preserving quotes inside it, e.g. a bulb name.
+        let inner = inner
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .filter(|s| !s.contains('"'))
+            .unwrap_or(inner);
         if inner.is_empty() {
             return parse_text_command(input, current);
         }

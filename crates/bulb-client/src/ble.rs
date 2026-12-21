@@ -87,7 +87,7 @@ pub async fn scan_ble(timeout: Duration) -> Result<Vec<BulbDeviceInfo>, BulbErro
     Ok(found)
 }
 
-/// Rank a discovered BLE peripheral against an optional user selector.
+/// Rank a discovered BLE peripheral against a normalized user selector.
 ///
 /// Higher tuples win:
 /// 1. `has_service`: advertising `SERVICE_UUID` always beats unverified cached peripherals
@@ -101,7 +101,7 @@ fn rank_ble_candidate(
     rssi: Option<i16>,
 ) -> Option<BleRank> {
     let rssi_key = rssi.unwrap_or(i16::MIN);
-    match selector.map(str::trim).filter(|s| !s.is_empty()) {
+    match selector {
         None => has_service.then_some((true, 0, rssi_key)),
         Some(sel) => {
             if id.eq_ignore_ascii_case(sel) {
@@ -234,12 +234,15 @@ pub async fn connect_ble(
         )
     })?;
 
+    // BlueZ can report connections opened by another application.
+    let mut owns_connection = false;
     let setup = tokio::time::timeout(timeout, async {
         if !peripheral
             .is_connected()
             .await
             .map_err(|e| BulbError::Ble(format!("connection state check failed: {e}")))?
         {
+            owns_connection = true;
             peripheral
                 .connect()
                 .await
@@ -279,13 +282,16 @@ pub async fn connect_ble(
     let (cmd_char, state_char, telemetry_char, frame_char) = match setup {
         Ok(chars) => chars,
         Err(err) => {
-            let _ = disconnect_peripheral(&peripheral).await;
+            if owns_connection {
+                let _ = disconnect_peripheral(&peripheral).await;
+            }
             return Err(err);
         }
     };
 
     Ok(BtleplugTransport {
         peripheral,
+        owns_connection,
         info: Mutex::new(info),
         cmd_char,
         state_char,
@@ -305,6 +311,7 @@ async fn disconnect_peripheral(peripheral: &Peripheral) -> Result<(), BulbError>
 /// BLE GATT transport backed by `btleplug`.
 pub struct BtleplugTransport {
     peripheral: Peripheral,
+    owns_connection: bool,
     info: Mutex<BulbDeviceInfo>,
     cmd_char: Characteristic,
     state_char: Characteristic,
@@ -313,7 +320,8 @@ pub struct BtleplugTransport {
 }
 
 impl BtleplugTransport {
-    /// Explicitly disconnect the underlying BLE peripheral.
+    /// Explicitly disconnect the peripheral, even if it was connected before setup.
+    /// Controller cleanup only disconnects connections initiated by this transport.
     pub async fn disconnect(&self) -> Result<(), BulbError> {
         disconnect_peripheral(&self.peripheral).await
     }
@@ -374,7 +382,10 @@ impl BulbTransport for BtleplugTransport {
     }
 
     async fn disconnect(&self) -> Result<(), BulbError> {
-        BtleplugTransport::disconnect(self).await
+        if self.owns_connection {
+            BtleplugTransport::disconnect(self).await?;
+        }
+        Ok(())
     }
 }
 
@@ -384,13 +395,9 @@ mod tests {
 
     #[test]
     fn ble_candidate_ranking_prioritizes_service_and_exact_matches() {
-        // Empty/whitespace selector falls back to service-advertising bulbs only.
-        assert!(
-            rank_ble_candidate(Some("   "), "id-1", Some("Random TV"), false, Some(-40)).is_none()
-        );
-        assert!(
-            rank_ble_candidate(Some("   "), "id-2", Some("Porch Left"), true, Some(-70)).is_some()
-        );
+        // With no selector, only service-advertising bulbs qualify.
+        assert!(rank_ble_candidate(None, "id-1", Some("Random TV"), false, Some(-40)).is_none());
+        assert!(rank_ble_candidate(None, "id-2", Some("Porch Left"), true, Some(-70)).is_some());
 
         // Exact name beats stronger-RSSI substring match.
         let exact = rank_ble_candidate(Some("Porch"), "id-1", Some("Porch"), true, Some(-75));

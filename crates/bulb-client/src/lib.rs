@@ -306,7 +306,7 @@ mod tests {
         let r_ble_off = ctrl.exec_text("sleep blewake off").await.unwrap();
         assert_eq!(r_ble_off.state.sleep.ble_wake_interval_secs, 0);
 
-        let inspect_btn = ctrl.exec_text("ble sleep button on").await.unwrap();
+        let inspect_btn = ctrl.exec_text(r#"ble "sleep button on""#).await.unwrap();
         assert!(inspect_btn.gatt_hex.as_deref().unwrap().starts_with("0106"));
         assert!(!ctrl.read_state().await.unwrap().sleep.wake_on_button);
 
