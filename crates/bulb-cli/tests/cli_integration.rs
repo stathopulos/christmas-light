@@ -656,4 +656,123 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
         BulbController::from_transport(Box::new(tree)).info().name,
         "Tree Top"
     );
+
+    // 8. Test HTTP 404 on unknown device + extended sleep command over HTTP & CLI WS
+    let (status, _, _) = http_request(
+        port,
+        "POST",
+        "/api/cmd?device=no-such-bulb",
+        Some("text/plain"),
+        "status",
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 404);
+
+    let (status, _, body) = http_request(
+        port,
+        "POST",
+        "/api/cmd?device=sim-1",
+        Some("text/plain"),
+        "sleep button off",
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "body: {body}");
+    let btn_res: TextResult = serde_json::from_str(&body).unwrap();
+    assert!(!btn_res.state.sleep.wake_on_button);
+
+    let ws_url2 = format!("ws://127.0.0.1:{port}/ws");
+    let out_blewake = tokio::task::spawn_blocking(move || {
+        run_bulb(&[
+            "--transport",
+            "ws",
+            "--ws-url",
+            &ws_url2,
+            "--device",
+            "sim-1",
+            "sleep",
+            "blewake",
+            "20s",
+            "--json",
+        ])
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_blewake.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_blewake.stderr)
+    );
+    let blewake_res: TextResult = serde_json::from_slice(&out_blewake.stdout).unwrap();
+    assert_eq!(blewake_res.state.sleep.ble_wake_interval_secs, 20);
+}
+
+#[test]
+fn cli_clock_sync_sleep_extensions_blank_device_and_watch_edge_cases() {
+    let dir = tempdir().unwrap();
+    let sf = dir.path().join("audit.json");
+    let sf_str = sf.to_str().unwrap();
+
+    // Blank `--device ""` falls back to default bulb and never persists a nameless phantom bulb.
+    let out = run_bulb(&["--state-file", sf_str, "--device", "", "status", "--json"]);
+    assert!(out.status.success());
+    let res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res.state.name.as_str(), "Porch Left");
+
+    let out = run_bulb(&["--state-file", sf_str, "devices", "--json"]);
+    assert!(out.status.success());
+    let devs: Vec<BulbDeviceInfo> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(devs.len(), 2);
+
+    // `clock sync` syncs wall clock; `sleep fade/button/blewake` work cleanly.
+    let out = run_bulb(&["--state-file", sf_str, "clock", "sync", "--json"]);
+    assert!(out.status.success());
+    let res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(res.telemetry.clock_synced);
+
+    let out = run_bulb(&["--state-file", sf_str, "sleep", "timer", "30m", "--json"]);
+    assert!(out.status.success());
+    let out = run_bulb(&["--state-file", sf_str, "sleep", "fade", "45s", "--json"]);
+    assert!(out.status.success());
+    let res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res.state.sleep.timer_mins, 30);
+    assert_eq!(res.state.sleep.fade_out_secs, 45);
+
+    let out = run_bulb(&["--state-file", sf_str, "sleep", "button", "off", "--json"]);
+    assert!(out.status.success());
+    let res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!res.state.sleep.wake_on_button);
+
+    let out = run_bulb(&["--state-file", sf_str, "sleep", "blewake", "off", "--json"]);
+    assert!(out.status.success());
+    let res: TextResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res.state.sleep.ble_wake_interval_secs, 0);
+
+    // Invalid fade range fails with non-zero exit code and structured JSON error.
+    let out = run_bulb(&["--state-file", sf_str, "sleep", "fade", "700", "--json"]);
+    assert!(!out.status.success());
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["ok"], Value::Bool(false));
+
+    // `watch --frames 0` outputs nothing and exits cleanly (no `[frame 1/0]`).
+    let out = run_bulb(&["--state-file", sf_str, "watch", "--plain", "--frames", "0"]);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+
+    // `watch` separates battery draw from 5V LED rail cap and displays clock, preset, and FW.
+    assert!(run_bulb(&["--state-file", sf_str, "preset", "load", "2"])
+        .status
+        .success());
+    assert!(run_bulb(&["--state-file", sf_str, "clock", "18:30"])
+        .status
+        .success());
+    let out = run_bulb(&["--state-file", sf_str, "watch", "--plain", "--frames", "1"]);
+    assert!(out.status.success());
+    let watch_out = String::from_utf8(out.stdout).unwrap();
+    assert!(watch_out.contains("(LED "));
+    assert!(watch_out.contains("/450mA)"));
+    assert!(watch_out.contains("Clock: 18:30"));
+    assert!(watch_out.contains("Preset: #2"));
+    assert!(watch_out.contains("FW: v0.1.0"));
 }
