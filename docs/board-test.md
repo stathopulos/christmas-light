@@ -59,7 +59,7 @@ Do the steps in order. This helps you find assembly faults before you connect a 
    - `hw info` reports the expected firmware version, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
 
-Wait until after Step 5 (battery or bench supply and LED board connected) to run `bulb-fw-test flash-and-test --skip-flash --interactive` or `bulb-fw-test usb --interactive`. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
+Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guided USB checks with the battery or bench supply and LED board connected. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
 
 ## Step 3: Check the 5 V Boost Rail (No LED Board)
 
@@ -115,6 +115,7 @@ Wait until after Step 5 (battery or bench supply and LED board connected) to run
    ```bash
    nix run .#fw-test -- flash-and-test --skip-flash --interactive --ble
    ```
+   For USB only, run `nix run .#fw-test -- usb --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
 
 ## Step 6: BLE Tests and 3.3 V Supply Droop Check
 

@@ -1,5 +1,9 @@
 name: Set up Nix
 description: Install the pinned Nix release and reuse the job's dependency store.
+inputs:
+  dependency-hash:
+    description: Override the main Cargo workspace hash for builds with separate dependencies.
+    required: false
 runs:
   using: composite
   steps:
@@ -12,7 +16,10 @@ runs:
           cores = 2
     - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
       with:
-        primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', '**/Cargo.lock', '**/Cargo.toml') }}
+        primary-key: >-
+          nix-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{
+          hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{
+          inputs.dependency-hash || hashFiles('Cargo.lock', 'crates/*/Cargo.toml', 'xtask/Cargo.toml') }}
     - name: Require the committed flake lock
       shell: bash
       run: nix flake metadata --no-update-lock-file > /dev/null

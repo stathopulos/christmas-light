@@ -92,13 +92,14 @@ fixed sandbox path also stabilizes Cargo's identifiers for `bulb-core` and
 `bulb-fw-core`, which live outside the device workspace. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml)
 fixes the application descriptor timestamp at the Unix epoch.
 
-Compare the last two lines with `BUILDINFO`. To check the downloaded files
-against your build on Linux, set `artifact` to the extracted directory.
+Compare the last two lines with `BUILDINFO`. To check the download on Linux,
+set `artifact` to the extracted directory. Use your local build's file list
+so a missing entry in the download cannot hide a mismatched file.
 
 ```sh
 artifact=/path/to/extracted-artifact
-(cd "$artifact" && sha256sum --check SHA256SUMS)
-(cd result && sha256sum --check "$artifact/SHA256SUMS")
+(cd "$artifact" && sha256sum --check -) < result/SHA256SUMS &&
+  cmp result/SHA256SUMS "$artifact/SHA256SUMS"
 ```
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible

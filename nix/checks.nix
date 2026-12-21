@@ -37,6 +37,7 @@ pkgs.linkFarm "workspace-checks" {
   tests = rust.cargoNextest (
     args
     // {
+      # LLVM instrumentation changes the dependency builds. Avoid a second target cache for coverage.
       cargoArtifacts = null;
       doInstallCargoArtifacts = false;
       withLlvmCov = true;
