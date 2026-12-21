@@ -6,6 +6,7 @@ members = [
     "crates/bulb-client",
     "crates/bulb-cli",
     "crates/bulb-web",
+    "crates/smoke-web",
     "crates/bulb-ffi",
 ]
 
@@ -17,7 +18,7 @@ repository = "https://github.com/stathopulos/christmas-light"
 
 [workspace.dependencies]
 bulb-core = { path = "crates/bulb-core" }
-bulb-client = { path = "crates/bulb-client" }
+bulb-client = { path = "crates/bulb-client", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

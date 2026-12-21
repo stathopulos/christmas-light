@@ -9,7 +9,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 | `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
 | `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
-| `firmware/bulb-fw-test` | Host native CLI | Test CLI (`verify`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
+| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
 
 These tools run automated firmware, simulator, QEMU, and basic board checks. They are not a full hardware validation test.
 
@@ -51,53 +51,117 @@ These tools run automated firmware, simulator, QEMU, and basic board checks. The
 - When `wake_on_button = true`, the power policy requests **Light Sleep** (`GPIO9` low-level wake + RTC timer wake). Because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` and `esp-radio 1.0.0-rc.0`, `enter_sleep()` refuses hardware light sleep while those locks are held and normal sleep currently runs as active-idle standby (with the 5 V boost rail off and BLE advertising paused outside periodic wake windows). True light-sleep standby current will be enabled only after wake-lock release is validated on Rev A hardware.
 - On low battery (`<= low_battery_mv`) or when `wake_on_button = false`, the firmware uses **Deep Sleep** (~45–50 µA target, RTC timer or `SW2` reset wake).
 
+## Production images
+
+Use [Nix](builds.md#quick-start) on **x86-64 Linux** for releases. From the
+repository root, run the following on a local machine, VPS or CI runner.
+
+```sh
+nix build -L --no-update-lock-file .#firmware
+(cd result && sha256sum --check SHA256SUMS)
+```
+
+The `result` link points to an immutable directory. It contains `firmware.elf`
+with debug information, `app.bin` for the factory partition at `0x10000`,
+`merged.bin` for a full 4 MiB flash, `partitions.csv` and `SHA256SUMS`.
+For another host, download the [CI artifact](builds.md#download-builds) or
+copy the contents of this directory. Flashing and local development can run
+on a different machine from the release build.
+
+### Reproduce a CI build
+
+Check out the exact commit recorded in the download's `BUILDINFO`. Leave
+the [flake lock](../flake.lock) and Cargo lockfiles unchanged. Use a normal
+sandboxed x86-64 Linux Nix installation with the standard `/nix/store` and
+`/build` paths. Run the following commands in the checkout.
+
+```sh
+nix build -L --no-update-lock-file .#firmware
+nix build -L --no-link --rebuild .#firmware
+nix path-info --derivation .#firmware
+nix hash path "$(readlink -f result)"
+```
+
+The first command can use the Nix cache. [`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html)
+executes the whole [device build](../nix/firmware.nix) again and compares
+the output tree, including file contents and executable bits. Every run starts
+with locked, vendored crate sources and a fresh Cargo target directory. The
+fixed sandbox path also stabilizes Cargo's identifiers for `bulb-core` and
+`bulb-fw-core`, which live outside the device workspace. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml)
+fixes the application descriptor timestamp at the Unix epoch.
+
+Compare the last two lines with `BUILDINFO`. To check the downloaded files
+against your build on Linux, set `artifact` to the extracted directory.
+
+```sh
+artifact=/path/to/extracted-artifact
+(cd "$artifact" && sha256sum --check SHA256SUMS)
+(cd result && sha256sum --check "$artifact/SHA256SUMS")
+```
+
+The GitHub ZIP, commit record and timed test reports are outside the reproducible
+output. A checksum alone cannot identify the source revision. The build
+identity comes from the locked inputs and the derivation. When releasing a new
+version, update `firmware/Cargo.toml`, `firmware/bulb-fw-esp32c3/Cargo.toml` and
+both lockfiles together. The device rejects a version that disagrees with BLE
+and serial telemetry.
+
 ## Running Automated Tests (No Hardware Needed)
 
-Run formatting, `no_std` builds, Clippy, unit tests, simulator tests, the ESP32-C3 release build, image export, ELF size checks, WebSocket GATT checks, and QEMU checks (when installed):
+On the release builder, run the same checks as [firmware CI](../.github/workflows/firmware.yml).
 
-```bash
-cd firmware && cargo run --bin bulb-fw-test -- verify
+```sh
+nix build -L --no-link .#checks.x86_64-linux.firmware
+nix run -L .#verify-firmware
 ```
 
-To require Espressif QEMU (`espressif/qemu`, `qemu-system-riscv32 -M esp32c3`):
+The first command checks formatting, the `no_std` matrix, Clippy, unit tests
+and the simulator. The second writes JSON and Markdown to `test-reports/`. It
+checks that `app.bin` matches the merged image, audits the production ELF,
+tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
+Espressif QEMU loads the production image through ROM and the bootloader.
+A separate `--no-default-features --features qemu` image exercises UART
+commands and flash persistence across reset. The diagnostic build stubs
+peripherals that QEMU cannot emulate. Physical RF, power and LED behavior
+still need a [bench test](board-test.md).
 
-```bash
-# Install a release from https://github.com/espressif/qemu/releases
-cd firmware && cargo run --bin bulb-fw-test -- verify --require-qemu --qemu-bin /path/to/qemu-system-riscv32
+For fast local iterations on Linux or macOS, use the firmware shell.
+
+```sh
+nix develop .#firmware
+cd firmware
+cargo test --locked --workspace --all-features
+cargo fw virtual
+cargo fw sim-server
 ```
 
-The QEMU suite boots two images:
-- The production merged image (checks ROM, ESP-IDF bootloader, and `bulb_cfg` partition loading).
-- The `--no-default-features --features qemu` image (checks `esp-hal`, `esp-rtos`, `UART0` console commands, emulated GD25Q32 flash writes and erases, and persistence across `software_reset()`).
+In a second terminal at the repository root, control the simulator.
 
-Run the simulated firmware hub and control it with `bulb-cli`:
-
-```bash
-# Terminal 1: start the simulated firmware bridge
-cd firmware && cargo run --bin bulb-fw-test -- sim-server
-
-# Terminal 2: send commands with bulb-cli
-cargo run -p bulb-cli -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
-cargo run -p bulb-cli -- --transport ws --ws-url ws://127.0.0.1:9754/ws status
-
-# Read simulated rails, pulse timings, flash wear, and rule errors:
-curl -s http://127.0.0.1:9754/api/hardware | jq
+```sh
+nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
+curl -s http://127.0.0.1:9754/api/hardware
 ```
 
 ## Flashing and Serial Console
 
-Build, check ELF sizes, flash a Rev A board over USB-C, and run interactive USB and BLE checks:
+For first power-up, follow the [board test sequence](board-test.md). To audit
+and flash a production build after the bench is ready, connect the Rev A board
+over USB-C and pass the verified directory to the test tool. Replace `result`
+with the extracted release directory on a different host.
 
-```bash
-cd firmware && cargo run --bin bulb-fw-test -- flash-and-test --interactive --ble
+```sh
+nix run .#fw-test -- ports
+nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
-Or flash directly with `espflash`:
+The tool uses the selected ELF and partition table. `--skip-flash` runs tests
+on the installed firmware and takes no image directory. Writing `merged.bin`
+at address zero replaces the whole flash, including saved settings.
 
-```bash
-cd firmware/bulb-fw-esp32c3
-cargo run --release
-```
+For a local development image, run `nix develop .#firmware`, then
+`cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
+This builds, flashes and opens the serial monitor using the local toolchain.
+Only the sandboxed x86-64 Linux release path has a byte comparison.
 
 On the USB Serial/JTAG console (`IO18`/`IO19`), you can run `bulb_core::text_cmd` commands (`status`, `color warm`, `pattern fire`, `frame`, `sleep ...`) plus these firmware commands:
 

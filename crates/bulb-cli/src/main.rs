@@ -7,11 +7,14 @@ mod watch;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(feature = "ble")]
 use std::time::Duration;
 
+#[cfg(feature = "ble")]
+use bulb_client::{connect_ble, scan_ble};
 use bulb_client::{
-    connect_ble, list_sim_devices, list_ws_devices, scan_ble, BulbController, BulbDeviceInfo,
-    BulbError, BulbTransport, SimTransport, WsSimTransport,
+    list_sim_devices, list_ws_devices, BulbController, BulbDeviceInfo, BulbError, BulbTransport,
+    SimTransport, WsSimTransport,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -23,6 +26,7 @@ use crate::watch::WatchOptions;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum TransportArg {
     Sim,
+    #[cfg(feature = "ble")]
     Ble,
     Ws,
 }
@@ -34,7 +38,7 @@ enum TransportArg {
     about = "Control, simulate, and visualize Rechargeable RGB Christmas Bulbs"
 )]
 struct Cli {
-    /// Transport backend: local simulator (`sim`), real BLE (`ble`), or WebSocket hub (`ws`).
+    /// How to connect to the bulb.
     #[arg(long, global = true, value_enum, default_value_t = TransportArg::Sim)]
     transport: TransportArg,
 
@@ -66,10 +70,11 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// List virtual bulbs (sim/ws) or scan nearby BLE Christmas Bulbs.
+    /// List bulbs on the selected transport.
     #[command(visible_alias = "scan")]
     Devices {
         /// BLE scan timeout in seconds.
+        #[cfg(feature = "ble")]
         #[arg(long, default_value_t = 4)]
         timeout: u64,
     },
@@ -175,12 +180,16 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         Commands::SimServer { host, port } => {
             return sim_server::run_sim_server(host, *port).await;
         }
-        Commands::Devices { timeout } => {
+        Commands::Devices {
+            #[cfg(feature = "ble")]
+            timeout,
+        } => {
             let devices = match cli.transport {
                 TransportArg::Sim => {
                     let path = resolve_state_file(cli.state_file.as_deref());
                     list_sim_devices(path.as_deref())?
                 }
+                #[cfg(feature = "ble")]
                 TransportArg::Ble => scan_ble(Duration::from_secs(*timeout)).await?,
                 TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
             };
@@ -229,6 +238,7 @@ async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbControlle
             let path = resolve_state_file(cli.state_file.as_deref());
             Box::new(SimTransport::open(path, cli.device.as_deref())?)
         }
+        #[cfg(feature = "ble")]
         TransportArg::Ble => {
             let t = connect_ble(cli.device.as_deref(), Duration::from_secs(5)).await?;
             Box::new(t)
@@ -252,8 +262,8 @@ fn resolve_state_file(flag: Option<&str>) -> Option<PathBuf> {
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                 None
             } else if let Some(rest) = trimmed.strip_prefix("~/") {
-                if let Some(home) = std::env::var_os("HOME") {
-                    Some(PathBuf::from(home).join(rest))
+                if let Some(home) = std::env::home_dir() {
+                    Some(home.join(rest))
                 } else {
                     Some(PathBuf::from(trimmed))
                 }
@@ -261,13 +271,11 @@ fn resolve_state_file(flag: Option<&str>) -> Option<PathBuf> {
                 Some(PathBuf::from(trimmed))
             }
         }
-        None => {
-            if let Some(home) = std::env::var_os("HOME") {
-                Some(PathBuf::from(home).join(".christmas-bulb-sim.json"))
-            } else {
-                Some(PathBuf::from(".christmas-bulb-sim.json"))
-            }
-        }
+        None => Some(
+            std::env::home_dir()
+                .unwrap_or_default()
+                .join(".christmas-bulb-sim.json"),
+        ),
     }
 }
 

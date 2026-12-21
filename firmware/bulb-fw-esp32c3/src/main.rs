@@ -38,6 +38,14 @@ use static_cell::StaticCell;
 
 use crate::board::Esp32C3Board;
 
+// esp_app_desc! takes the version from this isolated package. Reject drift from telemetry.
+const _: () = {
+    const CORE_VERSION: &[u8] = bulb_fw_core::hal::FW_VERSION.as_bytes();
+    assert!(
+        matches!(env!("CARGO_PKG_VERSION").as_bytes(), CORE_VERSION),
+        "the ESP32-C3 package version must match firmware/Cargo.toml"
+    );
+};
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Shared thread-safe firmware runtime accessed by the 60 Hz core loop, BLE GATT, and console.

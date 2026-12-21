@@ -1273,6 +1273,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "smoke-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower-http",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1843,11 +1854,7 @@ checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
- "axum",
- "serde_json",
  "tempfile",
- "tokio",
- "tower-http",
 ]
 
 [[package]]

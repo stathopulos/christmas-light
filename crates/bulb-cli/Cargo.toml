@@ -3,11 +3,16 @@ name = "bulb-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "CLI, REPL, live terminal visualizer, and local Virtual Bulb Hub for the Rechargeable RGB Christmas Bulb"
 
 [[bin]]
 name = "bulb"
 path = "src/main.rs"
+
+[features]
+default = ["ble"]
+ble = ["bulb-client/ble"]
 
 [dependencies]
 bulb-core = { workspace = true }

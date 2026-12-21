@@ -7,7 +7,7 @@ description = "Async Rust client, controller, and transports (Sim, BLE via btlep
 
 [features]
 default = ["ble"]
-ble = ["dep:btleplug"]
+ble = ["dep:btleplug", "dep:uuid"]
 
 [dependencies]
 bulb-core = { workspace = true }
@@ -15,7 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, optional = true }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"

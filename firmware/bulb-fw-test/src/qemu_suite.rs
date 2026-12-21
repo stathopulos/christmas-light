@@ -28,50 +28,32 @@ const BOOT_BANNER: &str = "[christmas-bulb] ESP32-C3 Rev A (QEMU) ready";
 
 /// Discover an Espressif `qemu-system-riscv32` binary that supports `-M esp32c3`.
 pub fn find_esp_qemu(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = explicit {
-        candidates.push(p.to_path_buf());
+    let candidate = explicit
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("ESP_QEMU_BIN")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("qemu-system-riscv32"));
+    let out = Command::new(&candidate)
+        .args(["-M", "help"])
+        .output()
+        .map_err(|err| format!("failed to run {}: {err}", candidate.display()))?;
+    if !out.status.success() || !supports_esp32c3_machine(&String::from_utf8_lossy(&out.stdout)) {
+        return Err(format!(
+            "{} does not report an esp32c3 machine. Use Espressif QEMU with `--qemu-bin` or ESP_QEMU_BIN.",
+            candidate.display()
+        ));
     }
-    if let Ok(env_bin) = env::var("ESP_QEMU_BIN") {
-        if !env_bin.trim().is_empty() {
-            candidates.push(PathBuf::from(env_bin));
-        }
-    }
-    candidates.push(PathBuf::from("qemu-system-riscv32"));
+    Ok(candidate)
+}
 
-    let mut notes = Vec::new();
-    for candidate in candidates {
-        match Command::new(&candidate).args(["-M", "help"]).output() {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if supports_esp32c3_machine(&stdout) {
-                    return Ok(candidate);
-                }
-                notes.push(format!(
-                    "{}: found QEMU, but it lacks `-M esp32c3` (upstream QEMU without Espressif machine support)",
-                    candidate.display()
-                ));
-            }
-            Ok(out) => {
-                notes.push(format!(
-                    "{}: exited with status {}",
-                    candidate.display(),
-                    out.status
-                ));
-            }
-            Err(err) => {
-                notes.push(format!("{}: {err}", candidate.display()));
-            }
-        }
-    }
-
-    Err(format!(
-        "Espressif QEMU (`qemu-system-riscv32` with `-M esp32c3`) not found.\n\
-         Checked:\n  - {}\n\
-         Install an official open-source release from https://github.com/espressif/qemu/releases \
-         and pass `--qemu-bin <path>` or set `ESP_QEMU_BIN`.",
-        notes.join("\n  - ")
-    ))
+#[test]
+fn explicit_qemu_path_never_falls_back_to_another_emulator() {
+    let missing = Path::new("missing-dir/missing-qemu");
+    let err = find_esp_qemu(Some(missing)).unwrap_err();
+    assert!(err.contains("missing-qemu"));
 }
 
 /// Returns `true` if `qemu-system-riscv32 -M help` output includes the `esp32c3` machine.

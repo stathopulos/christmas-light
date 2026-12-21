@@ -8,10 +8,18 @@ use crate::storage::crc32;
 /// Hardware revision identifier reported in `DeviceTelemetry::hw_rev`.
 pub const HW_REV_A: u8 = 1;
 
-/// Firmware semantic version reported in `DeviceTelemetry::fw_*`.
-pub const FW_VERSION_MAJOR: u8 = 0;
-pub const FW_VERSION_MINOR: u8 = 1;
-pub const FW_VERSION_PATCH: u8 = 0;
+/// The simulator, serial console and BLE telemetry share the firmware workspace version.
+pub const FW_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const FW_VERSION_MAJOR: u8 = version_byte(env!("CARGO_PKG_VERSION_MAJOR"));
+pub const FW_VERSION_MINOR: u8 = version_byte(env!("CARGO_PKG_VERSION_MINOR"));
+pub const FW_VERSION_PATCH: u8 = version_byte(env!("CARGO_PKG_VERSION_PATCH"));
+
+const fn version_byte(component: &str) -> u8 {
+    match u8::from_str_radix(component, 10) {
+        Ok(byte) => byte,
+        Err(_) => panic!("firmware version components must fit in telemetry bytes"),
+    }
+}
 
 /// Cause of the most recent boot or reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

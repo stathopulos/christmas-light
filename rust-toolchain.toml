@@ -1,5 +1,6 @@
 [toolchain]
 channel = "1.100.0"
 profile = "minimal"
-components = ["rustfmt", "clippy", "llvm-tools-preview"]
-targets = ["wasm32-unknown-unknown"]
+# Keep the standard library paths embedded in CLI and WASM releases consistent.
+components = ["rustfmt", "clippy", "llvm-tools-preview", "rust-src"]
+targets = ["wasm32-unknown-unknown", "riscv32imc-unknown-none-elf"]

@@ -3,7 +3,7 @@
 //! Provides:
 //! - [`BulbTransport`]: async low-level BLE GATT transport trait
 //! - [`SimTransport`]: local [`bulb_core::VirtualBulb`] transport with real binary GATT roundtrip and multi-bulb JSON persistence
-//! - [`BtleplugTransport`]: real BLE GATT transport via `btleplug` (feature `ble`, enabled by default)
+//! - `BtleplugTransport`: real BLE GATT transport via `btleplug` (feature `ble`, enabled by default)
 //! - [`WsSimTransport`]: WebSocket client connecting to a running `bulb sim-server` hub
 //! - [`BulbController`]: high-level typed wrapper with auto wall-clock sync and shared text command execution
 

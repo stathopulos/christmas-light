@@ -18,7 +18,9 @@ Choose the bulb name to switch simulators, connect over Bluetooth or join a simu
 
 Use **Presets → Save current** to store a look in one of eight slots. **Timer** includes a sleep countdown, fade and daily schedule. Open settings next to the power button to rename or identify a bulb, check its battery or run a command.
 
-Try the hosted [web controller](https://stathopulos.github.io/christmas-light/) in your browser (supports simulated bulbs and Web Bluetooth over HTTPS). To run it locally instead, build with `cargo xtask web`, then serve the bundle with `python3 -m http.server 8080 --bind 127.0.0.1 --directory crates/bulb-web/dist` and open [http://127.0.0.1:8080/](http://127.0.0.1:8080/). See [builds and downloads](docs/builds.md) for prerequisites and iPhone setup.
+Try the [hosted web controller](https://stathopulos.github.io/christmas-light/) with simulated bulbs or Web Bluetooth. To run it locally, enter `nix develop .#web`, then run `cd crates/bulb-web && trunk serve --locked` and open [localhost:8080](http://127.0.0.1:8080/).
+
+For a quick CLI demo on a laptop or VPS, run `nix run .#headless -- --state-file none status`. See [builds and downloads](docs/builds.md) for Nix setup, native CLI builds and iPhone setup.
 
 ## Build requirements
 
@@ -33,12 +35,16 @@ Try the hosted [web controller](https://stathopulos.github.io/christmas-light/) 
 | Solder | AR. | Should match the HASL type for your board|
 | [Home Depot 3ft Bulb, White](https://www.homedepot.com/p/Home-Accents-Holiday-3-ft-Battery-Operated-LED-Giant-Bulb-24PA02589/329329471) | 1 | Internet # 329329471<br>Model # 24PA02589<br>Store SKU # 1011141065 |
 
+## Build and test firmware
 
+Build and test the ESP32-C3 images on x86-64 Linux with [Nix](docs/builds.md#quick-start).
+No board is required.
 
-## Firmware Installation
-
+```sh
+nix build --no-update-lock-file .#firmware
+nix build --no-link --rebuild .#firmware
+nix run .#verify-firmware
 ```
-Install instrucions coming soon
-```
 
-[Software builds, downloads, and tests](docs/builds.md)
+See [firmware images and flashing](docs/firmware.md#production-images) for
+artifact verification, local development and physical board tests.

@@ -1,0 +1,149 @@
+{
+  pkgs,
+  rust,
+  toolchain,
+  bluetooth,
+  serial,
+}:
+let
+  inherit (pkgs.lib) fileset;
+  device = ../firmware/bulb-fw-esp32c3;
+  src = fileset.toSource {
+    root = ../.;
+    fileset = fileset.unions [
+      ../.cargo
+      ../Cargo.toml
+      ../crates/bulb-core
+      ../firmware/.cargo
+      ../firmware/Cargo.toml
+      ../firmware/bulb-fw-core
+      device
+    ];
+  };
+  deviceArgs = {
+    inherit src;
+    version = (builtins.fromTOML (builtins.readFile (device + "/Cargo.toml"))).package.version;
+    # Copy the locked sources into the sandbox. The device never consumes a prebuilt target directory.
+    cargoRoot = "firmware/bulb-fw-esp32c3";
+    cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = device + "/Cargo.lock"; };
+    nativeBuildInputs = [
+      toolchain
+      pkgs.rustPlatform.cargoSetupHook
+    ];
+    dontFixup = true;
+    strictDeps = true;
+  };
+  image =
+    qemu:
+    pkgs.stdenv.mkDerivation (
+      deviceArgs
+      // {
+        pname = if qemu then "bulb-fw-qemu" else "bulb-fw-esp32c3";
+        nativeBuildInputs = deviceArgs.nativeBuildInputs ++ [ pkgs.espflash ];
+        # Keep debug info without retaining the compiler or source trees in the firmware closure.
+        allowedReferences = [ ];
+        env.ESPFLASH_SKIP_UPDATE_CHECK = "true";
+        buildPhase = ''
+          export CARGO_TARGET_DIR="$NIX_BUILD_TOP/target"
+          cd "$cargoRoot"
+          cargo build --frozen --release ${pkgs.lib.optionalString qemu "--no-default-features --features qemu"} \
+            --config 'build.rustflags = ["--remap-path-prefix=${toolchain}=/rust"]'
+        '';
+        installPhase = ''
+          mkdir -p "$out"
+          cp "$CARGO_TARGET_DIR/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3" "$out/firmware.elf"
+          cp partitions.csv "$out/"
+          cd "$out"
+          flags=(save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv)
+          espflash "''${flags[@]}" --merge firmware.elf merged.bin
+          espflash "''${flags[@]}" firmware.elf app.bin
+          sha256sum firmware.elf app.bin merged.bin partitions.csv > SHA256SUMS
+        '';
+      }
+    );
+  host = {
+    pname = "bulb-fw-test";
+    src = fileset.toSource {
+      root = ../.;
+      fileset = fileset.unions [
+        ../.cargo
+        ../Cargo.toml
+        ../crates/bulb-core
+        ../crates/bulb-client
+        (fileset.difference ../firmware device)
+      ];
+    };
+    cargoLock = ../firmware/Cargo.lock;
+    version = (builtins.fromTOML (builtins.readFile ../firmware/Cargo.toml)).workspace.package.version;
+    postUnpack = ''sourceRoot="$sourceRoot/firmware"'';
+    cargoExtraArgs = "--frozen --workspace --all-features";
+    CARGO_PROFILE = "dev";
+    CARGO_PROFILE_DEV_DEBUG = "0";
+    strictDeps = true;
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = bluetooth ++ serial;
+  };
+  hostDeps = rust.buildDepsOnly host;
+  llvmTools = pkgs.rust-bin.stable.${toolchain.version}.llvm-tools-preview;
+  llvmSize = "${llvmTools}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-size";
+in
+rec {
+  production = image false;
+  emulated = image true;
+  qemu = pkgs.callPackage ./esp-qemu.nix { };
+  runner = rust.buildPackage (
+    host
+    // {
+      cargoArtifacts = hostDeps;
+      meta.mainProgram = "bulb-fw-test";
+      nativeBuildInputs = host.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+      postFixup = ''
+        wrapProgram "$out/bin/bulb-fw-test" \
+          --set LLVM_SIZE ${llvmSize} \
+          --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.espflash ]}
+      '';
+    }
+  );
+  verify = pkgs.writeShellApplication {
+    name = "verify-firmware";
+    text = ''
+      exec ${runner}/bin/bulb-fw-test verify ${production} \
+        --qemu-bin ${qemu}/bin/qemu-system-riscv32 --qemu-image ${emulated}/merged.bin "$@"
+    '';
+  };
+  emulation = pkgs.runCommand "firmware-emulation" { } ''
+    ${verify}/bin/verify-firmware
+    touch "$out"
+  '';
+  quality = pkgs.linkFarm "firmware-checks" {
+    inherit runner;
+    host = rust.mkCargoDerivation (
+      host
+      // {
+        cargoArtifacts = hostDeps;
+        doInstallCargoArtifacts = false;
+        buildPhaseCargoCommand = ''
+          cargo fmt --check
+          cargo clippy ${host.cargoExtraArgs} --all-targets -- -D warnings
+          for features in "" alloc; do
+            cargo check --frozen -p bulb-fw-core --no-default-features --features "$features"
+            cargo check --frozen -p bulb-fw-core --no-default-features --features "$features" --target riscv32imc-unknown-none-elf
+          done
+        '';
+      }
+    );
+    device = pkgs.stdenv.mkDerivation (
+      deviceArgs
+      // {
+        pname = "bulb-fw-device-checks";
+        buildPhase = ''
+          cd "$cargoRoot"
+          cargo fmt --check
+          cargo clippy --frozen --release -- -D warnings
+          cargo clippy --frozen --release --no-default-features --features qemu -- -D warnings
+        '';
+        installPhase = ''touch "$out"'';
+      }
+    );
+  };
+}

@@ -1,0 +1,2 @@
+[alias]
+fw = "run --locked --bin bulb-fw-test --"
