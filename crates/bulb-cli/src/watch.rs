@@ -28,18 +28,15 @@ pub async fn run_watch(controller: &BulbController, opts: WatchOptions) -> Resul
     let step_ms = opts.step_ms.max(1);
     let interactive_ansi = !opts.plain && opts.frames.is_none() && io::stdout().is_terminal();
 
-    let mut stdout = io::stdout();
-    if interactive_ansi {
-        let _ = write!(stdout, "\x1b[?25l\x1b[2J");
-        let _ = stdout.flush();
-    }
-
     let result = tokio::select! {
+        // Register the signal handler before the first frame hides the cursor.
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => Ok(()),
         res = watch_loop(controller, &info.kind, opts, step_ms, interactive_ansi) => res,
-        _ = tokio::signal::ctrl_c() => Ok(()),
     };
 
     if interactive_ansi {
+        let mut stdout = io::stdout();
         let _ = writeln!(stdout, "\x1b[?25h\x1b[0m");
         let _ = stdout.flush();
     }
@@ -55,6 +52,10 @@ async fn watch_loop(
     interactive_ansi: bool,
 ) -> Result<(), BulbError> {
     let mut stdout = io::stdout();
+    if interactive_ansi {
+        write!(stdout, "\x1b[?25l\x1b[2J")?;
+        stdout.flush()?;
+    }
     let mut frame_idx: usize = 0;
 
     loop {
@@ -99,6 +100,9 @@ async fn watch_loop(
         let should_sleep = opts.frames.is_none() || *kind != TransportKind::Sim;
         if should_sleep {
             tokio::time::sleep(Duration::from_millis(step_ms)).await;
+        } else {
+            // Finite simulator runs can otherwise render every frame without polling Ctrl-C.
+            tokio::task::yield_now().await;
         }
     }
 

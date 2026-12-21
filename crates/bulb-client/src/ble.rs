@@ -167,6 +167,7 @@ async fn find_best_ble_candidate(
 }
 
 /// Connect to a physical Christmas Bulb over BLE GATT and discover its characteristics.
+/// The scan and connection setup each have their own `timeout` budget.
 pub async fn connect_ble(
     id_or_name: Option<&str>,
     timeout: Duration,
@@ -179,6 +180,9 @@ pub async fn connect_ble(
     let selector = id_or_name.map(str::trim).filter(|s| !s.is_empty());
 
     let adapter = default_adapter().await?;
+    let mut deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| BulbError::Ble("BLE timeout is too large".into()))?;
     adapter
         .start_scan(ScanFilter {
             services: vec![service_uuid],
@@ -186,38 +190,34 @@ pub async fn connect_ble(
         .await
         .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))?;
 
-    let deadline = Instant::now() + timeout;
     let scan_res: Result<Option<RankedBleCandidate>, BulbError> = async {
-        let mut settle_deadline: Option<Instant> = None;
         let mut best: Option<RankedBleCandidate> = None;
 
-        loop {
-            if let Some(found) = find_best_ble_candidate(&adapter, service_uuid, selector).await? {
+        while let Ok(found) = tokio::time::timeout_at(
+            deadline,
+            find_best_ble_candidate(&adapter, service_uuid, selector),
+        )
+        .await
+        {
+            if let Some(found) = found? {
                 let rank = found.2;
-                best = Some(found);
-                // Stop immediately on a verified exact ID or exact name match.
-                if rank.0 && rank.1 >= 2 {
-                    break;
+                if best.as_ref().is_none_or(|(_, _, cur)| rank >= *cur) {
+                    best = Some(found);
                 }
-                let settle = *settle_deadline
-                    .get_or_insert_with(|| (Instant::now() + BLE_SETTLE_WINDOW).min(deadline));
-                if Instant::now() >= settle {
-                    break;
+                // Cached entries without the service must not shorten the scan for a sleeping bulb.
+                if rank.0 {
+                    if rank.1 >= 2 {
+                        break;
+                    }
+                    deadline = deadline.min(Instant::now() + BLE_SETTLE_WINDOW);
                 }
             }
 
             let now = Instant::now();
-            let target = settle_deadline.map_or(deadline, |s| s.min(deadline));
-            if now >= target {
+            if now >= deadline {
                 break;
             }
-            tokio::time::sleep(BLE_POLL_INTERVAL.min(target - now)).await;
-        }
-
-        if let Some(found) = find_best_ble_candidate(&adapter, service_uuid, selector).await? {
-            if best.as_ref().is_none_or(|(_, _, cur)| found.2 > *cur) {
-                best = Some(found);
-            }
+            tokio::time::sleep_until(deadline.min(now + BLE_POLL_INTERVAL)).await;
         }
         Ok(best)
     }
@@ -234,18 +234,18 @@ pub async fn connect_ble(
         )
     })?;
 
-    if !peripheral
-        .is_connected()
-        .await
-        .map_err(|e| BulbError::Ble(format!("connection state check failed: {e}")))?
-    {
-        peripheral
-            .connect()
+    let setup = tokio::time::timeout(timeout, async {
+        if !peripheral
+            .is_connected()
             .await
-            .map_err(|e| BulbError::Ble(format!("BLE connect failed: {e}")))?;
-    }
+            .map_err(|e| BulbError::Ble(format!("connection state check failed: {e}")))?
+        {
+            peripheral
+                .connect()
+                .await
+                .map_err(|e| BulbError::Ble(format!("BLE connect failed: {e}")))?;
+        }
 
-    let setup = async {
         peripheral
             .discover_services()
             .await
@@ -272,13 +272,14 @@ pub async fn connect_ble(
         let frame_char = find_char(frame_uuid);
 
         Ok::<_, BulbError>((cmd_char, state_char, telemetry_char, frame_char))
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| Err(BulbError::Ble("BLE connection setup timed out".into())));
 
     let (cmd_char, state_char, telemetry_char, frame_char) = match setup {
         Ok(chars) => chars,
         Err(err) => {
-            let _ = peripheral.disconnect().await;
+            let _ = disconnect_peripheral(&peripheral).await;
             return Err(err);
         }
     };
@@ -291,6 +292,14 @@ pub async fn connect_ble(
         telemetry_char,
         frame_char,
     })
+}
+
+async fn disconnect_peripheral(peripheral: &Peripheral) -> Result<(), BulbError> {
+    // A peripheral that has already gone to sleep may never acknowledge disconnect.
+    tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect())
+        .await
+        .map_err(|_| BulbError::Ble("BLE disconnect timed out".into()))?
+        .map_err(|e| BulbError::Ble(format!("BLE disconnect failed: {e}")))
 }
 
 /// BLE GATT transport backed by `btleplug`.
@@ -306,10 +315,7 @@ pub struct BtleplugTransport {
 impl BtleplugTransport {
     /// Explicitly disconnect the underlying BLE peripheral.
     pub async fn disconnect(&self) -> Result<(), BulbError> {
-        self.peripheral
-            .disconnect()
-            .await
-            .map_err(|e| BulbError::Ble(format!("BLE disconnect failed: {e}")))
+        disconnect_peripheral(&self.peripheral).await
     }
 }
 
