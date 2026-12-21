@@ -84,10 +84,11 @@ nix run -L .#verify-firmware
 
 The workspace checks cover formatting, Clippy, rustdoc, doctests, core feature
 combinations and the Nextest suite with LLVM coverage. The LCOV report is
-in `result-checks/tests/coverage`. Both CLI variants run
-integration tests. In `nix develop`, use `cargo nextest run --locked --workspace --all-features`
-for a quick test cycle. Chrome, Apple builds, the firmware rebuild comparison
-and physical board tests are separate from `nix flake check`.
+in `result-checks/tests/coverage` and uses repository-relative paths.
+Both CLI variants run integration tests. In `nix develop`, use
+`cargo nextest run --locked --workspace --all-features` for a quick test
+cycle. Chrome, Apple builds, the firmware rebuild comparison and physical
+board tests are separate from `nix flake check`.
 
 [flake.lock](../flake.lock) pins Nixpkgs, the Rust overlay and Crane.
 [rust-toolchain.toml](../rust-toolchain.toml) selects stable Rust and the

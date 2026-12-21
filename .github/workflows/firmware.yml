@@ -49,7 +49,7 @@ jobs:
           cp result/* "$out/"
           (cd "$out" && sha256sum --check SHA256SUMS)
           {
-            git log -1 --format='source %H'
+            git log -1 --format='source %H%ntree %T'
             nix path-info --derivation "$(readlink -f result)"
             nix hash path "$(readlink -f result)"
           } > "$out/BUILDINFO"

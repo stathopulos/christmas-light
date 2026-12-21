@@ -40,6 +40,7 @@ pkgs.linkFarm "workspace-checks" {
       cargoArtifacts = null;
       doInstallCargoArtifacts = false;
       withLlvmCov = true;
+      cargoLlvmCovExtraArgs = "--lcov --output-path $out/coverage --remap-path-prefix";
       cargoNextestExtraArgs = "--profile ci";
     }
   );

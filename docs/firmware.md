@@ -70,10 +70,12 @@ on a different machine from the release build.
 
 ### Reproduce a CI build
 
-Check out the exact commit recorded in the download's `BUILDINFO`. Leave
-the [flake lock](../flake.lock) and Cargo lockfiles unchanged. Use a normal
-sandboxed x86-64 Linux Nix installation with the standard `/nix/store` and
-`/build` paths. Run the following commands in the checkout.
+Check out the commit recorded in the download's `BUILDINFO`. For pull
+requests, GitHub builds a temporary merge commit. If that commit is no
+longer available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'`
+matches the recorded tree. Leave the [flake lock](../flake.lock) and
+Cargo lockfiles unchanged. Use sandboxed Nix on x86-64 Linux with the
+standard `/nix/store` and `/build` paths. Run these commands in the checkout.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
