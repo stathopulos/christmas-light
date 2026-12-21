@@ -197,7 +197,12 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             let controller = connect_controller(&cli, true).await?;
             let res = tokio::select! {
                 biased;
-                Ok(()) = tokio::signal::ctrl_c() => Ok(()),
+                Ok(()) = tokio::signal::ctrl_c() => {
+                    if !cli.json && io::stdin().is_terminal() {
+                        let _ = writeln!(io::stdout());
+                    }
+                    Ok(())
+                }
                 res = run_repl(&controller, cli.json) => res,
             };
             let _ = controller.disconnect().await;
