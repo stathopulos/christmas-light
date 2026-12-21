@@ -235,4 +235,140 @@ mod tests {
             "wss://example.com:8443/ws"
         );
     }
+
+    #[tokio::test]
+    async fn sim_transport_ignores_blank_device_and_refreshes_external_reads() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bulbs.json");
+
+        // Blank/whitespace selector resolves to default bulb and does not create a phantom entry.
+        let reader = SimTransport::open(Some(path.clone()), Some("   ")).unwrap();
+        assert_eq!(reader.info().id, "sim-1");
+        assert_eq!(reader.info().name, "Porch Left");
+        assert_eq!(list_sim_devices(Some(&path)).unwrap().len(), 2);
+
+        // External writer mutates the shared JSON file.
+        let writer = BulbController::from_transport(Box::new(
+            SimTransport::open(Some(path.clone()), Some("sim-1")).unwrap(),
+        ));
+        writer
+            .set_solid_color(Rgbw::new(12, 34, 56, 78))
+            .await
+            .unwrap();
+        writer.exec_text("name Window Bulb").await.unwrap();
+
+        // Reader observes updated state & frame directly via read_gatt_* without mutating first.
+        let reader_ctrl = BulbController::from_transport(Box::new(reader));
+        let st = reader_ctrl.read_state().await.unwrap();
+        assert_eq!(st.name.as_str(), "Window Bulb");
+        assert_eq!(
+            st.mode,
+            LightMode::Solid {
+                color: Rgbw::new(12, 34, 56, 78)
+            }
+        );
+        assert_eq!(reader_ctrl.info().name, "Window Bulb");
+    }
+
+    #[tokio::test]
+    async fn controller_client_extensions_and_ble_frame_fallback() {
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let ctrl = BulbController::from_transport(Box::new(SimTransport::in_memory("Desk")));
+        assert!(!ctrl.read_telemetry().await.unwrap().clock_synced);
+
+        // `ble clock sync` dumps GATT hex without mutating state.
+        let inspect = ctrl.exec_text("ble clock sync").await.unwrap();
+        assert!(inspect.gatt_hex.as_deref().unwrap().starts_with("0109"));
+        assert!(!ctrl.read_telemetry().await.unwrap().clock_synced);
+
+        // `clock sync` syncs real host wall clock.
+        let synced = ctrl.exec_text("clock sync").await.unwrap();
+        assert!(synced.telemetry.clock_synced);
+        assert!(synced.gatt_hex.as_deref().unwrap().starts_with("0109"));
+
+        // `sleep fade`, `sleep button`, and `sleep blewake` preserve timer_mins and validate args.
+        ctrl.exec_text("sleep timer 25m").await.unwrap();
+        let r_fade = ctrl.exec_text("sleep fade 45s").await.unwrap();
+        assert_eq!(r_fade.state.sleep.timer_mins, 25);
+        assert_eq!(r_fade.state.sleep.fade_out_secs, 45);
+        assert!(ctrl.exec_text("sleep fade 601").await.is_err());
+
+        let r_btn = ctrl.exec_text("sleep button off").await.unwrap();
+        assert!(!r_btn.state.sleep.wake_on_button);
+        assert_eq!(r_btn.state.sleep.timer_mins, 25);
+        assert!(ctrl.exec_text("sleep button maybe").await.is_err());
+
+        let r_ble = ctrl.exec_text("sleep blewake 15s").await.unwrap();
+        assert_eq!(r_ble.state.sleep.ble_wake_interval_secs, 15);
+        let r_ble_off = ctrl.exec_text("sleep blewake off").await.unwrap();
+        assert_eq!(r_ble_off.state.sleep.ble_wake_interval_secs, 0);
+
+        let inspect_btn = ctrl.exec_text(r#"ble "sleep button on""#).await.unwrap();
+        assert!(inspect_btn.gatt_hex.as_deref().unwrap().starts_with("0106"));
+        assert!(!ctrl.read_state().await.unwrap().sleep.wake_on_button);
+
+        // Mock BLE transport without CHAR_FRAME_UUID verifies `frame` fallback and `disconnect()`.
+        struct MockBleNoFrame {
+            bulb: Mutex<bulb_core::VirtualBulb>,
+            disconnected: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl BulbTransport for MockBleNoFrame {
+            fn info(&self) -> BulbDeviceInfo {
+                BulbDeviceInfo {
+                    id: "ble-mock-1".to_string(),
+                    name: self.bulb.lock().unwrap().state.name.to_string(),
+                    rssi: Some(-55),
+                    kind: TransportKind::Ble,
+                }
+            }
+
+            async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError> {
+                self.bulb.lock().unwrap().handle_gatt_write(payload)?;
+                Ok(())
+            }
+
+            async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
+                let mut buf = [0u8; MAX_PACKET_LEN];
+                let n = self.bulb.lock().unwrap().read_state_gatt(&mut buf)?;
+                Ok(buf[..n].to_vec())
+            }
+
+            async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
+                let mut buf = [0u8; MAX_PACKET_LEN];
+                let n = self.bulb.lock().unwrap().read_telemetry_gatt(&mut buf)?;
+                Ok(buf[..n].to_vec())
+            }
+
+            async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
+                Err(BulbError::Ble("frame characteristic omitted".into()))
+            }
+
+            async fn disconnect(&self) -> Result<(), BulbError> {
+                self.disconnected.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let ble_ctrl = BulbController::from_transport(Box::new(MockBleNoFrame {
+            bulb: Mutex::new(bulb_core::VirtualBulb::new("Mock BLE")),
+            disconnected: Arc::clone(&disconnected),
+        }));
+
+        let frame_res = ble_ctrl.exec_text("frame").await.unwrap();
+        assert!(frame_res.ok);
+        assert!(frame_res.message.contains("LED5"));
+        assert!(frame_res
+            .frame
+            .iter()
+            .any(|px| px.r > 0 || px.g > 0 || px.b > 0 || px.w > 0));
+
+        ble_ctrl.disconnect().await.unwrap();
+        assert!(disconnected.load(Ordering::SeqCst));
+    }
 }

@@ -6,8 +6,8 @@ use std::time::Duration;
 use bulb_client::{BulbController, BulbError, TransportKind};
 use bulb_core::text_cmd::format_mode_brief;
 use bulb_core::{
-    index_to_designator, xy_to_index, BulbState, DeviceTelemetry, Rgbw, GRID_HEIGHT, GRID_WIDTH,
-    LED_COUNT,
+    estimate_led_current_ma, index_to_designator, xy_to_index, BulbState, DeviceTelemetry, Rgbw,
+    GRID_HEIGHT, GRID_WIDTH, LED_COUNT,
 };
 
 /// Options for `bulb watch`.
@@ -20,19 +20,23 @@ pub struct WatchOptions {
 
 /// Run the animated watch loop until `--frames` completes or Ctrl-C is pressed.
 pub async fn run_watch(controller: &BulbController, opts: WatchOptions) -> Result<(), BulbError> {
+    if opts.frames == Some(0) {
+        return Ok(());
+    }
+
     let info = controller.info();
     let step_ms = opts.step_ms.max(1);
     let interactive_ansi = !opts.plain && opts.frames.is_none() && io::stdout().is_terminal();
 
-    let mut stdout = io::stdout();
-    if interactive_ansi {
-        let _ = write!(stdout, "\x1b[?25l\x1b[2J");
-        let _ = stdout.flush();
-    }
+    let result = tokio::select! {
+        // Register the signal handler before the first frame hides the cursor.
+        biased;
+        Ok(()) = tokio::signal::ctrl_c() => Ok(()),
+        res = watch_loop(controller, &info.kind, opts, step_ms, interactive_ansi) => res,
+    };
 
-    let result = watch_loop(controller, &info.kind, opts, step_ms, interactive_ansi).await;
-
     if interactive_ansi {
+        let mut stdout = io::stdout();
         let _ = writeln!(stdout, "\x1b[?25h\x1b[0m");
         let _ = stdout.flush();
     }
@@ -48,6 +52,10 @@ async fn watch_loop(
     interactive_ansi: bool,
 ) -> Result<(), BulbError> {
     let mut stdout = io::stdout();
+    if interactive_ansi {
+        write!(stdout, "\x1b[?25l\x1b[2J")?;
+        stdout.flush()?;
+    }
     let mut frame_idx: usize = 0;
 
     loop {
@@ -91,12 +99,10 @@ async fn watch_loop(
         // Sleep in interactive mode or when polling live hardware/WS hub.
         let should_sleep = opts.frames.is_none() || *kind != TransportKind::Sim;
         if should_sleep {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
-                _ = tokio::signal::ctrl_c() => {
-                    break;
-                }
-            }
+            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+        } else {
+            // Finite simulator runs can otherwise render every frame without polling Ctrl-C.
+            tokio::task::yield_now().await;
         }
     }
 
@@ -161,6 +167,20 @@ pub fn render_dashboard(
     let batt_bar = format_battery_bar(telemetry.battery_pct, telemetry.charging, plain);
     let runtime_str = format_runtime(telemetry.estimated_runtime_mins, telemetry.is_sleeping);
     let sleep_str = format_sleep_status(state, telemetry);
+    let clock_str = if telemetry.clock_synced {
+        format!(
+            "{:02}:{:02}",
+            (telemetry.local_minute_of_day / 60) % 24,
+            telemetry.local_minute_of_day % 60
+        )
+    } else {
+        "unsynced".to_string()
+    };
+    let preset_str = state
+        .active_preset
+        .map(|slot| format!("  |  Preset: #{}", slot + 1))
+        .unwrap_or_default();
+    let led_ma = estimate_led_current_ma(frame);
     let (avg_r, avg_g, avg_b) = average_srgb(frame);
 
     let line1 = format!(
@@ -168,12 +188,16 @@ pub fn render_dashboard(
         state.brightness
     );
     let line2 = format!(
-        "  Batt: {batt_bar} {:>3}% ({}mV)  |  Draw: {:>3}mA / {}mA  |  Est: {runtime_str}",
-        telemetry.battery_pct, telemetry.battery_mv, telemetry.estimated_ma, state.power_limit_ma
+        "  Batt: {batt_bar} {:>3}% ({}mV)  |  Draw: {:>3}mA (LED {:>3}/{}mA)  |  Est: {runtime_str}",
+        telemetry.battery_pct,
+        telemetry.battery_mv,
+        telemetry.estimated_ma,
+        led_ma,
+        state.power_limit_ma
     );
     let line3 = format!(
-        "  Sleep: {sleep_str}  |  Uptime: {}s",
-        telemetry.uptime_secs
+        "  Sleep: {sleep_str}  |  Clock: {clock_str}{preset_str}  |  Uptime: {}s  |  FW: v{}.{}.{}",
+        telemetry.uptime_secs, telemetry.fw_major, telemetry.fw_minor, telemetry.fw_patch
     );
 
     if plain {
@@ -342,21 +366,24 @@ fn format_sleep_status(state: &BulbState, t: &DeviceTelemetry) -> String {
     if t.is_sleeping {
         return "sleeping".to_string();
     }
-    if t.sleep_remaining_secs > 0 {
-        let m = t.sleep_remaining_secs / 60;
-        let s = t.sleep_remaining_secs % 60;
-        return format!("timer {m}m {s:02}s");
-    }
-    if state.sleep.schedule.enabled {
-        return format!(
+    let sched = state.sleep.schedule.enabled.then(|| {
+        format!(
             "sched {:02}:{:02}-{:02}:{:02}",
             state.sleep.schedule.on_minute / 60,
             state.sleep.schedule.on_minute % 60,
             state.sleep.schedule.off_minute / 60,
             state.sleep.schedule.off_minute % 60
-        );
+        )
+    });
+    if t.sleep_remaining_secs > 0 {
+        let m = t.sleep_remaining_secs / 60;
+        let s = t.sleep_remaining_secs % 60;
+        return match sched {
+            Some(sc) => format!("timer {m}m {s:02}s ({sc})"),
+            None => format!("timer {m}m {s:02}s"),
+        };
     }
-    "off".to_string()
+    sched.unwrap_or_else(|| "off".to_string())
 }
 
 fn average_srgb(frame: &[Rgbw; LED_COUNT]) -> (u8, u8, u8) {

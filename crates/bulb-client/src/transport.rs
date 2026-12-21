@@ -58,4 +58,9 @@ pub trait BulbTransport: Send + Sync {
     async fn exec_sim_text(&self, _line: &str) -> Result<Option<TextResult>, BulbError> {
         Ok(None)
     }
+
+    /// Gracefully disconnect the underlying transport (e.g. close a BLE peripheral connection).
+    async fn disconnect(&self) -> Result<(), BulbError> {
+        Ok(())
+    }
 }

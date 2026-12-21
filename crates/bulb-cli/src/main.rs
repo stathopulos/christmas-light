@@ -18,7 +18,6 @@ use bulb_client::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::watch::WatchOptions;
 
@@ -54,6 +53,11 @@ struct Cli {
     #[arg(long, global = true, default_value = "ws://127.0.0.1:9753/ws")]
     ws_url: String,
 
+    /// Seconds per BLE scan and connection setup (default 5, or 4 for devices).
+    #[cfg(feature = "ble")]
+    #[arg(long, global = true)]
+    ble_timeout: Option<u64>,
+
     /// Emit structured JSON on stdout (NDJSON in `repl`).
     #[arg(long, global = true)]
     json: bool,
@@ -73,10 +77,10 @@ enum Commands {
     /// List bulbs on the selected transport.
     #[command(visible_alias = "scan")]
     Devices {
-        /// BLE scan timeout in seconds.
+        /// BLE scan timeout in seconds, overriding --ble-timeout.
         #[cfg(feature = "ble")]
-        #[arg(long, default_value_t = 4)]
-        timeout: u64,
+        #[arg(long)]
+        timeout: Option<u64>,
     },
 
     /// Interactive or piped line-oriented text REPL (NDJSON when combined with `--json`).
@@ -125,7 +129,7 @@ enum Commands {
     Pattern { args: Vec<String> },
     /// Configure custom sequence or 3x3 painted pattern.
     Custom { args: Vec<String> },
-    /// Configure sleep timer, fade-out, daily schedule, or low-battery cutoff.
+    /// Configure sleep timer, fade-out, daily schedule, low-battery cutoff, or wake options.
     Sleep { args: Vec<String> },
     /// Wake the bulb from sleep.
     Wake,
@@ -149,7 +153,7 @@ enum Commands {
     Powerlimit { args: Vec<String> },
     /// Configure Li-ion battery capacity in mAh (`500-30000`).
     Batterycap { args: Vec<String> },
-    /// Manually set the bulb's local wall clock (`HH:MM`).
+    /// Set the bulb's local wall clock (`HH:MM` or `sync`).
     Clock { args: Vec<String> },
 }
 
@@ -190,7 +194,10 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                     list_sim_devices(path.as_deref())?
                 }
                 #[cfg(feature = "ble")]
-                TransportArg::Ble => scan_ble(Duration::from_secs(*timeout)).await?,
+                TransportArg::Ble => {
+                    let seconds = timeout.or(cli.ble_timeout).unwrap_or(4);
+                    scan_ble(Duration::from_secs(seconds)).await?
+                }
                 TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
             };
             print_devices(&devices, cli.json)?;
@@ -198,7 +205,18 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         }
         Commands::Repl => {
             let controller = connect_controller(&cli, true).await?;
-            return run_repl(&controller, cli.json).await;
+            let res = tokio::select! {
+                biased;
+                Ok(()) = tokio::signal::ctrl_c() => {
+                    if !cli.json && io::stdin().is_terminal() {
+                        let _ = writeln!(io::stdout());
+                    }
+                    Ok(())
+                }
+                res = run_repl(&controller, cli.json) => res,
+            };
+            let _ = controller.disconnect().await;
+            return res;
         }
         Commands::Watch {
             plain,
@@ -206,7 +224,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             step_ms,
         } => {
             let controller = connect_controller(&cli, false).await?;
-            return watch::run_watch(
+            let res = watch::run_watch(
                 &controller,
                 WatchOptions {
                     plain: *plain,
@@ -215,6 +233,8 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                 },
             )
             .await;
+            let _ = controller.disconnect().await;
+            return res;
         }
         _ => {}
     }
@@ -222,7 +242,13 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
     let line = command_to_text_line(&cli.command)
         .ok_or_else(|| BulbError::Command("no text command specified".into()))?;
     let controller = connect_controller(&cli, false).await?;
-    let result = controller.exec_text(&line).await?;
+    let exec_res = controller.exec_text(&line).await;
+    let _ = controller.disconnect().await;
+    let result = exec_res?;
+
+    if !result.ok {
+        return Err(BulbError::Command(result.message));
+    }
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -240,7 +266,8 @@ async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbControlle
         }
         #[cfg(feature = "ble")]
         TransportArg::Ble => {
-            let t = connect_ble(cli.device.as_deref(), Duration::from_secs(5)).await?;
+            let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(5));
+            let t = connect_ble(cli.device.as_deref(), timeout).await?;
             Box::new(t)
         }
         TransportArg::Ws => {
@@ -327,13 +354,31 @@ fn print_devices(devices: &[BulbDeviceInfo], json_mode: bool) -> Result<(), Bulb
         println!("No Christmas Bulbs found.");
         return Ok(());
     }
-    println!("{:<12} {:<24} {:<8} RSSI", "ID", "NAME", "KIND");
+    let id_width = devices
+        .iter()
+        .map(|d| d.id.len())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+    let name_width = devices
+        .iter()
+        .map(|d| d.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(24);
+    println!(
+        "{:<id_width$} {:<name_width$} {:<8} RSSI",
+        "ID", "NAME", "KIND"
+    );
     for d in devices {
         let rssi = d
             .rssi
             .map(|r| format!("{r} dBm"))
             .unwrap_or_else(|| "-".to_string());
-        println!("{:<12} {:<24} {:<8} {rssi}", d.id, d.name, d.kind);
+        println!(
+            "{:<id_width$} {:<name_width$} {:<8} {rssi}",
+            d.id, d.name, d.kind
+        );
     }
     Ok(())
 }
@@ -351,7 +396,15 @@ async fn run_repl(controller: &BulbController, json_mode: bool) -> Result<(), Bu
         println!("Type 'help' for commands, 'quit' or Ctrl-D to exit.");
     }
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    // Tokio's stdin read blocks runtime shutdown on Ctrl-C until another line arrives.
+    let (tx, mut lines) = tokio::sync::mpsc::channel(1);
+    std::thread::spawn(move || {
+        for line in io::stdin().lines() {
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
 
     loop {
         if interactive {
@@ -361,7 +414,7 @@ async fn run_repl(controller: &BulbController, json_mode: bool) -> Result<(), Bu
             stdout.flush()?;
         }
 
-        let Some(raw_line) = lines.next_line().await? else {
+        let Some(raw_line) = lines.recv().await.transpose()? else {
             if interactive {
                 println!();
             }
@@ -383,8 +436,10 @@ async fn run_repl(controller: &BulbController, json_mode: bool) -> Result<(), Bu
             Ok(result) => {
                 if json_mode {
                     println!("{}", serde_json::to_string(&result)?);
-                } else {
+                } else if result.ok {
                     println!("{}", result.message);
+                } else {
+                    eprintln!("error: {}", result.message);
                 }
             }
             Err(err) => {

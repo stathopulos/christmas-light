@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bulb_core::text_cmd::{execute_text_on_sim, TextResult};
+use bulb_core::text_cmd::TextResult;
 use bulb_core::{BuiltinPattern, Command, VirtualBulb, MAX_PACKET_LEN};
 use serde::{Deserialize, Serialize};
 
+use crate::controller::execute_text_on_sim_ext;
 use crate::error::BulbError;
 use crate::transport::{BulbDeviceInfo, BulbTransport, TransportKind};
 
@@ -74,7 +75,9 @@ impl SimStoreFile {
     // Lock a stable sibling because saving replaces the JSON file by rename.
     fn lock(path: &Path) -> Result<File, BulbError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let file = File::options()
             .read(true)
@@ -102,7 +105,10 @@ impl SimStoreFile {
             .unwrap_or("bulb-sim.json");
         let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
         std::fs::write(&tmp_path, json)?;
-        std::fs::rename(&tmp_path, path)?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -171,7 +177,7 @@ impl SimTransport {
         };
 
         let mut created_new = false;
-        let idx = match device {
+        let idx = match device.map(str::trim).filter(|s| !s.is_empty()) {
             Some(sel) => {
                 if let Some(i) = store.find_index(sel) {
                     i
@@ -265,6 +271,30 @@ impl SimTransport {
         *bulb = next;
         Ok(result)
     }
+
+    /// Refresh from the shared state file (when present) before reading, preserving
+    /// the same lock order as `update()` (`self.bulb` then file lock).
+    fn read_latest<T>(
+        &self,
+        read_fn: impl FnOnce(&VirtualBulb) -> Result<T, BulbError>,
+    ) -> Result<T, BulbError> {
+        let mut bulb = self
+            .bulb
+            .lock()
+            .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
+        if let Some(path) = &self.state_file {
+            if path.try_exists()? {
+                let _lock = SimStoreFile::lock(path)?;
+                if path.try_exists()? {
+                    let store = SimStoreFile::load_or_default(path)?;
+                    if let Some(entry) = store.bulbs.into_iter().find(|e| e.id == self.id) {
+                        *bulb = entry.bulb;
+                    }
+                }
+            }
+        }
+        read_fn(&bulb)
+    }
 }
 
 #[async_trait]
@@ -291,38 +321,32 @@ impl BulbTransport for SimTransport {
     }
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
-        let bulb = self
-            .bulb
-            .lock()
-            .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
-        let mut buf = [0u8; MAX_PACKET_LEN];
-        let n = bulb.read_state_gatt(&mut buf)?;
-        Ok(buf[..n].to_vec())
+        self.read_latest(|bulb| {
+            let mut buf = [0u8; MAX_PACKET_LEN];
+            let n = bulb.read_state_gatt(&mut buf)?;
+            Ok(buf[..n].to_vec())
+        })
     }
 
     async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
-        let bulb = self
-            .bulb
-            .lock()
-            .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
-        let mut buf = [0u8; MAX_PACKET_LEN];
-        let n = bulb.read_telemetry_gatt(&mut buf)?;
-        Ok(buf[..n].to_vec())
+        self.read_latest(|bulb| {
+            let mut buf = [0u8; MAX_PACKET_LEN];
+            let n = bulb.read_telemetry_gatt(&mut buf)?;
+            Ok(buf[..n].to_vec())
+        })
     }
 
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
-        let bulb = self
-            .bulb
-            .lock()
-            .map_err(|_| BulbError::Transport("simulator mutex poisoned".into()))?;
-        let mut buf = [0u8; MAX_PACKET_LEN];
-        let n = bulb.read_frame_gatt(&mut buf)?;
-        Ok(buf[..n].to_vec())
+        self.read_latest(|bulb| {
+            let mut buf = [0u8; MAX_PACKET_LEN];
+            let n = bulb.read_frame_gatt(&mut buf)?;
+            Ok(buf[..n].to_vec())
+        })
     }
 
     async fn exec_sim_text(&self, line: &str) -> Result<Option<TextResult>, BulbError> {
         self.update(|bulb| {
-            execute_text_on_sim(bulb, line)
+            execute_text_on_sim_ext(bulb, line)
                 .map(Some)
                 .map_err(BulbError::Command)
         })
