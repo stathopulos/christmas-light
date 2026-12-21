@@ -35,6 +35,18 @@ fn run_bulb(args: &[&str]) -> std::process::Output {
         .expect("failed to execute bulb binary")
 }
 
+#[cfg(not(feature = "ble"))]
+#[test]
+fn headless_cli_rejects_bluetooth_only_options() {
+    for args in [
+        ["--transport", "ble", "devices"],
+        ["devices", "--timeout", "1"],
+        ["--ble-timeout", "1", "devices"],
+    ] {
+        assert_eq!(run_bulb(&args).status.code(), Some(2), "{args:?}");
+    }
+}
+
 fn free_local_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().unwrap().port()
@@ -563,8 +575,12 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
             params,
         } if params.speed == 190
     ));
-    let r_batt = controller.exec_text("sim battery 3750").await.unwrap();
-    assert_eq!(r_batt.telemetry.battery_mv, 3750);
+    // The hub ticks every 250 ms, including while the CLI starts. A full battery on
+    // charge has the same exact voltage no matter how many ticks elapse.
+    controller.exec_text("sim charge on").await.unwrap();
+    let r_batt = controller.exec_text("sim battery 4200").await.unwrap();
+    assert_eq!(r_batt.telemetry.battery_mv, 4200);
+    controller.exec_text("sim tick 1s").await.unwrap();
 
     // 6. Test raw WebSocket JSON protocol (`devices`, `ping` -> `pong`, `select`)
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
@@ -639,7 +655,8 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
         String::from_utf8_lossy(&out_status.stderr)
     );
     let ws_status: TextResult = serde_json::from_slice(&out_status.stdout).unwrap();
-    assert_eq!(ws_status.telemetry.battery_mv, 3750);
+    assert!(ws_status.telemetry.charging);
+    assert_eq!(ws_status.telemetry.battery_mv, 4200);
     assert!(matches!(
         ws_status.state.mode,
         LightMode::Builtin {

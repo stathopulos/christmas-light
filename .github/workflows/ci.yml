@@ -3,8 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &unrelated
+      - 'firmware/**'
+      - 'docs/**'
+      - 'img/**'
+      - 'pcb/**'
+      - '*.md'
+      - '.github/workflows/firmware.yml'
+      - '.github/workflows/pages.yml'
+      - 'nix/firmware.nix'
+      - 'nix/esp-qemu.nix'
   pull_request:
     branches: [main]
+    paths-ignore: *unrelated
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,67 +32,19 @@ env:
 
 jobs:
   rust:
-    name: ${{ matrix.task }}
+    name: Workspace, coverage and CLI variants
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [test, fmt, lint, coverage, check-features]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        if: matrix.task != 'fmt'
-        with:
-          cache-bin: false
-          key: ${{ matrix.task }}
-      - name: Refresh Linux packages
-        if: matrix.task == 'test' || matrix.task == 'lint' || matrix.task == 'coverage'
-        run: sudo apt-get update
-      - name: Install Linux BLE dependencies
-        if: matrix.task == 'test' || matrix.task == 'lint' || matrix.task == 'coverage'
-        run: sudo apt-get install -y libdbus-1-dev pkg-config
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        if: matrix.task == 'test' || matrix.task == 'coverage'
-        with:
-          tool: cargo-nextest@0.9.111
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        if: matrix.task == 'coverage'
-        with:
-          tool: cargo-llvm-cov@0.6.21
-      - name: Check formatting without compiling xtask
-        if: matrix.task == 'fmt'
-        run: cargo fmt --all -- --check
-      - if: matrix.task != 'fmt'
-        run: cargo xtask ${{ matrix.task }}
-
-  web:
-    name: WebAssembly app
-    # Chrome for Testing needs user namespaces for its sandbox outside the system install path.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          cache-bin: false
-          key: web
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        with:
-          tool: trunk@0.22.2
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '26.13.1'
-      - uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
-        id: chrome
-        with:
-          chrome-version: '159.0.8154.112'
-      - run: cargo xtask web
-      - run: cargo xtask smoke-web
-        env:
-          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+      - uses: ./.github/actions/setup-nix
+      - name: Check the workspace and test both CLI packages
+        run: |
+          nix build -L --keep-going --no-link .#checks.x86_64-linux.workspace .#cli .#headless
+          cp "$(nix path-info .#checks.x86_64-linux.workspace)/tests/coverage" "$RUNNER_TEMP/coverage.lcov"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: bulb-web
-          path: crates/bulb-web/dist
+          archive: false
+          path: ${{ runner.temp }}/coverage.lcov
           if-no-files-found: error
           retention-days: 14
 
@@ -126,8 +90,10 @@ jobs:
         include:
           - platform: linux-x86_64
             runner: ubuntu-24.04
+            tar-owner: --owner=0 --group=0
           - platform: macos-arm64
             runner: macos-26
+            tar-owner: --uid=0 --gid=0
             developer-dir: /Applications/Xcode_26.6.app/Contents/Developer
     runs-on: ${{ matrix.runner }}
     env:
@@ -142,9 +108,24 @@ jobs:
         run: sudo apt-get update
       - if: runner.os == 'Linux'
         run: sudo apt-get install -y libdbus-1-dev pkg-config
-      - run: cargo build --locked --release -p bulb-cli
-      - run: target/release/bulb --help
-      - run: tar -czf target/bulb-${{ matrix.platform }}.tar.gz -C target/release bulb
+      - name: Build the CLI with stable source paths
+        shell: bash
+        run: |
+          sysroot=$(rustc --print sysroot)
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$sysroot=/rust"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Apple's linker uses object paths when computing the executable UUID.
+            RUSTFLAGS+=" -C link-arg=-Wl,-oso_prefix,$sysroot/"
+          fi
+          cargo build --locked --release -p bulb-cli
+      - run: target/release/bulb --state-file none --json status
+      - name: Package the tested CLI with fixed permissions, owner and timestamp
+        shell: bash
+        run: |
+          install -m 755 target/release/bulb "$RUNNER_TEMP/bulb"
+          TZ=UTC touch -t 197001010000 "$RUNNER_TEMP/bulb"
+          COPYFILE_DISABLE=1 tar --format=ustar --numeric-owner ${{ matrix.tar-owner }} -cf - -C "$RUNNER_TEMP" bulb |
+            gzip -n > target/bulb-${{ matrix.platform }}.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: false

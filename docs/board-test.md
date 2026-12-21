@@ -39,15 +39,16 @@ Do the steps in order. This helps you find assembly faults before you connect a 
    - `J3` (`+5V` with `BOOST_EN` pulled LOW by `R14`): **`< 0.2 V`**
 4. Connect USB-C to your computer and check that the ESP32-C3 USB Serial/JTAG port appears:
    ```bash
-   cd firmware && cargo run --bin bulb-fw-test -- ports
+   nix run .#fw-test -- ports
    ```
    If an unprogrammed chip resets in a loop, hold `SW1` (`IO9`), press and release `SW2` (`EN`), then release `SW1` to enter download mode.
 
 ## Step 2: Flash Firmware and Check Serial Console (No Battery, No LED Board)
 
-1. Build and flash the release firmware:
+1. From the repository root, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
    ```bash
-   cd firmware/bulb-fw-esp32c3 && cargo run --release
+   nix develop .#firmware
+   espflash flash --chip esp32c3 --flash-size 4mb --partition-table result/partitions.csv result/firmware.elf
    ```
 2. Open the serial port (`/dev/cu.usbmodem*`) or run `espflash monitor`. Send:
    ```text
@@ -55,10 +56,10 @@ Do the steps in order. This helps you find assembly faults before you connect a 
    hw flash verify
    ```
 3. Check that:
-   - `hw info` prints `fw=0.1.0 hw_rev=1 chip=ESP32-C3-MINI-1-N4`.
+   - `hw info` reports the expected firmware version, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
 
-Wait until after Step 5 (battery or bench supply and LED board connected) to run `bulb-fw-test flash-and-test --interactive` or `bulb-fw-test usb --interactive`. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
+Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guided USB checks with the battery or bench supply and LED board connected. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
 
 ## Step 3: Check the 5 V Boost Rail (No LED Board)
 
@@ -112,15 +113,16 @@ Wait until after Step 5 (battery or bench supply and LED board connected) to run
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
 5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
    ```bash
-   cd firmware && cargo run --bin bulb-fw-test -- flash-and-test --interactive --ble
+   nix run .#fw-test -- flash-and-test --skip-flash --interactive --ble
    ```
+   For USB only, run `nix run .#fw-test -- usb --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
 
 ## Step 6: BLE Tests and 3.3 V Supply Droop Check
 
 1. Probe `TP3` (`+3V3`) with an oscilloscope (AC coupled, 50 mV/div) while BLE advertises and transfers data. `U4` (`ME6210A33M3G`) is low quiescent current (`1.6 µA`) and rated to ~300–500 mA depending on bin. ESP32-C3 TX bursts can reach ~250–330 mA. Check that `+3V3` stays above `3.05 V` and that `hw info` does not report `reset=brownout`.
 2. Run the automated BLE GATT test suite:
    ```bash
-   cd firmware && cargo run --bin bulb-fw-test -- ble \
+   nix run .#fw-test -- ble \
      --json-report test-reports/ble-revA.json \
      --md-report test-reports/ble-revA.md
    ```

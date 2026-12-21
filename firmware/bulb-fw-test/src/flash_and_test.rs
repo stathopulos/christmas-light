@@ -1,11 +1,4 @@
-//! Typed, testable Rust hardware bench board test orchestrator (`bulb-fw-test flash-and-test`).
-//!
-//! Replaces shell board test scripts with a reproducible Rust command:
-//! 1. Build ESP32-C3-MINI-1-N4 production release ELF
-//! 2. Audit ELF flash & SRAM footprint before flashing
-//! 3. Flash via `espflash` over native USB-C Serial/JTAG (`IO18`/`IO19`)
-//! 4. Auto-detect ESP32-C3 USB Serial/JTAG port (preferring Espressif VID `0x303A`)
-//! 5. Run USB Serial/JTAG board tests and optional live BLE GATT tests
+//! Audit a supplied firmware bundle before writing it to a physical board and testing USB and BLE.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +8,6 @@ use std::time::Duration;
 use chrono::Utc;
 use serialport::{SerialPortInfo, SerialPortType};
 
-use crate::verify::FirmwarePaths;
 use crate::{ble_suite, elf_audit, usb_suite};
 
 /// Espressif Systems USB Vendor ID.
@@ -26,10 +18,9 @@ pub const ESP32C3_USB_JTAG_PID: u16 = 0x1001;
 /// Configuration options for `bulb-fw-test flash-and-test`.
 #[derive(Debug, Clone)]
 pub struct FlashAndTestOptions {
-    pub firmware_dir: Option<PathBuf>,
-    pub report_dir: Option<PathBuf>,
+    pub firmware: Option<PathBuf>,
+    pub report_dir: PathBuf,
     pub port: Option<String>,
-    pub skip_flash: bool,
     pub interactive: bool,
     pub run_ble: bool,
 }
@@ -40,6 +31,8 @@ pub fn build_espflash_args(partitions_csv: &Path, elf: &Path, port: Option<&str>
         "flash".to_string(),
         "--chip".to_string(),
         "esp32c3".to_string(),
+        "--flash-size".to_string(),
+        "4mb".to_string(),
         "--partition-table".to_string(),
         partitions_csv.to_string_lossy().into_owned(),
     ];
@@ -78,26 +71,18 @@ pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Option<String> {
         .map(|p| p.port_name.clone())
 }
 
-/// Run the full physical board test flow (build -> ELF audit -> flash -> USB test -> optional BLE test).
+/// Run the full physical board test flow (ELF audit -> flash -> USB test -> optional BLE test).
 pub async fn run_flash_and_test(
     opts: &FlashAndTestOptions,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let paths = FirmwarePaths::discover(opts.firmware_dir.as_deref(), opts.report_dir.as_deref())?;
-    fs::create_dir_all(&paths.report_dir)?;
+    fs::create_dir_all(&opts.report_dir)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
 
-    if !opts.skip_flash {
-        println!("==> Building ESP32-C3-MINI-1-N4 release firmware...");
-        let status = Command::new("cargo")
-            .args(["build", "--release"])
-            .current_dir(&paths.esp_dir)
-            .status()?;
-        if !status.success() {
-            return Err(format!("cargo build --release failed with {status}").into());
-        }
-
+    if let Some(firmware) = &opts.firmware {
+        let elf = firmware.join("firmware.elf");
+        let partitions = firmware.join("partitions.csv");
         println!("==> Auditing ELF footprint before flashing...");
-        let elf_report = elf_audit::run_elf_audit(&paths.prod_elf)?;
+        let elf_report = elf_audit::run_elf_audit(&elf)?;
         elf_report.print_table();
         if !elf_report.passed {
             return Ok(false);
@@ -106,11 +91,10 @@ pub async fn run_flash_and_test(
         println!(
             "==> Flashing ESP32-C3 via USB-C (hold SW1 + tap SW2 if board does not auto-enter bootloader)..."
         );
-        let flash_args =
-            build_espflash_args(&paths.partitions_csv, &paths.prod_elf, opts.port.as_deref());
+        let flash_args = build_espflash_args(&partitions, &elf, opts.port.as_deref());
         let status = Command::new("espflash")
             .args(&flash_args)
-            .current_dir(&paths.esp_dir)
+            .env("ESPFLASH_SKIP_UPDATE_CHECK", "true")
             .status()?;
         if !status.success() {
             return Err(format!("espflash flash failed with {status}").into());
@@ -134,8 +118,8 @@ pub async fn run_flash_and_test(
         let usb_report = usb_suite::run_usb_tests(&port_name, 115_200, opts.interactive)?;
         usb_report.print_table();
         usb_report.write_outputs(
-            Some(&paths.report_dir.join(format!("usb-test-{stamp}.json"))),
-            Some(&paths.report_dir.join(format!("usb-test-{stamp}.md"))),
+            Some(&opts.report_dir.join(format!("usb-test-{stamp}.json"))),
+            Some(&opts.report_dir.join(format!("usb-test-{stamp}.md"))),
         )?;
         all_passed &= usb_report.passed;
     } else {
@@ -150,8 +134,8 @@ pub async fn run_flash_and_test(
         let ble_report = ble_suite::run_ble_tests(None, None, 6).await?;
         ble_report.print_table();
         ble_report.write_outputs(
-            Some(&paths.report_dir.join(format!("ble-test-{stamp}.json"))),
-            Some(&paths.report_dir.join(format!("ble-test-{stamp}.md"))),
+            Some(&opts.report_dir.join(format!("ble-test-{stamp}.json"))),
+            Some(&opts.report_dir.join(format!("ble-test-{stamp}.md"))),
         )?;
         all_passed &= ble_report.passed;
     }
@@ -221,6 +205,8 @@ mod tests {
                 "flash",
                 "--chip",
                 "esp32c3",
+                "--flash-size",
+                "4mb",
                 "--partition-table",
                 "partitions.csv",
                 "--port",

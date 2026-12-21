@@ -1,6 +1,6 @@
 //! ESP32-C3-MINI-1-N4 ELF memory footprint & flash partition budget auditor.
 //!
-//! Runs `llvm-size -A` (from the active rustup sysroot) on a compiled `riscv32imc-unknown-none-elf`
+//! Runs `llvm-size -A` on a compiled `riscv32imc-unknown-none-elf`
 //! binary and verifies:
 //! 1. `.flash.appdesc` ESP-IDF application descriptor exists (256 bytes)
 //! 2. Flash code + rodata fits comfortably in our 3.875 MiB `factory` partition (`0x3E0000`)
@@ -33,6 +33,9 @@ fn rustc_host_triple() -> Option<String> {
 }
 
 fn find_llvm_size() -> Result<String, String> {
+    if let Ok(path) = std::env::var("LLVM_SIZE") {
+        return Ok(path);
+    }
     if let (Ok(out), Some(host)) = (
         Command::new("rustc").args(["--print", "sysroot"]).output(),
         rustc_host_triple(),

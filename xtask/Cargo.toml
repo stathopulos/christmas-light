@@ -6,8 +6,4 @@ license.workspace = true
 publish = false
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-serde_json.workspace = true
 tempfile = "3"
-tokio.workspace = true
-tower-http = { version = "0.6", features = ["fs"] }

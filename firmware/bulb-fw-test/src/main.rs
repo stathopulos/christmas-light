@@ -25,39 +25,45 @@ struct Cli {
     command: Commands,
 }
 
+#[test]
+fn require_explicit_images_for_verification_and_flashing() {
+    assert!(Cli::try_parse_from(["fw", "verify", "release"]).is_err());
+    assert!(Cli::try_parse_from(["fw", "verify", "release", "--qemu-image", "uart.bin"]).is_ok());
+    assert!(Cli::try_parse_from(["fw", "flash-and-test"]).is_err());
+    assert!(Cli::try_parse_from(["fw", "flash-and-test", "release"]).is_ok());
+    assert!(Cli::try_parse_from(["fw", "flash-and-test", "--skip-flash"]).is_ok());
+    assert!(Cli::try_parse_from(["fw", "flash-and-test", "release", "--skip-flash"]).is_err());
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the full automated firmware verification pipeline (fmt, no_std, clippy, tests, builds, test, QEMU).
+    /// Audit and boot a production bundle, run the simulator and exercise the UART image.
     Verify {
-        /// Optional path to `firmware/` directory (auto-detected if omitted).
+        /// Directory from `nix build .#firmware` or the extracted CI download.
+        firmware: PathBuf,
+        /// Merged image built with the QEMU feature, for the UART runtime tests.
         #[arg(long)]
-        firmware_dir: Option<PathBuf>,
-        /// Optional directory for JSON/Markdown test reports (defaults to `firmware/test-reports`).
-        #[arg(long)]
-        report_dir: Option<PathBuf>,
-        /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
+        qemu_image: PathBuf,
+        /// Espressif QEMU executable (also accepts ESP_QEMU_BIN or PATH).
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
-        /// Fail verification if Espressif QEMU (`-M esp32c3`) is unavailable.
-        #[arg(long, conflicts_with = "skip_qemu")]
-        require_qemu: bool,
-        /// Skip the Espressif QEMU emulation stage.
-        #[arg(long)]
-        skip_qemu: bool,
+        /// Destination for JSON and Markdown reports.
+        #[arg(long, default_value = "test-reports")]
+        report_dir: PathBuf,
     },
 
-    /// Build, audit, flash via USB-C, and run board tests against a physical Rev A board.
+    /// Audit and flash an existing firmware bundle, then test a physical Rev A board.
     FlashAndTest {
-        /// Optional path to `firmware/` directory (auto-detected if omitted).
-        #[arg(long)]
-        firmware_dir: Option<PathBuf>,
-        /// Optional directory for JSON/Markdown test reports.
-        #[arg(long)]
-        report_dir: Option<PathBuf>,
+        /// Directory containing firmware.elf and partitions.csv.
+        #[arg(required_unless_present = "skip_flash", conflicts_with = "skip_flash")]
+        firmware: Option<PathBuf>,
+        /// Destination for JSON and Markdown reports.
+        #[arg(long, default_value = "test-reports")]
+        report_dir: PathBuf,
         /// Optional explicit serial port path (auto-detects Espressif VID 0x303A if omitted).
         #[arg(long)]
         port: Option<String>,
-        /// Skip building and flashing; run test directly against the already-flashed board.
+        /// Test an already flashed board without writing to it.
         #[arg(long)]
         skip_flash: bool,
         /// Enable guided interactive prompts for DMM, LED visual, and SW1 checks.
@@ -80,10 +86,10 @@ enum Commands {
 
     /// Run automated RV32IMC emulation test in Espressif's open-source QEMU (`-M esp32c3`).
     Qemu {
-        /// Path to the 4 MiB merged QEMU-profile flash image (`bulb-fw-esp32c3-qemu-merged.bin`).
+        /// Path to the 4 MiB merged flash image built with the QEMU feature.
         #[arg(long)]
         merged_bin: PathBuf,
-        /// Optional path to the production merged flash image (`bulb-fw-esp32c3-merged.bin`) for ROM/partition boot verification.
+        /// Optional path to the production `merged.bin` for ROM and partition boot verification.
         #[arg(long)]
         prod_merged_bin: Option<PathBuf>,
         /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
@@ -167,34 +173,23 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Verify {
-            firmware_dir,
-            report_dir,
+            firmware,
+            qemu_image,
             qemu_bin,
-            require_qemu,
-            skip_qemu,
-        } => {
-            verify::run_verify(&verify::VerifyOptions {
-                firmware_dir,
-                report_dir,
-                qemu_bin,
-                require_qemu,
-                skip_qemu,
-            })
-            .await
-        }
+            report_dir,
+        } => verify::run_verify(&firmware, &qemu_image, qemu_bin.as_deref(), &report_dir).await,
         Commands::FlashAndTest {
-            firmware_dir,
+            firmware,
             report_dir,
             port,
-            skip_flash,
+            skip_flash: _,
             interactive,
             ble,
         } => {
             flash_and_test::run_flash_and_test(&flash_and_test::FlashAndTestOptions {
-                firmware_dir,
+                firmware,
                 report_dir,
                 port,
-                skip_flash,
                 interactive,
                 run_ble: ble,
             })

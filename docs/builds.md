@@ -1,58 +1,138 @@
 # Software builds and tests
 
-Run `cargo xtask ci` from the repository root to run the checks supported on
-your machine. The Apple checks run only on Apple silicon Macs. To run an
-individual task, use `cargo xtask <task>`.
+## Quick start
 
-| Task | Checks or output |
+[Install Nix](https://nix.dev/install-nix) on Linux (x86-64 or ARM64) or
+an Apple silicon Mac. CI uses Nix 2.36.1. Enable flakes if your installation
+doesn't already include them. For the current terminal, run
+`export NIX_CONFIG='extra-experimental-features = nix-command flakes'`.
+
+From the repository root, try a simulated bulb without installing a global
+Rust toolchain or connecting hardware.
+
+```sh
+nix run .#headless -- --state-file none status
+```
+
+| Goal | Command |
 | --- | --- |
-| `fmt` | Rust formatting |
-| `lint` | Clippy on all workspace targets and rustdoc with warnings denied |
-| `test` | Nextest with all features, then doctests |
-| `check-features` | Core feature variants including no_std, then client tests without BLE |
-| `coverage` | Workspace coverage with cargo-llvm-cov and nextest |
-| `web` | WASM Clippy, release bundle, JavaScript syntax and web assets |
-| `smoke-web` | Load the bundle built by `web` in headless Chrome and verify the bulb canvas mounts |
-| `ios` | Build the device, simulator and macOS libraries into `apps/ios/Frameworks/BulbFFI.xcframework` |
-| `xcode` | Build the framework and open the app in Xcode for local signing |
-| `ipa` | Build a release IPA for local signing at `target/ChristmasBulb-unsigned.ipa` |
-| `check-ios` | Build the framework, run Swift tests and build the unsigned simulator app |
+| CLI with Bluetooth, simulator and WebSockets | `nix run .#cli -- --help` |
+| CLI development, tests and coverage | `nix develop` |
+| Web development | `nix develop .#web` |
+| Board development and serial tools | `nix develop .#firmware` |
+| Run the checks for this system | `nix flake check -L` |
+| Build a release for the ESP32-C3 | [Firmware instructions](firmware.md#production-images) (x86-64 Linux) |
 
-### Matching CI locally
+The first build downloads tools and crates. Nix reuses them on later builds.
+Use `git add` for new source files so Nix sees them. The shells also support
+normal iterative Cargo builds, which can fetch crates into your own Cargo cache.
+Run `nix flake show` to see available outputs.
 
-Use rustup so [rust-toolchain.toml](../rust-toolchain.toml) selects Rust, its
-components and the WASM target. Cargo builds use the checked-in lockfile.
-Install only the tools needed for the tasks you run.
+## CLI and VPS
 
-- On Ubuntu 24.04, install `libdbus-1-dev` and `pkg-config` for Bluetooth.
-- Use cargo-nextest 0.9.111 and cargo-llvm-cov 0.6.21 for tests and coverage.
-- Use Trunk 0.22.2 and Node.js 26.13.1 for web builds. The [Trunk configuration](../crates/bulb-web/Trunk.toml)
-  pins wasm-bindgen and wasm-opt. Keep wasm-bindgen in sync with Cargo.lock.
-- The web job runs Chrome for Testing 159.0.8154.112 on Ubuntu 22.04
-  so the pinned browser can start its sandbox. Set `CHROME` to
-  the browser executable if it isn't available as `google-chrome` on PATH.
-  On macOS the standard Chrome executable is
-  `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
-- Apple builds require Xcode and `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
-  CI uses macOS 26 and Xcode 26.6. Set `DEVELOPER_DIR` to the selected
-  Xcode installation's `Contents/Developer` directory.
+```sh
+nix build .#cli
+./result/bin/bulb --state-file none --json status
 
-The [workflow](../.github/workflows/ci.yml) pins CI tool versions and action
-commits. Local commands use installed tools. Hosted runner images and
-system packages can change within the selected OS release.
+# On a VPS, install the simulator and WebSocket CLI without a Bluetooth stack.
+nix profile add .#headless
+bulb sim-server
+```
+
+The hub listens on loopback. On your laptop, use
+`ssh -L 9753:127.0.0.1:9753 user@vps` and connect to `ws://127.0.0.1:9753/ws`.
+Use `nix run .#headless -- sim-server` for a temporary instance.
+The Nix CLI packages depend on their store closures. Use the downloadable
+archives below to run outside Nix.
+
+## Web controller
+
+```sh
+nix develop .#web
+cd crates/bulb-web
+trunk serve --locked
+```
+
+Open [localhost:8080](http://127.0.0.1:8080/). To test a deployable build,
+run these commands from the repository root. Set `CHROME` to the browser
+executable if `google-chrome` is unavailable on `PATH`.
+
+```sh
+nix build .#web --out-link result-web
+nix run .#smoke-web -- result-web
+```
+
+Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
+The [Pages workflow](../.github/workflows/pages.yml) builds once, loads that
+bundle in Chrome for Testing and checks for the app canvas. Only successful
+runs on `main` can deploy the tested directory. Browser execution happens
+outside the Nix build sandbox.
+
+## Targeted checks
+
+On x86-64 Linux, the same checks as CI are available individually. For another
+platform, use its system name in place of `x86_64-linux`. The last two
+commands require x86-64 Linux.
+
+```sh
+nix build -L .#checks.x86_64-linux.workspace --out-link result-checks
+nix build -L --no-link .#cli .#headless
+nix build -L --no-link .#checks.x86_64-linux.web .#web
+nix build -L --no-link .#checks.x86_64-linux.firmware
+nix run -L .#verify-firmware
+```
+
+The workspace checks cover formatting, Clippy, rustdoc, doctests, core feature
+combinations and the Nextest suite with LLVM coverage. The LCOV report is
+in `result-checks/tests/coverage` and uses repository-relative paths.
+Both CLI variants run integration tests. In `nix develop`, use
+`cargo nextest run --locked --workspace --all-features` for a quick test
+cycle. Chrome, Apple builds, the firmware rebuild comparison and physical
+board tests are separate from `nix flake check`.
+
+[flake.lock](../flake.lock) pins Nixpkgs, the Rust overlay and Crane.
+[rust-toolchain.toml](../rust-toolchain.toml) selects stable Rust and the
+WASM and RISC-V targets for both Nix and rustup. Each Cargo workspace has its
+own lockfile. Use `nix flake update nixpkgs` for a targeted update and review
+the lockfile diff. Keep [Trunk's tool versions](../crates/bulb-web/Trunk.toml)
+in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
+[clean firmware rebuild](firmware.md#reproduce-a-ci-build) after tool changes.
+
+## Native builds
+
+With [rustup](https://rustup.rs/) and a native compiler installed, run
+`cargo build --locked --release -p bulb-cli`. Linux Bluetooth builds need
+`libdbus-1-dev` and `pkg-config` on Ubuntu. Add `--no-default-features` for
+a simulator and WebSocket build without D-Bus. On Windows use a Visual Studio
+developer shell with MSVC C++ tools and a Windows SDK, then run
+`target\release\bulb.exe`. WSL2 is the Linux option.
+
+The [native CLI jobs](../.github/workflows/ci.yml) use the same Rust release,
+remap build paths, smoke-test the executable and normalize archive metadata.
+Changes to the host SDK or linker can affect these builds. The byte comparison
+applies to [firmware](firmware.md#production-images).
+
+For iOS use an Apple silicon Mac with Xcode and rustup outside the Nix shell.
+Run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`. CI uses
+macOS 26 and Xcode 26.6. `cargo xtask ios` builds the XCFramework and
+`cargo xtask check-ios` also runs Swift tests and builds the simulator app.
 
 ### Download builds
 
-Open a successful [CI run](https://github.com/stathopulos/christmas-light/actions/workflows/ci.yml)
-for the commit you want and scroll to **Artifacts**. Sign in to GitHub to
-download them. Pull requests and pushes to `main` produce these builds,
-which expire after 14 days.
+Open the successful [CI](https://github.com/stathopulos/christmas-light/actions/workflows/ci.yml),
+[GitHub Pages](https://github.com/stathopulos/christmas-light/actions/workflows/pages.yml)
+or [Firmware](https://github.com/stathopulos/christmas-light/actions/workflows/firmware.yml)
+run for the commit you want. Sign in to GitHub and scroll to **Artifacts**.
+Workflows run for relevant changes and can also be started manually.
+Downloads expire after 14 days.
 
 | Artifact | Contents |
 | --- | --- |
 | `bulb-linux-x86_64.tar.gz` | Release CLI for x86-64 Linux, built on Ubuntu 24.04 |
 | `bulb-macos-arm64.tar.gz` | Release CLI for Apple silicon Macs |
-| `bulb-web` | Release WebAssembly bundle and static assets, ready to serve over HTTP |
+| `coverage.lcov` | Rust workspace coverage from the Linux test run |
+| `bulb-web` | GitHub Pages job. Serve the extracted bundle over HTTPS or localhost for Web Bluetooth |
+| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |
 | `bulb-apple.tar.gz` | BulbFFI XCFramework and unsigned debug app for the Apple silicon iOS Simulator |
 

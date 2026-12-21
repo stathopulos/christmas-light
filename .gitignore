@@ -37,6 +37,7 @@ fp-info-cache
 
 # Rust / Cargo
 /target
+/test-reports
 crates/bulb-web/dist
 *.xcframework
 
@@ -47,3 +48,7 @@ apps/ios/DerivedData
 apps/ios/build
 *.xcuserdatad
 /apps/ios/Signing.local.xcconfig
+
+# Nix build outputs
+/result
+/result-*
