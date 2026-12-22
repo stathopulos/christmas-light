@@ -2,7 +2,7 @@
 //! and shared `bulb_core::text_cmd` execution.
 
 use bulb_core::{
-    decode_frame, decode_state, decode_telemetry, encode_command,
+    decode_command, decode_frame, decode_state, decode_telemetry, encode_command,
     text_cmd::{
         bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
         parse_text_command, TextAction, TextResult, HELP_TEXT,
@@ -222,6 +222,8 @@ impl BulbDevice {
         }
     }
 
+    /// Show a command's effect before a remote bulb reports it. The bulb runs `VirtualBulb` too,
+    /// so its rules for waking, limits and timers apply here without a second copy of them.
     pub fn apply_optimistic_remote_command(&mut self, cmd: Command, now_ms: f64) {
         if let BulbBackend::Remote {
             state,
@@ -231,98 +233,26 @@ impl BulbDevice {
             ..
         } = &mut self.backend
         {
-            match cmd {
-                Command::SetPower { on } => {
-                    state.power = on;
-                    if on {
-                        telemetry.is_sleeping = false;
-                    }
-                }
-                Command::SetBrightness { brightness } => {
-                    state.brightness = brightness;
-                    if brightness > 0 && telemetry.is_sleeping {
-                        telemetry.is_sleeping = false;
-                        state.power = true;
-                    }
-                }
-                Command::SetSolidColor { color } => {
-                    state.mode = LightMode::Solid { color };
-                    state.active_preset = None;
-                    state.power = true;
-                    telemetry.is_sleeping = false;
-                }
-                Command::SetBuiltinPattern { pattern, params } => {
-                    state.mode = LightMode::Builtin { pattern, params };
-                    state.active_preset = None;
-                    state.power = true;
-                    telemetry.is_sleeping = false;
-                }
-                Command::SetCustomPattern { custom } => {
-                    state.mode = LightMode::Custom { custom };
-                    state.active_preset = None;
-                    state.power = true;
-                    telemetry.is_sleeping = false;
-                }
-                Command::SetSleepConfig { sleep } => {
-                    state.sleep = sleep;
-                    telemetry.sleep_remaining_secs = (sleep.timer_mins as u32) * 60;
-                }
-                Command::SleepNow { fade_out_secs } => {
-                    if fade_out_secs == 0 {
-                        telemetry.is_sleeping = true;
-                        state.power = false;
-                    } else {
-                        telemetry.sleep_remaining_secs = fade_out_secs as u32;
-                    }
-                }
-                Command::Wake => {
-                    telemetry.is_sleeping = false;
-                    state.power = true;
-                }
-                Command::SyncClock {
-                    local_minute_of_day,
-                    ..
-                } => {
-                    telemetry.clock_synced = true;
-                    telemetry.local_minute_of_day = local_minute_of_day % 1440;
-                }
-                Command::SetName { name } => {
-                    if !name.is_empty() {
-                        state.name = name;
-                    }
-                }
-                Command::SavePreset { slot } => {
-                    if (slot as usize) < PRESET_COUNT {
-                        presets[slot as usize] = PresetSlot {
-                            occupied: true,
-                            mode: state.mode,
-                            brightness: state.brightness,
-                        };
-                        state.active_preset = Some(slot);
-                    }
-                }
-                Command::RecallPreset { slot } => {
-                    if (slot as usize) < PRESET_COUNT {
-                        let p = presets[slot as usize];
-                        if p.occupied {
-                            state.mode = p.mode;
-                            state.brightness = p.brightness;
-                            state.active_preset = Some(slot);
-                            state.power = true;
-                            telemetry.is_sleeping = false;
-                        }
-                    }
-                }
-                Command::Identify => {
-                    *identify_until_ms = now_ms + 1680.0;
-                }
-                Command::SetPowerLimit { limit_ma } => {
-                    state.power_limit_ma = limit_ma.clamp(50, 720);
-                }
-                Command::SetBatteryCapacity { capacity_mah } => {
-                    state.battery_capacity_mah = capacity_mah.clamp(500, 30_000);
-                }
-                Command::RequestState => {}
+            let mut bulb = VirtualBulb::default();
+            bulb.state = *state;
+            bulb.presets = *presets;
+            bulb.is_sleeping = telemetry.is_sleeping;
+            bulb.sleep_remaining_ms = u64::from(telemetry.sleep_remaining_secs) * 1000;
+            bulb.clock_synced = telemetry.clock_synced;
+            bulb.local_minute_of_day = telemetry.local_minute_of_day;
+
+            bulb.apply_command(cmd);
+
+            // Battery readings still come only from the remote bulb.
+            let next = bulb.telemetry();
+            *state = bulb.state;
+            *presets = bulb.presets;
+            telemetry.is_sleeping = next.is_sleeping;
+            telemetry.sleep_remaining_secs = next.sleep_remaining_secs;
+            telemetry.clock_synced = next.clock_synced;
+            telemetry.local_minute_of_day = next.local_minute_of_day;
+            if bulb.identify_remaining_ms > 0 {
+                *identify_until_ms = now_ms + bulb.identify_remaining_ms as f64;
             }
         }
     }
@@ -601,6 +531,8 @@ impl AppModel {
         let mut buf = [0u8; MAX_PACKET_LEN];
         let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
         let packet = buf[..n].to_vec();
+        // Continue with what the bulb will decode. Unused sequence stops aren't transmitted.
+        let cmd = decode_command(&packet).map_err(|e| format!("decode error: {e}"))?;
         let hex = bytes_to_hex(&packet);
         self.last_gatt_hex = hex.clone();
 
