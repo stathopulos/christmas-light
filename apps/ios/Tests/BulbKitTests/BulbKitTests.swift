@@ -311,6 +311,9 @@ final class BulbKitTests: XCTestCase {
         let afterPatternFrame = vm.renderFrame(at: Date().addingTimeInterval(20))
         XCTAssertTrue(afterPatternFrame.contains(where: { $0.r > 0 || $0.g > 0 || $0.b > 0 || $0.w > 0 }))
 
+        // Let the queued pattern write reach the bulb before it falls asleep.
+        try await Task.sleep(for: .milliseconds(80))
+
         // Sleep timer + deterministic simulator tick transitions bulb to deep sleep
         await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 5)))
         XCTAssertGreaterThan(vm.telemetry.sleepRemainingSecs, 0)

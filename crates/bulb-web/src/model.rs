@@ -228,7 +228,7 @@ impl BulbDevice {
     /// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
     /// newest edit until the bulb confirms it. Follow a mode this app didn't send,
     /// or any mode once an echo is long overdue because its write was lost.
-    fn receive_state(&mut self, mut next: BulbState, now_ms: f64) {
+    fn receive_state(&mut self, next: BulbState, now_ms: f64) {
         let BulbBackend::Remote {
             state,
             unconfirmed,
@@ -242,24 +242,13 @@ impl BulbDevice {
         match sent.filter(|_| now_ms - *edited_ms < 2000.0) {
             Some(i) => {
                 unconfirmed.drain(..i);
-                // The bulb's copy of a recalled preset can differ from ours.
-                let recalled =
-                    next.active_preset.is_some() && next.active_preset == state.active_preset;
-                if unconfirmed.len() > 1 && !recalled {
-                    next.mode = state.mode;
-                    next.active_preset = state.active_preset;
+                if unconfirmed.len() > 1 {
+                    return;
                 }
             }
             None => unconfirmed.clear(),
         }
         *state = next;
-    }
-
-    /// After a failed write, let the bulb's next state replace the edit.
-    pub fn forget_unconfirmed(&mut self) {
-        if let BulbBackend::Remote { unconfirmed, .. } = &mut self.backend {
-            unconfirmed.clear();
-        }
     }
 
     pub fn apply_optimistic_remote_command(&mut self, cmd: Command, now_ms: f64) {
@@ -355,7 +344,7 @@ impl BulbDevice {
                             telemetry.is_sleeping = false;
                         } else {
                             // Only the bulb knows what this slot holds.
-                            unconfirmed.clear();
+                            unconfirmed.truncate(1);
                         }
                     }
                 }
@@ -752,16 +741,14 @@ impl AppModel {
 
     /// The bulb only reports changes. Ask again when an edit's echo never came.
     pub fn request_overdue_state(&mut self, now_ms: f64) -> Option<OutAction> {
-        let device = self.active_device_mut();
-        match &device.backend {
+        match &mut self.active_device_mut().backend {
             BulbBackend::Remote {
                 unconfirmed,
                 edited_ms,
                 ..
-            } if unconfirmed.len() > 1 && now_ms - edited_ms >= 2000.0 => {}
+            } if unconfirmed.len() > 1 && now_ms - *edited_ms >= 2000.0 => unconfirmed.truncate(1),
             _ => return None,
         }
-        device.forget_unconfirmed();
         self.dispatch_command(Command::RequestState, now_ms).ok()?.1
     }
 
@@ -1706,11 +1693,16 @@ mod tests {
         m.dispatch_command(Command::SavePreset { slot: 0 }, 0.0)
             .unwrap();
         let saved = m.active_state().mode;
+        let brightness = 40;
+        m.dispatch_command(Command::SetBrightness { brightness }, 0.0)
+            .unwrap();
         let before_recall = edit(&mut m, 50);
         m.dispatch_command(Command::RecallPreset { slot: 0 }, 0.0)
             .unwrap();
+        let recalled = m.active_state();
+        assert_ne!(recalled.brightness, brightness);
         notify(&mut m, &before_recall, 1.0);
-        assert_eq!(m.active_state().mode, saved);
+        assert_eq!(m.active_state(), recalled);
 
         // A lost write can't hide the bulb's real state for long. The first state
         // is held back, so the app has to ask for another.

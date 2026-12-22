@@ -207,7 +207,7 @@ public final class BulbViewModel: ObservableObject {
         self.telemetry = next
         if unconfirmed.count > 1, Date().timeIntervalSince(lastEdit) >= 2 {
             // The bulb only reports changes. Ask again when an edit's echo never came.
-            unconfirmed = []
+            unconfirmed = Array(unconfirmed.prefix(1))
             sendCommand(.requestState)
         }
         if next.isSleeping || (state.power && next.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
@@ -230,12 +230,7 @@ public final class BulbViewModel: ObservableObject {
         // mode once an echo is long overdue because its write was lost.
         if Date().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: next.mode) {
             unconfirmed.removeFirst(index)
-            // The bulb's copy of a recalled preset can differ from ours.
-            let recalled = next.activePreset != nil && next.activePreset == state.activePreset
-            if unconfirmed.count > 1 && !recalled {
-                merged.mode = state.mode
-                merged.activePreset = state.activePreset
-            }
+            if unconfirmed.count > 1 { merged = state }
         } else {
             unconfirmed = [next.mode]
         }
@@ -408,7 +403,7 @@ public final class BulbViewModel: ObservableObject {
             case let .recallPreset(slot):
                 guard presets.indices.contains(Int(slot)), presets[Int(slot)].occupied else {
                     // Only the bulb knows what this slot holds.
-                    unconfirmed = []
+                    unconfirmed = Array(unconfirmed.prefix(1))
                     continue
                 }
                 mode = presets[Int(slot)].mode
@@ -435,7 +430,6 @@ public final class BulbViewModel: ObservableObject {
             }
         } catch {
             lastError = error.localizedDescription
-            unconfirmed = [] // Let the bulb's next state replace the failed edit.
         }
     }
 

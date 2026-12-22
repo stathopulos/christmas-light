@@ -1380,19 +1380,13 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         app.borrow_mut()._closures.push(cb.into_js_value());
     }
 
-    // onBleError(msg, id of the bulb whose write failed)
+    // onBleError(msg)
     {
         let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String, Option<String>)>::new(
-            move |msg: String, id: Option<String>| {
-                let mut ctrl = app_c.borrow_mut();
-                let mut devices = ctrl.model.devices.iter_mut();
-                if let Some(device) = devices.find(|d| Some(&d.remote_id) == id.as_ref()) {
-                    device.forget_unconfirmed();
-                }
-                ctrl.show_toast(&msg);
-            },
-        );
+        let cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
+            let mut ctrl = app_c.borrow_mut();
+            ctrl.show_toast(&msg);
+        });
         let _ = Reflect::set(&cbs, &JsValue::from_str("onBleError"), cb.as_ref());
         app.borrow_mut()._closures.push(cb.into_js_value());
     }
