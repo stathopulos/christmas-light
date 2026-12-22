@@ -69,32 +69,22 @@ pub enum BuildSubMode {
     Paint3x3,
 }
 
-/// Extract `(hue, sat)` purely from RGB channels (ignoring `w`), returning `None` if RGB is black.
-pub fn rgb_only_hs(r: u8, g: u8, b: u8) -> Option<(u16, u8)> {
-    let max = r.max(g).max(b);
-    if max == 0 {
-        return None;
-    }
-    let min = r.min(g).min(b);
-    let delta = max - min;
-    let sat = ((delta as u16 * 255) / max as u16) as u8;
-    if delta == 0 {
-        return Some((0, 0));
-    }
-    let d = delta as i32;
-    let h_raw: i32 = if max == r {
-        (60 * (g as i32 - b as i32)) / d
-    } else if max == g {
-        120 + (60 * (b as i32 - r as i32)) / d
-    } else {
-        240 + (60 * (r as i32 - g as i32)) / d
-    };
-    let h = if h_raw < 0 {
-        (h_raw + 360) as u16
-    } else {
-        (h_raw % 360) as u16
-    };
-    Some((h, sat))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerMode {
+    Palette,
+    Hsv,
+    Rgbw,
+    White,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Solid,
+    White,
+    Primary,
+    Accent,
+    Step(usize),
+    Brush,
 }
 
 /// Connection status of the optional `bulb sim-server` WebSocket bridge.
@@ -340,13 +330,10 @@ pub struct AppModel {
     pub build_sub_mode: BuildSubMode,
     pub show_pcb_overlay: bool,
     pub preset_save_mode: bool,
-    /// Independent Color-mode HSV + W mix values (never clobbered by White/Kelvin mode).
-    pub hue: u16,
-    pub saturation: u8,
-    pub white_ch: u8,
-    /// Independent White-mode Kelvin temperature + W balance.
-    pub kelvin: u16,
-    pub kelvin_white_ch: u8,
+    pub solid: Rgbw,
+    pub white: Rgbw,
+    pub picker: PickerMode,
+    pub pattern_target: Option<ColorTarget>,
     /// Persistent drafts for Build tab (Sequence & 3×3 Paint).
     pub seq_stops: [CustomStop; MAX_CUSTOM_STOPS],
     pub seq_len: u8,
@@ -387,18 +374,14 @@ impl AppModel {
             sim.set_battery_mv(3960);
         }
 
-        let mut seq_stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
-        seq_stops[0] = CustomStop {
-            color: Rgbw::new(255, 24, 16, 0),
-            duration_ds: 16,
-        };
-        seq_stops[1] = CustomStop {
-            color: Rgbw::new(255, 190, 10, 40),
-            duration_ds: 16,
-        };
-        seq_stops[2] = CustomStop {
-            color: Rgbw::new(12, 230, 36, 0),
-            duration_ds: 16,
+        let CustomPattern::Sequence {
+            stops: seq_stops,
+            len: seq_len,
+            transition: seq_transition,
+            speed: seq_speed,
+        } = CustomPattern::default()
+        else {
+            unreachable!()
         };
 
         // Starter holiday 3×3 pattern (warm gold center + red/green alternating ring)
@@ -424,15 +407,14 @@ impl AppModel {
             build_sub_mode: BuildSubMode::Sequence,
             show_pcb_overlay: false,
             preset_save_mode: false,
-            hue: 22,
-            saturation: 220,
-            white_ch: 0,
-            kelvin: 2800,
-            kelvin_white_ch: 255,
+            solid: PALETTE_SWATCHES[4],
+            white: Rgbw::WARM_WHITE,
+            picker: PickerMode::Palette,
+            pattern_target: None,
             seq_stops,
-            seq_len: 3,
-            seq_transition: TransitionMode::Fade,
-            seq_speed: 128,
+            seq_len,
+            seq_transition,
+            seq_speed,
             seq_selected: 0,
             paint_leds,
             paint_motion: PaintMotion::Shimmer,
@@ -499,36 +481,162 @@ impl AppModel {
         }
     }
 
-    /// Apply the Color editor's hue and saturation at full value.
-    pub fn current_color_mode_rgbw(&self) -> Rgbw {
-        Rgbw {
-            w: self.white_ch,
-            ..Rgbw::from_hsv(self.hue, self.saturation, 255)
+    /// The same picker edits the exact RGBW bytes of each target. Browsing
+    /// targets and input modes never sends a command or quantizes a color.
+    pub fn picker_target(&self) -> Option<(ColorTarget, Rgbw)> {
+        use ColorTarget::*;
+        Some(match self.active_tab {
+            ActiveTab::White => (White, self.white),
+            ActiveTab::Color => (Solid, self.solid),
+            ActiveTab::Patterns => {
+                let LightMode::Builtin { pattern, params } = self.active_state().mode else {
+                    return None;
+                };
+                if matches!(pattern, BuiltinPattern::Rainbow | BuiltinPattern::Solid) {
+                    return None;
+                }
+                match self.pattern_target? {
+                    Primary => (Primary, params.primary),
+                    Accent => (Accent, params.secondary),
+                    _ => return None,
+                }
+            }
+            ActiveTab::Custom if self.build_sub_mode == BuildSubMode::Sequence => (
+                Step(self.seq_selected),
+                self.seq_stops[self.seq_selected].color,
+            ),
+            ActiveTab::Custom => (Brush, self.paint_brush),
+        })
+    }
+
+    pub fn edit_color(&mut self, color: Rgbw) -> Option<Command> {
+        use ColorTarget::*;
+        let (target, _) = self.picker_target()?;
+        Some(match target {
+            Solid | White => {
+                if target == Solid {
+                    self.solid = color;
+                }
+                if target == White || white_temperature(color).is_some() {
+                    self.white = color;
+                }
+                Command::SetSolidColor { color }
+            }
+            Step(i) => {
+                self.seq_stops[i].color = color;
+                Command::SetCustomPattern {
+                    custom: self.current_sequence_pattern(),
+                }
+            }
+            Brush => {
+                self.paint_brush = color;
+                return None;
+            }
+            Primary | Accent => {
+                let LightMode::Builtin {
+                    pattern,
+                    mut params,
+                } = self.active_state().mode
+                else {
+                    return None;
+                };
+                if target == Primary {
+                    params.primary = color;
+                } else {
+                    params.secondary = color;
+                }
+                Command::SetBuiltinPattern { pattern, params }
+            }
+        })
+    }
+
+    pub fn playing_custom(&self) -> bool {
+        let state = self.active_state();
+        state.power
+            && !self.active_telemetry().is_sleeping
+            && matches!(
+                (state.mode, self.build_sub_mode),
+                (
+                    LightMode::Custom {
+                        custom: CustomPattern::Sequence { .. }
+                    },
+                    BuildSubMode::Sequence
+                ) | (
+                    LightMode::Custom {
+                        custom: CustomPattern::Paint3x3 { .. }
+                    },
+                    BuildSubMode::Paint3x3
+                )
+            )
+    }
+
+    /// Base beat on the preview clock. Ripple and Sparkle offset individual LEDs.
+    pub fn preview_step(&self, now_ms: f64) -> Option<usize> {
+        if self.active_tab != ActiveTab::Custom || self.build_sub_mode != BuildSubMode::Sequence {
+            return None;
+        }
+        if !self.playing_custom() {
+            return None;
+        }
+        let time_ms = match &self.active_device().backend {
+            BulbBackend::LocalSim(sim) => sim.uptime_ms,
+            BulbBackend::Remote { .. } => now_ms as u64,
+        };
+        let mut durations = self.seq_stops[..usize::from(self.seq_len)]
+            .iter()
+            .map(|s| u64::from(s.duration_ds.max(1)) * 100);
+        let mut pos = bulb_core::pattern::scaled_time(time_ms, self.seq_speed)
+            % durations.clone().sum::<u64>();
+        durations.position(|d| {
+            if pos < d {
+                return true;
+            }
+            pos -= d;
+            false
+        })
+    }
+
+    pub fn insert_step(&mut self, duplicate: bool) {
+        let len = self.seq_len as usize;
+        if len >= MAX_CUSTOM_STOPS {
+            return;
+        }
+        let mut stop = self.seq_stops[self.seq_selected];
+        let next = if duplicate {
+            self.seq_selected + 1
+        } else {
+            len
+        };
+        if !duplicate {
+            stop.color = PALETTE_SWATCHES[12 + len % 6];
+        }
+        self.seq_stops.copy_within(next..len, next + 1);
+        self.seq_stops[next] = stop;
+        self.seq_selected = next;
+        self.seq_len += 1;
+    }
+
+    pub fn move_step(&mut self, offset: isize) {
+        let next = self.seq_selected.saturating_add_signed(offset);
+        if next < usize::from(self.seq_len) {
+            self.seq_stops.swap(self.seq_selected, next);
+            self.seq_selected = next;
         }
     }
 
-    /// Keep the exact RGB bytes from a preset or board when adjusting only W.
-    pub fn mix_white(&mut self, w: u8) -> Rgbw {
-        let white = self.active_tab == ActiveTab::White;
-        if white {
-            self.kelvin_white_ch = w;
-        } else {
-            self.white_ch = w;
+    pub fn remove_step(&mut self) {
+        let len = usize::from(self.seq_len);
+        if len > 1 {
+            let i = self.seq_selected;
+            self.seq_stops.copy_within(i + 1..len, i);
+            self.seq_len -= 1;
+            self.seq_selected = i.min(len - 2);
         }
-        // Raising W from black produces pure white. Keep RGB at zero throughout the drag.
-        let rgb = match self.active_state().mode {
-            LightMode::Solid { color } if !white && (color.r, color.g, color.b) == (0, 0, 0) => {
-                color
-            }
-            LightMode::Solid { color } if white_temperature(color).is_some() == white => color,
-            _ if white => Rgbw::from_kelvin(self.kelvin),
-            _ => self.current_color_mode_rgbw(),
-        };
-        Rgbw { w, ..rgb }
     }
 
     /// Restore the matching editor on device selection or preset recall.
     pub fn open_active_mode(&mut self) {
+        self.pattern_target = None;
         self.sync_drafts_from_active();
         self.active_tab = match self.active_state().mode {
             LightMode::Solid { color } if white_temperature(color).is_some() => ActiveTab::White,
@@ -544,24 +652,10 @@ impl AppModel {
         };
     }
 
-    pub fn sync_color_from_solid(&mut self, color: Rgbw) {
-        if let Some(k) = white_temperature(color) {
-            self.kelvin = k;
-            self.kelvin_white_ch = color.w;
-        } else {
-            if let Some((h, s)) = rgb_only_hs(color.r, color.g, color.b) {
-                if s > 0 {
-                    self.hue = h;
-                }
-                self.saturation = s;
-            }
-            self.white_ch = color.w;
-        }
-    }
-
     fn sync_drafts_from_active(&mut self) {
         match self.active_state().mode {
-            LightMode::Solid { color } => self.sync_color_from_solid(color),
+            LightMode::Solid { color } if white_temperature(color).is_some() => self.white = color,
+            LightMode::Solid { color } => self.solid = color,
             LightMode::Custom { custom } => match custom {
                 CustomPattern::Sequence {
                     stops,
@@ -1117,13 +1211,12 @@ pub fn white_temperature(color: Rgbw) -> Option<u16> {
 }
 
 pub fn rgbw_to_css(c: Rgbw) -> String {
-    let (r, g, b) = c.to_srgb_preview();
+    let (r, g, b) = c.picker_preview();
     format!("rgb({r}, {g}, {b})")
 }
 
-pub fn rgbw_to_hex_rgb(c: Rgbw) -> String {
-    let (r, g, b) = c.to_srgb_preview();
-    format!("#{r:02x}{g:02x}{b:02x}")
+pub fn rgbw_hex(c: Rgbw) -> String {
+    format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.w)
 }
 
 /// Preview CSS color/gradient for a preset slot dot.
@@ -1138,7 +1231,11 @@ pub fn preset_preview_css(slot: &PresetSlot) -> String {
                 "conic-gradient(#ff3b30, #ffd60a, #34c759, #0a84ff, #bf5af2, #ff3b30)".to_string()
             }
             BuiltinPattern::Christmas => {
-                "linear-gradient(135deg, #ff2820 0%, #ffbe0a 50%, #10e030 100%)".to_string()
+                format!(
+                    "linear-gradient(135deg, {} 48%, {} 52%)",
+                    rgbw_to_css(params.primary),
+                    rgbw_to_css(params.secondary)
+                )
             }
             _ => format!(
                 "linear-gradient(135deg, {}, {})",
@@ -1257,7 +1354,10 @@ mod tests {
     #[test]
     fn preset_restores_the_white_editor_and_preserves_the_boards_rgb_tint() {
         let mut model = AppModel::new(false);
-        let color = model.mix_white(37);
+        let color = Rgbw {
+            w: 37,
+            ..model.white
+        };
         assert_eq!(
             color,
             Rgbw {
@@ -1278,12 +1378,12 @@ mod tests {
         assert_eq!(model.active_tab, ActiveTab::Patterns);
         model.select_device("local-1");
         assert_eq!(model.active_tab, ActiveTab::Color);
-        assert_eq!(model.mix_white(92), Rgbw::new(12, 80, 49, 92));
+        assert_eq!(model.solid, Rgbw::rgb(12, 80, 49));
         model
             .dispatch_command(Command::RecallPreset { slot: 7 }, 0.0)
             .unwrap();
         assert_eq!(model.active_tab, ActiveTab::White);
-        assert_eq!((model.kelvin, model.kelvin_white_ch), (2800, 37));
+        assert_eq!(model.white, color);
     }
 
     #[test]
@@ -1460,6 +1560,70 @@ mod tests {
 
         m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#);
         assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
+    }
+
+    #[test]
+    fn color_picker_keeps_its_target_on_white_and_preserves_exact_channels() {
+        let mut model = AppModel::new(false);
+        model.on_ble_connected("bulb", "Bulb");
+        model.active_tab = ActiveTab::Color;
+        for color in PALETTE_SWATCHES[..3]
+            .iter()
+            .copied()
+            .chain([Rgbw::new(140, 170, 255, 42)])
+        {
+            let cmd = model.edit_color(color).unwrap();
+            model.dispatch_command(cmd, 0.0).unwrap();
+            let mut buf = [0; MAX_PACKET_LEN];
+            let n = encode_state(&model.active_state(), &mut buf).unwrap();
+            model
+                .on_gatt_notify(TransportKind::Ble, "bulb", "state", &buf[..n], 1.0)
+                .unwrap();
+            assert_eq!(model.active_tab, ActiveTab::Color);
+            assert_eq!(model.picker_target(), Some((ColorTarget::Solid, color)));
+            assert_eq!(model.white, color);
+        }
+        model.active_tab = ActiveTab::Custom;
+        model.build_sub_mode = BuildSubMode::Paint3x3;
+        assert!(model.edit_color(Rgbw::BLACK).is_none());
+        assert_eq!(model.paint_brush, Rgbw::BLACK);
+    }
+
+    #[test]
+    fn sequence_edits_preserve_durations_and_playhead_follows_the_renderer() {
+        let mut m = AppModel::new(false);
+        m.active_tab = ActiveTab::Custom;
+        m.seq_transition = TransitionMode::Snap;
+        m.seq_stops[0].duration_ds = 3;
+        m.edit_color(PALETTE_SWATCHES[15]);
+        let first = m.seq_stops[0];
+        m.insert_step(true);
+        m.move_step(1);
+        assert_eq!(m.seq_selected, 2);
+        assert_eq!(m.seq_stops[2], first);
+        m.remove_step();
+        for _ in 0..10 {
+            m.insert_step(true);
+        }
+        assert_eq!(m.seq_len, 8);
+        m.dispatch_command(
+            Command::SetCustomPattern {
+                custom: m.current_sequence_pattern(),
+            },
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(m.preview_step(0.0), Some(0));
+        m.tick(300.0);
+        assert_eq!(m.preview_step(0.0), Some(1));
+        let LightMode::Custom { custom } = m.active_state().mode else {
+            panic!()
+        };
+        assert_eq!(custom, m.current_sequence_pattern());
+        for _ in 0..10 {
+            m.remove_step();
+        }
+        assert_eq!((m.seq_len, m.seq_selected, m.seq_stops[0]), (1, 0, first));
     }
 
     #[test]

@@ -55,7 +55,7 @@ struct BulbHeroCanvas: View {
         let level: Double
 
         init(_ pixel: Rgbw) {
-            let c = BulbCoreBridge.rgbwToPreviewColor(pixel)
+            let c = BulbCoreBridge.pickerRGB(pixel)
             let peak = max(c.r, c.g, c.b)
             rgb = peak == 0 ? .zero : SIMD3(c.r, c.g, c.b) / peak
             level = pow(peak, 1 / 2.2)

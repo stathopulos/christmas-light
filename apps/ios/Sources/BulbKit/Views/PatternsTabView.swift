@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PatternsTabView: View {
     @ObservedObject var viewModel: BulbViewModel
+    @State private var endpoint: WritableKeyPath<PatternParams, Rgbw>?
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -12,6 +13,7 @@ struct PatternsTabView: View {
                     let selected = viewModel.activeBuiltinPattern == pattern
                     Button {
                         BulbHaptics.tap()
+                        endpoint = nil
                         viewModel.selectBuiltinPattern(pattern)
                     } label: {
                         VStack(spacing: 9) {
@@ -39,13 +41,13 @@ struct PatternsTabView: View {
                 let params = viewModel.activePatternParams
                 VStack(spacing: 8) {
                     BulbSlider("Speed", level: params.speed) { change(\.speed, $0) }
-                    if pattern != .christmas {
-                        BulbSlider("Intensity", level: params.intensity) { change(\.intensity, $0) }
+                    BulbSlider(pattern == .christmas ? "Fade sharpness" : "Intensity", level: params.intensity) {
+                        change(\.intensity, $0)
                     }
                     HStack(spacing: 8) {
                         if pattern != .rainbow {
-                            ColorWell(title: "Primary", color: params.primary) { change(\.primary, $0) }
-                            ColorWell(title: "Accent", color: params.secondary) { change(\.secondary, $0) }
+                            colorButton("Primary", \.primary)
+                            colorButton("Accent", \.secondary)
                         }
                         Spacer(minLength: 0)
                         Button("Reset") {
@@ -56,9 +58,30 @@ struct PatternsTabView: View {
                         .foregroundStyle(BulbTheme.accent)
                         .frame(minHeight: 44)
                     }
+                    if let endpoint, pattern != .rainbow {
+                        Divider()
+                        ColorEditor(title: endpoint == \.primary ? "Primary" : "Accent",
+                                    color: params[keyPath: endpoint], palette: viewModel.paletteSwatches) { color, debounce in
+                            var next = viewModel.activePatternParams
+                            next[keyPath: endpoint] = color
+                            viewModel.updatePatternParams(next, debounced: debounce)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private func colorButton(_ title: String, _ key: WritableKeyPath<PatternParams, Rgbw>) -> some View {
+        Button {
+            endpoint = endpoint == key ? nil : key
+        } label: {
+            HStack {
+                Circle().fill(viewModel.activePatternParams[keyPath: key].previewColor).frame(width: 20, height: 20)
+                Text(title).minimumScaleFactor(0.8)
+            }
+        }
+        .buttonStyle(ControlButtonStyle(selected: endpoint == key))
     }
 
     private func change<Value>(_ key: WritableKeyPath<PatternParams, Value>, _ value: Value) {

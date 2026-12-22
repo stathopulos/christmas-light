@@ -17,7 +17,7 @@ pub struct LiveGlow {
 /// - perceptual light intensity (`0.0..=1.0`) undoing firmware PWM gamma 2.2 so sRGB
 ///   displays don't double-gamma colors into muddy black.
 fn pixel_hue_and_intensity(p: Rgbw) -> ((u8, u8, u8), f64) {
-    let (r, g, b) = p.to_srgb_preview();
+    let (r, g, b) = p.picker_preview();
     let peak = r.max(g).max(b);
     if peak == 0 {
         return ((0, 0, 0), 0.0);

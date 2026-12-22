@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use bulb_core::{
-    index_to_designator, BuiltinPattern, BulbName, Command, CustomPattern, CustomStop, LightMode,
+    index_to_designator, BuiltinPattern, BulbName, Command, CustomPattern, Hsv, LightMode,
     PaintMotion, Rgbw, TransitionMode, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID,
     CHAR_TELEMETRY_UUID, LED_COUNT, MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
@@ -17,10 +17,11 @@ use web_sys::{
 
 use crate::model::{
     format_countdown, format_hhmm, format_runtime, hex_to_bytes, parse_hhmm, pattern_label,
-    pct_from_u8, preset_preview_css, rgbw_to_css, rgbw_to_hex_rgb, white_temperature, ActiveTab,
-    AppModel, BuildSubMode, BulbBackend, OutAction, TransportKind, WsStatus, ANIMATED_PATTERNS,
+    pct_from_u8, preset_preview_css, rgbw_hex, rgbw_to_css, white_temperature, ActiveTab, AppModel,
+    BuildSubMode, BulbBackend, ColorTarget, OutAction, PickerMode, TransportKind, WsStatus,
+    ANIMATED_PATTERNS,
 };
-use crate::view::{self, COLORS, MOTIONS, TABS, TIMERS, TRANSITIONS, WHITES};
+use crate::view::{self, COLORS, MOTIONS, PICKERS, TABS, TIMERS, TRANSITIONS, WHITES};
 use crate::{bridge, canvas, icons};
 
 // Native ranges can emit input on touch-down, before the browser decides
@@ -44,6 +45,9 @@ pub struct AppController {
     last_device_list: String,
     last_device: String,
     slider_touch: Option<SliderTouch>,
+    // Preserve the knob positions through RGB quantization, even at zero value.
+    hsv_edit: Option<(ColorTarget, Rgbw, Hsv)>,
+    playhead: Option<usize>,
     _closures: Vec<JsValue>,
 }
 
@@ -78,6 +82,8 @@ impl AppController {
             last_device_list: String::new(),
             last_device: String::new(),
             slider_touch: None,
+            hsv_edit: None,
+            playhead: None,
             _closures: Vec::new(),
         }));
         wire_events(&app)?;
@@ -288,42 +294,13 @@ impl AppController {
         for (tab, id) in TABS {
             let selected = self.model.active_tab == tab;
             self.pressed(&format!("tab-{id}"), selected);
-            self.el(&format!("pane-{id}")).set_hidden(!selected);
         }
+        self.el("pane-patterns")
+            .set_hidden(self.model.active_tab != ActiveTab::Patterns);
+        self.el("pane-custom")
+            .set_hidden(self.model.active_tab != ActiveTab::Custom);
         match self.model.active_tab {
-            ActiveTab::White => {
-                let active = match state.mode {
-                    LightMode::Solid { color } => white_temperature(color),
-                    _ => None,
-                };
-                for (k, _, _) in WHITES {
-                    self.pressed(&format!("kelvin-{k}"), active == Some(k));
-                }
-                self.range(
-                    "kelvin",
-                    self.model.kelvin,
-                    &format!("{} K", self.model.kelvin),
-                );
-                self.percent("kelvin-white", self.model.kelvin_white_ch);
-            }
-            ActiveTab::Color => {
-                self.palette(
-                    "swatch",
-                    if let LightMode::Solid { color } = state.mode {
-                        Some(color)
-                    } else {
-                        None
-                    },
-                );
-                self.range("hue", self.model.hue, &format!("{}°", self.model.hue));
-                let color = rgbw_to_css(Rgbw::from_hsv(self.model.hue, 255, 255));
-                let _ = self
-                    .el("sl-sat")
-                    .style()
-                    .set_property("--track", &format!("linear-gradient(90deg,#fff,{color})"));
-                self.percent("sat", self.model.saturation);
-                self.percent("white", self.model.white_ch);
-            }
+            ActiveTab::White | ActiveTab::Color => {}
             ActiveTab::Patterns => {
                 let current = match state.mode {
                     LightMode::Builtin { pattern, params } if pattern != BuiltinPattern::Solid => {
@@ -340,19 +317,32 @@ impl AppController {
                 self.el("pattern-options").set_hidden(current.is_none());
                 if let Some((pat, params)) = current {
                     self.percent("pat-speed", params.speed);
-                    self.el("row-pat-intensity")
-                        .set_hidden(pat == BuiltinPattern::Christmas);
+                    let label = if pat == BuiltinPattern::Christmas {
+                        "Fade sharpness"
+                    } else {
+                        "Intensity"
+                    };
+                    self.text("label-pat-intensity", label);
                     self.percent("pat-intensity", params.intensity);
                     self.el("pattern-colors")
                         .set_hidden(pat == BuiltinPattern::Rainbow);
-                    self.input("pat-c1-in")
-                        .set_value(&rgbw_to_hex_rgb(params.primary));
-                    self.input("pat-c2-in")
-                        .set_value(&rgbw_to_hex_rgb(params.secondary));
+                    for (id, target, color) in [
+                        ("primary", ColorTarget::Primary, params.primary),
+                        ("accent", ColorTarget::Accent, params.secondary),
+                    ] {
+                        self.pressed(id, self.model.pattern_target == Some(target));
+                        let _ = self
+                            .el(id)
+                            .style()
+                            .set_property("--color", &rgbw_to_css(color));
+                    }
                 }
             }
             ActiveTab::Custom => self.sync_custom(),
         }
+        self.el("playback")
+            .set_hidden(self.model.active_tab != ActiveTab::Custom);
+        self.sync_picker();
         if let Some(dialog) = self.dialog() {
             match dialog.id().as_str() {
                 "devices" => self.sync_devices(),
@@ -430,10 +420,102 @@ impl AppController {
         }
     }
 
-    fn palette(&self, group: &str, selected: Option<Rgbw>) {
-        for (i, &color) in PALETTE_SWATCHES.iter().enumerate() {
-            self.pressed(&format!("{group}-{i}"), selected == Some(color));
+    fn sync_picker(&mut self) {
+        let selection = self.model.picker_target();
+        self.el("picker").set_hidden(selection.is_none());
+        let Some((target, color)) = selection else {
+            return;
+        };
+        let mode = match target {
+            ColorTarget::White => PickerMode::White,
+            ColorTarget::Solid if self.model.picker == PickerMode::White => PickerMode::Palette,
+            _ => self.model.picker,
+        };
+        let standalone_white = target == ColorTarget::White;
+        self.el("target-row").set_hidden(standalone_white);
+        self.el("picker-modes").set_hidden(standalone_white);
+        self.el("picker-white")
+            .set_hidden(target == ColorTarget::Solid);
+        let title = match target {
+            ColorTarget::Solid | ColorTarget::White => color_name(color).into(),
+            ColorTarget::Step(i) => format!("Step {} color", i + 1),
+            ColorTarget::Brush => "Brush".into(),
+            ColorTarget::Primary => "Primary".into(),
+            ColorTarget::Accent => "Accent".into(),
+        };
+        self.text("target-name", &title);
+        self.text("target-hex", &rgbw_hex(color));
+        let _ = self
+            .el("target-color")
+            .style()
+            .set_property("--color", &rgbw_to_css(color));
+        for (m, id, _) in PICKERS {
+            self.pressed(&format!("picker-{id}"), m == mode);
+            self.el(&format!("input-{id}")).set_hidden(m != mode);
         }
+        if !self
+            .hsv_edit
+            .is_some_and(|(t, c, _)| (t, c) == (target, color))
+        {
+            self.hsv_edit = Some((target, color, color.bulb_hsv()));
+        }
+        match mode {
+            PickerMode::Palette => {
+                for (i, &swatch) in PALETTE_SWATCHES.iter().enumerate() {
+                    self.pressed(&format!("swatch-{i}"), color == swatch);
+                }
+            }
+            PickerMode::White => {
+                let active = white_temperature(color);
+                for (k, _, _) in WHITES {
+                    self.pressed(&format!("kelvin-{k}"), active == Some(k));
+                }
+                self.range(
+                    "kelvin",
+                    active.unwrap_or(3000),
+                    &active.map_or("Choose".into(), |k| format!("{k} K")),
+                );
+            }
+            PickerMode::Rgbw => {
+                let field = self.input("hex-color");
+                if self
+                    .document
+                    .active_element()
+                    .is_none_or(|el| el.id() != "hex-color")
+                {
+                    field.set_value(&rgbw_hex(color));
+                }
+                for (id, value) in [("red", color.r), ("green", color.g), ("blue", color.b)] {
+                    self.range(id, value.into(), &value.to_string());
+                }
+            }
+            PickerMode::Hsv => {
+                let (_, _, hsv) = self.hsv_edit.unwrap();
+                self.range("hue", hsv.h, &format!("{}°", hsv.h));
+                let c = rgbw_to_css(Rgbw::from_bulb_hsv(hsv.h, 255, 255));
+                let _ = self
+                    .el("sl-sat")
+                    .style()
+                    .set_property("--track", &format!("linear-gradient(90deg,#fff,{c})"));
+                self.percent("sat", hsv.s);
+                self.percent("value", hsv.v);
+            }
+        }
+        if mode == PickerMode::Rgbw {
+            self.range("white", color.w.into(), &color.w.to_string());
+        } else {
+            self.percent("white", color.w);
+        }
+    }
+
+    fn set_color(&mut self, color: Rgbw) {
+        if let Some(cmd) = self.model.edit_color(color) {
+            self.send_command(cmd);
+        }
+    }
+
+    fn disable(&self, id: &str, disable: bool) {
+        let _ = self.el(id).toggle_attribute_with_force("disabled", disable);
     }
 
     fn sync_custom(&self) {
@@ -443,26 +525,59 @@ impl AppController {
         self.pressed("edit-paint", !seq);
         self.el("sequence").set_hidden(!seq);
         self.el("paint").set_hidden(seq);
-        let active = matches!(model.active_state().mode, LightMode::Custom{custom} if matches!(custom,CustomPattern::Sequence{..})==seq);
-        self.el("apply-custom")
-            .set_hidden(active && model.active_state().power);
+        self.el("sequence-playback").set_hidden(!seq);
+        self.el("paint-playback").set_hidden(seq);
+        let playing = model.playing_custom();
+        self.text("apply-custom", if playing { "Stop" } else { "Play" });
+        self.pressed("apply-custom", playing);
         if seq {
             let len = model.seq_len as usize;
+            let mut total = 0u32;
             for (idx, stop) in model.seq_stops.iter().enumerate() {
                 let id = format!("step-{idx}");
                 let btn = self.el(&id);
                 btn.set_hidden(idx >= len);
+                if idx >= len {
+                    continue;
+                }
+                total += u32::from(stop.duration_ds);
+                let duration = f32::from(stop.duration_ds) / 10.0;
+                self.text(&format!("length-{idx}"), &format!("{duration:.1}s"));
+                let _ = btn.set_attribute(
+                    "aria-label",
+                    &format!(
+                        "Step {}, {}, {duration:.1} seconds",
+                        idx + 1,
+                        color_name(stop.color)
+                    ),
+                );
                 let _ = btn
                     .style()
                     .set_property("--color", &rgbw_to_css(stop.color));
                 self.pressed(&id, idx == model.seq_selected);
             }
-            self.el("add-stop").set_hidden(len >= MAX_CUSTOM_STOPS);
-            self.el("remove-stop").set_hidden(len <= 1);
+            let speed = (24.0 + 2.0 * f64::from(model.seq_speed)) / 256.0;
+            self.text(
+                "loop-time",
+                &format!(
+                    "{len} {} · {:.1} s loop",
+                    if len == 1 { "step" } else { "steps" },
+                    f64::from(total) / 10.0 / speed
+                ),
+            );
+            self.disable("add-stop", len >= MAX_CUSTOM_STOPS);
+            self.disable("duplicate-stop", len >= MAX_CUSTOM_STOPS);
+            self.disable("remove-stop", len <= 1);
+            self.disable("match-duration", len <= 1);
+            self.pressed(
+                "rest-step",
+                model.seq_stops[model.seq_selected].color == Rgbw::BLACK,
+            );
+            self.disable("step-left", model.seq_selected == 0);
+            self.disable("step-right", model.seq_selected + 1 == len);
             let stop = model.seq_stops[model.seq_selected];
-            self.input("seq-color-in")
-                .set_value(&rgbw_to_hex_rgb(stop.color));
-            self.palette("stop-color", Some(stop.color));
+            self.input("sl-seq-dur")
+                .set_max(&stop.duration_ds.max(100).to_string());
             self.range(
                 "seq-dur",
                 stop.duration_ds,
@@ -471,11 +586,11 @@ impl AppController {
             for (tr, _) in TRANSITIONS {
                 self.pressed(&format!("tr-{}", tr.slug()), tr == model.seq_transition);
             }
-            self.percent("seq-speed", model.seq_speed);
+            self.range("seq-speed", model.seq_speed.into(), &format!("{speed:.2}×"));
         } else {
             for (i, &color) in model.paint_leds.iter().enumerate() {
                 let button = self.el(&format!("led-{i}"));
-                let (r, g, b) = color.to_srgb_preview();
+                let (r, g, b) = color.picker_preview();
                 let dark = (r as u16 * 3 + g as u16 * 6 + b as u16) > 1350;
                 let _ = button.style().set_property("--color", &rgbw_to_css(color));
                 let _ = button
@@ -486,9 +601,6 @@ impl AppController {
                     &format!("{}, {}", index_to_designator(i).unwrap(), color_name(color)),
                 );
             }
-            self.palette("brush", Some(model.paint_brush));
-            self.input("brush-custom-in")
-                .set_value(&rgbw_to_hex_rgb(model.paint_brush));
             self.pressed("eraser", model.paint_brush == Rgbw::BLACK);
             for (motion, _) in MOTIONS {
                 self.pressed(
@@ -671,7 +783,21 @@ impl AppController {
             }
             "edit-sequence" => self.model.build_sub_mode = BuildSubMode::Sequence,
             "edit-paint" => self.model.build_sub_mode = BuildSubMode::Paint3x3,
-            "apply-custom" => self.play_custom(),
+            "apply-custom" => {
+                if self.model.playing_custom() {
+                    self.send_command(Command::SetPower { on: false });
+                } else {
+                    self.play_custom();
+                }
+            }
+            "rest-step" => self.set_color(Rgbw::BLACK),
+            "match-duration" => {
+                let duration = self.model.seq_stops[self.model.seq_selected].duration_ds;
+                for stop in &mut self.model.seq_stops[..usize::from(self.model.seq_len)] {
+                    stop.duration_ds = duration;
+                }
+                self.play_custom();
+            }
             "reset-pattern" => {
                 if let LightMode::Builtin { pattern, .. } = state.mode {
                     self.send_command(Command::SetBuiltinPattern {
@@ -680,27 +806,23 @@ impl AppController {
                     });
                 }
             }
-            "add-stop" => {
-                let count = self.model.seq_len as usize;
-                if count < MAX_CUSTOM_STOPS {
-                    self.model.seq_stops[count] = CustomStop {
-                        color: PALETTE_SWATCHES[count % PALETTE_SWATCHES.len()],
-                        duration_ds: self.model.seq_stops[count - 1].duration_ds,
-                    };
-                    self.model.seq_len += 1;
-                    self.model.seq_selected = count;
-                    self.play_custom();
-                }
+            "primary" | "accent" => {
+                let target = if id == "primary" {
+                    ColorTarget::Primary
+                } else {
+                    ColorTarget::Accent
+                };
+                self.model.pattern_target =
+                    (self.model.pattern_target != Some(target)).then_some(target);
             }
-            "remove-stop" => {
-                let count = self.model.seq_len as usize;
-                if count > 1 {
-                    let i = self.model.seq_selected;
-                    self.model.seq_stops.copy_within(i + 1..count, i);
-                    self.model.seq_len -= 1;
-                    self.model.seq_selected = i.min(count - 2);
-                    self.play_custom();
+            "add-stop" | "duplicate-stop" | "step-left" | "step-right" | "remove-stop" => {
+                match id.as_str() {
+                    "step-left" => self.model.move_step(-1),
+                    "step-right" => self.model.move_step(1),
+                    "remove-stop" => self.model.remove_step(),
+                    _ => self.model.insert_step(id == "duplicate-stop"),
                 }
+                self.play_custom();
             }
             "fill" | "clear" => {
                 self.model.paint_leds.fill(if id == "clear" {
@@ -763,29 +885,22 @@ impl AppController {
             }
             "kelvin" => {
                 if let Ok(k) = value.parse() {
-                    self.set_temperature(k);
+                    self.set_color(Rgbw::from_kelvin(k));
                 }
             }
-            "swatch" | "stop-color" | "brush" => {
+            "picker" => {
+                if let Some((mode, _, _)) = PICKERS.iter().find(|(_, name, _)| *name == value) {
+                    self.model.picker = *mode;
+                }
+            }
+            "swatch" => {
                 if let Some(&color) = PALETTE_SWATCHES.get(index) {
-                    match group {
-                        "swatch" => {
-                            self.model.sync_color_from_solid(color);
-                            if index < 3 {
-                                self.model.active_tab = ActiveTab::White;
-                            }
-                            self.send_command(Command::SetSolidColor { color });
-                        }
-                        "stop-color" => {
-                            self.model.seq_stops[self.model.seq_selected].color = color;
-                            self.play_custom();
-                        }
-                        _ => self.model.paint_brush = color,
-                    }
+                    self.set_color(color);
                 }
             }
             "pat" => {
                 if let Some(pattern) = BuiltinPattern::from_slug(value) {
+                    self.model.pattern_target = None;
                     let params = self.model.active_pattern_params(pattern);
                     self.send_command(Command::SetBuiltinPattern { pattern, params });
                 }
@@ -827,13 +942,6 @@ impl AppController {
             }
             _ => {}
         }
-    }
-
-    fn set_temperature(&mut self, kelvin: u16) {
-        self.model.kelvin = kelvin;
-        let color = Rgbw::from_kelvin(kelvin);
-        self.model.kelvin_white_ch = color.w;
-        self.send_command(Command::SetSolidColor { color });
     }
 
     fn slider_pointer(&mut self, event: PointerEvent) {
@@ -885,22 +993,40 @@ impl AppController {
         let state = self.model.active_state();
         match id.as_str() {
             "sl-bri" => self.send_command(Command::SetBrightness { brightness: byte }),
-            "sl-kelvin" => self.set_temperature(number),
-            "sl-kelvin-white" | "sl-white" => {
-                let color = self.model.mix_white(byte);
-                self.send_command(Command::SetSolidColor { color });
-            }
-            "sl-hue" | "sl-sat" => {
-                if id == "sl-hue" {
-                    self.model.hue = number;
-                } else {
-                    self.model.saturation = byte;
+            "sl-kelvin" => self.set_color(Rgbw::from_kelvin(number)),
+            "sl-white" | "sl-red" | "sl-green" | "sl-blue" | "sl-hue" | "sl-sat" | "sl-value" => {
+                let Some((target, mut color)) = self.model.picker_target() else {
+                    return;
+                };
+                match id.as_str() {
+                    "sl-white" => {
+                        color.w = byte;
+                        if let Some((_, c, _)) = &mut self.hsv_edit {
+                            c.w = byte;
+                        }
+                    }
+                    "sl-red" => color.r = byte,
+                    "sl-green" => color.g = byte,
+                    "sl-blue" => color.b = byte,
+                    _ => {
+                        let Some((_, _, mut hsv)) = self.hsv_edit else {
+                            return;
+                        };
+                        match id.as_str() {
+                            "sl-hue" => hsv.h = number,
+                            "sl-sat" => hsv.s = byte,
+                            _ => hsv.v = byte,
+                        }
+                        color = Rgbw {
+                            w: color.w,
+                            ..Rgbw::from_bulb_hsv(hsv.h, hsv.s, hsv.v)
+                        };
+                        self.hsv_edit = Some((target, color, hsv));
+                    }
                 }
-                self.send_command(Command::SetSolidColor {
-                    color: self.model.current_color_mode_rgbw(),
-                });
+                self.set_color(color);
             }
-            "sl-pat-speed" | "sl-pat-intensity" | "pat-c1-in" | "pat-c2-in" => {
+            "sl-pat-speed" | "sl-pat-intensity" => {
                 let LightMode::Builtin {
                     pattern,
                     mut params,
@@ -908,40 +1034,22 @@ impl AppController {
                 else {
                     return;
                 };
-                match id.as_str() {
-                    "sl-pat-speed" => params.speed = byte,
-                    "sl-pat-intensity" => params.intensity = byte,
-                    "pat-c1-in" => {
-                        if let Some(c) = Rgbw::from_hex(&value) {
-                            params.primary = c;
-                        }
-                    }
-                    _ => {
-                        if let Some(c) = Rgbw::from_hex(&value) {
-                            params.secondary = c;
-                        }
-                    }
+                if id == "sl-pat-speed" {
+                    params.speed = byte;
+                } else {
+                    params.intensity = byte;
                 }
                 self.send_command(Command::SetBuiltinPattern { pattern, params });
             }
-            "seq-color-in" | "sl-seq-dur" | "sl-seq-speed" | "sl-paint-speed" => {
-                let stop = &mut self.model.seq_stops[self.model.seq_selected];
+            "sl-seq-dur" | "sl-seq-speed" | "sl-paint-speed" => {
                 match id.as_str() {
-                    "seq-color-in" => {
-                        if let Some(c) = Rgbw::from_hex(&value) {
-                            stop.color = c;
-                        }
+                    "sl-seq-dur" => {
+                        self.model.seq_stops[self.model.seq_selected].duration_ds = number
                     }
-                    "sl-seq-dur" => stop.duration_ds = number,
                     "sl-seq-speed" => self.model.seq_speed = byte,
                     _ => self.model.paint_speed = byte,
                 }
                 self.play_custom();
-            }
-            "brush-custom-in" => {
-                if let Some(c) = Rgbw::from_hex(&value) {
-                    self.model.paint_brush = c;
-                }
             }
             "sl-fade" | "in-sched-on" | "in-sched-off" => {
                 let mut sleep = state.sleep;
@@ -966,6 +1074,14 @@ impl AppController {
 
     fn submit(&mut self, id: &str) {
         match id {
+            "hex-form" => {
+                let input = self.input("hex-color");
+                if let Some(color) = Rgbw::from_hex(&input.value()) {
+                    self.set_color(color);
+                    input.set_value(&rgbw_hex(color));
+                    self.sync_ui();
+                }
+            }
             "console-form" => {
                 let input = self.input("console-input");
                 let line = input.value();
@@ -997,6 +1113,20 @@ impl AppController {
         }
         self.model.tick((ts - self.last_frame_ms).max(0.0));
         self.last_frame_ms = ts.max(self.last_frame_ms);
+        let next = self.model.preview_step(ts);
+        if next != self.playhead {
+            if let Some(i) = self.playhead {
+                let _ = self
+                    .el(&format!("step-{i}"))
+                    .remove_attribute("aria-current");
+            }
+            if let Some(i) = next {
+                let _ = self
+                    .el(&format!("step-{i}"))
+                    .set_attribute("aria-current", "step");
+            }
+            self.playhead = next;
+        }
         let frame = self.model.active_device().render_frame(ts);
         if self.last_frame != Some(frame) {
             canvas::render_bulb_canvas(
@@ -1062,7 +1192,11 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
             return;
         };
         if let Ok(Some(button)) = target.closest("button") {
-            ctrl.click(button);
+            // A submit button transfers focus before click. Re-rendering here
+            // would overwrite the text field before the form reads it.
+            if button.closest("form").ok().flatten().is_none() {
+                ctrl.click(button);
+            }
         }
     })?;
     on_event(app, &doc, "app", "submit", |ctrl, event| {

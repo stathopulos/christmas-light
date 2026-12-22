@@ -184,7 +184,7 @@ final class BulbKitTests: XCTestCase {
 
         // Color utilities from Rust
         let swatches = BulbCoreBridge.paletteSwatches()
-        XCTAssertEqual(swatches.count, 12)
+        XCTAssertEqual(swatches.count, 18)
 
         let warmK = BulbCoreBridge.kelvinToRgbw(2000)
         let coolK = BulbCoreBridge.kelvinToRgbw(6200)
@@ -292,7 +292,7 @@ final class BulbKitTests: XCTestCase {
         let beforeCount = vm.sequenceStops.count
         vm.selectedStopIndex = 1
         vm.updateSelectedStopDuration(ds: 32, debounced: false)
-        XCTAssertEqual(vm.sequenceStops[0].durationDs, 16)
+        XCTAssertEqual(vm.sequenceStops[0].durationDs, 10)
         XCTAssertEqual(vm.sequenceStops[1].durationDs, 32)
         vm.addSequenceStop(color: Rgbw(r: 0, g: 200, b: 255, w: 0))
         XCTAssertEqual(vm.sequenceStops.count, beforeCount + 1)
@@ -321,6 +321,47 @@ final class BulbKitTests: XCTestCase {
         await vm.sendCommandNow(.wake)
         XCTAssertFalse(vm.telemetry.isSleeping)
         XCTAssertTrue(vm.state.power)
+    }
+
+    @MainActor
+    func testPickerUsesRustHueAndKeepsWhiteSwatchesInColor() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.selectedTab = .color
+        for swatch in vm.paletteSwatches.prefix(3) {
+            vm.setSolidColor(swatch)
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertEqual(vm.selectedTab, .color)
+            XCTAssertEqual(vm.solidDraft, swatch)
+            XCTAssertEqual(vm.whiteDraft, swatch)
+        }
+        vm.setWhiteChannel(42)
+        XCTAssertEqual(vm.solidDraft, Rgbw(r: 140, g: 170, b: 255, w: 42))
+        let hsv = PickerHSV(h: 30, s: 255, v: 255)
+        let orange = BulbCoreBridge.pickerColor(hsv, white: 12)
+        XCTAssertEqual(orange, Rgbw(driveHex: "#ff1e000c"))
+        XCTAssertEqual(BulbCoreBridge.pickerHSV(orange), hsv)
+        XCTAssertEqual(Rgbw(driveHex: "FF8000"), Rgbw(r: 255, g: 128, b: 0))
+        XCTAssertNil(Rgbw(driveHex: "#ff0000zz"))
+    }
+
+    @MainActor
+    func testStepEditsKeepTimingAndSelectionTogether() {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.selectedTab = .custom
+        vm.updateSelectedStopDuration(ds: 3)
+        vm.updateSelectedStopColor(vm.paletteSwatches[15])
+        let original = vm.sequenceStops[0]
+        vm.duplicateSequenceStop()
+        vm.moveSequenceStop(by: 1)
+        XCTAssertEqual(vm.selectedStopIndex, 2)
+        XCTAssertEqual(vm.sequenceStops[2], original)
+        vm.matchStepLengths()
+        XCTAssertEqual(vm.loopSeconds, 1.5)
+        for _ in 0..<10 { vm.duplicateSequenceStop() }
+        XCTAssertEqual(vm.sequenceStops.count, 8)
+        for _ in 0..<10 { vm.removeSequenceStop(at: vm.selectedStopIndex) }
+        XCTAssertEqual(vm.sequenceStops, [original])
+        XCTAssertEqual(vm.selectedStopIndex, 0)
     }
 
     @MainActor

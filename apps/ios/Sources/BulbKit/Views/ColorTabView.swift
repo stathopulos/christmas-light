@@ -2,56 +2,139 @@ import SwiftUI
 
 struct ColorTabView: View {
     @ObservedObject var viewModel: BulbViewModel
+
+    var body: some View {
+        let white = viewModel.selectedTab == .white
+        let color = white ? viewModel.whiteDraft : viewModel.solidDraft
+        ColorEditor(title: LightMode.solid(color: color).label(palette: viewModel.paletteSwatches),
+                    color: color, palette: viewModel.paletteSwatches,
+                    whiteOnly: white, includeWhite: false) {
+            viewModel.setSolidColor($0, debounced: $1)
+        }
+    }
+}
+
+/// One RGBW editor for solids, pattern endpoints, sequence steps and the LED brush.
+/// Changing the input method alone never writes to the bulb.
+struct ColorEditor: View {
+    enum Mode: String { case palette = "Palette", hsv = "HSV", rgbw = "RGBW", white = "White" }
+    let title: String
+    let color: Rgbw
+    let palette: [Rgbw]
+    var whiteOnly = false
+    var includeWhite = true
+    let update: (Rgbw, Bool) -> Void
+
+    @State private var mode = Mode.palette
+    @State private var hex = ""
+    @FocusState private var editingHex: Bool
+    // Keep exact control values when RGB quantization loses a hue or saturation.
+    @State private var edit: PickerHSV?
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(spacing: 8) {
-            if viewModel.selectedTab == .white {
-                whites.padding(.bottom, 10)
-                BulbSlider("Temperature", value: viewModel.selectedKelvin, in: 1800...6500, step: 50,
-                           readout: String(format: "%.0f K", viewModel.selectedKelvin),
-                           gradient: BulbTheme.whites.map(\.tint)) {
-                    viewModel.setKelvin(UInt16($0))
+        VStack(spacing: 10) {
+            if !whiteOnly {
+                HStack {
+                    Swatch(color: color.previewColor, selected: false, size: 22)
+                    Text(title)
+                    Spacer()
+                    Text(color.driveHex).font(.footnote.monospaced()).foregroundStyle(BulbTheme.muted)
                 }
-                BulbSlider("White LED", level: viewModel.whiteModeWhiteCh) { viewModel.setWhiteChannel($0) }
-            } else {
-                Palette(colors: viewModel.paletteSwatches, selected: solid) { index, color in
-                    viewModel.selectSwatch(color, index: index)
-                }
-                .padding(.bottom, 8)
-                let degrees = (viewModel.selectedHue * 360).rounded().truncatingRemainder(dividingBy: 360)
-                BulbSlider("Hue", value: degrees, in: 0...359, readout: String(format: "%.0f°", degrees),
-                           gradient: (0...6).map { Color(hue: Double($0) / 6, saturation: 1, brightness: 1) }) {
-                    viewModel.setColorHS(hue: $0 / 360, saturation: viewModel.selectedSat)
-                }
-                let saturated = Color(hue: viewModel.selectedHue, saturation: 1, brightness: 1)
-                BulbSlider("Saturation", level: UInt8((viewModel.selectedSat * 255).rounded()),
-                           gradient: [.white, saturated]) {
-                    viewModel.setColorHS(hue: viewModel.selectedHue, saturation: Double($0) / 255)
-                }
-                BulbSlider("White LED", level: viewModel.colorWhiteMix) { viewModel.setWhiteChannel($0) }
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 36)
+                Options(values: includeWhite ? [.palette, .hsv, .rgbw, .white] : [.palette, .hsv, .rgbw],
+                        selection: mode, title: \.rawValue) { mode = $0 }
             }
+            switch whiteOnly ? Mode.white : mode {
+            case .white: temperature
+            case .palette:
+                Palette(colors: palette.prefix(12), selected: color) { _, c in update(c, false) }
+                Text("Pastels").font(.footnote).foregroundStyle(BulbTheme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Palette(colors: palette.dropFirst(12), selected: color) { _, c in update(c, false) }
+            case .rgbw: channels
+            case .hsv: wheel
+            }
+            channel("White LED", \.w, BulbTheme.accent, raw: mode == .rgbw && !whiteOnly)
+        }
+        .onChange(of: color, initial: true) { _, next in
+            hex = next.driveHex
+            if let edit, BulbCoreBridge.pickerColor(edit, white: next.w) != next { self.edit = nil }
+        }
+        .onChange(of: title) { _, _ in hex = color.driveHex }
+    }
+
+    private func channel(_ label: String, _ key: WritableKeyPath<Rgbw, UInt8>, _ tint: Color, raw: Bool = true) -> some View {
+        let value = color[keyPath: key]
+        let readout = raw ? String(value) : String(format: "%.0f%%", Double(value) * 100 / 255)
+        return BulbSlider(label, value: Double(value), in: 0...255, readout: readout,
+                          gradient: [tint.opacity(0.15), tint]) { level in
+            var next = color
+            next[keyPath: key] = UInt8(level)
+            update(next, true)
         }
     }
 
-    private var solid: Rgbw? {
-        if case let .solid(color) = viewModel.state.mode { return color }
-        return nil
+    private var channels: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("Hex")
+                TextField("#RRGGBBWW", text: $hex)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+                    .autocorrectionDisabled()
+                    .focused($editingHex)
+                    .onSubmit(applyHex)
+                Button("Apply", action: applyHex)
+                    .buttonStyle(ControlButtonStyle())
+                    .disabled(Rgbw(driveHex: hex) == nil)
+            }
+            channel("Red", \.r, .red)
+            channel("Green", \.g, .green)
+            channel("Blue", \.b, .blue)
+        }
     }
 
-    private var whites: some View {
+    private func applyHex() {
+        guard let next = Rgbw(driveHex: hex) else { return }
+        editingHex = false
+        hex = next.driveHex
+        update(next, false)
+    }
+
+    @ViewBuilder
+    private var wheel: some View {
+        let hsv = edit ?? BulbCoreBridge.pickerHSV(color)
+        BulbSlider("Hue", value: Double(hsv.h), in: 0...359, readout: "\(hsv.h)°",
+                   gradient: (0...6).map { Color(hue: Double($0) / 6, saturation: 1, brightness: 1) }) {
+            change(hsv, \.h, UInt16($0))
+        }
+        let saturated = Color(hue: Double(hsv.h) / 360, saturation: 1, brightness: 1)
+        BulbSlider("Saturation", level: hsv.s, gradient: [.white, saturated]) { change(hsv, \.s, $0) }
+        BulbSlider("Value", level: hsv.v) { change(hsv, \.v, $0) }
+    }
+
+    private func change<T>(_ hsv: PickerHSV, _ key: WritableKeyPath<PickerHSV, T>, _ value: T) {
+        var next = hsv
+        next[keyPath: key] = value
+        edit = next
+        update(BulbCoreBridge.pickerColor(next, white: color.w), true)
+    }
+
+    @ViewBuilder
+    private var temperature: some View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: typeSize.isAccessibilitySize ? 3 : 5)
-        return LazyVGrid(columns: columns, spacing: 12) {
+        LazyVGrid(columns: columns, spacing: 12) {
             ForEach(BulbTheme.whites, id: \.kelvin) { white in
-                let selected = white.kelvin == solid?.whiteTemperature
+                let selected = white.kelvin == color.whiteTemperature
                 Button {
                     BulbHaptics.tap()
-                    viewModel.setKelvin(white.kelvin, debounced: false)
+                    update(BulbCoreBridge.kelvinToRgbw(white.kelvin), false)
                 } label: {
                     VStack(spacing: 10) {
                         Swatch(color: white.tint, selected: selected, size: 40)
-                        Text(white.label)
-                            .font(.footnote.weight(.medium))
+                        Text(white.label).font(.footnote.weight(.medium))
                             .foregroundStyle(selected ? Color.white : BulbTheme.muted)
                             .minimumScaleFactor(0.8)
                     }
@@ -64,5 +147,11 @@ struct ColorTabView: View {
             }
         }
         .padding(.horizontal, -6)
+        .padding(.bottom, 8)
+        BulbSlider("Temperature", value: Double(color.whiteTemperature ?? 3000), in: 1800...6500, step: 50,
+                   readout: color.whiteTemperature.map { "\($0) K" } ?? "Choose",
+                   gradient: BulbTheme.whites.map(\.tint)) {
+            update(BulbCoreBridge.kelvinToRgbw(UInt16($0)), true)
+        }
     }
 }

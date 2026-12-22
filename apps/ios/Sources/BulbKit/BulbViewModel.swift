@@ -85,31 +85,23 @@ public final class BulbViewModel: ObservableObject {
     @Published public var lastError: String?
 
     // Independent drafts for color and white light.
-    @Published public var selectedHue: Double = 22.0 / 360.0
-    @Published public var selectedSat: Double = 220.0 / 255.0
-    @Published public var colorWhiteMix: UInt8 = 0
-    @Published public var selectedKelvin: Double = 2800
-    @Published public var whiteModeWhiteCh: UInt8 = 255
+    @Published public var solidDraft = Rgbw(r: 255, g: 30, b: 0)
+    @Published public var whiteDraft = Rgbw.warmWhite
+    public var selectedKelvin: Double { Double(whiteDraft.whiteTemperature ?? 3000) }
+    public var whiteModeWhiteCh: UInt8 { whiteDraft.w }
     @Published public var paletteSwatches: [Rgbw]
 
     // Custom Pattern Builder draft state
     @Published public var builderSubmode: BuilderSubmode = .sequence
-    @Published public var sequenceStops: [CustomStop] = [
-        CustomStop(color: Rgbw(r: 255, g: 24, b: 16, w: 0), durationDs: 16),
-        CustomStop(color: Rgbw(r: 255, g: 190, b: 10, w: 40), durationDs: 16),
-        CustomStop(color: Rgbw(r: 12, g: 230, b: 36, w: 0), durationDs: 16),
-    ]
+    @Published public var sequenceStops: [CustomStop] = []
     @Published public var selectedStopIndex: Int = 0
     @Published public var sequenceTransition: TransitionMode = .fade
-    @Published public var sequenceSpeed: UInt8 = 128
+    @Published public var sequenceSpeed: UInt8 = 116
 
-    @Published public var paintLeds: [Rgbw] = (0..<BulbHardware.ledCount).map { index in
-        if index == BulbHardware.centerLedIndex { return Rgbw(r: 255, g: 190, b: 10, w: 40) }
-        return index.isMultiple(of: 2) ? Rgbw(r: 255, g: 24, b: 16) : Rgbw(r: 12, g: 230, b: 36)
-    }
+    @Published public var paintLeds: [Rgbw] = []
     @Published public var paintMotion: PaintMotion = .shimmer
     @Published public var paintSpeed: UInt8 = 128
-    @Published public var selectedBrush: Rgbw = Rgbw(r: 255, g: 24, b: 16, w: 0)
+    @Published public var selectedBrush: Rgbw = Rgbw(r: 255, g: 0, b: 0)
 
     // Debounce & animation clock
     private let clockStart = Date()
@@ -134,6 +126,12 @@ public final class BulbViewModel: ObservableObject {
         self.telemetry = (try? initialBulb?.telemetry()) ?? DeviceTelemetry()
         self.presets = (try? initialBulb?.presets()) ?? Self.fallbackPresets()
         self.paletteSwatches = BulbCoreBridge.paletteSwatches()
+        if case let .sequence(stops, len, _, _) = CustomPattern.defaultSequence() {
+            self.sequenceStops = Array(stops.prefix(Int(len)))
+        }
+        if case let .paint3x3(leds, _, _) = CustomPattern.defaultPaint3x3() {
+            self.paintLeds = leds
+        }
         self.simDevices = sim.devices
 
         wireTransportCallbacks()
@@ -231,16 +229,12 @@ public final class BulbViewModel: ObservableObject {
     private func openActiveMode() {
         switch state.mode {
         case let .solid(color):
-            if let temperature = color.whiteTemperature {
+            if color.whiteTemperature != nil {
                 selectedTab = .white
-                selectedKelvin = Double(temperature)
-                whiteModeWhiteCh = color.w
+                whiteDraft = color
             } else {
                 selectedTab = .color
-                let hsv = color.toHSV()
-                if hsv.saturation > 0 { selectedHue = hsv.hue }
-                selectedSat = hsv.saturation
-                colorWhiteMix = color.w
+                solidDraft = color
             }
         case .builtin:
             selectedTab = .patterns
@@ -425,6 +419,8 @@ public final class BulbViewModel: ObservableObject {
 
     public func setSolidColor(_ color: Rgbw, debounced: Bool = false) {
         clearLocalFade()
+        if selectedTab != .white { solidDraft = color }
+        if selectedTab == .white || color.whiteTemperature != nil { whiteDraft = color }
         state.mode = .solid(color: color)
         state.activePreset = nil
         state.power = true
@@ -432,56 +428,15 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setSolidColor(color: color), debounceKey: debounced ? "color" : nil)
     }
 
-    /// Update Color sub-mode Hue & Saturation directly without touching `colorWhiteMix`.
-    public func setColorHS(hue: Double, saturation: Double, debounced: Bool = true) {
-        selectedTab = .color
-        selectedHue = ((hue.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0)
-        selectedSat = min(max(saturation, 0.0), 1.0)
-        let color = Rgbw.fromHSV(hue: selectedHue, saturation: selectedSat, value: 1.0, white: colorWhiteMix)
-        setSolidColor(color, debounced: debounced)
-    }
-
     public func setKelvin(_ kelvin: UInt16, debounced: Bool = true) {
         selectedTab = .white
-        selectedKelvin = Double(min(max(kelvin, 1800), 6500))
-        let color = BulbCoreBridge.kelvinToRgbw(UInt16(selectedKelvin.rounded()))
-        whiteModeWhiteCh = color.w
-        setSolidColor(color, debounced: debounced)
+        setSolidColor(BulbCoreBridge.kelvinToRgbw(kelvin), debounced: debounced)
     }
 
-    /// Keep the exact RGB bytes from a preset or board when adjusting only W.
     public func setWhiteChannel(_ white: UInt8, debounced: Bool = true) {
-        let temperature = selectedTab == .white
-        if temperature { whiteModeWhiteCh = white } else { colorWhiteMix = white }
-        var color: Rgbw
-        if case let .solid(active) = state.mode,
-           (active.whiteTemperature != nil) == temperature || (!temperature && (active.r, active.g, active.b) == (0, 0, 0)) {
-            color = active
-        } else if temperature {
-            color = BulbCoreBridge.kelvinToRgbw(UInt16(selectedKelvin.rounded()))
-        } else {
-            color = Rgbw.fromHSV(hue: selectedHue, saturation: selectedSat)
-        }
+        var color = selectedTab == .white ? whiteDraft : solidDraft
         color.w = white
         setSolidColor(color, debounced: debounced)
-    }
-
-    /// Select one of the 12 curated swatches cleanly.
-    public func selectSwatch(_ swatch: Rgbw, index: Int) {
-        if index < 3 {
-            selectedTab = .white
-            selectedKelvin = index == 0 ? 2400 : (index == 1 ? 3000 : 6000)
-            whiteModeWhiteCh = swatch.w
-        } else {
-            selectedTab = .color
-            let hsv = swatch.toHSV()
-            if hsv.saturation > 0.02 {
-                selectedHue = hsv.hue
-            }
-            selectedSat = hsv.saturation
-            colorWhiteMix = swatch.w
-        }
-        setSolidColor(swatch, debounced: false)
     }
 
     // MARK: Built-in Patterns
@@ -535,12 +490,49 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func addSequenceStop(color: Rgbw? = nil) {
-        guard sequenceStops.count < BulbHardware.maxCustomStops else { return }
-        let nextColor = color ?? paletteSwatches[sequenceStops.count % paletteSwatches.count]
-        let dur = sequenceStops.last?.durationDs ?? 16
+        guard sequenceStops.count < BulbHardware.maxCustomStops, sequenceStops.indices.contains(selectedStopIndex) else { return }
+        let nextColor = color ?? paletteSwatches[12 + sequenceStops.count % 6]
+        let dur = sequenceStops[selectedStopIndex].durationDs
         sequenceStops.append(CustomStop(color: nextColor, durationDs: dur))
         selectedStopIndex = sequenceStops.count - 1
         applyCustomSequence()
+    }
+
+    public func matchStepLengths() {
+        guard sequenceStops.indices.contains(selectedStopIndex) else { return }
+        let length = sequenceStops[selectedStopIndex].durationDs
+        for index in sequenceStops.indices { sequenceStops[index].durationDs = length }
+        applyCustomSequence()
+    }
+
+    public func duplicateSequenceStop() {
+        guard sequenceStops.count < BulbHardware.maxCustomStops, sequenceStops.indices.contains(selectedStopIndex) else { return }
+        sequenceStops.insert(sequenceStops[selectedStopIndex], at: selectedStopIndex + 1)
+        selectedStopIndex += 1
+        applyCustomSequence()
+    }
+
+    public func moveSequenceStop(by offset: Int) {
+        let next = selectedStopIndex + offset
+        guard sequenceStops.indices.contains(next), sequenceStops.indices.contains(selectedStopIndex) else { return }
+        sequenceStops.swapAt(selectedStopIndex, next)
+        selectedStopIndex = next
+        applyCustomSequence()
+    }
+
+    var sequenceRate: Double { (24 + 2 * Double(sequenceSpeed)) / 256 }
+    var loopSeconds: Double {
+        sequenceStops.reduce(0.0) { $0 + Double(max(1, $1.durationDs)) } / 10 / sequenceRate
+    }
+
+    /// Base beat on the preview clock, before Ripple and Sparkle offset individual LEDs.
+    func previewStep(at date: Date) -> Int? {
+        guard !sequenceStops.isEmpty else { return nil }
+        var position = max(0, date.timeIntervalSince(clockStart)).truncatingRemainder(dividingBy: loopSeconds) * sequenceRate * 10
+        return sequenceStops.firstIndex { stop in
+            position -= Double(max(1, stop.durationDs))
+            return position < 0
+        }
     }
 
     public func removeSequenceStop(at index: Int) {
@@ -550,10 +542,10 @@ public final class BulbViewModel: ObservableObject {
         applyCustomSequence()
     }
 
-    public func updateSelectedStopColor(_ color: Rgbw) {
+    public func updateSelectedStopColor(_ color: Rgbw, debounced: Bool = false) {
         guard sequenceStops.indices.contains(selectedStopIndex) else { return }
         sequenceStops[selectedStopIndex].color = color
-        applyCustomSequence()
+        applyCustomSequence(debounced: debounced)
     }
 
     public func updateSelectedStopDuration(ds: UInt16, debounced: Bool = true) {

@@ -113,15 +113,15 @@ public struct Rgbw: Codable, Equatable, Hashable, Sendable {
         self == .black ? nil : Self.temperatures[Rgbw(r: r, g: g, b: b)]
     }
 
-    /// SwiftUI preview color computed via Rust `bulb_rgbw_to_srgb_preview`.
+    /// SwiftUI preview color computed via Rust `bulb_picker_preview`.
     public var previewColor: Color {
-        let rgb = BulbCoreBridge.rgbwToPreviewColor(self)
+        let rgb = BulbCoreBridge.pickerRGB(self)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     /// Approximate brightness luminance (0.0...1.0) for ambient background tinting.
     public var previewLuminance: Double {
-        let rgb = BulbCoreBridge.rgbwToPreviewColor(self)
+        let rgb = BulbCoreBridge.pickerRGB(self)
         return 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b
     }
 
@@ -133,61 +133,20 @@ public struct Rgbw: Codable, Equatable, Hashable, Sendable {
         return String(format: "#%02x%02x%02x%02x", r, g, b, w)
     }
 
-    /// Construct RGBW from Hue (`0...1`), Saturation (`0...1`), Value (`0...1`), preserving `w`.
-    public static func fromHSV(hue: Double, saturation: Double, value: Double = 1.0, white: UInt8 = 0) -> Rgbw {
-        let h = ((hue.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0)
-        let s = min(max(saturation, 0.0), 1.0)
-        let v = min(max(value, 0.0), 1.0)
+    var driveHex: String { String(format: "#%02X%02X%02X%02X", r, g, b, w) }
 
-        let sector = Int(floor(h * 6.0)) % 6
-        let f = h * 6.0 - floor(h * 6.0)
-        let p = v * (1.0 - s)
-        let q = v * (1.0 - f * s)
-        let t = v * (1.0 - (1.0 - f) * s)
-
-        let (rf, gf, bf): (Double, Double, Double)
-        switch sector {
-        case 0: (rf, gf, bf) = (v, t, p)
-        case 1: (rf, gf, bf) = (q, v, p)
-        case 2: (rf, gf, bf) = (p, v, t)
-        case 3: (rf, gf, bf) = (p, q, v)
-        case 4: (rf, gf, bf) = (t, p, v)
-        default: (rf, gf, bf) = (v, p, q)
-        }
-
-        return Rgbw(
-            r: UInt8((rf * 255.0).rounded()),
-            g: UInt8((gf * 255.0).rounded()),
-            b: UInt8((bf * 255.0).rounded()),
-            w: white
-        )
+    init?(driveHex: String) {
+        let digits = driveHex.hasPrefix("#") ? String(driveHex.dropFirst()) : driveHex
+        guard [6, 8].contains(digits.count), digits.allSatisfy(\.isHexDigit),
+              let bytes = BulbCoreBridge.hexToData(digits) else { return nil }
+        self.init(r: bytes[0], g: bytes[1], b: bytes[2], w: bytes.count == 4 ? bytes[3] : 0)
     }
+}
 
-    /// Extract normalized Hue (`0...1`), Saturation (`0...1`), Value (`0...1`) from RGB channels.
-    public func toHSV() -> (hue: Double, saturation: Double, value: Double) {
-        let rf = Double(r) / 255.0
-        let gf = Double(g) / 255.0
-        let bf = Double(b) / 255.0
-        let maxV = max(rf, max(gf, bf))
-        let minV = min(rf, min(gf, bf))
-        let delta = maxV - minV
-
-        if maxV == 0 || delta == 0 {
-            return (0, 0, maxV)
-        }
-        let sat = delta / maxV
-        var hue: Double
-        if maxV == rf {
-            hue = (gf - bf) / delta
-            if hue < 0 { hue += 6.0 }
-        } else if maxV == gf {
-            hue = 2.0 + (bf - rf) / delta
-        } else {
-            hue = 4.0 + (rf - gf) / delta
-        }
-        hue /= 6.0
-        return (hue, sat, maxV)
-    }
+struct PickerHSV: Equatable {
+    var h: UInt16
+    var s: UInt8
+    var v: UInt8
 }
 
 // MARK: - Patterns & Custom Modes
@@ -387,15 +346,18 @@ public enum CustomPattern: Equatable, Hashable, Sendable {
 
     public static func defaultSequence() -> CustomPattern {
         var stops = Array(repeating: CustomStop(), count: BulbHardware.maxCustomStops)
-        stops[0] = CustomStop(color: Rgbw(r: 255, g: 24, b: 16, w: 0), durationDs: 16)
-        stops[1] = CustomStop(color: Rgbw(r: 255, g: 190, b: 10, w: 40), durationDs: 16)
-        stops[2] = CustomStop(color: Rgbw(r: 12, g: 230, b: 36, w: 0), durationDs: 16)
-        return .sequence(stops: stops, len: 3, transition: .fade, speed: 128)
+        let colors = BulbCoreBridge.paletteSwatches()
+        for (index, swatch) in [3, 4, 13, 17].enumerated() {
+            stops[index] = CustomStop(color: colors[swatch], durationDs: 10)
+        }
+        return .sequence(stops: stops, len: 4, transition: .fade, speed: 116)
     }
 
     public static func defaultPaint3x3() -> CustomPattern {
-        var leds = Array(repeating: Rgbw(r: 12, g: 230, b: 36, w: 0), count: BulbHardware.ledCount)
-        leds[BulbHardware.centerLedIndex] = Rgbw(r: 255, g: 190, b: 10, w: 40)
+        let colors = BulbCoreBridge.paletteSwatches()
+        let leds = (0..<BulbHardware.ledCount).map { i in
+            colors[i == BulbHardware.centerLedIndex ? 5 : (i.isMultiple(of: 2) ? 3 : 6)]
+        }
         return .paint3x3(leds: leds, motion: .shimmer, speed: 128)
     }
 
