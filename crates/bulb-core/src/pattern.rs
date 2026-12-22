@@ -63,9 +63,9 @@ fn smooth_noise8(coord_fp8: u32, seed: u32) -> u8 {
     ((a * (255 - eased) + b * eased + 127) / 255) as u8
 }
 
-/// Map speed byte (`0..=255`, 128 = 1.0x) to a scaled time tick.
+/// Map speed byte (`0..=255`, 116 = 1.0x) to a scaled time tick.
 #[inline]
-const fn scaled_time(time_ms: u64, speed: u8) -> u64 {
+pub const fn scaled_time(time_ms: u64, speed: u8) -> u64 {
     let mult = 24u64 + (speed as u64) * 2; // 24..=534, 128 => 280 (~1.09x)
     (time_ms.wrapping_mul(mult)) >> 8
 }
@@ -285,20 +285,37 @@ fn render_aurora(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     })
 }
 
-/// Hold one holiday color at a time, then sweep the next color diagonally across the grid.
+/// Hold each holiday color across the whole bulb, then dip cleanly into the next color.
 fn render_christmas(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     const STEP_MS: u64 = 2200;
-    const FADE_MS: u64 = 700;
+    // Higher intensity tightens the transition for crisper holds:
+    // intensity 255 => 210 ms, default 210 => 300 ms (~302 ms real at speed 115), 0 => 720 ms.
+    let fade_ms = 210 + u64::from(255 - params.intensity) * 2;
+    let hold_ms = STEP_MS - fade_ms;
     let t = scaled_time(time_ms, params.speed);
-    let palette = [params.primary, params.secondary, Rgbw::rgb(255, 72, 0)];
-    LED_COORDS.map(|(x, y)| {
-        let local = t + u64::from(x + y) * 85;
-        let step = ((local / STEP_MS) % palette.len() as u64) as usize;
-        let elapsed = (local % STEP_MS).saturating_sub(STEP_MS - FADE_MS);
-        let phase = (elapsed * 128 / FADE_MS) as u8;
-        let blend = 255 - sin8(64 + phase);
-        palette[step].lerp(palette[(step + 1) % palette.len()], blend)
-    })
+    let step = (t / STEP_MS) & 1;
+    let local = t % STEP_MS;
+
+    let (from, to) = if step == 0 {
+        (params.primary, params.secondary)
+    } else {
+        (params.secondary, params.primary)
+    };
+
+    let color = if local < hold_ms {
+        from
+    } else {
+        let elapsed = local - hold_ms;
+        let half = fade_ms / 2;
+        if elapsed < half {
+            let level = 255 - ((elapsed * 255) / half) as u8;
+            from.scale(level)
+        } else {
+            let level = (((elapsed - half) * 255) / (fade_ms - half)) as u8;
+            to.scale(level)
+        }
+    };
+    [color; LED_COUNT]
 }
 
 /// A soft front of snow falls down the rows, leaving clear blue between flurries.
@@ -492,6 +509,54 @@ mod tests {
                 .count()
                 * 50;
             assert!(held_ms >= 750);
+        }
+        // Every sampled frame is spatially uniform (no diffuser smear across LEDs).
+        for t in (0..6_000).step_by(20) {
+            let frame = render_christmas(&params, t);
+            assert!(frame.iter().all(|&p| p == frame[0]));
+        }
+    }
+
+    #[test]
+    fn holiday_fades_quickly_without_mixing_yellow() {
+        let base = BuiltinPattern::Christmas.default_params();
+        assert_eq!(base.primary, Rgbw::rgb(255, 0, 0));
+        assert_eq!(base.secondary, Rgbw::rgb(0, 72, 0));
+        let fade_ms = |intensity| {
+            let params = PatternParams { intensity, ..base };
+            (0..2_500)
+                .step_by(10)
+                .filter(|&t| {
+                    let c = render_christmas(&params, t)[0];
+                    assert!(c.r == 0 || c.g == 0);
+                    assert_eq!((c.b, c.w), (0, 0));
+                    c != params.primary && c != params.secondary
+                })
+                .count()
+                * 10
+        };
+        let normal = fade_ms(base.intensity);
+        assert!((250..=330).contains(&normal));
+        assert!(fade_ms(255) < normal && normal < fade_ms(0));
+    }
+
+    #[test]
+    fn fire_and_candle_stay_warm_through_the_diffuser() {
+        for pattern in [BuiltinPattern::Fire, BuiltinPattern::Candle] {
+            for t in (0..12_000).step_by(16) {
+                let p = mixed_frame(pattern, t);
+                assert!(p.r > 0 && p.b == 0);
+                // Upper edge of orange on this bulb, allowing for integer rounding.
+                assert!(
+                    u16::from(p.g) * 255 <= u16::from(p.r) * 33,
+                    "{pattern:?} at {t}: {p:?}"
+                );
+                if pattern == BuiltinPattern::Fire {
+                    assert_eq!(p.w, 0);
+                } else {
+                    assert!((1..=24).contains(&p.w));
+                }
+            }
         }
     }
 

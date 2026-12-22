@@ -123,11 +123,45 @@ enum Commands {
     Toggle,
     /// Set brightness (`0-100%` or `0-255`).
     Brightness { args: Vec<String> },
-    /// Set solid RGBW color (`#rrggbb`, `#rrggbbww`, `r g b [w]`, `warm`, `cool`, `2700k`, named).
+    /// Set solid RGBW color (`#hex`, `r g b [w]`, `hsv H S V [W]`, `kelvin K`, or palette name).
+    #[command(after_help = "\
+Color formats:
+  #rrggbb / #rrggbbww    Literal RGB / RGBW hex channels
+  r g b [w]              Literal RGBW channel values (0-255)
+  hsv H S V [W]          Bulb-calibrated HSV (H=0-359, S/V/W=0-255)
+  kelvin K / 2700k       Color temperature (1800-6500K)
+  <name>                 Shared palette swatch or alias:
+                         candlelight, white, frost, red, orange, gold, green, mint,
+                         ice, indigo, magenta, pink, blush, peach, butter, seafoam,
+                         sky, lavender (aliases: warm, cool, candle, w, amber, yellow,
+                         pine, cyan, blue, purple, black, off)
+
+Examples:
+  bulb color hsv 30 255 255 40
+  bulb color lavender
+  bulb color 255 128 0 12")]
     Color { args: Vec<String> },
-    /// Activate a built-in pattern (`pattern fire speed=160 intensity=220`).
+    /// Activate a built-in pattern (`pattern fire speed=160 primary=peach secondary=sky`).
+    #[command(after_help = "\
+Options:
+  speed=<0-255>          Animation speed
+  intensity=<0-255>      Effect depth / spread
+  primary=<color>        Primary color (palette name, pastel, #hex, or kelvin)
+  secondary=<color>      Secondary color (palette name, pastel, #hex, or kelvin)
+
+Examples:
+  bulb pattern fire speed=160 intensity=220
+  bulb pattern breathe primary=peach secondary=sky")]
     Pattern { args: Vec<String> },
-    /// Configure custom sequence or 3x3 painted pattern.
+    /// Configure custom sequence (with optional `color@ms` stop overrides) or 3x3 painted pattern.
+    #[command(after_help = "\
+Subcommands:
+  sequence <snap|fade|ripple|sparkle> <ms> <c1[@ms]> [c2[@ms]..8] [speed=N]
+  paint <static|breathe|shimmer|rotate> [speed=N] <all:C|x,y:C|idx:C ...>
+
+Examples:
+  bulb custom sequence fade 1200 red@400 blush lavender@2500 speed=160
+  bulb custom paint static all:seafoam 1,1:butter")]
     Custom { args: Vec<String> },
     /// Configure sleep timer, fade-out, daily schedule, low-battery cutoff, or wake options.
     Sleep { args: Vec<String> },
