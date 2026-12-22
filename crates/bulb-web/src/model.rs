@@ -115,6 +115,9 @@ pub enum BulbBackend {
         telemetry: DeviceTelemetry,
         presets: [PresetSlot; PRESET_COUNT],
         identify_until_ms: f64,
+        /// Last confirmed mode, then edits awaiting an echo.
+        unconfirmed: Vec<LightMode>,
+        edited_ms: f64,
         remote_frame: Option<[Rgbw; LED_COUNT]>,
         remote_frame_ms: f64,
     },
@@ -154,6 +157,8 @@ impl BulbDevice {
                 // GATT exposes only the active slot. Cache previews for saves we make.
                 presets: [PresetSlot::default(); PRESET_COUNT],
                 identify_until_ms: 0.0,
+                unconfirmed: Vec::new(),
+                edited_ms: 0.0,
                 remote_frame: None,
                 remote_frame_ms: 0.0,
             },
@@ -189,26 +194,68 @@ impl BulbDevice {
     }
 
     pub fn render_frame(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
+        // If the remote device streamed a fresh frame within 250ms, display it directly.
+        if let BulbBackend::Remote {
+            remote_frame: Some(frame),
+            remote_frame_ms,
+            ..
+        } = &self.backend
+        {
+            if (anim_ms - *remote_frame_ms).abs() < 250.0 {
+                return *frame;
+            }
+        }
+        self.render_preview(anim_ms)
+    }
+
+    /// Render on the app's clock, which the sequence playhead follows.
+    pub fn render_preview(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
         match &self.backend {
             BulbBackend::LocalSim(sim) => sim.render_frame_at(sim.uptime_ms),
             BulbBackend::Remote {
                 state,
                 telemetry,
                 identify_until_ms,
-                remote_frame,
-                remote_frame_ms,
                 ..
             } => {
-                // If the remote device streamed a fresh frame within 250ms, display it directly.
-                if let Some(frame) = remote_frame {
-                    if (anim_ms - *remote_frame_ms).abs() < 250.0 {
-                        return *frame;
-                    }
-                }
                 let identify = anim_ms < *identify_until_ms;
                 let fade_scale = if telemetry.is_sleeping { 0 } else { 255 };
                 PatternEngine::render_frame(state, anim_ms.max(0.0) as u64, identify, fade_scale)
             }
+        }
+    }
+
+    /// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
+    /// newest edit until the bulb confirms it. Follow a mode this app didn't send,
+    /// or any mode once an echo is long overdue because its write was lost.
+    fn receive_state(&mut self, mut next: BulbState, now_ms: f64) {
+        let BulbBackend::Remote {
+            state,
+            unconfirmed,
+            edited_ms,
+            ..
+        } = &mut self.backend
+        else {
+            return;
+        };
+        let sent = unconfirmed.iter().position(|mode| *mode == next.mode);
+        match sent.filter(|_| now_ms - *edited_ms < 2000.0) {
+            Some(i) => {
+                unconfirmed.drain(..i);
+                if unconfirmed.len() > 1 {
+                    next.mode = state.mode;
+                    next.active_preset = state.active_preset;
+                }
+            }
+            None => unconfirmed.clear(),
+        }
+        *state = next;
+    }
+
+    /// After a failed write, let the bulb's next state replace the edit.
+    pub fn forget_unconfirmed(&mut self) {
+        if let BulbBackend::Remote { unconfirmed, .. } = &mut self.backend {
+            unconfirmed.clear();
         }
     }
 
@@ -218,9 +265,12 @@ impl BulbDevice {
             telemetry,
             presets,
             identify_until_ms,
+            unconfirmed,
+            edited_ms,
             ..
         } = &mut self.backend
         {
+            let previous = state.mode;
             match cmd {
                 Command::SetPower { on } => {
                     state.power = on;
@@ -300,6 +350,9 @@ impl BulbDevice {
                             state.active_preset = Some(slot);
                             state.power = true;
                             telemetry.is_sleeping = false;
+                        } else {
+                            // Only the bulb knows what this slot holds.
+                            unconfirmed.clear();
                         }
                     }
                 }
@@ -313,6 +366,13 @@ impl BulbDevice {
                     state.battery_capacity_mah = capacity_mah.clamp(500, 30_000);
                 }
                 Command::RequestState => {}
+            }
+            if state.mode != previous {
+                if unconfirmed.is_empty() {
+                    unconfirmed.push(previous);
+                }
+                unconfirmed.push(state.mode);
+                *edited_ms = now_ms;
             }
         }
     }
@@ -348,8 +408,6 @@ pub struct AppModel {
     pub console_lines: Vec<String>,
     pub console_dirty: bool,
     tick_remainder_ms: f64,
-    /// Last confirmed mode of the active bulb, then remote edits awaiting an echo.
-    unconfirmed: Vec<LightMode>,
     pub last_gatt_hex: String,
     pub cmd_history: Vec<String>,
     pub history_cursor: Option<usize>,
@@ -424,7 +482,6 @@ impl AppModel {
             paint_brush: PALETTE_SWATCHES[3],
             console_dirty: true,
             tick_remainder_ms: 0.0,
-            unconfirmed: Vec::new(),
             console_lines: Vec::new(),
             last_gatt_hex: String::new(),
             cmd_history: Vec::new(),
@@ -641,7 +698,6 @@ impl AppModel {
 
     /// Restore the matching editor on device selection or preset recall.
     pub fn open_active_mode(&mut self) {
-        self.unconfirmed = vec![self.active_state().mode];
         self.pattern_target = None;
         self.sync_drafts_from_active();
         self.active_tab = match self.active_state().mode {
@@ -729,16 +785,8 @@ impl AppModel {
             }
         };
 
-        match cmd {
-            Command::RecallPreset { .. } => self.open_active_mode(),
-            Command::SetSolidColor { .. }
-            | Command::SetBuiltinPattern { .. }
-            | Command::SetCustomPattern { .. }
-                if out.is_some() =>
-            {
-                self.unconfirmed.push(self.active_state().mode)
-            }
-            _ => {}
+        if matches!(cmd, Command::RecallPreset { .. }) {
+            self.open_active_mode();
         }
         Ok((hex, out))
     }
@@ -801,9 +849,16 @@ impl AppModel {
         let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) else {
             return Ok(false);
         };
-        let is_active = self.active_id == key;
+        if char_kind == "state" && matches!(dev.backend, BulbBackend::Remote { .. }) {
+            let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
+            let previous = dev.state().mode;
+            dev.receive_state(next, now_ms);
+            if dev.state().mode != previous && self.active_id == key {
+                self.open_active_mode();
+            }
+            return Ok(true);
+        }
         if let BulbBackend::Remote {
-            state,
             telemetry,
             remote_frame,
             remote_frame_ms,
@@ -811,18 +866,6 @@ impl AppModel {
         } = &mut dev.backend
         {
             match char_kind {
-                "state" => {
-                    let mut next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
-                    if is_active {
-                        keep_newer_edit(&mut self.unconfirmed, state, &mut next);
-                    }
-                    let mode_changed = state.mode != next.mode;
-                    *state = next;
-                    if is_active && mode_changed {
-                        self.open_active_mode();
-                    }
-                    return Ok(true);
-                }
                 "telemetry" => {
                     *telemetry =
                         decode_telemetry(bytes).map_err(|e| format!("telemetry decode: {e}"))?;
@@ -857,7 +900,7 @@ impl AppModel {
     }
 
     /// Handle incoming WS `{"type":"devices","devices":[...]}` JSON envelope.
-    pub fn on_ws_devices_json(&mut self, json: &str) -> Result<usize, String> {
+    pub fn on_ws_devices_json(&mut self, json: &str, now_ms: f64) -> Result<usize, String> {
         let env: WsDevicesEnvelope =
             serde_json::from_str(json).map_err(|e| format!("ws devices json: {e}"))?;
         let previous_id = self.active_id.clone();
@@ -886,16 +929,14 @@ impl AppModel {
             });
 
             if let Some(existing) = self.devices.iter_mut().find(|d| d.id == key) {
+                if let Some(s) = decoded_state {
+                    existing.receive_state(s, now_ms);
+                }
                 if let BulbBackend::Remote {
                     state, telemetry, ..
                 } = &mut existing.backend
                 {
-                    if let Some(mut s) = decoded_state {
-                        if key == self.active_id {
-                            keep_newer_edit(&mut self.unconfirmed, state, &mut s);
-                        }
-                        *state = s;
-                    } else if let Some(n) = info.name {
+                    if let Some(n) = info.name.filter(|_| decoded_state.is_none()) {
                         state.name = BulbName::from_str_trunc(&n);
                     }
                     if let Some(t) = decoded_telemetry {
@@ -945,18 +986,15 @@ impl AppModel {
     }
 
     /// Handle incoming WS `text_result` or `error` envelope from `bulb sim-server`.
-    pub fn on_ws_text_result_json(&mut self, json: &str) {
+    pub fn on_ws_text_result_json(&mut self, json: &str, now_ms: f64) {
         if let Ok(env) = serde_json::from_str::<WsTextResultEnvelope>(json) {
             if let Some(result) = env.result {
                 if let Some(remote_id) = env.device_id {
                     let key = format!("ws:{remote_id}");
                     let previous_mode = self.active_state().mode;
                     if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
-                        if let BulbBackend::Remote {
-                            state, telemetry, ..
-                        } = &mut dev.backend
-                        {
-                            *state = result.state;
+                        dev.receive_state(result.state, now_ms);
+                        if let BulbBackend::Remote { telemetry, .. } = &mut dev.backend {
                             *telemetry = result.telemetry;
                         }
                     }
@@ -1179,18 +1217,6 @@ impl WsDeviceInfo {
             .clone()
             .or_else(|| self.device_id.clone())
             .unwrap_or_default()
-    }
-}
-
-/// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
-/// newest edit until the bulb confirms it. Follow a mode this app didn't send.
-fn keep_newer_edit(unconfirmed: &mut Vec<LightMode>, local: &BulbState, next: &mut BulbState) {
-    if let Some(i) = unconfirmed.iter().position(|mode| *mode == next.mode) {
-        unconfirmed.drain(..i);
-        if unconfirmed.len() > 1 {
-            next.mode = local.mode;
-            next.active_preset = local.active_preset;
-        }
     }
 }
 
@@ -1473,7 +1499,7 @@ mod tests {
         let mut m = AppModel::new(false);
         let listing = r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#;
         m.on_ws_status(WsStatus::Connected);
-        let count = m.on_ws_devices_json(listing).unwrap();
+        let count = m.on_ws_devices_json(listing, 0.0).unwrap();
         assert_eq!(count, 1);
         assert_eq!(m.active_id, "ws:sim-1");
         assert_eq!(m.active_device().transport(), TransportKind::Ws);
@@ -1485,7 +1511,7 @@ mod tests {
 
         // Switching back to local-1 is NOT clobbered by subsequent periodic WS devices broadcasts
         assert!(m.select_device("local-1"));
-        m.on_ws_devices_json(listing).unwrap();
+        m.on_ws_devices_json(listing, 0.0).unwrap();
         assert_eq!(m.active_id, "local-1");
         assert!(m.select_device("ws:sim-1"));
 
@@ -1540,7 +1566,7 @@ mod tests {
         m.on_ws_status(WsStatus::Connecting);
         assert!(m.select_device("local-2"));
         m.on_ws_status(WsStatus::Connected);
-        m.on_ws_devices_json(listing).unwrap();
+        m.on_ws_devices_json(listing, 0.0).unwrap();
         assert_eq!(m.active_id, "local-2");
     }
 
@@ -1567,6 +1593,7 @@ mod tests {
         m.on_ws_status(WsStatus::Connected);
         m.on_ws_devices_json(
             r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
+            0.0,
         )
         .unwrap();
 
@@ -1579,7 +1606,7 @@ mod tests {
         })
         .to_string();
 
-        m.on_ws_text_result_json(&envelope);
+        m.on_ws_text_result_json(&envelope, 0.0);
         assert!(matches!(
             m.active_state().mode,
             LightMode::Builtin {
@@ -1590,7 +1617,7 @@ mod tests {
         assert!(!m.last_gatt_hex.is_empty());
         assert!(m.console_lines.iter().any(|l| l.contains("snowfall")));
 
-        m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#);
+        m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#, 0.0);
         assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
     }
 
@@ -1615,52 +1642,65 @@ mod tests {
             assert_eq!(model.picker_target(), Some((ColorTarget::Solid, color)));
             assert_eq!(model.white, color);
         }
-        // A late echo must not undo the next edit or close the editor.
-        let edit_then_echo_first = |model: &mut AppModel| {
-            let (target, _) = model.picker_target().unwrap();
-            let echoes = [200, 100].map(|w| {
-                let cmd = model.edit_color(Rgbw::new(0, 0, 0, w)).unwrap();
-                model.dispatch_command(cmd, 0.0).unwrap();
-                let mut buf = [0; MAX_PACKET_LEN];
-                let n = encode_state(&model.active_state(), &mut buf).unwrap();
-                buf[..n].to_vec()
-            });
-            for echo in echoes {
-                model
-                    .on_gatt_notify(TransportKind::Ble, "bulb", "state", &echo, 1.0)
-                    .unwrap();
-                let newest = Rgbw::new(0, 0, 0, 100);
-                assert_eq!(model.picker_target(), Some((target, newest)));
-            }
-        };
-        edit_then_echo_first(&mut model);
-        let pattern = BuiltinPattern::Fire;
-        let params = pattern.default_params();
-        model
-            .dispatch_command(Command::SetBuiltinPattern { pattern, params }, 0.0)
-            .unwrap();
-        model.active_tab = ActiveTab::Patterns;
-        model.pattern_target = Some(ColorTarget::Accent);
-        edit_then_echo_first(&mut model);
-        // Another client's change still opens the matching editor.
-        let mut state = model.active_state();
-        state.mode = LightMode::Solid {
-            color: PALETTE_SWATCHES[3],
-        };
-        let mut buf = [0; MAX_PACKET_LEN];
-        let n = encode_state(&state, &mut buf).unwrap();
-        model
-            .on_gatt_notify(TransportKind::Ble, "bulb", "state", &buf[..n], 1.0)
-            .unwrap();
-        assert_eq!(
-            model.picker_target(),
-            Some((ColorTarget::Solid, PALETTE_SWATCHES[3]))
-        );
-
         model.active_tab = ActiveTab::Custom;
         model.build_sub_mode = BuildSubMode::Paint3x3;
         assert!(model.edit_color(Rgbw::BLACK).is_none());
         assert_eq!(model.paint_brush, Rgbw::BLACK);
+    }
+
+    #[test]
+    fn late_echoes_keep_the_newest_edit_until_the_bulb_confirms_it() {
+        let mut m = AppModel::new(false);
+        m.on_ble_connected("bulb", "Bulb");
+        let snapshot = |m: &AppModel| {
+            let mut buf = [0; MAX_PACKET_LEN];
+            let n = encode_state(&m.active_state(), &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let notify = |m: &mut AppModel, state: &[u8], now| {
+            m.on_gatt_notify(TransportKind::Ble, "bulb", "state", state, now)
+                .unwrap();
+            m.picker_target()
+        };
+        let edit = |m: &mut AppModel, w| {
+            let cmd = m.edit_color(Rgbw::new(0, 0, 0, w)).unwrap();
+            m.dispatch_command(cmd, 0.0).unwrap();
+            snapshot(m)
+        };
+        let pattern = BuiltinPattern::Fire;
+        let params = pattern.default_params();
+        for target in [ColorTarget::Solid, ColorTarget::Accent] {
+            m.active_tab = ActiveTab::Color;
+            if target == ColorTarget::Accent {
+                m.dispatch_command(Command::SetBuiltinPattern { pattern, params }, 0.0)
+                    .unwrap();
+                m.active_tab = ActiveTab::Patterns;
+                m.pattern_target = Some(target);
+            }
+            for echo in [200, 100].map(|w| edit(&mut m, w)) {
+                let newest = Rgbw::new(0, 0, 0, 100);
+                // The second edit is already on screen when the first echo lands.
+                assert_eq!(notify(&mut m, &echo, 1.0), Some((target, newest)));
+            }
+        }
+
+        // A recalled preset outranks the echo of an edit sent before it.
+        m.dispatch_command(Command::SavePreset { slot: 0 }, 0.0)
+            .unwrap();
+        let saved = m.active_state().mode;
+        let before_recall = edit(&mut m, 50);
+        m.dispatch_command(Command::RecallPreset { slot: 0 }, 0.0)
+            .unwrap();
+        notify(&mut m, &before_recall, 1.0);
+        assert_eq!(m.active_state().mode, saved);
+
+        // A lost write can't hide the bulb's real state for long.
+        let confirmed = snapshot(&m);
+        notify(&mut m, &confirmed, 1.0);
+        m.pattern_target = Some(ColorTarget::Accent);
+        edit(&mut m, 25);
+        notify(&mut m, &confirmed, 3000.0);
+        assert_eq!(m.active_state().mode, saved);
     }
 
     #[test]

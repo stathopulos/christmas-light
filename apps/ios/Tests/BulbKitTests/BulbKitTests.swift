@@ -415,12 +415,18 @@ final class BulbKitTests: XCTestCase {
         let vm = BulbViewModel(startBackgroundTick: false)
         let second = try XCTUnwrap(vm.simTransport.bulb(for: "sim-2"))
         let initial = try second.state().brightness
+        let mode = try second.state().mode
+        // An unconfirmed edit must not follow the user to a bulb with the old mode.
+        await vm.sendCommandNow(.recallPreset(slot: 1))
+        XCTAssertEqual(vm.state.mode, mode)
+        vm.setSolidColor(.black)
         vm.setBrightness(42)
         vm.selectSimDevice("sim-2")
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(vm.activeDeviceId, "sim-2")
         XCTAssertEqual(vm.selectedTab, .patterns)
         XCTAssertEqual(vm.state.brightness, initial)
+        XCTAssertEqual(vm.state.mode, mode)
         XCTAssertEqual(try second.state().brightness, initial)
     }
 

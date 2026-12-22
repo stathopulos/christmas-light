@@ -1137,7 +1137,12 @@ impl AppController {
             }
             self.playhead = next;
         }
-        let frame = self.model.active_device().render_frame(ts);
+        let device = self.model.active_device();
+        let frame = if next.is_some() {
+            device.render_preview(ts)
+        } else {
+            device.render_frame(ts)
+        };
         if self.last_frame != Some(frame) {
             canvas::render_bulb_canvas(
                 &self.canvas,
@@ -1375,6 +1380,7 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         let app_c = Rc::clone(app);
         let cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
             let mut ctrl = app_c.borrow_mut();
+            ctrl.model.active_device_mut().forget_unconfirmed();
             ctrl.show_toast(&msg);
         });
         let _ = Reflect::set(&cbs, &JsValue::from_str("onBleError"), cb.as_ref());
@@ -1413,7 +1419,8 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         let app_c = Rc::clone(app);
         let cb = Closure::<dyn FnMut(String)>::new(move |json: String| {
             let mut ctrl = app_c.borrow_mut();
-            if ctrl.model.on_ws_devices_json(&json).is_ok() {
+            let now = now_ms(&ctrl.window);
+            if ctrl.model.on_ws_devices_json(&json, now).is_ok() {
                 ctrl.sync_ui();
             }
         });
@@ -1449,7 +1456,8 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         let app_c = Rc::clone(app);
         let cb = Closure::<dyn FnMut(String)>::new(move |json: String| {
             let mut ctrl = app_c.borrow_mut();
-            ctrl.model.on_ws_text_result_json(&json);
+            let now = now_ms(&ctrl.window);
+            ctrl.model.on_ws_text_result_json(&json, now);
             ctrl.sync_ui();
         });
         let _ = Reflect::set(&cbs, &JsValue::from_str("onWsTextResult"), cb.as_ref());

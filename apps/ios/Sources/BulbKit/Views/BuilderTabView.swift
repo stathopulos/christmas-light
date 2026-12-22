@@ -53,7 +53,7 @@ struct BuilderTabView: View {
         if viewModel.sequenceStops.indices.contains(index) {
             let stop = viewModel.sequenceStops[index]
             HStack {
-                Text("\(viewModel.sequenceStops.count) steps · \(viewModel.loopSeconds, specifier: "%.1f") s loop")
+                Text("\(viewModel.sequenceStops.count) \(viewModel.sequenceStops.count == 1 ? "step" : "steps") · \(viewModel.loopSeconds, specifier: "%.1f") s loop")
                     .foregroundStyle(BulbTheme.muted)
                 Spacer()
                 Button { viewModel.addSequenceStop() } label: {

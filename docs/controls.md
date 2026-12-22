@@ -25,7 +25,7 @@ The same [commands](protocol.md#3-shared-text-command-interface) work in the con
 
 ```sh
 bulb color hsv 30 255 255
-bulb color '#ff1e0020'
+bulb color "#ff1e0020"
 bulb custom sequence snap 500 blush sky lavender black
 bulb custom sequence fade 1000 peach@400 seafoam sky@1600
 ```

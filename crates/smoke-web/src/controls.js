@@ -29,7 +29,7 @@ window.addEventListener("TrunkApplicationStarted", () => {
   click("tab-patterns");
   click("pat-christmas");
   check(state().mode.pattern === "christmas", "Holiday did not start");
-  check(element("sl-pat-intensity").type === "range", "Missing fade control");
+  check(element("label-pat-intensity").textContent === "Fade sharpness" && element("sl-pat-intensity").checkVisibility(), "Missing fade control");
   click("btn-presets");
   click("slot-7");
   const loop = state().mode.custom;

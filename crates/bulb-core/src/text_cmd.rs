@@ -720,6 +720,7 @@ fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
                 ..Rgbw::from_bulb_hsv(hue, byte(&tokens[2])?, byte(&tokens[3])?)
             })
         }
+        ("kelvin" | "k", _) => Err("usage: color kelvin <1800-6500>".to_string()),
         ("hsv", _) => Err("usage: color hsv H S V [W]".to_string()),
         (_, 1) => parse_single_color(&tokens[0]),
         (_, 3 | 4) => Ok(Rgbw::new(

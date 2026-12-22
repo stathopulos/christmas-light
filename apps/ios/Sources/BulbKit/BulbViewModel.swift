@@ -109,6 +109,7 @@ public final class BulbViewModel: ObservableObject {
     private var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
     /// Last confirmed mode, then edits awaiting an echo.
     private var unconfirmed: [LightMode] = []
+    private var lastEdit = Date.distantPast
     private let debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
     @Published private var localIdentifyUntil: Date?
     private var localFadeStart: Date?
@@ -220,13 +221,16 @@ public final class BulbViewModel: ObservableObject {
             merged.activePreset = state.activePreset
         }
         // Echoes arrive in order and can lag behind quick edits. Keep the newest
-        // until the bulb confirms it. Follow a mode this app didn't send.
-        if let index = unconfirmed.firstIndex(of: next.mode) {
+        // until the bulb confirms it. Follow a mode this app didn't send, or any
+        // mode once an echo is long overdue because its write was lost.
+        if Date().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: next.mode) {
             unconfirmed.removeFirst(index)
             if unconfirmed.count > 1 {
                 merged.mode = state.mode
                 merged.activePreset = state.activePreset
             }
+        } else {
+            unconfirmed = [next.mode]
         }
         let modeChanged = merged.mode != state.mode
         self.state = merged
@@ -239,7 +243,6 @@ public final class BulbViewModel: ObservableObject {
     /// Device changes and preset recalls select the relevant editor. Repeated state
     /// notifications must leave browsing and the independent color drafts alone.
     private func openActiveMode() {
-        unconfirmed = [state.mode]
         switch state.mode {
         case let .solid(color):
             if color.whiteTemperature != nil {
@@ -390,12 +393,23 @@ public final class BulbViewModel: ObservableObject {
 
     private func trackEdits(_ writes: [BulbCommand]) {
         for command in writes {
+            let mode: LightMode
             switch command {
-            case let .setSolidColor(color): unconfirmed.append(.solid(color: color))
-            case let .setBuiltinPattern(pattern, params): unconfirmed.append(.builtin(pattern: pattern, params: params))
-            case let .setCustomPattern(custom): unconfirmed.append(.custom(custom: custom))
-            case .recallPreset: unconfirmed = [state.mode]
-            default: break
+            case let .setSolidColor(color): mode = .solid(color: color)
+            case let .setBuiltinPattern(pattern, params): mode = .builtin(pattern: pattern, params: params)
+            case let .setCustomPattern(custom): mode = .custom(custom: custom)
+            case let .recallPreset(slot):
+                guard presets.indices.contains(Int(slot)), presets[Int(slot)].occupied else {
+                    // Only the bulb knows what this slot holds.
+                    unconfirmed = []
+                    continue
+                }
+                mode = presets[Int(slot)].mode
+            default: continue
+            }
+            if unconfirmed.last != mode {
+                unconfirmed.append(mode)
+                lastEdit = Date()
             }
         }
     }
@@ -414,7 +428,7 @@ public final class BulbViewModel: ObservableObject {
             }
         } catch {
             lastError = error.localizedDescription
-            unconfirmed = [state.mode]
+            unconfirmed = [] // Let the bulb's next state replace the failed edit.
         }
     }
 
@@ -737,6 +751,7 @@ public final class BulbViewModel: ObservableObject {
         consoleHistory.removeAll()
         activeTransportKind = .simulator
         activeDeviceId = id
+        unconfirmed = []
         do {
             try simTransport.connect(deviceId: id)
             localIdentifyUntil = nil
@@ -781,6 +796,7 @@ public final class BulbViewModel: ObservableObject {
             state = wsTransport.cachedState(for: id) ?? BulbState(name: "Simulator hub")
             telemetry = wsTransport.cachedTelemetry(for: id) ?? DeviceTelemetry()
         }
+        unconfirmed = [state.mode]
         openActiveMode()
         lastError = nil
     }
