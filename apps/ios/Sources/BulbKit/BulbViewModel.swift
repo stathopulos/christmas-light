@@ -110,6 +110,7 @@ public final class BulbViewModel: ObservableObject {
     /// Last confirmed mode, then edits awaiting an echo.
     private var unconfirmed: [LightMode] = []
     private var lastEdit = Date.distantPast
+    private var lastStateRequest = Date.distantPast
     private let debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
     @Published private var localIdentifyUntil: Date?
     private var localFadeStart: Date?
@@ -205,8 +206,11 @@ public final class BulbViewModel: ObservableObject {
 
     private func applyIncomingTelemetry(_ next: DeviceTelemetry) {
         self.telemetry = next
-        if unconfirmed.count > 1, Date().timeIntervalSince(lastEdit) >= 2 {
-            // The bulb only reports changes. Ask again when an edit's echo never came.
+        // The bulb only reports changes. Ask again when an edit's echo never came.
+        // Each request also returns telemetry, so space them out.
+        let now = Date()
+        if unconfirmed.count > 1, now.timeIntervalSince(lastEdit) >= 2, now.timeIntervalSince(lastStateRequest) >= 0.5 {
+            lastStateRequest = now
             sendCommand(.requestState)
         }
         if next.isSleeping || (state.power && next.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
