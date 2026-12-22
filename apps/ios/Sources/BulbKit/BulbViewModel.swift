@@ -207,7 +207,6 @@ public final class BulbViewModel: ObservableObject {
         self.telemetry = next
         if unconfirmed.count > 1, Date().timeIntervalSince(lastEdit) >= 2 {
             // The bulb only reports changes. Ask again when an edit's echo never came.
-            unconfirmed = Array(unconfirmed.prefix(1))
             sendCommand(.requestState)
         }
         if next.isSleeping || (state.power && next.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
@@ -396,6 +395,7 @@ public final class BulbViewModel: ObservableObject {
     private func trackEdits(_ writes: [BulbCommand]) {
         for command in writes {
             let mode: LightMode
+            var recall = false
             switch command {
             case let .setSolidColor(color): mode = .solid(color: color)
             case let .setBuiltinPattern(pattern, params): mode = .builtin(pattern: pattern, params: params)
@@ -407,9 +407,10 @@ public final class BulbViewModel: ObservableObject {
                     continue
                 }
                 mode = presets[Int(slot)].mode
+                recall = true // It can change brightness while keeping the mode.
             default: continue
             }
-            if unconfirmed.last != mode {
+            if recall || unconfirmed.last != mode {
                 unconfirmed.append(mode)
                 lastEdit = Date()
             }

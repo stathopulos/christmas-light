@@ -184,7 +184,7 @@ final class BulbKitTests: XCTestCase {
 
         // Color utilities from Rust
         let swatches = BulbCoreBridge.paletteSwatches()
-        XCTAssertEqual(swatches.count, 18)
+        XCTAssertEqual(swatches[17], Rgbw(r: 60, g: 0, b: 156, w: 162))
 
         let warmK = BulbCoreBridge.kelvinToRgbw(2000)
         let coolK = BulbCoreBridge.kelvinToRgbw(6200)

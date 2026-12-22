@@ -263,6 +263,8 @@ impl BulbDevice {
         } = &mut self.backend
         {
             let previous = state.mode;
+            // A recall can change brightness while keeping the mode.
+            let mut track = false;
             match cmd {
                 Command::SetPower { on } => {
                     state.power = on;
@@ -342,6 +344,7 @@ impl BulbDevice {
                             state.active_preset = Some(slot);
                             state.power = true;
                             telemetry.is_sleeping = false;
+                            track = true;
                         } else {
                             // Only the bulb knows what this slot holds.
                             unconfirmed.truncate(1);
@@ -359,7 +362,7 @@ impl BulbDevice {
                 }
                 Command::RequestState => {}
             }
-            if state.mode != previous {
+            if track || state.mode != previous {
                 if unconfirmed.is_empty() {
                     unconfirmed.push(previous);
                 }
@@ -741,12 +744,12 @@ impl AppModel {
 
     /// The bulb only reports changes. Ask again when an edit's echo never came.
     pub fn request_overdue_state(&mut self, now_ms: f64) -> Option<OutAction> {
-        match &mut self.active_device_mut().backend {
+        match &self.active_device().backend {
             BulbBackend::Remote {
                 unconfirmed,
                 edited_ms,
                 ..
-            } if unconfirmed.len() > 1 && now_ms - *edited_ms >= 2000.0 => unconfirmed.truncate(1),
+            } if unconfirmed.len() > 1 && now_ms - edited_ms >= 2000.0 => {}
             _ => return None,
         }
         self.dispatch_command(Command::RequestState, now_ms).ok()?.1
@@ -1703,6 +1706,20 @@ mod tests {
         assert_ne!(recalled.brightness, brightness);
         notify(&mut m, &before_recall, 1.0);
         assert_eq!(m.active_state(), recalled);
+        // So does a recall of the mode that was just sent.
+        let echo = snapshot(&m);
+        notify(&mut m, &echo, 1.0);
+        m.pattern_target = Some(ColorTarget::Accent);
+        let first = edit(&mut m, 50);
+        m.dispatch_command(Command::SetBrightness { brightness }, 0.0)
+            .unwrap();
+        let second = edit(&mut m, 100);
+        m.dispatch_command(Command::RecallPreset { slot: 0 }, 0.0)
+            .unwrap();
+        for echo in [first, second] {
+            notify(&mut m, &echo, 1.0);
+            assert_eq!(m.active_state(), recalled);
+        }
 
         // A lost write can't hide the bulb's real state for long. The first state
         // is held back, so the app has to ask for another.

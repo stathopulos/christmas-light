@@ -260,7 +260,7 @@ impl BuiltinPattern {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PatternParams {
-    /// Animation speed (`0..=255`, 128 = nominal).
+    /// Animation speed (`0..=255`, 116 = 1.0x).
     pub speed: u8,
     /// Effect depth / flicker / sparkle density / spread (`0..=255`).
     pub intensity: u8,
