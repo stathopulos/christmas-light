@@ -230,6 +230,7 @@ impl AppController {
         if self.last_device != self.model.active_id {
             self.last_device.clone_from(&self.model.active_id);
             self.slider_touch = None;
+            self.hsv_edit = None;
             self.model.console_lines.clear();
             self.model.console_dirty = true;
             self.model.cmd_history.clear();
@@ -453,6 +454,12 @@ impl AppController {
             self.pressed(&format!("picker-{id}"), m == mode);
             self.el(&format!("input-{id}")).set_hidden(m != mode);
         }
+        // A half-typed hex value belongs to the bulb and color it was typed for.
+        let typing_hex = self.hsv_edit.is_some_and(|(t, ..)| t == target)
+            && self
+                .document
+                .query_selector("#hex-form:focus-within")
+                .is_ok_and(|form| form.is_some());
         if !self
             .hsv_edit
             .is_some_and(|(t, c, _)| (t, c) == (target, color))
@@ -477,13 +484,8 @@ impl AppController {
                 );
             }
             PickerMode::Rgbw => {
-                let field = self.input("hex-color");
-                if self
-                    .document
-                    .active_element()
-                    .is_none_or(|el| el.id() != "hex-color")
-                {
-                    field.set_value(&rgbw_hex(color));
+                if !typing_hex {
+                    self.input("hex-color").set_value(&rgbw_hex(color));
                 }
                 for (id, value) in [("red", color.r), ("green", color.g), ("blue", color.b)] {
                     self.range(id, value.into(), &value.to_string());
@@ -1154,6 +1156,9 @@ impl AppController {
         }
         if ts - self.last_sync_ms >= 500.0 {
             self.last_sync_ms = ts;
+            if let Some(action) = self.model.request_overdue_state(ts) {
+                execute_out_action(action);
+            }
             if self.last_status != Some(self.status())
                 || self
                     .dialog()
@@ -1375,14 +1380,19 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         app.borrow_mut()._closures.push(cb.into_js_value());
     }
 
-    // onBleError(msg)
+    // onBleError(msg, id of the bulb whose write failed)
     {
         let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
-            let mut ctrl = app_c.borrow_mut();
-            ctrl.model.active_device_mut().forget_unconfirmed();
-            ctrl.show_toast(&msg);
-        });
+        let cb = Closure::<dyn FnMut(String, Option<String>)>::new(
+            move |msg: String, id: Option<String>| {
+                let mut ctrl = app_c.borrow_mut();
+                let mut devices = ctrl.model.devices.iter_mut();
+                if let Some(device) = devices.find(|d| Some(&d.remote_id) == id.as_ref()) {
+                    device.forget_unconfirmed();
+                }
+                ctrl.show_toast(&msg);
+            },
+        );
         let _ = Reflect::set(&cbs, &JsValue::from_str("onBleError"), cb.as_ref());
         app.borrow_mut()._closures.push(cb.into_js_value());
     }

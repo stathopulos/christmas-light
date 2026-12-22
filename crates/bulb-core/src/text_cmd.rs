@@ -829,6 +829,7 @@ fn tokenize(input: &str) -> Vec<String> {
     out
 }
 
+/// With its hardware commands, the firmware prints this from a 2,560-byte buffer.
 pub const HELP_TEXT: &str = "\
 Christmas Bulb text commands:
   status                                  Show state & battery telemetry
@@ -849,17 +850,10 @@ Christmas Bulb text commands:
   ble <command>                           Dump raw BLE GATT hex packet
   sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>
 
-Palette names (usable in color, pattern primary/secondary, custom sequence & paint):
+Color names:
   candlelight, white, frost, red, orange, gold, green, mint, ice, indigo, magenta, pink,
   blush, peach, butter, seafoam, sky, lavender
-  Aliases: warm, warmwhite, candle, cool, coolwhite, w, amber, yellow, pine, cyan, blue, purple, black, off
-
-Examples:
-  color hsv 30 255 255 40
-  color lavender
-  pattern breathe primary=peach secondary=sky
-  custom sequence fade 1200 red@400 blush lavender@2500 speed=160
-  custom paint static all:seafoam 1,1:butter";
+  warm, cool, candle, amber, yellow, pine, cyan, blue, purple, black, off";
 
 #[cfg(test)]
 mod tests {

@@ -242,7 +242,10 @@ impl BulbDevice {
         match sent.filter(|_| now_ms - *edited_ms < 2000.0) {
             Some(i) => {
                 unconfirmed.drain(..i);
-                if unconfirmed.len() > 1 {
+                // The bulb's copy of a recalled preset can differ from ours.
+                let recalled =
+                    next.active_preset.is_some() && next.active_preset == state.active_preset;
+                if unconfirmed.len() > 1 && !recalled {
                     next.mode = state.mode;
                     next.active_preset = state.active_preset;
                 }
@@ -745,6 +748,21 @@ impl AppModel {
             },
             LightMode::Builtin { .. } => {}
         }
+    }
+
+    /// The bulb only reports changes. Ask again when an edit's echo never came.
+    pub fn request_overdue_state(&mut self, now_ms: f64) -> Option<OutAction> {
+        let device = self.active_device_mut();
+        match &device.backend {
+            BulbBackend::Remote {
+                unconfirmed,
+                edited_ms,
+                ..
+            } if unconfirmed.len() > 1 && now_ms - edited_ms >= 2000.0 => {}
+            _ => return None,
+        }
+        device.forget_unconfirmed();
+        self.dispatch_command(Command::RequestState, now_ms).ok()?.1
     }
 
     /// Encode `cmd` into binary GATT bytes, apply to the active bulb (directly via GATT for local sim,
@@ -1694,12 +1712,16 @@ mod tests {
         notify(&mut m, &before_recall, 1.0);
         assert_eq!(m.active_state().mode, saved);
 
-        // A lost write can't hide the bulb's real state for long.
+        // A lost write can't hide the bulb's real state for long. The first state
+        // is held back, so the app has to ask for another.
         let confirmed = snapshot(&m);
         notify(&mut m, &confirmed, 1.0);
         m.pattern_target = Some(ColorTarget::Accent);
         edit(&mut m, 25);
-        notify(&mut m, &confirmed, 3000.0);
+        notify(&mut m, &confirmed, 1000.0);
+        assert!(m.request_overdue_state(1000.0).is_none());
+        assert!(m.request_overdue_state(3000.0).is_some());
+        notify(&mut m, &confirmed, 3001.0);
         assert_eq!(m.active_state().mode, saved);
     }
 

@@ -47,9 +47,9 @@
     return new Uint8Array(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
   }
 
-  function emitBleError(err) {
+  function emitBleError(err, id) {
     const msg = err && err.message ? err.message : String(err || "BLE error");
-    invokeAsync(callbacks.onBleError, msg);
+    invokeAsync(callbacks.onBleError, msg, id);
   }
 
   async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid) {
@@ -178,7 +178,7 @@
         await writeCharacteristic(entry.cmdChar, payload);
       }
     } catch (err) {
-      emitBleError(err);
+      emitBleError(err, entry.id);
     } finally {
       entry.writing = false;
       if (entry.writeQueue.length > 0 && !entry.manualDisconnect) {
