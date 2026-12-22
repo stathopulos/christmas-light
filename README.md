@@ -34,11 +34,16 @@ nix develop .#web
 cd crates/bulb-web && trunk serve --locked
 ```
 
-For a CLI demo: `nix run .#headless -- --state-file none status`. See [docs/builds.md](docs/builds.md) for Nix setup, downloads, and iPhone builds.
+CLI demo
+```sh
+nix run .#headless -- --state-file none status
+```
+
+See [docs/builds.md](docs/builds.md) for setup, downloads, and iPhone builds.
 
 ## Build and test firmware
 
-Build and test the ESP32-C3 images on x86-64 Linux with [Nix](docs/builds.md#quick-start) (no board required):
+Build and test the ESP32-C3 firmware on Linux(x86-64) with [Nix](docs/builds.md#quick-start) (no board required):
 
 ```sh
 nix build --no-update-lock-file .#firmware
@@ -46,4 +51,4 @@ nix build --no-link --rebuild .#firmware
 nix run .#verify-firmware
 ```
 
-See [docs/firmware.md](docs/firmware.md#production-images) for flashing and board tests.
+See [docs/firmware.md](docs/firmware.md#production-images) for detailed build, flash, and testing instructions.
