@@ -227,7 +227,7 @@ final class BulbKitTests: XCTestCase {
     // MARK: - BulbViewModel State Transitions
 
     @MainActor
-    func testViewModelStateTransitionsAndTextConsole() async {
+    func testViewModelStateTransitionsAndTextConsole() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
 
         // Default active virtual bulb is sim-1 ("Porch Left")
@@ -299,8 +299,9 @@ final class BulbKitTests: XCTestCase {
         vm.removeSequenceStop(at: vm.sequenceStops.count - 1)
         XCTAssertEqual(vm.sequenceStops.count, beforeCount)
 
-        await vm.sendCommandNow(.savePreset(slot: 7))
-        XCTAssertTrue(vm.presets[7].occupied)
+        vm.savePreset(7)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(vm.simTransport.readPresets()?[7].mode, vm.state.mode)
         XCTAssertEqual(vm.state.activePreset, 7)
 
         // Switching pattern during a local fade-out clears the fade overlay cleanly
@@ -334,6 +335,13 @@ final class BulbKitTests: XCTestCase {
             XCTAssertEqual(vm.solidDraft, swatch)
             XCTAssertEqual(vm.whiteDraft, swatch)
         }
+        // A late echo of the first tap must not undo the second or change tabs.
+        vm.setSolidColor(vm.paletteSwatches[0])
+        let late = vm.state
+        vm.setSolidColor(vm.paletteSwatches[2])
+        vm.simTransport.onStateUpdate?(late)
+        XCTAssertEqual(vm.selectedTab, .color)
+        XCTAssertEqual(vm.solidDraft, vm.paletteSwatches[2])
         vm.setWhiteChannel(42)
         XCTAssertEqual(vm.solidDraft, Rgbw(r: 140, g: 170, b: 255, w: 42))
         let hsv = PickerHSV(h: 30, s: 255, v: 255)

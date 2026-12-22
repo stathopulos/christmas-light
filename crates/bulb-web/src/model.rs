@@ -348,6 +348,8 @@ pub struct AppModel {
     pub console_lines: Vec<String>,
     pub console_dirty: bool,
     tick_remainder_ms: f64,
+    /// Last confirmed mode of the active bulb, then remote edits awaiting an echo.
+    unconfirmed: Vec<LightMode>,
     pub last_gatt_hex: String,
     pub cmd_history: Vec<String>,
     pub history_cursor: Option<usize>,
@@ -422,6 +424,7 @@ impl AppModel {
             paint_brush: PALETTE_SWATCHES[3],
             console_dirty: true,
             tick_remainder_ms: 0.0,
+            unconfirmed: Vec::new(),
             console_lines: Vec::new(),
             last_gatt_hex: String::new(),
             cmd_history: Vec::new(),
@@ -630,12 +633,15 @@ impl AppModel {
             let i = self.seq_selected;
             self.seq_stops.copy_within(i + 1..len, i);
             self.seq_len -= 1;
+            // The wire omits unused stops, so a stale one would never match its echo.
+            self.seq_stops[len - 1] = CustomStop::default();
             self.seq_selected = i.min(len - 2);
         }
     }
 
     /// Restore the matching editor on device selection or preset recall.
     pub fn open_active_mode(&mut self) {
+        self.unconfirmed = vec![self.active_state().mode];
         self.pattern_target = None;
         self.sync_drafts_from_active();
         self.active_tab = match self.active_state().mode {
@@ -650,33 +656,6 @@ impl AppModel {
                 ActiveTab::Custom
             }
         };
-    }
-
-    /// An echo can lag behind the next edit from the same drag. Keep the open
-    /// color editor unless the bulb recalled a preset or changed kind of light.
-    fn follow_remote_mode(&mut self, previous: LightMode) {
-        let state = self.active_state();
-        if state.mode == previous {
-            return;
-        }
-        let (tab, target) = (self.active_tab, self.pattern_target);
-        self.open_active_mode();
-        if state.active_preset.is_some() {
-            return;
-        }
-        match (previous, state.mode) {
-            (LightMode::Builtin { pattern: a, .. }, LightMode::Builtin { pattern: b, .. })
-                if a == b =>
-            {
-                self.active_tab = tab;
-                self.pattern_target = target;
-            }
-            (LightMode::Solid { .. }, LightMode::Solid { color }) if tab == ActiveTab::Color => {
-                self.active_tab = tab;
-                self.solid = color;
-            }
-            _ => {}
-        }
     }
 
     fn sync_drafts_from_active(&mut self) {
@@ -750,8 +729,16 @@ impl AppModel {
             }
         };
 
-        if matches!(cmd, Command::RecallPreset { .. }) {
-            self.open_active_mode();
+        match cmd {
+            Command::RecallPreset { .. } => self.open_active_mode(),
+            Command::SetSolidColor { .. }
+            | Command::SetBuiltinPattern { .. }
+            | Command::SetCustomPattern { .. }
+                if out.is_some() =>
+            {
+                self.unconfirmed.push(self.active_state().mode)
+            }
+            _ => {}
         }
         Ok((hex, out))
     }
@@ -825,11 +812,14 @@ impl AppModel {
         {
             match char_kind {
                 "state" => {
-                    let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
-                    let previous = state.mode;
-                    *state = next;
+                    let mut next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
                     if is_active {
-                        self.follow_remote_mode(previous);
+                        keep_newer_edit(&mut self.unconfirmed, state, &mut next);
+                    }
+                    let mode_changed = state.mode != next.mode;
+                    *state = next;
+                    if is_active && mode_changed {
+                        self.open_active_mode();
                     }
                     return Ok(true);
                 }
@@ -900,7 +890,10 @@ impl AppModel {
                     state, telemetry, ..
                 } = &mut existing.backend
                 {
-                    if let Some(s) = decoded_state {
+                    if let Some(mut s) = decoded_state {
+                        if key == self.active_id {
+                            keep_newer_edit(&mut self.unconfirmed, state, &mut s);
+                        }
                         *state = s;
                     } else if let Some(n) = info.name {
                         state.name = BulbName::from_str_trunc(&n);
@@ -945,10 +938,8 @@ impl AppModel {
             self.active_id = self.devices[0].id.clone();
         }
 
-        if self.active_id != previous_id {
+        if self.active_id != previous_id || self.active_state().mode != previous_mode {
             self.open_active_mode();
-        } else {
-            self.follow_remote_mode(previous_mode);
         }
         Ok(incoming_keys.len())
     }
@@ -1188,6 +1179,18 @@ impl WsDeviceInfo {
             .clone()
             .or_else(|| self.device_id.clone())
             .unwrap_or_default()
+    }
+}
+
+/// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
+/// newest edit until the bulb confirms it. Follow a mode this app didn't send.
+fn keep_newer_edit(unconfirmed: &mut Vec<LightMode>, local: &BulbState, next: &mut BulbState) {
+    if let Some(i) = unconfirmed.iter().position(|mode| *mode == next.mode) {
+        unconfirmed.drain(..i);
+        if unconfirmed.len() > 1 {
+            next.mode = local.mode;
+            next.active_preset = local.active_preset;
+        }
     }
 }
 
@@ -1612,23 +1615,25 @@ mod tests {
             assert_eq!(model.picker_target(), Some((ColorTarget::Solid, color)));
             assert_eq!(model.white, color);
         }
-        // The echo of an earlier edit must not close the editor during a drag.
-        let edit_then_echo_first = |model: &mut AppModel, target| {
-            let mut buf = [0; MAX_PACKET_LEN];
-            let mut len = 0;
-            for w in [200, 100] {
+        // A late echo must not undo the next edit or close the editor.
+        let edit_then_echo_first = |model: &mut AppModel| {
+            let (target, _) = model.picker_target().unwrap();
+            let echoes = [200, 100].map(|w| {
                 let cmd = model.edit_color(Rgbw::new(0, 0, 0, w)).unwrap();
                 model.dispatch_command(cmd, 0.0).unwrap();
-                if w == 200 {
-                    len = encode_state(&model.active_state(), &mut buf).unwrap();
-                }
+                let mut buf = [0; MAX_PACKET_LEN];
+                let n = encode_state(&model.active_state(), &mut buf).unwrap();
+                buf[..n].to_vec()
+            });
+            for echo in echoes {
+                model
+                    .on_gatt_notify(TransportKind::Ble, "bulb", "state", &echo, 1.0)
+                    .unwrap();
+                let newest = Rgbw::new(0, 0, 0, 100);
+                assert_eq!(model.picker_target(), Some((target, newest)));
             }
-            model
-                .on_gatt_notify(TransportKind::Ble, "bulb", "state", &buf[..len], 1.0)
-                .unwrap();
-            assert_eq!(model.picker_target().unwrap().0, target);
         };
-        edit_then_echo_first(&mut model, ColorTarget::Solid);
+        edit_then_echo_first(&mut model);
         let pattern = BuiltinPattern::Fire;
         let params = pattern.default_params();
         model
@@ -1636,7 +1641,21 @@ mod tests {
             .unwrap();
         model.active_tab = ActiveTab::Patterns;
         model.pattern_target = Some(ColorTarget::Accent);
-        edit_then_echo_first(&mut model, ColorTarget::Accent);
+        edit_then_echo_first(&mut model);
+        // Another client's change still opens the matching editor.
+        let mut state = model.active_state();
+        state.mode = LightMode::Solid {
+            color: PALETTE_SWATCHES[3],
+        };
+        let mut buf = [0; MAX_PACKET_LEN];
+        let n = encode_state(&state, &mut buf).unwrap();
+        model
+            .on_gatt_notify(TransportKind::Ble, "bulb", "state", &buf[..n], 1.0)
+            .unwrap();
+        assert_eq!(
+            model.picker_target(),
+            Some((ColorTarget::Solid, PALETTE_SWATCHES[3]))
+        );
 
         model.active_tab = ActiveTab::Custom;
         model.build_sub_mode = BuildSubMode::Paint3x3;

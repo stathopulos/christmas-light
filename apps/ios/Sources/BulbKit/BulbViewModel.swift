@@ -107,6 +107,8 @@ public final class BulbViewModel: ObservableObject {
     private let clockStart = Date()
     private var connectionTask: Task<Void, Never>?
     private var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
+    /// Last confirmed mode, then edits awaiting an echo.
+    private var unconfirmed: [LightMode] = []
     private let debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
     @Published private var localIdentifyUntil: Date?
     private var localFadeStart: Date?
@@ -133,6 +135,7 @@ public final class BulbViewModel: ObservableObject {
             self.paintLeds = leds
         }
         self.simDevices = sim.devices
+        self.unconfirmed = [state.mode]
 
         wireTransportCallbacks()
     }
@@ -216,6 +219,15 @@ public final class BulbViewModel: ObservableObject {
             merged.mode = state.mode
             merged.activePreset = state.activePreset
         }
+        // Echoes arrive in order and can lag behind quick edits. Keep the newest
+        // until the bulb confirms it. Follow a mode this app didn't send.
+        if let index = unconfirmed.firstIndex(of: next.mode) {
+            unconfirmed.removeFirst(index)
+            if unconfirmed.count > 1 {
+                merged.mode = state.mode
+                merged.activePreset = state.activePreset
+            }
+        }
         let modeChanged = merged.mode != state.mode
         self.state = merged
         if !merged.power || (merged.power && !telemetry.isSleeping && telemetry.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
@@ -227,6 +239,7 @@ public final class BulbViewModel: ObservableObject {
     /// Device changes and preset recalls select the relevant editor. Repeated state
     /// notifications must leave browsing and the independent color drafts alone.
     private func openActiveMode() {
+        unconfirmed = [state.mode]
         switch state.mode {
         case let .solid(color):
             if color.whiteTemperature != nil {
@@ -353,11 +366,13 @@ public final class BulbViewModel: ObservableObject {
         if let key = debounceKey {
             pendingWrites.removeValue(forKey: key)?.task.cancel()
         }
+        if debounceKey == nil { trackEdits(writes) }
         let task = Task { [weak self] in
             if let key = debounceKey {
                 try? await Task.sleep(nanoseconds: self?.debounceNanoseconds ?? 55_000_000)
                 guard !Task.isCancelled else { return }
                 self?.pendingWrites[key] = nil
+                self?.trackEdits(writes)
             }
             await self?.dispatchGatt(writes, kind: kind, id: id)
         }
@@ -368,7 +383,21 @@ public final class BulbViewModel: ObservableObject {
 
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     public func sendCommandNow(_ command: BulbCommand) async {
-        await dispatchGatt(orderedWrites(for: command), kind: activeTransportKind, id: activeDeviceId)
+        let writes = orderedWrites(for: command)
+        trackEdits(writes)
+        await dispatchGatt(writes, kind: activeTransportKind, id: activeDeviceId)
+    }
+
+    private func trackEdits(_ writes: [BulbCommand]) {
+        for command in writes {
+            switch command {
+            case let .setSolidColor(color): unconfirmed.append(.solid(color: color))
+            case let .setBuiltinPattern(pattern, params): unconfirmed.append(.builtin(pattern: pattern, params: params))
+            case let .setCustomPattern(custom): unconfirmed.append(.custom(custom: custom))
+            case .recallPreset: unconfirmed = [state.mode]
+            default: break
+            }
+        }
     }
 
     private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String) async {
@@ -385,6 +414,7 @@ public final class BulbViewModel: ObservableObject {
             }
         } catch {
             lastError = error.localizedDescription
+            unconfirmed = [state.mode]
         }
     }
 
