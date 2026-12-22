@@ -529,7 +529,10 @@ impl AppController {
         self.el("paint-playback").set_hidden(seq);
         let playing = model.playing_custom();
         self.text("apply-custom", if playing { "Stop" } else { "Play" });
-        self.pressed("apply-custom", playing);
+        let _ = self
+            .el("apply-custom")
+            .class_list()
+            .toggle_with_force("playing", playing);
         if seq {
             let len = model.seq_len as usize;
             let mut total = 0u32;
@@ -576,8 +579,15 @@ impl AppController {
             self.disable("step-left", model.seq_selected == 0);
             self.disable("step-right", model.seq_selected + 1 == len);
             let stop = model.seq_stops[model.seq_selected];
-            self.input("sl-seq-dur")
-                .set_max(&stop.duration_ds.max(100).to_string());
+            // Shrinking the range under the pointer would run away with a long step.
+            let slider = self.input("sl-seq-dur");
+            let step = model.seq_selected.to_string();
+            let mut max = stop.duration_ds.max(100);
+            if slider.get_attribute("data-step").as_ref() == Some(&step) {
+                max = max.max(slider.max().parse().unwrap_or(max));
+            }
+            let _ = slider.set_attribute("data-step", &step);
+            slider.set_max(&max.to_string());
             self.range(
                 "seq-dur",
                 stop.duration_ds,

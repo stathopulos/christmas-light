@@ -297,8 +297,8 @@ footer button + button::before {
 .step-actions button { background: var(--raised); font-size: 13px; }
 .step-actions button:disabled, #add-stop:disabled { opacity: .55; }
 #step-left svg { transform: rotate(180deg); }
-#apply-custom[aria-pressed=true] { color: var(--warm); }
-#apply-custom[aria-pressed=true]::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+#apply-custom.playing { color: var(--warm); }
+#apply-custom.playing::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
 .choices { background: #ffffff0a; padding: 3px; margin: 10px 0; border-radius: 14px; }
 .choices button[aria-pressed=true] { background: var(--pressed); color: var(--text); }
 .paint-tools { margin-block: 20px; display: flex; justify-content: center; align-items: center; gap: 24px; }

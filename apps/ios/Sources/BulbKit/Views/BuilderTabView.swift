@@ -2,6 +2,8 @@ import SwiftUI
 
 struct BuilderTabView: View {
     @ObservedObject var viewModel: BulbViewModel
+    // Hold the range during a drag so a long step doesn't run away from the thumb.
+    @State private var lengthLimit: UInt16 = 100
 
     var body: some View {
         VStack(spacing: 16) {
@@ -80,10 +82,12 @@ struct BuilderTabView: View {
             }
             .buttonStyle(ControlButtonStyle())
             .minimumScaleFactor(0.75)
-            BulbSlider("Step duration", value: Double(stop.durationDs), in: 1...Double(max(100, stop.durationDs)),
+            BulbSlider("Step duration", value: Double(stop.durationDs), in: 1...Double(max(lengthLimit, stop.durationDs)),
                        readout: String(format: "%.1f s", Double(stop.durationDs) / 10)) {
                 viewModel.updateSelectedStopDuration(ds: UInt16($0))
             }
+            .onChange(of: index, initial: true) { lengthLimit = max(100, stop.durationDs) }
+            .onChange(of: stop.durationDs) { lengthLimit = max(lengthLimit, stop.durationDs) }
             HStack(spacing: 20) {
                 Button("Rest") { viewModel.updateSelectedStopColor(.black) }
                 Button("Match all lengths") { viewModel.matchStepLengths() }

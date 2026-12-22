@@ -652,6 +652,33 @@ impl AppModel {
         };
     }
 
+    /// An echo can lag behind the next edit from the same drag. Keep the open
+    /// color editor unless the bulb recalled a preset or changed kind of light.
+    fn follow_remote_mode(&mut self, previous: LightMode) {
+        let state = self.active_state();
+        if state.mode == previous {
+            return;
+        }
+        let (tab, target) = (self.active_tab, self.pattern_target);
+        self.open_active_mode();
+        if state.active_preset.is_some() {
+            return;
+        }
+        match (previous, state.mode) {
+            (LightMode::Builtin { pattern: a, .. }, LightMode::Builtin { pattern: b, .. })
+                if a == b =>
+            {
+                self.active_tab = tab;
+                self.pattern_target = target;
+            }
+            (LightMode::Solid { .. }, LightMode::Solid { color }) if tab == ActiveTab::Color => {
+                self.active_tab = tab;
+                self.solid = color;
+            }
+            _ => {}
+        }
+    }
+
     fn sync_drafts_from_active(&mut self) {
         match self.active_state().mode {
             LightMode::Solid { color } if white_temperature(color).is_some() => self.white = color,
@@ -799,10 +826,10 @@ impl AppModel {
             match char_kind {
                 "state" => {
                     let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
-                    let mode_changed = state.mode != next.mode;
+                    let previous = state.mode;
                     *state = next;
-                    if is_active && mode_changed {
-                        self.open_active_mode();
+                    if is_active {
+                        self.follow_remote_mode(previous);
                     }
                     return Ok(true);
                 }
@@ -918,8 +945,10 @@ impl AppModel {
             self.active_id = self.devices[0].id.clone();
         }
 
-        if self.active_id != previous_id || self.active_state().mode != previous_mode {
+        if self.active_id != previous_id {
             self.open_active_mode();
+        } else {
+            self.follow_remote_mode(previous_mode);
         }
         Ok(incoming_keys.len())
     }
@@ -1583,6 +1612,32 @@ mod tests {
             assert_eq!(model.picker_target(), Some((ColorTarget::Solid, color)));
             assert_eq!(model.white, color);
         }
+        // The echo of an earlier edit must not close the editor during a drag.
+        let edit_then_echo_first = |model: &mut AppModel, target| {
+            let mut buf = [0; MAX_PACKET_LEN];
+            let mut len = 0;
+            for w in [200, 100] {
+                let cmd = model.edit_color(Rgbw::new(0, 0, 0, w)).unwrap();
+                model.dispatch_command(cmd, 0.0).unwrap();
+                if w == 200 {
+                    len = encode_state(&model.active_state(), &mut buf).unwrap();
+                }
+            }
+            model
+                .on_gatt_notify(TransportKind::Ble, "bulb", "state", &buf[..len], 1.0)
+                .unwrap();
+            assert_eq!(model.picker_target().unwrap().0, target);
+        };
+        edit_then_echo_first(&mut model, ColorTarget::Solid);
+        let pattern = BuiltinPattern::Fire;
+        let params = pattern.default_params();
+        model
+            .dispatch_command(Command::SetBuiltinPattern { pattern, params }, 0.0)
+            .unwrap();
+        model.active_tab = ActiveTab::Patterns;
+        model.pattern_target = Some(ColorTarget::Accent);
+        edit_then_echo_first(&mut model, ColorTarget::Accent);
+
         model.active_tab = ActiveTab::Custom;
         model.build_sub_mode = BuildSubMode::Paint3x3;
         assert!(model.edit_color(Rgbw::BLACK).is_none());
