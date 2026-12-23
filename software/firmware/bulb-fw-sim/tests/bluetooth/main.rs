@@ -1,0 +1,438 @@
+//! The firmware's Bluetooth server, against a simulated radio and clients that share no code with
+//! it.
+
+mod client;
+mod radio;
+mod sim;
+
+use bulb_client::BulbController;
+use bulb_core::*;
+use bulb_fw_core::parse_advertising_packets;
+use client::*;
+use embassy_time::{Duration, Instant, Timer};
+use sim::simulate;
+
+const SECOND: Duration = Duration::from_secs(1);
+/// Long enough for a change to reach a client. The server looks for changes every 120 ms.
+const SOON: Duration = Duration::from_millis(250);
+
+fn name(text: &str) -> Command {
+    Command::SetName {
+        name: BulbName::from_str_trunc(text),
+    }
+}
+
+/// The two commands that lead to the longest state packet.
+fn longest_state() -> [Command; 2] {
+    let custom = CustomPattern::Sequence {
+        stops: std::array::from_fn(|i| CustomStop {
+            color: Rgbw::new(i as u8, 2, 3, 4),
+            duration_ds: 10,
+        }),
+        len: MAX_CUSTOM_STOPS as u8,
+        transition: TransitionMode::Fade,
+        speed: 100,
+    };
+    [
+        Command::SetCustomPattern { custom },
+        name("Twenty-four letters long"),
+    ]
+}
+
+#[test]
+fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let found = phone.scan(SECOND).await.expect("an advertisement");
+        assert_eq!(found.address, sim::BULB_ADDRESS);
+        let found = parse_advertising_packets(&found.data, &found.scan_response).unwrap();
+        // Discoverable, and Bluetooth LE only.
+        assert_eq!(found.flags, Some(0x06));
+        let service = protocol::SERVICE_UUID_BYTES;
+        assert_eq!(found.service_uuid_be, Some(service));
+        assert_eq!(found.local_name, Some(BulbState::default().name));
+
+        phone.connect().await;
+        let services = phone.discover().await;
+        let bulb = services.iter().find(|s| s.uuid == SERVICE_UUID).unwrap();
+        let characteristics: Vec<_> = bulb
+            .characteristics
+            .iter()
+            .map(|c| (c.uuid.as_str(), c.properties, c.settings.is_some()))
+            .collect();
+        let write = CAN_WRITE | CAN_WRITE_WITHOUT_RESPONSE;
+        let notify = CAN_READ | CAN_NOTIFY;
+        assert_eq!(
+            characteristics,
+            [
+                (CHAR_COMMAND_UUID, write, false),
+                (CHAR_STATE_UUID, notify, true),
+                (CHAR_TELEMETRY_UUID, notify, true),
+                (CHAR_FRAME_UUID, notify, true),
+            ]
+        );
+    });
+}
+
+#[test]
+fn every_command_changes_the_bulb_and_the_client_hears_about_it() {
+    let sleep = SleepConfig {
+        timer_mins: 90,
+        fade_out_secs: 5,
+        ..SleepConfig::default()
+    };
+    let commands = [
+        Command::SetPower { on: false },
+        Command::SetPower { on: true },
+        Command::SetBrightness { brightness: 77 },
+        Command::SetSolidColor {
+            color: Rgbw::new(1, 2, 3, 4),
+        },
+        Command::SetBuiltinPattern {
+            pattern: BuiltinPattern::Fire,
+            params: BuiltinPattern::Fire.default_params(),
+        },
+        longest_state()[0],
+        Command::SetSleepConfig { sleep },
+        Command::SyncClock {
+            local_minute_of_day: 754,
+            unix_secs: 1_800_000_000,
+        },
+        name("Porch"),
+        Command::SavePreset { slot: 6 },
+        Command::RecallPreset { slot: 1 },
+        Command::Identify,
+        Command::SetPowerLimit { limit_ma: 300 },
+        Command::SetBatteryCapacity { capacity_mah: 2600 },
+        Command::RequestState,
+        Command::SleepNow { fade_out_secs: 0 },
+        Command::Wake,
+    ];
+    simulate(move |sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        phone.notifications(&bulb.state, SOON).await;
+        let mut expected = VirtualBulb::default();
+        for command in commands {
+            expected.apply_command(command);
+            phone.command(&bulb, command).await;
+            let state = phone.notification(&bulb.state, SOON).await;
+            let state = state.unwrap_or_else(|| panic!("no state after {command:?}"));
+            assert_eq!(decode_state(&state), Ok(expected.state), "{command:?}");
+            assert_eq!(phone.read(&bulb.state).await, Ok(state), "{command:?}");
+
+            let telemetry = phone.notification(&bulb.telemetry, SOON).await;
+            let telemetry = telemetry.unwrap_or_else(|| panic!("no telemetry after {command:?}"));
+            let part = |t: DeviceTelemetry| (t.is_sleeping, t.clock_synced, t.local_minute_of_day);
+            assert_eq!(
+                part(decode_telemetry(&telemetry).unwrap()),
+                part(expected.telemetry()),
+                "{command:?}"
+            );
+        }
+        let stats = sim.firmware(|app| app.ble_stats()).await;
+        assert_eq!(stats.commands_received, commands.len() as u32);
+        assert_eq!(stats.command_errors, 0);
+        assert!(stats.connected && !stats.advertising);
+    });
+}
+
+#[test]
+fn telemetry_and_frames_keep_coming() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        let pattern = BuiltinPattern::Rainbow;
+        let params = pattern.default_params();
+        phone
+            .command(&bulb, Command::SetBuiltinPattern { pattern, params })
+            .await;
+        phone.notifications(&bulb.state, SOON).await;
+
+        let mut uptimes = Vec::new();
+        for _ in 0..5 {
+            let value = phone.notification(&bulb.telemetry, SECOND + SOON).await;
+            uptimes.push(decode_telemetry(&value.unwrap()).unwrap().uptime_secs);
+        }
+        assert!(uptimes.windows(2).all(|w| w[1] == w[0] + 1), "{uptimes:?}");
+
+        let mut frames = Vec::new();
+        for _ in 0..5 {
+            let value = phone.notification(&bulb.frame, SOON).await;
+            frames.push(decode_frame(&value.unwrap()).unwrap());
+        }
+        assert!(frames.windows(2).all(|w| w[0] != w[1]), "{frames:?}");
+    });
+}
+
+#[test]
+fn a_change_made_at_the_bulb_reaches_the_client() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        phone.notifications(&bulb.state, SOON).await;
+        for pressed in [true, false] {
+            sim.firmware(|app| app.hal_mut().button_pressed = pressed)
+                .await;
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        let state = phone.notification(&bulb.state, SECOND).await.unwrap();
+        assert!(!decode_state(&state).unwrap().power);
+    });
+}
+
+#[test]
+fn the_command_line_client_works() {
+    simulate(|sim| async move {
+        let client = sim.client(1);
+        let bulb = client.connect_and_subscribe().await;
+        let transport = ClientTransport { client, bulb };
+        let controller = BulbController::connect(Box::new(transport)).await.unwrap();
+        assert!(controller.read_telemetry().await.unwrap().clock_synced);
+        for line in ["name Porch", "brightness 200", "color #1122ff"] {
+            let result = controller.exec_text(line).await.unwrap();
+            assert!(result.ok, "{line}: {}", result.message);
+        }
+        let state = controller.read_state().await.unwrap();
+        assert_eq!(state.name.as_str(), "Porch");
+        assert_eq!(state.brightness, 200);
+        let color = Rgbw::new(0x11, 0x22, 0xFF, 0);
+        assert_eq!(state.mode, LightMode::Solid { color });
+        Timer::after(SOON).await;
+        assert!(controller.read_frame().await.unwrap()[0].b > 0);
+    });
+}
+
+/// iPhones, Macs, Linux and Chrome all raise the MTU, but nothing makes a client do so.
+#[test]
+fn a_client_with_the_default_mtu_can_read_the_longest_state() {
+    simulate(|sim| async move {
+        let client = sim.client(1);
+        client.connect().await;
+        let bulb = client.find_bulb().await;
+        client.subscribe(&bulb.state).await.unwrap();
+        // The bulb does not take a long write in parts, so these commands can't come from here.
+        const REQUEST_NOT_SUPPORTED: u8 = 0x06;
+        const PREPARE_WRITE: u8 = 0x16;
+        let [lo, hi] = bulb.command.handle.to_le_bytes();
+        assert_eq!(
+            client.request(&[PREPARE_WRITE, lo, hi, 0, 0, 1]).await,
+            Err(AttError::Rejected(REQUEST_NOT_SUPPORTED))
+        );
+        for command in longest_state() {
+            sim.apply(command).await;
+        }
+        let value = client.read(&bulb.state).await.unwrap();
+        assert_eq!(value.len(), 99);
+        assert_eq!(decode_state(&value), Ok(sim.state().await));
+
+        // One notification has no room for more. It still says that something changed.
+        let notified = client.notification(&bulb.state, SOON).await.unwrap();
+        assert_eq!(notified, value[..20]);
+    });
+}
+
+#[test]
+fn a_client_that_vanishes_while_notified_can_come_back() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        // Vanish at different points of the exchange.
+        for wait_ms in [0, 7, 45, 130] {
+            let bulb = phone.connect_and_subscribe().await;
+            for brightness in 0..20 {
+                let command = encoded(&Command::SetBrightness { brightness });
+                phone.write_without_response(&bulb.command, &command);
+            }
+            Timer::after(Duration::from_millis(wait_ms)).await;
+            phone.vanish();
+            assert_eq!(phone.scan(SECOND).await, None);
+            assert!(phone.scan(radio::SUPERVISION_TIMEOUT).await.is_some());
+        }
+
+        // Someone else gets nothing that the vanished client asked for.
+        let tablet = sim.client(2);
+        tablet.connect().await;
+        let bulb = tablet.find_bulb().await;
+        assert_eq!(tablet.notification(&bulb.state, SECOND * 3).await, None);
+        tablet.subscribe(&bulb.state).await.unwrap();
+        tablet
+            .command(&bulb, Command::SetBrightness { brightness: 99 })
+            .await;
+        assert!(tablet.notification(&bulb.state, SOON).await.is_some());
+    });
+}
+
+#[test]
+fn a_client_that_vanishes_during_a_write_changes_nothing() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        phone.connect().await;
+        let bulb = phone.find_bulb().await;
+        let before = sim.state().await;
+        let long_command = longest_state()[0];
+        phone.write_first_part(&bulb.command, &encoded(&long_command));
+        Timer::after(SOON).await;
+        phone.vanish();
+        Timer::after(radio::SUPERVISION_TIMEOUT).await;
+
+        let bulb = phone.connect_and_subscribe().await;
+        assert_eq!(sim.state().await, before);
+        // The next write is not taken for the rest of the first.
+        phone.command(&bulb, long_command).await;
+        assert_ne!(sim.state().await, before);
+    });
+}
+
+#[test]
+fn a_second_client_waits_for_the_first_to_leave() {
+    simulate(|sim| async move {
+        let (phone, tablet) = (sim.client(1), sim.client(2));
+        let bulb = phone.connect_and_subscribe().await;
+        assert_eq!(tablet.scan(SECOND * 30).await, None);
+        assert!(phone.read(&bulb.state).await.is_ok());
+
+        phone.disconnect();
+        tablet.connect().await;
+        assert_eq!(phone.scan(SECOND * 30).await, None);
+        let bulb = tablet.find_bulb().await;
+        assert!(tablet.read(&bulb.state).await.is_ok());
+    });
+}
+
+#[test]
+fn a_new_name_shows_up_everywhere() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let advertised = || async {
+            let found = phone.scan(SECOND).await.unwrap();
+            let found = parse_advertising_packets(&found.data, &found.scan_response).unwrap();
+            found.local_name.unwrap().to_string()
+        };
+        // Renamed at the bulb while it is advertising.
+        assert_eq!(advertised().await, "Christmas Bulb");
+        sim.apply(name("Tree")).await;
+        Timer::after(SOON).await;
+        assert_eq!(advertised().await, "Tree");
+
+        // Renamed by a client, which can also read it as the standard device name.
+        let bulb = phone.connect_and_subscribe().await;
+        let services = phone.discover().await;
+        let device_name = &services[0].characteristics[0];
+        assert_eq!(device_name.uuid, "2a00");
+        assert_eq!(phone.read(device_name).await.unwrap(), b"Tree");
+        phone.command(&bulb, name("Porch")).await;
+        assert_eq!(phone.read(device_name).await.unwrap(), b"Porch");
+        phone.disconnect();
+        Timer::after(SOON).await;
+        assert_eq!(advertised().await, "Porch");
+    });
+}
+
+#[test]
+fn advertising_follows_sleep() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        let mut sleep = SleepConfig {
+            ble_wake_interval_secs: 60,
+            ..SleepConfig::default()
+        };
+        phone
+            .command(&bulb, Command::SetSleepConfig { sleep })
+            .await;
+        let sleep_now = Command::SleepNow { fade_out_secs: 0 };
+        phone.command(&bulb, sleep_now).await;
+        let telemetry = phone.notifications(&bulb.telemetry, SOON).await;
+        let telemetry = decode_telemetry(telemetry.last().unwrap()).unwrap();
+        assert!(telemetry.is_sleeping);
+        phone.disconnect();
+        Timer::after(SOON).await;
+
+        // Asleep, the bulb shows up for five seconds every minute.
+        for _ in 0..3 {
+            let start = Instant::now();
+            assert!(phone.scan(SECOND * 70).await.is_some());
+            assert!(start.elapsed() > SECOND * 50);
+            Timer::after(SECOND * 4).await;
+            assert!(phone.scan(SECOND).await.is_some());
+            Timer::after(SECOND).await;
+            assert_eq!(phone.scan(SECOND).await, None);
+        }
+
+        // A client can use that to wake it.
+        assert!(phone.scan(SECOND * 60).await.is_some());
+        let bulb = phone.connect_and_subscribe().await;
+        phone.command(&bulb, Command::Wake).await;
+        phone.disconnect();
+        Timer::after(SECOND * 10).await;
+        assert!(phone.scan(SECOND).await.is_some());
+
+        // Without such windows it stays quiet until it wakes for another reason.
+        sleep.ble_wake_interval_secs = 0;
+        sim.apply(Command::SetSleepConfig { sleep }).await;
+        sim.apply(sleep_now).await;
+        Timer::after(SOON).await;
+        assert_eq!(phone.scan(SECOND * 600).await, None);
+        sim.apply(Command::Wake).await;
+        assert!(phone.scan(SECOND).await.is_some());
+    });
+}
+
+#[test]
+fn a_bad_command_is_refused_and_changes_nothing() {
+    const VALUE_NOT_ALLOWED: u8 = 0x13;
+    let bad: [&[u8]; 9] = [
+        &[],
+        &[1],
+        // Another protocol version.
+        &[2, 2, 9],
+        // No such command.
+        &[1, 0x77],
+        // Cut short.
+        &[1, 2],
+        &[1, 5, 0, 1, 100, 8, 1, 2, 3],
+        // No such preset.
+        &[1, 0x0B, 8],
+        // Not UTF-8.
+        &[1, 0x0A, 2, 0xC3, 0x28],
+        // Longer than any command.
+        &[1; 200],
+    ];
+    simulate(move |sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        phone.notifications(&bulb.state, SOON).await;
+        let before = sim.state().await;
+        for command in bad {
+            let written = phone.write(&bulb.command, command).await;
+            let refused = Err(AttError::Rejected(VALUE_NOT_ALLOWED));
+            assert_eq!(written, refused, "{command:?}");
+        }
+        assert_eq!(sim.state().await, before);
+        assert_eq!(phone.notification(&bulb.state, SOON).await, None);
+        let errors = sim.firmware(|app| app.ble_stats().command_errors).await;
+        assert_eq!(errors, bad.len() as u32);
+    });
+}
+
+#[test]
+fn only_the_command_can_be_written() {
+    const READ_NOT_PERMITTED: u8 = 0x02;
+    const WRITE_NOT_PERMITTED: u8 = 0x03;
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        for characteristic in [&bulb.state, &bulb.telemetry, &bulb.frame] {
+            let before = phone.read(characteristic).await.unwrap().len();
+            assert_eq!(
+                phone.write(characteristic, &[1, 2, 3]).await,
+                Err(AttError::Rejected(WRITE_NOT_PERMITTED))
+            );
+            assert_eq!(phone.read(characteristic).await.unwrap().len(), before);
+        }
+        assert_eq!(
+            phone.read(&bulb.command).await,
+            Err(AttError::Rejected(READ_NOT_PERMITTED))
+        );
+    });
+}
