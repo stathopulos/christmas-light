@@ -152,7 +152,7 @@ impl Client {
     /// characteristics and turns on their notifications.
     pub async fn connect_and_subscribe(&self) -> Bulb {
         self.connect().await;
-        self.radio.tune_link(self.address);
+        self.tune_link();
         self.exchange_mtu(517).await.unwrap();
         let bulb = self.find_bulb().await;
         for characteristic in [&bulb.state, &bulb.telemetry, &bulb.frame] {
@@ -167,6 +167,14 @@ impl Client {
 
     pub fn disconnect(&self) {
         self.radio.disconnect(self.address);
+    }
+
+    pub fn fail(&self) {
+        self.radio.fail(self.address);
+    }
+
+    pub fn tune_link(&self) {
+        self.radio.tune_link(self.address);
     }
 
     pub fn vanish(&self) {

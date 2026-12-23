@@ -46,6 +46,7 @@ mod status {
     pub const CONNECTION_TIMEOUT: u8 = 0x08;
     pub const COMMAND_DISALLOWED: u8 = 0x0C;
     pub const REMOTE_USER_TERMINATED: u8 = 0x13;
+    pub const CONNECTION_FAILED: u8 = 0x3E;
     pub const TERMINATED_BY_LOCAL_HOST: u8 = 0x16;
 }
 
@@ -204,6 +205,12 @@ impl Radio {
         }
     }
 
+    /// Lose the connection at this moment. Together with other events from the same moment, the
+    /// firmware sees it all at once, as after a flash write that kept it busy.
+    pub fn fail(&self, client: Address) {
+        self.state().end(client, status::CONNECTION_FAILED);
+    }
+
     /// Go out of range. The bulb only notices when its supervision timeout runs out.
     pub fn vanish(&self, client: Address) {
         if let Some(link) = self.state().link_mut(client) {
@@ -286,24 +293,36 @@ impl State {
         self.le_event(0x01, &params);
     }
 
+    fn end(&mut self, client: Address, reason: u8) {
+        if let Some(i) = self.links.iter().position(|link| link.client == client) {
+            let [lo, hi] = self.links.remove(i).handle.to_le_bytes();
+            self.event(0x05, &[status::SUCCESS, lo, hi, reason]);
+        }
+    }
+
     /// One connection event on every link.
     fn exchange(&mut self) {
         let now = Instant::now();
+        let ended = |link: &Link| match link.silent_since {
+            Some(since) if now - since >= SUPERVISION_TIMEOUT => Some(status::CONNECTION_TIMEOUT),
+            Some(_) => None,
+            None => link.ending,
+        };
+        let ended: Vec<_> = self
+            .links
+            .iter()
+            .filter_map(|link| Some((link.client, ended(link)?)))
+            .collect();
+        for (client, reason) in ended {
+            self.end(client, reason);
+        }
+
         let mut events = Vec::new();
-        self.links.retain_mut(|link| {
-            let lost = link
-                .silent_since
-                .filter(|&since| now - since >= SUPERVISION_TIMEOUT)
-                .map(|_| status::CONNECTION_TIMEOUT);
-            let ended = link.ending.filter(|_| link.silent_since.is_none());
-            if let Some(reason) = lost.or(ended) {
-                let [lo, hi] = link.handle.to_le_bytes();
-                events.push(vec![EVENT, 0x05, 4, status::SUCCESS, lo, hi, reason]);
-                return false;
-            }
-            if link.silent_since.is_some() {
-                return true;
-            }
+        for link in self
+            .links
+            .iter_mut()
+            .filter(|link| link.silent_since.is_none())
+        {
             events.extend((0..PACKETS_PER_EVENT).map_while(|_| link.to_bulb.pop_front()));
 
             let mut completed = 0;
@@ -329,8 +348,7 @@ impl State {
                 let [lo, hi] = link.handle.to_le_bytes();
                 events.push(vec![EVENT, 0x13, 5, 1, lo, hi, completed, 0]);
             }
-            true
-        });
+        }
         self.to_host.extend(events);
         self.wake();
     }

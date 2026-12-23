@@ -44,6 +44,9 @@ const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 2;
 /// Time for the controller to stop advertising and report a last connection.
 const ADVERTISING_STOP_TIME: Duration = Duration::from_millis(20);
+/// How often to start advertising again. The controller stops on its own when a client connects, and
+/// a connection that fails before the server has seen it leaves nothing else to react to.
+const ADVERTISING_REFRESH: Duration = Duration::from_secs(10);
 /// How often to look for changes that a client should hear about.
 const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -200,13 +203,14 @@ where
 
             // Race connection accept against sleep-pause or live rename signals.
             // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
-            let conn = match select(advertiser.accept(), adv_ctrl.wait()).await {
+            let refresh = Timer::after(ADVERTISING_REFRESH);
+            let conn = match select(advertiser.accept(), select(adv_ctrl.wait(), refresh)).await {
                 Either::First(Ok(c)) => c,
                 Either::First(Err(err)) => {
                     log::warn!("BLE accept error: {:?}", err);
                     continue;
                 }
-                Either::Second(()) => {
+                Either::Second(_) => {
                     app.lock().await.set_ble_connection_state(false, false);
                     // A client can still connect until the controller has stopped. Left alone, it
                     // would get no answers, and advertising again would invite another one.
@@ -354,7 +358,13 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                 },
                 _ => {}
             },
-            Either::Second(()) => notify_at = Instant::now() + NOTIFY_INTERVAL,
+            Either::Second(()) => {
+                notify_at = Instant::now() + NOTIFY_INTERVAL;
+                // The event for this gets lost when too many others came with it.
+                if !conn.raw().is_connected() {
+                    break;
+                }
+            }
         }
     }
 }

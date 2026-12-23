@@ -464,6 +464,22 @@ fn a_client_that_connects_as_advertising_stops_is_served() {
 }
 
 #[test]
+fn a_connection_that_fails_at_once_does_not_hide_the_bulb() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        phone.connect().await;
+        phone.fail();
+        assert!(phone.scan(SECOND * 11).await.is_some());
+
+        // More happens at once than the server has room to remember.
+        phone.connect_and_subscribe().await;
+        phone.tune_link();
+        phone.fail();
+        assert!(phone.scan(SECOND * 11).await.is_some());
+    });
+}
+
+#[test]
 fn a_bad_command_is_refused_and_changes_nothing() {
     const VALUE_NOT_ALLOWED: u8 = 0x13;
     let bad: [&[u8]; 9] = [
