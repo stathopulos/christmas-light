@@ -2,7 +2,7 @@
 
 Use this checklist to test the first assembled Rev A controller and LED boards. It comes from `pcb/controller/controller.kicad_pcb`, `pcb/controller/production/controller.csv`, and `pcb/leds/leds.kicad_pcb`.
 
-Do the steps in order. This helps you find assembly faults before you connect a battery or the LED board.
+Run the `nix` commands from the `software/` directory. Do the steps in order. This helps you find assembly faults before you connect a battery or the LED board.
 
 ## Test Points and Connectors
 
@@ -45,7 +45,7 @@ Do the steps in order. This helps you find assembly faults before you connect a 
 
 ## Step 2: Flash Firmware and Check Serial Console (No Battery, No LED Board)
 
-1. From the repository root, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
+1. From the `software/` directory, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
    ```bash
    nix develop .#firmware
    espflash flash --chip esp32c3 --flash-size 4mb --partition-table result/partitions.csv result/firmware.elf

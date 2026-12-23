@@ -4,17 +4,17 @@ on:
   push:
     branches: [main]
     paths: &firmware-paths
-      - 'firmware/**'
-      - 'crates/bulb-core/**'
-      - 'crates/bulb-client/**'
-      - 'crates/bulb-testkit/**'
-      - '.cargo/**'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
-      - 'flake.*'
-      - 'nix/default.nix'
-      - 'nix/firmware.nix'
-      - 'nix/esp-qemu.nix'
+      - 'software/firmware/**'
+      - 'software/crates/bulb-core/**'
+      - 'software/crates/bulb-client/**'
+      - 'software/crates/bulb-testkit/**'
+      - 'software/.cargo/**'
+      - 'software/Cargo.toml'
+      - 'software/rust-toolchain.toml'
+      - 'software/flake.*'
+      - 'software/nix/default.nix'
+      - 'software/nix/firmware.nix'
+      - 'software/nix/esp-qemu.nix'
       - '.github/actions/setup-nix/**'
       - '.github/workflows/firmware.yml'
   pull_request:
@@ -29,6 +29,10 @@ concurrency:
   group: firmware-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+defaults:
+  run:
+    working-directory: software
+
 jobs:
   firmware:
     name: ESP32-C3 reproducibility and emulation
@@ -38,9 +42,9 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           dependency-hash: >-
-            ${{ hashFiles('firmware/**/Cargo.toml', 'firmware/**/Cargo.lock', 'nix/esp-qemu.nix',
-            'crates/bulb-core/Cargo.toml', 'crates/bulb-client/Cargo.toml',
-            'crates/bulb-testkit/Cargo.toml') }}
+            ${{ hashFiles('software/firmware/**/Cargo.toml', 'software/firmware/**/Cargo.lock', 'software/nix/esp-qemu.nix',
+            'software/crates/bulb-core/Cargo.toml', 'software/crates/bulb-client/Cargo.toml',
+            'software/crates/bulb-testkit/Cargo.toml') }}
       - name: Check both workspaces and build the production and QEMU images
         run: nix build -L --keep-going --no-link .#checks.x86_64-linux.firmware .#verify-firmware
       - name: Compare a fresh build of the entire production output

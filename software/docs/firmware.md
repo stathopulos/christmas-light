@@ -1,5 +1,7 @@
 # ESP32-C3 Firmware and Test Setup
 
+Commands and code paths in this guide are relative to the `software/` directory.
+
 The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A `ESP32-C3-MINI-1-N4` controller board, a board simulator, and a CLI test tool. It uses its own Cargo workspace so RISC-V settings (`riscv32imc-unknown-none-elf`) stay separate from host, WebAssembly, and iOS builds.
 
 ## Crates
@@ -67,7 +69,7 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 ## Production images
 
 Use [Nix](builds.md#quick-start) on **x86-64 Linux** for releases. From the
-repository root, run the following on a local machine, VPS or CI runner.
+`software/` directory, run the following on a local machine, VPS or CI runner.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
@@ -88,7 +90,7 @@ requests, GitHub builds a temporary merge commit. If that commit is no
 longer available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'`
 matches the recorded tree. Leave the [flake lock](../flake.lock) and
 Cargo lockfiles unchanged. Use sandboxed Nix on x86-64 Linux with the
-standard `/nix/store` and `/build` paths. Run these commands in the checkout.
+standard `/nix/store` and `/build` paths. Run these commands in the checkout's `software/` directory.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
@@ -124,7 +126,7 @@ and serial telemetry.
 
 ## Running Automated Tests (No Hardware Needed)
 
-On the release builder, run the same checks as [firmware CI](../.github/workflows/firmware.yml).
+On the release builder, run the same checks as [firmware CI](../../.github/workflows/firmware.yml).
 
 ```sh
 nix build -L --no-link .#checks.x86_64-linux.firmware
@@ -152,7 +154,7 @@ cargo fw virtual
 cargo fw sim-server
 ```
 
-In a second terminal at the repository root, control the simulator.
+In a second terminal in `software/`, control the simulator.
 
 ```sh
 nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire

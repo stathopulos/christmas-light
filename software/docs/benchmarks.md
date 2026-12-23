@@ -1,5 +1,7 @@
 # Benchmarks
 
+Commands and code paths in this guide are relative to the `software/` directory.
+
 | What | How it is measured | Checked in CI |
 | --- | --- | --- |
 | Firmware instructions, stack and heap | Emulated ESP32-C3, same result every run | Yes |
@@ -10,7 +12,7 @@
 
 ## Firmware
 
-[Firmware CI](../.github/workflows/firmware.yml) runs these and shows them in
+[Firmware CI](../../.github/workflows/firmware.yml) runs these and shows them in
 the job summary. On x86-64 Linux, `nix run -L .#verify-firmware` does the same.
 
 The [benchmark cases](../firmware/bulb-fw-esp32c3/src/bench.rs) run on the
@@ -54,7 +56,8 @@ passing run.
 
 Get the `riscv32` build of [Espressif's QEMU](https://github.com/espressif/qemu/releases)
 in the version that [esp-qemu.nix](../nix/esp-qemu.nix) pins, and install
-`espflash`. The Mac build needs `brew install pixman libgcrypt sdl2`.
+`espflash`. The Mac build needs `brew install pixman libgcrypt sdl2`. Then, from
+the `software/` directory:
 
 ```sh
 export ESP_QEMU_BIN=/path/to/qemu/bin/qemu-system-riscv32
@@ -85,7 +88,8 @@ The USB test suite records the same numbers in its report.
 
 ## CLI and hub
 
-Close other programs, then compare two versions on the same computer.
+Close other programs, then compare two versions on the same computer, from the
+`software/` directory.
 
 ```sh
 git switch main
@@ -101,4 +105,4 @@ update.
 
 [smoke-web](../crates/smoke-web/src/main.rs) lists the size of each file and
 fails above a fixed limit, one for the controller and one for the installer.
-The [Pages workflow](../.github/workflows/pages.yml) runs it.
+The [Pages workflow](../../.github/workflows/pages.yml) runs it.

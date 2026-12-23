@@ -4,18 +4,18 @@ on:
   push:
     branches: [main]
     paths: &web-paths
-      - '.cargo/**'
+      - 'software/.cargo/**'
       - '.github/actions/setup-nix/**'
-      - 'flake.*'
-      - 'nix/**'
-      - 'apps/flasher/**'
-      - 'crates/bulb-web/**'
-      - 'crates/bulb-core/**'
-      - 'firmware/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'crates/smoke-web/**'
+      - 'software/flake.*'
+      - 'software/nix/**'
+      - 'software/apps/flasher/**'
+      - 'software/crates/bulb-web/**'
+      - 'software/crates/bulb-core/**'
+      - 'software/firmware/**'
+      - 'software/Cargo.toml'
+      - 'software/Cargo.lock'
+      - 'software/rust-toolchain.toml'
+      - 'software/crates/smoke-web/**'
       - '.github/workflows/pages.yml'
   pull_request:
     branches: [main]
@@ -29,6 +29,10 @@ concurrency:
   group: pages-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+defaults:
+  run:
+    working-directory: software
+
 jobs:
   build:
     name: Web controller and installer
@@ -39,8 +43,8 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           dependency-hash: >-
-            ${{ hashFiles('Cargo.lock', 'crates/*/Cargo.toml', 'xtask/Cargo.toml',
-            'firmware/**/Cargo.toml', 'firmware/**/Cargo.lock', 'nix/esp-qemu.nix', 'nix/flasher.nix') }}
+            ${{ hashFiles('software/Cargo.lock', 'software/crates/*/Cargo.toml', 'software/xtask/Cargo.toml',
+            'software/firmware/**/Cargo.toml', 'software/firmware/**/Cargo.lock', 'software/nix/esp-qemu.nix', 'software/nix/flasher.nix') }}
       - name: Check the WASM target and build the site
         run: |
           nix build -L --no-link .#checks.x86_64-linux.web .#smoke-web .#esp-qemu .#verify-firmware

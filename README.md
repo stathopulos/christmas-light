@@ -30,9 +30,9 @@ A set of replacement boards for modifying the *Home Depot 3ft LED Bulb* to repla
 
 ## Control
 
-<img src="img/bulb-web.png" alt="Aurora pattern and live preview in the web controller" width="74%"> <img src="img/bulb-ios.png" alt="Warm white controls on iPhone" width="21%">
+<img src="software/img/bulb-web.png" alt="Aurora pattern and live preview in the web controller" width="74%"> <img src="software/img/bulb-ios.png" alt="Warm white controls on iPhone" width="21%">
 
-Try the [web controller](https://stathopulos.github.io/christmas-light/) (simulated bulbs or Web Bluetooth), or run it locally:
+Try the [web controller](https://stathopulos.github.io/christmas-light/) (simulated bulbs or Web Bluetooth), or run it locally. Run the commands below from [`software/`](software/):
 
 ```sh
 nix develop .#web
@@ -44,7 +44,7 @@ CLI demo
 nix run .#headless -- --state-file none status
 ```
 
-See [docs/builds.md](docs/builds.md) for setup, downloads, iPhone builds, and [embedding the web tools](docs/builds.md#embed-the-web-tools) in another site.
+See [software/docs/builds.md](software/docs/builds.md) for setup, downloads, iPhone builds, and [embedding the web tools](software/docs/builds.md#embed-the-web-tools) in another site.
 
 ## Install firmware
 
@@ -52,7 +52,7 @@ Plug the controller into a computer over USB-C and open the [web installer](http
 
 ## Build and test firmware
 
-Build and test the ESP32-C3 firmware on Linux(x86-64) with [Nix](docs/builds.md#quick-start) (no board required):
+Build and test the ESP32-C3 firmware on Linux(x86-64) with [Nix](software/docs/builds.md#quick-start) (no board required). Run these from [`software/`](software/):
 
 ```sh
 nix build --no-update-lock-file .#firmware
@@ -60,4 +60,4 @@ nix build --no-link --rebuild .#firmware
 nix run .#verify-firmware
 ```
 
-See [docs/firmware.md](docs/firmware.md#production-images) for detailed build, flash, and testing instructions.
+See [software/docs/firmware.md](software/docs/firmware.md#production-images) for detailed build, flash, and testing instructions.
