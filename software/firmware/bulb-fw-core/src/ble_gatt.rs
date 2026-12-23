@@ -42,6 +42,8 @@ pub type AdvertisingSignal = Signal<CriticalSectionRawMutex, ()>;
 const CONNECTIONS_MAX: usize = 1;
 /// L2CAP channels (ATT + signaling).
 const L2CAP_CHANNELS_MAX: usize = 2;
+/// How often to look for changes that a client should hear about.
+const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
 #[gatt_server]
 struct BulbGattServer {
@@ -276,8 +278,9 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     let frame_handle = server.bulb.frame.handle;
     let name_handle = device_name_char.handle;
 
+    let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
     loop {
-        match select(conn.next(), Timer::after(Duration::from_millis(120))).await {
+        match select(conn.next(), Timer::at(notify_at)).await {
             Either::First(event) => match event {
                 GattConnectionEvent::Disconnected { .. } => break,
                 GattConnectionEvent::Gatt { event } => match event {
@@ -339,6 +342,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
             Either::Second(()) => {
                 // Periodic notification push for live telemetry / frame / state changes
                 push_dirty_notifications(server, conn, app).await;
+                notify_at = Instant::now() + NOTIFY_INTERVAL;
             }
         }
     }

@@ -304,6 +304,22 @@ fn a_second_client_waits_for_the_first_to_leave() {
 }
 
 #[test]
+fn a_client_that_reads_all_the_time_still_gets_notifications() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        phone.notifications(&bulb.state, SOON).await;
+        sim.apply(Command::SetBrightness { brightness: 12 }).await;
+        let start = Instant::now();
+        while start.elapsed() < SECOND {
+            phone.read(&bulb.frame).await.unwrap();
+        }
+        let state = phone.stored_notification(&bulb.state).expect("a state");
+        assert_eq!(decode_state(&state).unwrap().brightness, 12);
+    });
+}
+
+#[test]
 fn a_new_name_shows_up_everywhere() {
     simulate(|sim| async move {
         let phone = sim.client(1);
