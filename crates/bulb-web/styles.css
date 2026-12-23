@@ -5,6 +5,7 @@
   --pressed: #3c3c40;
   --text: #f6f5f2;
   --muted: #acabb1;
+  --tray: #1a1a1d;
   --line: #ffffff1f;
   --warm: #ffdbac;
   font: 500 16px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -51,21 +52,18 @@ h1 { font: inherit; margin: 0 auto 0 0; min-width: 0; display: flex; }
 h2 { margin: 0; font-size: 22px; letter-spacing: -.5px; }
 p { color: var(--muted); font-size: 14px; }
 main {
+  --gutter: 44px;
+  --lamp: clamp(300px, 46svh, 380px);
   width: min(100%, 960px);
   margin: 0 auto;
-  padding: clamp(24px, 50svh - 400px, 120px) 44px 20px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(352px, 1fr);
-  column-gap: clamp(40px, 7vw, 100px);
-  row-gap: clamp(28px, 4svh, 48px);
-  align-items: center;
+  padding: 0 var(--gutter) 32px;
 }
 header, .row, .sheet-head, .readout, footer, .switcher {
   display: flex;
   align-items: center;
   gap: 12px;
 }
-header { grid-column: 1 / -1; }
+header { position: relative; z-index: 1; }
 #btn-device {
   text-align: left;
   align-items: flex-start;
@@ -101,19 +99,31 @@ header { grid-column: 1 / -1; }
 .circle svg { width: 22px; height: 22px; }
 #btn-power[aria-pressed=true] { color: var(--bg); background: var(--text); }
 
-.preview { align-self: stretch; display: flex; align-items: end; }
-#btn-pcb-toggle { width: 100%; display: grid; grid-template-columns: minmax(0,1fr); justify-items: center; gap: 0; }
-#bulb-canvas {
+.preview { position: relative; }
+#btn-pcb-toggle {
   width: 100%;
-  height: clamp(310px, 48svh, 392px);
-  min-width: 0;
-  pointer-events: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  gap: 0;
+  border-radius: 24px;
+}
+#btn-pcb-toggle:active { opacity: 1; }
+.lamp { position: relative; width: 100%; height: var(--lamp); pointer-events: none; }
+/* Half as tall again as the lamp, so its glow can fade out past these edges.
+   VIEW in canvas.rs keeps the bulb itself inside them. */
+#bulb-canvas {
+  position: absolute;
+  inset: -25% calc(var(--gutter) * -1);
+  width: calc(100% + 2 * var(--gutter));
+  height: 150%;
 }
 .preview-caption { gap: 10px; min-height: 44px; }
 .preview-caption svg { width: 15px; height: 15px; }
 [aria-pressed=false] .preview-caption svg:last-child,
 [aria-pressed=true] .preview-caption svg:first-of-type { display: none; }
-.controls { min-width: 0; align-self: start; }
+.controls { min-width: 0; }
+.panel { display: contents; }
 .segments, .choices, .whites, .palette, .patterns, .slots {
   display: grid;
   grid-auto-flow: column;
@@ -125,17 +135,33 @@ header { grid-column: 1 / -1; }
   padding: 4px;
   margin: 18px 0 28px;
 }
+/* The pill slides to the pressed option. */
+.segments, .choices { position: relative; --count: 4; }
+.segments::before, .choices::before {
+  content: "";
+  position: absolute;
+  inset: var(--inset, 4px) auto var(--inset, 4px) var(--inset, 4px);
+  width: calc((100% - 2 * var(--inset, 4px)) / var(--count));
+  border-radius: 11px;
+  background: var(--pressed);
+  box-shadow: 0 1px 4px #0002;
+  transform: translateX(calc(var(--at, 0) * 100%));
+  transition: transform .28s cubic-bezier(.3, .8, .3, 1);
+}
+.segments button, .choices button { position: relative; }
+:is(.segments, .choices):has(> :nth-child(2)[aria-pressed=true]) { --at: 1; }
+:is(.segments, .choices):has(> :nth-child(3)[aria-pressed=true]) { --at: 2; }
+:is(.segments, .choices):has(> :nth-child(4)[aria-pressed=true]) { --at: 3; }
+:is(.segments, .choices):has(> :nth-child(5)[aria-pressed=true]) { --at: 4; }
+:is(.segments, .choices):has(> :nth-child(6)[aria-pressed=true]) { --at: 5; }
+.choices:not(:has([aria-pressed=true]))::before { opacity: 0; }
 .segments button, .choices button, .switcher button {
   font-size: 14px;
   font-weight: 560;
   color: var(--muted);
 }
 .segments button { min-height: 40px; }
-.segments button[aria-pressed=true] {
-  color: var(--text);
-  background: var(--pressed);
-  box-shadow: 0 1px 4px #0002;
-}
+.segments button[aria-pressed=true], .choices button[aria-pressed=true] { color: var(--text); }
 .whites { margin: 0 -8px 28px; }
 .whites button, .patterns button, .slots button {
   flex-direction: column;
@@ -203,7 +229,7 @@ input[type=range]::-moz-range-thumb {
 #sl-kelvin, #sl-hue, #sl-sat { --size: 14px; }
 #sl-kelvin { --track: linear-gradient(90deg,#ffa24c,#ffd195 24%,#fff5df 54%,#c8deff 82%,#9fc6ff); }
 #sl-hue { --track: linear-gradient(90deg,#ff453a,#ffea00,#34ed6c,#36eeff,#3851ff,#f42dff,#ff453a); }
-footer { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; gap: 24px; }
+footer { border-top: 1px solid var(--line); padding-top: 12px; gap: 16px; }
 footer button { flex: 1; font-size: 15px; justify-content: start; }
 footer button svg:first-child { color: #cac9ce; }
 footer button svg:last-child { width: 16px; color: var(--muted); margin-left: auto; }
@@ -211,13 +237,21 @@ footer button + button { position: relative; }
 footer button + button::before {
   content: "";
   position: absolute;
-  left: -12px;
+  left: -8px;
   width: 1px;
   height: 20px;
   background: var(--line);
 }
 .palette, .patterns, .slots { grid-auto-flow: row; gap: 8px; }
-.palette { grid-template-columns: repeat(6, minmax(0,1fr)); margin: 16px 0; }
+.palette { grid-template-columns: repeat(6, minmax(0,1fr)); gap: 6px 0; }
+/* A tray and a fine edge settle bright colors against the dark page. */
+.tray { background: var(--tray); border: 1px solid #ffffff14; border-radius: 18px; padding: 10px; }
+.palette .swatch, #paint-grid button, #target-color, #pattern-colors span, .stops button::before {
+  background: color-mix(in oklab, var(--color) 94%, #8a8790);
+  box-shadow: inset 0 0 0 1px #ffffff2e;
+}
+#input-palette { margin-bottom: 18px; }
+#pastels { border-top: 1px solid #ffffff14; margin-top: 8px; padding-top: 8px; }
 .patterns, .slots { grid-template-columns: repeat(4, minmax(0,1fr)); margin-bottom: 20px; }
 .patterns button, .slots button { background: var(--raised); padding: 14px 0; gap: 8px; }
 .patterns button[aria-pressed=true], .slots button[aria-pressed=true] {
@@ -243,15 +277,11 @@ footer button + button::before {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: var(--color);
-  box-shadow: inset 0 0 0 1px #ffffff26;
 }
 #pattern-colors button { padding: 0 12px; font-size: 14px; }
 #pattern-colors button[aria-pressed=true] { box-shadow: inset 0 0 0 1.5px var(--text); }
 #picker-modes { margin: 4px 0 16px; border-bottom: 1px solid var(--line); gap: 0; }
 #picker-modes button { flex: 1; }
-#input-palette p { margin: 0 0 6px; font-size: 13px; }
-#pastels { margin-top: 0; }
 #hex-color { flex: 1; font-family: ui-monospace, monospace; }
 #sl-red { --track: linear-gradient(to right,#412326,#ff554f); }
 #sl-green { --track: linear-gradient(to right,#1b3426,#5cef9a); }
@@ -274,8 +304,6 @@ footer button + button::before {
   content: "";
   width: calc(100% - 16px);
   height: 16px;
-  background: var(--color);
-  box-shadow: inset 0 0 0 1px #ffffff17;
   border-radius: 5px;
 }
 .stops button span:first-child { color: var(--text); font-size: 15px; font-weight: 650; }
@@ -299,23 +327,24 @@ footer button + button::before {
 #step-left svg { transform: rotate(180deg); }
 #apply-custom.playing { color: var(--warm); }
 #apply-custom.playing::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
-.choices { background: #ffffff0a; padding: 3px; margin: 10px 0; border-radius: 14px; }
-.choices button[aria-pressed=true] { background: var(--pressed); color: var(--text); }
-.paint-tools { margin-block: 20px; display: flex; justify-content: center; align-items: center; gap: 24px; }
-.stack { display: grid; gap: 8px; }
+.choices { --inset: 3px; background: #ffffff0a; padding: 3px; margin: 10px 0; border-radius: 14px; }
+#timer .choices { --count: 6; }
+/* Match the LED view in the preview, with the tools lined up to its rows. */
+.paint-tools { --cell: clamp(48px, 17vw, 60px); margin-block: 14px 20px; display: flex; gap: 14px; }
+.paint-tools .stack { flex: 1; min-width: 0; }
+.stack, #paint-grid { display: grid; grid-auto-rows: var(--cell); gap: 8px; padding-block: 9px; }
 #eraser[aria-pressed=true] { box-shadow: inset 0 0 0 1.5px var(--text); }
 #paint-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 48px);
-  gap: 6px;
-  touch-action: none;
+  grid-template-columns: repeat(3, var(--cell));
+  padding: 8px;
+  border-radius: 22px;
 }
-#paint-grid button { height: 48px; color: var(--ink); background: var(--color); }
+#paint-grid button { border-radius: 14px; color: var(--ink); }
 #paint-grid button, .stops { user-select: none; -webkit-user-select: none; }
-#paint-grid button { touch-action: none; }
+#paint-grid, #paint-grid button { touch-action: none; }
 
 dialog {
-  background: #1a1a1d;
+  background: var(--tray);
   color: var(--text);
   width: min(440px, calc(100% - 32px));
   max-height: 88svh;
@@ -350,8 +379,8 @@ input[type=text], input[type=time], input[type=url] {
 input[type=text] { flex: 1; }
 input[type=url] { width: 100%; }
 #rename .row, input[type=url] { margin-top: 8px; }
-.toggle { width: 46px; padding: 3px; border-radius: 18px; background: var(--pressed); }
-.toggle::before { display: block; content: ""; width: 23px; height: 23px; border-radius: 50%; background: white; }
+.toggle { width: 46px; padding: 3px; border-radius: 18px; background: var(--pressed); transition: background-color .2s; }
+.toggle::before { display: block; content: ""; width: 23px; height: 23px; border-radius: 50%; background: white; transition: transform .2s; }
 [aria-checked=true] .toggle { background: var(--warm); }
 [aria-checked=true] .toggle::before { transform: translateX(17px); background: #222; }
 .slots { margin: 8px 0 0; }
@@ -387,25 +416,62 @@ input[type=url] { width: 100%; }
 }
 @media (min-width: 761px) {
   html { scrollbar-gutter: stable both-edges; }
-  #btn-pcb-toggle { position: sticky; bottom: 12px; }
-  .controls { min-height: 436px; display: flex; flex-direction: column; }
-  footer { margin-top: auto; }
-  .controls > section:not([hidden]) { padding-bottom: 12px; }
+  main {
+    --top: clamp(24px, 50svh - 330px, 180px);
+    --head: 64px;
+    --gap: clamp(28px, 4svh, 48px);
+    display: grid;
+    grid-template: var(--head) auto / minmax(0, 1fr) minmax(352px, 1fr);
+    gap: var(--gap) clamp(40px, 7vw, 100px);
+    padding-top: var(--top);
+  }
+  header { grid-column: 1 / -1; }
+  .controls { grid-area: 2 / 2; }
+  /* The bulb and shortcuts share the left column and hold still, whichever
+     tab is open and however far its controls scroll. */
+  .preview, footer { grid-area: 2 / 1; align-self: start; }
+  footer { margin-top: calc(var(--lamp) + 64px); }
+}
+@media (min-width: 761px) and (min-height: 600px) {
+  .preview, footer {
+    position: sticky;
+    top: calc(env(safe-area-inset-top) + var(--top) + var(--head) + var(--gap));
+  }
+  footer { top: calc(env(safe-area-inset-top) + var(--top) + var(--head) + var(--gap) + var(--lamp) + 64px); }
+}
+@media (min-width: 761px) and (max-height: 599px) {
+  main { --lamp: clamp(180px, 56svh, 300px); --gap: 20px; }
 }
 @media (max-width: 760px) {
   body:has(dialog[open]) { overflow: hidden; }
   main {
+    --gutter: 24px;
+    --lamp: clamp(152px, 100svh - 616px, 268px);
+    --top: 24px;
     max-width: 480px;
-    grid-template-columns: minmax(0,1fr);
-    row-gap: 0;
-    padding: 24px 24px 16px;
+    height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    padding-block: var(--top) 0;
   }
   header { gap: 10px; }
   .device-title { font-size: 26px; }
   .circle { width: 44px; height: 44px; }
-  #bulb-canvas { height: clamp(152px, 100svh - 610px, 268px); }
+  .preview { margin-top: 14px; }
   .preview-caption { min-height: 30px; font-size: 13px; }
-  .preview { position: static; margin: 8px 0 14px; }
+  /* Only the controls scroll. The bulb holds still and stays in sight while its
+     colors, steps or LEDs are edited. */
+  .panel {
+    display: block;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 14px;
+    margin-inline: calc(var(--gutter) * -1);
+    padding: 14px var(--gutter) 16px;
+    mask-image: linear-gradient(transparent, #000 14px);
+  }
   .segments { margin: 12px 0 24px; }
   .whites { margin-bottom: 20px; }
   .whites .swatch { width: 40px; height: 40px; }
@@ -420,12 +486,12 @@ input[type=url] { width: 100%; }
   }
 }
 @media (max-width: 370px), (max-height: 730px) and (max-width: 760px) {
-  main { padding: 12px 16px; }
-  #bulb-canvas { height: clamp(126px,100svh - 546px,174px); }
+  main { --gutter: 16px; --lamp: clamp(126px, 100svh - 546px, 174px); --top: 12px; }
   .whites .swatch, .swatch { width: 32px; height: 32px; }
   .whites { margin: 0 -6px 12px; }
   .segments { margin: 6px 0 18px; }
-  .preview { margin: 4px 0 10px; }
+  .preview { margin-top: 8px; }
+  .panel { padding-bottom: 12px; }
   .range { margin-top: 5px; }
   .patterns button, .whites button, .choices button, .segments button { font-size: 12px; }
   dialog { padding-inline: 16px; }
@@ -434,6 +500,10 @@ input[type=url] { width: 100%; }
   .palette { column-gap: 2px; }
   .switcher { gap: 12px; }
 }
+@media (max-width: 760px) and (max-height: 520px) {
+  main { height: auto; }
+  .panel { overflow: visible; mask-image: none; }
+}
 @media (prefers-reduced-motion: reduce) {
-  * { transition: none !important; }
+  *, ::before { transition: none !important; }
 }

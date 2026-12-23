@@ -575,6 +575,20 @@ public final class BulbViewModel: ObservableObject {
         sequenceStops.reduce(0.0) { $0 + Double(max(1, $1.durationDs)) } / 10 / sequenceRate
     }
 
+    /// The colors in `renderFrame` before brightness, fades and the current limit.
+    /// Those can leave too few PWM steps in a dim pixel to tell its color.
+    func undimmedFrame(at date: Date) -> [Rgbw] {
+        var full = state
+        full.power = true
+        full.brightness = 255
+        full.powerLimitMa = .max
+        return (try? BulbCoreBridge.renderFrame(
+            state: full,
+            timeMs: UInt64(max(0, date.timeIntervalSince(clockStart) * 1000.0)),
+            identify: localIdentifyUntil.map { date < $0 } ?? false
+        )) ?? Array(repeating: .black, count: BulbHardware.ledCount)
+    }
+
     /// Base beat on the preview clock, before Ripple and Sparkle offset individual LEDs.
     func previewStep(at date: Date) -> Int? {
         guard !sequenceStops.isEmpty else { return nil }

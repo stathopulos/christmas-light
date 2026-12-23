@@ -281,20 +281,28 @@ impl Rgbw {
         }
     }
 
-    /// Approximate the warm part of the wheel for display. Reduce the hue
-    /// correction smoothly as the independent white die takes over.
+    /// Display color for swatches and the live bulb. Approximate the warm part of
+    /// the wheel, and reduce that hue correction smoothly as the independent white
+    /// die takes over.
     pub fn picker_preview(self) -> (u8, u8, u8) {
-        if self.r <= self.b || self.g <= self.b {
-            return self.to_srgb_preview();
-        }
-        let Hsv { h, s, v } = self.bulb_hsv();
-        let tint = Self {
-            w: self.w,
-            ..Self::from_hsv(h, s, v)
+        let tint = if self.r <= self.b || self.g <= self.b {
+            self
+        } else {
+            let Hsv { h, s, v } = self.bulb_hsv();
+            let white = u16::from(self.w);
+            let mix = (white * 255 / (white + u16::from(v))) as u8;
+            Self::from_hsv(h, s, v).lerp(self, mix)
         };
-        let white = u16::from(self.w);
-        let mix = (white * 255 / (white + u16::from(v))) as u8;
-        tint.lerp(self, mix).to_srgb_preview()
+        let w = u16::from(self.w);
+        let r = u16::from(tint.r) + w;
+        let g = u16::from(tint.g) + w * 226 / 255;
+        let b = u16::from(tint.b) + w * 180 / 255;
+        // Fit mixes that are brighter than the display. Red and green clip a little
+        // past full, which keeps the warm pastels pale. Blue never clips, or every
+        // cool white would look the same.
+        let full = r.max(g).min(280).max(b).max(255);
+        let fit = |c: u16| (u32::from(c) * 255 / u32::from(full)).min(255) as u8;
+        (fit(r), fit(g), fit(b))
     }
 
     /// Blend RGB + warm-white W (~3000 K `(255, 226, 180)`) into an sRGB triplet for display previews.
@@ -402,5 +410,29 @@ mod tests {
         assert!(PALETTE_SWATCHES[12..]
             .iter()
             .all(|c| c.w > 0 && c.bulb_hsv().v > 0));
+    }
+
+    #[test]
+    fn preview_follows_each_slider_and_keeps_white_tints() {
+        // Adding white or green to a warm color must not turn it redder. A little
+        // white eases yellows out of their hue correction, which dips them slightly.
+        let check = |dip: u8, steps: &mut dyn Iterator<Item = Rgbw>| {
+            let mut top = (0, 0);
+            for color in steps {
+                let (_, g, b) = color.picker_preview();
+                top = (g.max(top.0), b.max(top.1));
+                assert!(top.0 - g <= dip && top.1 - b <= 1, "{color:?}: {top:?}");
+            }
+        };
+        for (g, dip) in [(0, 0), (18, 1), (65, 12), (98, 12)] {
+            check(dip, &mut (0..=255).map(|w| Rgbw::new(255, g, 0, w)));
+        }
+        for w in [0, 98, 164, 255] {
+            check(1, &mut (0..=98).map(|g| Rgbw::new(255, g, 0, w)));
+        }
+        let (r, _, b) = Rgbw::from_kelvin(6500).picker_preview();
+        assert!(r < 200 && b == 255);
+        let (_, g, _) = Rgbw::from_kelvin(2200).picker_preview();
+        assert!(g < 210);
     }
 }

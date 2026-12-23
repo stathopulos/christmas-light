@@ -36,7 +36,7 @@ struct ColorEditor: View {
         VStack(spacing: 10) {
             if !whiteOnly {
                 HStack {
-                    Swatch(color: color.previewColor, selected: false, size: 22)
+                    Chip(color: color, shape: Circle()).frame(width: 22, height: 22)
                     Text(title)
                     Spacer()
                     Text(color.driveHex).font(.footnote.monospaced()).foregroundStyle(BulbTheme.muted)
@@ -49,10 +49,15 @@ struct ColorEditor: View {
             switch whiteOnly ? Mode.white : mode {
             case .white: temperature
             case .palette:
-                Palette(colors: palette.prefix(12), selected: color) { _, c in update(c, false) }
-                Text("Pastels").font(.footnote).foregroundStyle(BulbTheme.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Palette(colors: palette.dropFirst(12), selected: color) { _, c in update(c, false) }
+                VStack(spacing: 8) {
+                    Palette(colors: palette.prefix(12), selected: color) { _, c in update(c, false) }
+                    Divider()
+                    Palette(colors: palette.dropFirst(12), selected: color) { _, c in update(c, false) }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Pastels")
+                }
+                .tray(cornerRadius: 18, padding: 10)
+                .padding(.vertical, 4)
             case .rgbw: channels
             case .hsv: wheel
             }
@@ -133,7 +138,7 @@ struct ColorEditor: View {
                     update(BulbCoreBridge.kelvinToRgbw(white.kelvin), false)
                 } label: {
                     VStack(spacing: 10) {
-                        Swatch(color: white.tint, selected: selected, size: 40)
+                        Circle().fill(white.tint).frame(width: 40, height: 40).selectionRing(selected)
                         Text(white.label).font(.footnote.weight(.medium))
                             .foregroundStyle(selected ? Color.white : BulbTheme.muted)
                             .minimumScaleFactor(0.8)

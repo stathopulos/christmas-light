@@ -15,6 +15,7 @@ enum BulbHaptics {
 
 enum BulbTheme {
     static let surface = Color(red: 17/255, green: 17/255, blue: 19/255)
+    static let tray = Color(red: 26/255, green: 26/255, blue: 29/255)
     static let raised = Color(white: 0.145)
     static let selected = Color(white: 0.24)
     static let muted = Color(white: 0.69)
@@ -78,7 +79,9 @@ struct Options<Value: Hashable>: View {
     let selection: Value?
     let title: (Value) -> String
     let choose: (Value) -> Void
+    @Namespace private var pill
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let count = typeSize >= .accessibility3 ? 1 : (typeSize.isAccessibilitySize ? 2 : values.count)
@@ -94,29 +97,53 @@ struct Options<Value: Hashable>: View {
                         .minimumScaleFactor(0.78)
                         .foregroundStyle(selected ? Color.white : BulbTheme.muted)
                         .frame(maxWidth: .infinity, minHeight: 40)
-                        .background(selected ? BulbTheme.selected : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: 12).fill(BulbTheme.selected)
+                                    .matchedGeometryEffect(id: "selection", in: pill)
+                            }
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: selection)
         .padding(4)
         .background(BulbTheme.raised, in: RoundedRectangle(cornerRadius: 16))
     }
 }
 
-struct Swatch: View {
-    let color: Color
-    let selected: Bool
-    var size: CGFloat = 36
+/// Softens a bright color slightly and gives it a fine edge, so that it settles
+/// against the dark surface around it.
+struct Chip<S: InsettableShape>: View {
+    let color: Rgbw
+    let shape: S
 
     var body: some View {
-        Circle().fill(color)
-            .frame(width: size, height: size)
-            .overlay {
-                if selected { Circle().stroke(.white, lineWidth: 2).padding(-4) }
-            }
+        let c = BulbCoreBridge.pickerRGB(color)
+        let veil = 0.11 * max(c.r, c.g, c.b)
+        shape.fill(Color(red: c.r * 0.86 + veil, green: c.g * 0.86 + veil, blue: c.b * 0.86 + veil))
+            .overlay(shape.strokeBorder(.white.opacity(0.18)))
+    }
+}
+
+extension View {
+    /// Groups bright colors on one slightly raised, bordered surface.
+    func tray(cornerRadius: CGFloat, padding: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        return self.padding(padding)
+            .background(BulbTheme.tray, in: shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.08)))
+    }
+}
+
+extension View {
+    func selectionRing(_ selected: Bool) -> some View {
+        overlay {
+            if selected { Circle().stroke(.white, lineWidth: 2).padding(-4) }
+        }
     }
 }
 
@@ -133,7 +160,9 @@ struct Palette: View {
                     BulbHaptics.tap()
                     choose(index, color)
                 } label: {
-                    Swatch(color: color.previewColor, selected: color == selected)
+                    Chip(color: color, shape: Circle())
+                        .frame(width: 36, height: 36)
+                        .selectionRing(color == selected)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())
                 }

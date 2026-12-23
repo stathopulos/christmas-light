@@ -37,7 +37,8 @@ pub struct AppController {
     document: Document,
     model: AppModel,
     canvas: HtmlCanvasElement,
-    last_frame: Option<[Rgbw; LED_COUNT]>,
+    // The drawn frame and its undimmed colors.
+    last_frame: Option<[[Rgbw; LED_COUNT]; 2]>,
     last_frame_ms: f64,
     last_sync_ms: f64,
     last_status: Option<(u8, bool, bool, u32, bool)>,
@@ -1145,14 +1146,16 @@ impl AppController {
         } else {
             device.render_frame(ts)
         };
-        if self.last_frame != Some(frame) {
+        let undimmed = device.undimmed(&frame, ts);
+        if self.last_frame != Some([frame, undimmed]) {
             canvas::render_bulb_canvas(
                 &self.canvas,
                 &frame,
+                &undimmed,
                 self.model.show_pcb_overlay,
                 self.window.device_pixel_ratio().clamp(1.0, 3.0),
             );
-            self.last_frame = Some(frame);
+            self.last_frame = Some([frame, undimmed]);
         }
         if ts - self.last_sync_ms >= 500.0 {
             self.last_sync_ms = ts;

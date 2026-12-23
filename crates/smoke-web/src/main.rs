@@ -45,7 +45,12 @@ async fn controls(dist: &Path) -> Result {
     let url = serve(dist, include_str!("controls.js"), Router::new()).await?;
     let profile = tempfile::tempdir()?;
     let mut cmd = chrome(profile.path());
-    cmd.args(["--virtual-time-budget=5000", "--dump-dom", &url]);
+    cmd.args([
+        "--window-size=1280,860",
+        "--virtual-time-budget=5000",
+        "--dump-dom",
+        &url,
+    ]);
     let output = timeout(Duration::from_secs(60), cmd.output()).await??;
     let dom = String::from_utf8_lossy(&output.stdout);
     if !output.status.success()

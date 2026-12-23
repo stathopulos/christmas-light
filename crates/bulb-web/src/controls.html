@@ -12,11 +12,12 @@
 
   <section class="preview" aria-label="Live preview">
     <button id="btn-pcb-toggle">
-      <canvas id="bulb-canvas"></canvas>
+      <span class="lamp"><canvas id="bulb-canvas"></canvas></span>
       <span class="preview-caption"><span id="mode-name"></span>{grid}{flash}</span>
     </button>
   </section>
 
+  <div class="panel">
   <section class="controls" aria-label="Light controls">
     <div class="dimmer">{brightness}</div>
     <nav class="segments" aria-label="Light controls">
@@ -66,7 +67,7 @@
       </div>
       <div id="paint">
         <div class="paint-tools">
-          <div id="paint-grid">{cells}</div>
+          <div id="paint-grid" class="tray">{cells}</div>
           <div class="stack">
             <button class="soft" id="eraser">Eraser</button>
             <button class="soft" id="fill">Fill all</button>
@@ -82,10 +83,9 @@
         <span id="target-hex"></span>
       </div>
       <div class="switcher" id="picker-modes" role="group" aria-label="Color input">{picker_modes}</div>
-      <div id="input-palette">
-        <div class="palette" id="swatches">{colors}</div>
-        <p>Pastels</p>
-        <div class="palette" id="pastels">{pastels}</div>
+      <div id="input-palette" class="tray">
+        <div class="palette" id="swatches" role="group" aria-label="Colors">{colors}</div>
+        <div class="palette" id="pastels" role="group" aria-label="Pastels">{pastels}</div>
       </div>
       <div id="input-white">
         <div class="whites">{whites}</div>
@@ -118,11 +118,13 @@
         {paint_speed}
       </div>
     </section>
-    <footer>
-      <button id="btn-presets" aria-haspopup="dialog">{star}<span>Presets</span>{right}</button>
-      <button id="btn-timer" aria-haspopup="dialog">{moon}<span id="timer-label">Timer</span>{right}</button>
-    </footer>
   </section>
+
+  <footer>
+    <button id="btn-presets" aria-haspopup="dialog">{star}<span>Presets</span>{right}</button>
+    <button id="btn-timer" aria-haspopup="dialog">{moon}<span id="timer-label">Timer</span>{right}</button>
+  </footer>
+  </div>
 </main>
 
 <dialog closedby="any" id="devices" aria-labelledby="devices-title">

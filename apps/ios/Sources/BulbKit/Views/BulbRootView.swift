@@ -25,29 +25,49 @@ public struct BulbRootView: View {
                     .padding(.top, wide ? max(24, geo.size.height / 2 - 328) : 10)
                     .padding(.bottom, wide ? 36 : 6)
 
-                ScrollView {
-                    if wide {
-                        HStack(alignment: .top, spacing: 64) {
-                            BulbHeroCanvas(viewModel: viewModel)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 420)
-                            controls()
+                // Only the controls scroll. The bulb holds still and stays in sight
+                // while its colors, steps or LEDs are edited.
+                if wide {
+                    HStack(alignment: .top, spacing: 64) {
+                        VStack(spacing: 20) {
+                            BulbHeroCanvas(viewModel: viewModel).frame(maxHeight: 420)
+                            if viewModel.readyForCommands { shortcuts }
                         }
-                        .padding(.horizontal, inset)
-                        .padding(.bottom, 24)
-                    } else {
+                        .frame(maxWidth: .infinity)
+                        ScrollView {
+                            controls(shortcutsBelow: false).padding(.bottom, 24)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                    }
+                    .padding(.horizontal, inset)
+                } else {
+                    let hero = BulbHeroCanvas(viewModel: viewModel)
+                        .frame(height: max(132, min(286, geo.size.height - (compact ? 514 : 540))))
+                    // Large text and short windows need the room, so there the bulb scrolls too.
+                    let pinned = !typeSize.isAccessibilitySize && geo.size.height >= 520
+                    if pinned { hero.padding(.horizontal, inset) }
+                    ScrollView {
                         VStack(spacing: compact ? 8 : 16) {
-                            BulbHeroCanvas(viewModel: viewModel)
-                                .frame(height: max(132, min(286, geo.size.height - (compact ? 514 : 540))))
+                            if !pinned { hero }
                             controls(compact: compact)
                         }
                         .frame(maxWidth: 450)
                         .padding(.horizontal, inset)
+                        // A scrolling bulb needs room for its glow above it.
+                        .padding(.top, pinned ? (compact ? 8 : 16) : 28)
                         .padding(.bottom, compact ? 8 : 16)
                         .frame(maxWidth: .infinity)
                     }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .overlay(alignment: .top) {
+                        if pinned {
+                            LinearGradient(colors: [BulbTheme.surface, BulbTheme.surface.opacity(0)],
+                                           startPoint: .top, endPoint: .bottom)
+                                .frame(height: compact ? 8 : 16)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 }
-                .scrollBounceBehavior(.basedOnSize)
             }
             .frame(maxWidth: 960)
             .frame(maxWidth: .infinity)
@@ -151,7 +171,7 @@ public struct BulbRootView: View {
     }
 
     @ViewBuilder
-    private func controls(compact: Bool = false) -> some View {
+    private func controls(compact: Bool = false, shortcutsBelow: Bool = true) -> some View {
         if viewModel.readyForCommands {
             VStack(spacing: compact ? 8 : 16) {
                 BulbSlider("Brightness", level: viewModel.state.brightness, primary: true) { viewModel.setBrightness($0) }
@@ -166,21 +186,25 @@ public struct BulbRootView: View {
                     }
                 }
                 .padding(.top, 6)
-                VStack(spacing: 8) {
-                    Divider()
-                    let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
-                    layout {
-                        shortcut("Presets", icon: "star", sheet: .presets)
-                        if !typeSize.isAccessibilitySize { Divider().frame(height: 20) }
-                        shortcut(timerLabel, icon: "moon", sheet: .timer)
-                    }
-                }
+                if shortcutsBelow { shortcuts }
             }
             .frame(maxWidth: .infinity)
         } else {
             Button("Choose a bulb") { sheet = .bulbs }
                 .buttonStyle(ControlButtonStyle())
                 .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var shortcuts: some View {
+        VStack(spacing: 8) {
+            Divider()
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
+            layout {
+                shortcut("Presets", icon: "star", sheet: .presets)
+                if !typeSize.isAccessibilitySize { Divider().frame(height: 20) }
+                shortcut(timerLabel, icon: "moon", sheet: .timer)
+            }
         }
     }
 
