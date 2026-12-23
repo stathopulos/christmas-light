@@ -2,7 +2,9 @@
 
 use std::{fs, path::Path};
 
-use crate::{bench_suite, ble_suite, elf_audit, qemu_suite, report::TestReport, virtual_suite};
+use crate::{
+    bench_suite, ble_suite, crash_suite, elf_audit, qemu_suite, report::TestReport, virtual_suite,
+};
 
 type Result = std::result::Result<bool, Box<dyn std::error::Error>>;
 
@@ -57,6 +59,11 @@ pub async fn run_verify(
 
     let report = qemu_suite::run_qemu_tests(&qemu, qemu_image, Some(&merged))?;
     if !record(reports, "qemu-test", report)? {
+        return Ok(false);
+    }
+    let qemu_elf = qemu_image.with_file_name("firmware.elf");
+    let report = crash_suite::run_crash_tests(&qemu, qemu_image, &qemu_elf, Some(&merged));
+    if !record(reports, "crash-test", report)? {
         return Ok(false);
     }
     run_benchmarks(Some(firmware), qemu_image, Some(&qemu), reports)

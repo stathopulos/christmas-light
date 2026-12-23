@@ -125,6 +125,11 @@ impl VirtualBoard {
         } else {
             None
         };
+        let rtc_crash = self
+            .app
+            .hal()
+            .rtc_crash
+            .filter(|_| reason != ResetReason::PowerOn);
         let now = self.now_ms;
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
@@ -132,6 +137,7 @@ impl VirtualBoard {
         let mut hal = VirtualPcbHal::new(flash);
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
+        hal.rtc_crash = rtc_crash;
         hal.battery_capacity_mah = cap;
         hal.charge_current_ma = charge_ma;
         hal.battery_internal_mohm = mohm;

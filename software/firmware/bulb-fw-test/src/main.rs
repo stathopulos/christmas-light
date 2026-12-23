@@ -2,6 +2,8 @@
 
 mod bench_suite;
 mod ble_suite;
+mod crash_report;
+mod crash_suite;
 mod elf_audit;
 mod flash_and_test;
 mod perf_check;
@@ -110,6 +112,9 @@ enum Commands {
         /// Optional path to the production `merged.bin` for ROM and partition boot verification.
         #[arg(long)]
         prod_merged_bin: Option<PathBuf>,
+        /// The ELF file that the QEMU image was made from, to also run the crash tests.
+        #[arg(long)]
+        elf: Option<PathBuf>,
         /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
@@ -134,6 +139,18 @@ enum Commands {
         json_report: Option<PathBuf>,
         #[arg(long)]
         md_report: Option<PathBuf>,
+    },
+
+    /// Show what last crashed a bulb, with function names from the firmware it was running.
+    Crash {
+        /// Directory containing the firmware.elf that crashed. Another build is refused.
+        firmware: PathBuf,
+        /// Serial port of the bulb (auto-detected if omitted).
+        #[arg(long)]
+        port: Option<String>,
+        /// Read saved `hw crash` output from this file instead of a bulb.
+        #[arg(long, conflicts_with = "port")]
+        log: Option<PathBuf>,
     },
 
     /// Run automated BLE GATT tests (real BLE or `--ws-url` against virtual firmware).
@@ -242,6 +259,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Commands::Qemu {
             merged_bin,
             prod_merged_bin,
+            elf,
             qemu_bin,
             json_report,
             md_report,
@@ -250,7 +268,14 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, prod_merged_bin.as_deref())?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
-            Ok(report.passed)
+            let mut passed = report.passed;
+            if let Some(elf) = elf {
+                let production = prod_merged_bin.as_deref();
+                let report = crash_suite::run_crash_tests(&bin, &merged_bin, &elf, production);
+                report.print_table();
+                passed &= report.passed;
+            }
+            Ok(passed)
         }
         Commands::Usb {
             port,
@@ -263,6 +288,22 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
+        }
+        Commands::Crash {
+            firmware,
+            port,
+            log,
+        } => {
+            let output = match (log, port) {
+                (Some(log), _) => std::fs::read_to_string(log)?,
+                (None, Some(port)) => usb_suite::query(&port, "hw crash")?,
+                (None, None) => {
+                    let port = flash_and_test::find_port().ok_or("no bulb found on USB")?;
+                    usb_suite::query(&port, "hw crash")?
+                }
+            };
+            crash_report::print(&output, &firmware)?;
+            Ok(true)
         }
         Commands::Ble {
             device,

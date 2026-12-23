@@ -15,8 +15,8 @@ use bulb_core::{
     CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
 };
 use bulb_fw_core::{
-    decode_and_verify_spi_waveform, BoardHal, DecodedWaveform, HalError, ResetReason, SleepMode,
-    SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
+    decode_and_verify_spi_waveform, BoardHal, CrashRecord, DecodedWaveform, HalError, ResetReason,
+    SleepMode, SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +156,7 @@ pub struct VirtualPcbHal {
     pub sleep_log: Vec<SleepRecord>,
     pub light_sleep_ms: u64,
     pub rtc_retention: Option<SleepRetention>,
+    pub rtc_crash: Option<CrashRecord>,
     // Flash
     flash: VirtualNorFlash,
     // Counters & violations
@@ -207,6 +208,7 @@ impl VirtualPcbHal {
             sleep_log: Vec::new(),
             light_sleep_ms: 0,
             rtc_retention: None,
+            rtc_crash: None,
             flash,
             watchdog_feeds: 0,
             reboot_count: 0,
@@ -595,6 +597,14 @@ impl BoardHal for VirtualPcbHal {
 
     fn save_sleep_retention(&mut self, data: Option<SleepRetention>) {
         self.rtc_retention = data;
+    }
+
+    fn crash_record(&self) -> Option<CrashRecord> {
+        self.rtc_crash
+    }
+
+    fn clear_crash_record(&mut self) {
+        self.rtc_crash = None;
     }
 
     fn request_reboot(&mut self) {

@@ -20,6 +20,7 @@ use crate::ble::{
     ADV_FLAGS_LE_ONLY,
 };
 use crate::button::{ButtonEvent, ButtonStateMachine};
+use crate::crash::{self, CrashRecord};
 use crate::gauge::FuelGauge;
 use crate::hal::{
     BoardHal, FlashError, ResetReason, SleepMode, SleepRetention, WakeEvent, FW_VERSION_MAJOR,
@@ -131,6 +132,7 @@ pub struct FirmwareApp<H: BoardHal> {
     test_led_override: Option<TestLedMode>,
     boot_count: u32,
     clean_prev_shutdown: bool,
+    last_crash: Option<CrashRecord>,
     last_tick_ms: u64,
     last_frame_tx_ms: Option<u64>,
     last_telemetry_ms: u64,
@@ -182,6 +184,9 @@ impl<H: BoardHal> FirmwareApp<H> {
                 None
             }
         };
+
+        let (last_crash, copied) = crash::recover(&mut hal);
+        flash_errors += u32::from(copied.is_err());
 
         let mut bulb = VirtualBulb::default();
         let reset_reason = hal.reset_reason();
@@ -316,6 +321,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             test_led_override: None,
             boot_count,
             clean_prev_shutdown,
+            last_crash,
             last_tick_ms: now_ms,
             last_frame_tx_ms: None,
             last_telemetry_ms: now_ms,
@@ -377,6 +383,19 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     pub fn reset_reason(&self) -> ResetReason {
         self.hal.reset_reason()
+    }
+
+    /// The last crash that nobody has cleared, even if the bulb lost power since.
+    pub fn last_crash(&self) -> Option<&CrashRecord> {
+        self.last_crash.as_ref()
+    }
+
+    pub fn clear_last_crash(&mut self) -> Result<(), FlashError> {
+        crash::clear(&mut self.hal).inspect_err(|_| {
+            self.flash_errors = self.flash_errors.saturating_add(1);
+        })?;
+        self.last_crash = None;
+        Ok(())
     }
 
     pub fn boost_enabled(&self) -> bool {

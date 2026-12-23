@@ -3,6 +3,7 @@
 //! Implemented by both the real ESP32-C3-MINI-1-N4 driver layer (`bulb-fw-esp32c3`)
 //! and the simulated Rev A board (`bulb-fw-sim`).
 
+use crate::crash::CrashRecord;
 use crate::gauge::{GaugeCheckpoint, GAUGE_CHECKPOINT_BYTES};
 use crate::storage::crc32;
 
@@ -33,6 +34,8 @@ pub enum ResetReason {
     DeepSleepWakeGpio = 3,
     Watchdog = 4,
     Brownout = 5,
+    /// The firmware restarted itself after a panic or a processor exception.
+    Crash = 6,
     Unknown = 255,
 }
 
@@ -45,6 +48,7 @@ impl ResetReason {
             Self::DeepSleepWakeGpio => "deep_sleep_gpio",
             Self::Watchdog => "watchdog",
             Self::Brownout => "brownout",
+            Self::Crash => "crash",
             Self::Unknown => "unknown",
         }
     }
@@ -292,6 +296,14 @@ pub trait BoardHal {
 
     /// Save (or clear with `None`) RTC-retained deep-sleep metadata.
     fn save_sleep_retention(&mut self, _data: Option<SleepRetention>) {}
+
+    /// The last crash since power-on, from memory that survives a reset.
+    fn crash_record(&self) -> Option<CrashRecord> {
+        None
+    }
+
+    /// Forget the record that [`Self::crash_record`] returns.
+    fn clear_crash_record(&mut self) {}
 
     /// Request immediate software chip reset (used by tests / factory reset).
     fn request_reboot(&mut self) {}

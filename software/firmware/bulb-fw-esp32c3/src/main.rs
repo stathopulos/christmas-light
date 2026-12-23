@@ -10,6 +10,9 @@ extern crate alloc;
 #[cfg(feature = "qemu")]
 mod bench;
 mod board;
+mod crash;
+#[cfg(feature = "qemu")]
+mod crash_test;
 mod flash_store;
 #[cfg(feature = "qemu")]
 mod qemu_console;
@@ -26,7 +29,6 @@ use embassy_sync::mutex::Mutex;
 #[cfg(not(feature = "qemu"))]
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 #[cfg(not(feature = "qemu"))]
 use esp_hal::efuse::{interface_mac_address, InterfaceMacAddress};
@@ -70,6 +72,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // 1. Configure ESP32-C3 at 160 MHz (required for BLE radio + 80 MHz APB -> exact 3.2 MHz SPI2)
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    crash::check_last_run();
 
     // 2. Initialize dynamic heap (reclaimed bootloader RAM + DRAM for esp-radio BLE & text_cmd)
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
@@ -78,6 +81,7 @@ async fn main(spawner: Spawner) -> ! {
     // 3. Start esp-rtos preemptive scheduler + Embassy time driver BEFORE radio init
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
+    crash::wait_after_repeated_crashes();
 
     // 4. Initialize Rev A board peripherals safely (IO6 BOOST_EN = LOW, IO7 idle LOW)
     #[cfg(not(feature = "qemu"))]

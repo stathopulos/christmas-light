@@ -147,7 +147,6 @@ dependencies = [
  "embassy-sync 0.9.0",
  "embassy-time",
  "esp-alloc",
- "esp-backtrace",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-println",
@@ -701,21 +700,6 @@ dependencies = [
  "esp-sync",
  "linked_list_allocator",
  "rlsf",
-]
-
-[[package]]
-name = "esp-backtrace"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbacad521128f349f2516db50bd73f663d9104bea225e32b0202b1c4a43b77fc"
-dependencies = [
- "document-features",
- "esp-config",
- "esp-metadata-generated",
- "esp-println",
- "heapless",
- "riscv",
- "xtensa-lx",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::uart::{UartRx, UartTx};
 use esp_hal::Async;
 
-use crate::SharedApp;
+use crate::{crash_test, SharedApp};
 
 /// Serve the portable `bulb-fw-core` diagnostic console over QEMU's emulated `UART0`.
 pub async fn run_uart_console(
@@ -36,6 +36,14 @@ pub async fn run_uart_console(
                         if line == "bench" {
                             crate::bench::run(&mut resp);
                             let _ = write_all(&mut tx, resp.as_str().as_bytes()).await;
+                            continue;
+                        }
+                        if let Some(kind) = line.strip_prefix("crash-test") {
+                            if kind.trim() == "stall" {
+                                crash_test::stall(app).await;
+                            }
+                            let usage = crash_test::run(kind.trim());
+                            let _ = write_all(&mut tx, usage.as_bytes()).await;
                             continue;
                         }
                         let now_ms = Instant::now().as_millis();

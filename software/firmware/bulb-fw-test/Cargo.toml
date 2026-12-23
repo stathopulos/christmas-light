@@ -10,13 +10,16 @@ name = "bulb-fw-test"
 path = "src/main.rs"
 
 [dependencies]
+addr2line = { workspace = true }
 bulb-client = { path = "../../crates/bulb-client" }
 bulb-core = { path = "../../crates/bulb-core", features = ["std", "serde"] }
 bulb-fw-core = { path = "../bulb-fw-core", features = ["std"] }
 bulb-fw-sim = { path = "../bulb-fw-sim" }
 chrono = { workspace = true }
 clap = { workspace = true }
+object = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serialport = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
