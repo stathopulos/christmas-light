@@ -11,6 +11,7 @@
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
 
+use core::cell::RefCell;
 use core::convert::Infallible;
 
 use bt_hci_transport::{PacketToController, PacketToHost, ReadHciError, Transport};
@@ -32,7 +33,8 @@ use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 
 use crate::{
-    build_adv_data, build_scan_response, uuid_be_to_le, BoardHal, FirmwareApp, StepOutcome,
+    build_adv_data, build_scan_response, uuid_be_to_le, BleGattSnapshot, BoardHal, FirmwareApp,
+    StepOutcome,
 };
 
 /// Firmware runtime shared by the core loop, BLE GATT and console.
@@ -286,29 +288,22 @@ async fn sync_server_attributes<H: BoardHal>(
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     app: &SharedApp<H>,
 ) {
-    let (state_vec, telemetry, frame_vec, name_vec) = {
-        let guard = app.lock().await;
-        let g = guard.gatt_snapshot();
-        let mut sv = Vec::<u8, MAX_PACKET_LEN>::new();
-        let _ = sv.extend_from_slice(g.state_bytes());
-        let mut fv = Vec::<u8, 36>::new();
-        let _ = fv.extend_from_slice(&g.frame_buf);
-        let mut nv = Vec::<u8, MAX_NAME_LEN>::new();
-        let _ = nv.extend_from_slice(guard.state().name.as_bytes());
-        (sv, g.telemetry_buf, fv, nv)
-    };
-    let _ = server.set(&server.bulb.state, &state_vec);
-    let _ = server.set(&server.bulb.telemetry, &telemetry);
-    let _ = server.set(&server.bulb.frame, &frame_vec);
-    let _ = server.set(device_name_char, &name_vec);
+    let guard = app.lock().await;
+    set_values(server, guard.gatt_snapshot());
+    let mut nv = Vec::<u8, MAX_NAME_LEN>::new();
+    let _ = nv.extend_from_slice(guard.state().name.as_bytes());
+    let _ = server.set(device_name_char, &nv);
 }
 
-/// Whether this asks for a further part of a value that is too long for one response.
-fn continues_long_read<P: PacketPool>(data: &GattData<'_, P>) -> bool {
-    matches!(
-        data.incoming(),
-        AttClient::Request(AttReq::ReadBlob { offset: 1.., .. })
-    )
+/// Set what the client reads.
+fn set_values(server: &BulbGattServer<'_>, g: &BleGattSnapshot) {
+    let mut sv = Vec::<u8, MAX_PACKET_LEN>::new();
+    let _ = sv.extend_from_slice(g.state_bytes());
+    let mut fv = Vec::<u8, 36>::new();
+    let _ = fv.extend_from_slice(&g.frame_buf);
+    let _ = server.set(&server.bulb.state, &sv);
+    let _ = server.set(&server.bulb.telemetry, &g.telemetry_buf);
+    let _ = server.set(&server.bulb.frame, &fv);
 }
 
 async fn handle_connection<P: PacketPool, H: BoardHal>(
@@ -320,13 +315,17 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     let cmd_handle = server.bulb.command.handle;
 
     let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
+    // The values that the client was last notified of.
+    let notified = RefCell::new(app.lock().await.gatt_snapshot().clone());
+    // Attribute and offset at which a read of a long value would go on.
+    let mut next_part = None;
     loop {
         // Messages from the client come first. One that arrives while a notification waits for
         // room in the send queue interrupts it, and what was not sent stays marked as changed.
         // Otherwise a burst of writes overflows the receive queue, which drops the last ones.
         let notify = async {
             Timer::at(notify_at).await;
-            push_dirty_notifications(server, conn, app).await;
+            push_dirty_notifications(server, conn, app, &notified).await;
         };
         match select(conn.next(), notify).await {
             Either::First(event) => match event {
@@ -335,9 +334,21 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                     GattEvent::Read(read_ev) => {
                         // Refresh the values right before a read, but not between the parts of a
                         // long one. The client would put together pieces of different states.
-                        if !continues_long_read(read_ev.payload()) {
+                        let (handle, offset) = match read_ev.payload().incoming() {
+                            AttClient::Request(AttReq::ReadBlob { handle, offset }) => {
+                                (handle, offset)
+                            }
+                            _ => (read_ev.handle(), 0),
+                        };
+                        if offset == 0 {
                             sync_server_attributes(server, device_name_char, app).await;
+                        } else if next_part != Some((handle, offset)) {
+                            // Not a read that began here, so the rest of a notification that was
+                            // cut to the MTU.
+                            set_values(server, &notified.borrow());
                         }
+                        let part_len = conn.raw().att_mtu() - 1;
+                        next_part = Some((handle, offset.saturating_add(part_len)));
                         if let Ok(reply) = read_ev.accept() {
                             reply.send().await;
                         }
@@ -388,6 +399,7 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     conn: &GattConnection<'_, '_, P>,
     app: &SharedApp<H>,
+    notified: &RefCell<BleGattSnapshot>,
 ) {
     let (state_opt, telem_opt, frame_opt) = {
         let guard = app.lock().await;
@@ -417,6 +429,11 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     if let Some((sv, seq)) = state_opt {
         let subscribed = server.bulb.state.should_notify(conn);
         if server.bulb.state.notify(conn, &sv, false).await.is_ok() {
+            {
+                let mut notified = notified.borrow_mut();
+                notified.state_len = sv.len();
+                notified.state_buf[..sv.len()].copy_from_slice(&sv);
+            }
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(Some((seq, subscribed)), None, None);
@@ -425,6 +442,7 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     if let Some((tb, seq)) = telem_opt {
         let subscribed = server.bulb.telemetry.should_notify(conn);
         if server.bulb.telemetry.notify(conn, &tb, false).await.is_ok() {
+            notified.borrow_mut().telemetry_buf = tb;
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(None, Some((seq, subscribed)), None);
@@ -433,6 +451,7 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     if let Some((fb, seq)) = frame_opt {
         let subscribed = server.bulb.frame.should_notify(conn);
         if server.bulb.frame.notify(conn, &fb, false).await.is_ok() {
+            notified.borrow_mut().frame_buf.copy_from_slice(&fb);
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(None, None, Some((seq, subscribed)));

@@ -240,6 +240,31 @@ fn a_client_with_the_default_mtu_can_read_the_longest_state() {
     });
 }
 
+/// A notification is cut to 20 bytes with the default MTU. The client can read on from there.
+#[test]
+fn the_rest_of_a_cut_notification_belongs_to_it() {
+    simulate(|sim| async move {
+        let client = sim.client(1);
+        client.connect().await;
+        let bulb = client.find_bulb().await;
+        client.subscribe(&bulb.state).await.unwrap();
+        client.read(&bulb.state).await.unwrap();
+        client.notifications(&bulb.state, SOON).await;
+        sim.apply(Command::SetBrightness { brightness: 31 }).await;
+        sim.apply(name("A name that is not default")).await;
+        let expected = sim.state().await;
+        let mut value = client.notification(&bulb.state, SOON).await.unwrap();
+        // This change belongs to the next notification.
+        sim.apply(name("Another one")).await;
+        value.extend(client.read_more(&bulb.state, 20).await.unwrap());
+        value.extend(client.read_more(&bulb.state, 42).await.unwrap());
+        assert_eq!(decode_state(&value), Ok(expected));
+
+        let state = client.read(&bulb.state).await.unwrap();
+        assert_eq!(decode_state(&state), Ok(sim.state().await));
+    });
+}
+
 #[test]
 fn a_client_that_vanishes_while_notified_can_come_back() {
     simulate(|sim| async move {
@@ -371,13 +396,13 @@ fn a_client_that_reads_all_the_time_still_gets_notifications() {
         let phone = sim.client(1);
         let bulb = phone.connect_and_subscribe().await;
         phone.notifications(&bulb.state, SOON).await;
-        sim.apply(Command::SetBrightness { brightness: 12 }).await;
-        let start = Instant::now();
-        while start.elapsed() < SECOND {
-            phone.read(&bulb.frame).await.unwrap();
+        // Changes come faster than the server looks for them, but each read has the latest one.
+        for brightness in 1..=30 {
+            sim.apply(Command::SetBrightness { brightness }).await;
+            let state = phone.read(&bulb.state).await.unwrap();
+            assert_eq!(decode_state(&state).unwrap().brightness, brightness);
         }
-        let state = phone.stored_notification(&bulb.state).expect("a state");
-        assert_eq!(decode_state(&state).unwrap().brightness, 12);
+        assert!(phone.stored_notification(&bulb.state).is_some());
     });
 }
 
