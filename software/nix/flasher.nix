@@ -1,26 +1,26 @@
 # The browser installer, its pinned libraries and the firmware it writes.
 {
+  lib,
   runCommand,
   fetchurl,
   firmware,
 }:
 let
+  # The versions and hashes are in npm's own lockfile so that vulnerability scanners can read them.
+  inherit (lib.importJSON ./flasher/package-lock.json) packages;
   npm =
-    name: version: hash:
+    name:
+    let
+      package = packages."node_modules/${name}";
+    in
     fetchurl {
-      url = "https://registry.npmjs.org/${name}/-/${name}-${version}.tgz";
-      inherit hash;
+      url = package.resolved;
+      hash = package.integrity;
     };
-  esptool =
-    npm "esptool-js" "0.7.1"
-      "sha512-vw1isT5ROHgpRmMG3y6B81dceeZ7O1WhF1x05qFbAlH8N0N/pOQqODzJLA+36lCbOXCw06iA4CWctyrQQ7VeSA==";
-  md5 =
-    npm "js-md5" "0.11.0"
-      "sha512-/H/cS7fFxJvOy/oIlkEdfWBOxggi8MQ24rZWUFCOfNYV0Y5E3hepUacQ0kbpdmsItul7l9gfiHa04hZnZR+osA==";
+  esptool = npm "esptool-js";
+  md5 = npm "js-md5";
   # Bundled into esptool-js, which leaves out its licenses.
-  pako =
-    npm "pako" "2.1.0"
-      "sha512-w+eufiZ1WuJYgPXbV/PO3NCMEc3xqylkKHzp8bxp1uW4qaSNQUkwmLLEc3kKsfz8lpV1F8Ht3U1Cm+9Srog2ug==";
+  pako = npm "pako";
 in
 runCommand "bulb-flasher" { } ''
   mkdir -p "$out" esptool md5 pako
