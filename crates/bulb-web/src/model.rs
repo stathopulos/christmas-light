@@ -618,8 +618,6 @@ impl AppModel {
             let i = self.seq_selected;
             self.seq_stops.copy_within(i + 1..len, i);
             self.seq_len -= 1;
-            // The wire omits unused stops, so a stale one would never match its echo.
-            self.seq_stops[len - 1] = CustomStop::default();
             self.seq_selected = i.min(len - 2);
         }
     }

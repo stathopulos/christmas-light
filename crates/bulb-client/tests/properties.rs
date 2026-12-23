@@ -39,7 +39,8 @@ impl BulbTransport for GattOnly {
     }
 
     async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError> {
-        self.0.lock().unwrap().handle_gatt_write(payload)?;
+        let written = self.0.lock().unwrap().handle_gatt_write(payload);
+        written.expect("the client sent a packet the bulb rejects");
         Ok(())
     }
 

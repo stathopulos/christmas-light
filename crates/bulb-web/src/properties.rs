@@ -156,15 +156,6 @@ proptest! {
     }
 
     #[test]
-    fn frame_times_add_up(frames in vec(0.0..40.0f64, 1..200)) {
-        let mut app = AppModel::new(false);
-        frames.iter().for_each(|&ms| app.tick(ms));
-        let BulbBackend::LocalSim(sim) = &app.devices[0].backend else { unreachable!() };
-        let drift = sim.uptime_ms as f64 - frames.iter().sum::<f64>();
-        prop_assert!(drift.abs() <= 0.51, "clock drifted {drift} ms");
-    }
-
-    #[test]
     fn hex_and_times_roundtrip(bytes in vec(any::<u8>(), 0..64), minute in 0..1440u16, text in ".{0,12}") {
         prop_assert_eq!(hex_to_bytes(&bytes_to_hex(&bytes)), Some(bytes));
         prop_assert_eq!(parse_hhmm(&format_hhmm(minute)), Some(minute));

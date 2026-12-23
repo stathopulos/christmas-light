@@ -376,7 +376,7 @@ impl VirtualBulb {
             let delta_uv = (num / den).min(u32::MAX as u128) as u32;
             self.battery_uv_rem = (num % den) as u64;
             // Likewise, one set below the discharge floor stays there instead of recovering.
-            let empty_uv = self.battery_uv.min(2_800_000);
+            let empty_uv = self.battery_uv.min(2_400_000);
             self.battery_uv = self.battery_uv.saturating_sub(delta_uv).max(empty_uv);
 
             // Low-battery protection soft sleep cutoff

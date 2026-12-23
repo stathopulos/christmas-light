@@ -59,13 +59,19 @@ proptest! {
             prop_assert!(!message.is_empty());
         }
     }
+}
 
-    /// Every pattern and mode name shown to the user can be typed back.
-    #[test]
-    fn printed_names_parse_back(p in builtin_pattern(), t in transition(), m in motion()) {
-        prop_assert_eq!(BuiltinPattern::from_slug(p.slug()), Some(p));
-        prop_assert_eq!(BuiltinPattern::from_u8(p.id()), Some(p));
-        prop_assert_eq!(TransitionMode::from_slug(t.slug()), Some(t));
-        prop_assert_eq!(PaintMotion::from_slug(m.slug()), Some(m));
+/// Every pattern and mode name shown to the user can be typed back.
+#[test]
+fn printed_names_parse_back() {
+    for p in BuiltinPattern::ALL {
+        assert_eq!(BuiltinPattern::from_slug(p.slug()), Some(p));
+        assert_eq!(BuiltinPattern::from_u8(p.id()), Some(p));
+    }
+    for t in (0..=u8::MAX).filter_map(TransitionMode::from_u8) {
+        assert_eq!(TransitionMode::from_slug(t.slug()), Some(t));
+    }
+    for m in (0..=u8::MAX).filter_map(PaintMotion::from_u8) {
+        assert_eq!(PaintMotion::from_slug(m.slug()), Some(m));
     }
 }
