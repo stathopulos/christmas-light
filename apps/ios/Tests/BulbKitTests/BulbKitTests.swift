@@ -184,7 +184,7 @@ final class BulbKitTests: XCTestCase {
 
         // Color utilities from Rust
         let swatches = BulbCoreBridge.paletteSwatches()
-        XCTAssertEqual(swatches.count, 12)
+        XCTAssertEqual(swatches[17], Rgbw(r: 60, g: 0, b: 156, w: 162))
 
         let warmK = BulbCoreBridge.kelvinToRgbw(2000)
         let coolK = BulbCoreBridge.kelvinToRgbw(6200)
@@ -227,7 +227,7 @@ final class BulbKitTests: XCTestCase {
     // MARK: - BulbViewModel State Transitions
 
     @MainActor
-    func testViewModelStateTransitionsAndTextConsole() async {
+    func testViewModelStateTransitionsAndTextConsole() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
 
         // Default active virtual bulb is sim-1 ("Porch Left")
@@ -292,15 +292,16 @@ final class BulbKitTests: XCTestCase {
         let beforeCount = vm.sequenceStops.count
         vm.selectedStopIndex = 1
         vm.updateSelectedStopDuration(ds: 32, debounced: false)
-        XCTAssertEqual(vm.sequenceStops[0].durationDs, 16)
+        XCTAssertEqual(vm.sequenceStops[0].durationDs, 10)
         XCTAssertEqual(vm.sequenceStops[1].durationDs, 32)
         vm.addSequenceStop(color: Rgbw(r: 0, g: 200, b: 255, w: 0))
         XCTAssertEqual(vm.sequenceStops.count, beforeCount + 1)
         vm.removeSequenceStop(at: vm.sequenceStops.count - 1)
         XCTAssertEqual(vm.sequenceStops.count, beforeCount)
 
-        await vm.sendCommandNow(.savePreset(slot: 7))
-        XCTAssertTrue(vm.presets[7].occupied)
+        vm.savePreset(7)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(vm.simTransport.readPresets()?[7].mode, vm.state.mode)
         XCTAssertEqual(vm.state.activePreset, 7)
 
         // Switching pattern during a local fade-out clears the fade overlay cleanly
@@ -309,6 +310,9 @@ final class BulbKitTests: XCTestCase {
         vm.selectBuiltinPattern(.fire)
         let afterPatternFrame = vm.renderFrame(at: Date().addingTimeInterval(20))
         XCTAssertTrue(afterPatternFrame.contains(where: { $0.r > 0 || $0.g > 0 || $0.b > 0 || $0.w > 0 }))
+
+        // Let the queued pattern write reach the bulb before it falls asleep.
+        try await Task.sleep(for: .milliseconds(80))
 
         // Sleep timer + deterministic simulator tick transitions bulb to deep sleep
         await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 5)))
@@ -321,6 +325,54 @@ final class BulbKitTests: XCTestCase {
         await vm.sendCommandNow(.wake)
         XCTAssertFalse(vm.telemetry.isSleeping)
         XCTAssertTrue(vm.state.power)
+    }
+
+    @MainActor
+    func testPickerUsesRustHueAndKeepsWhiteSwatchesInColor() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.selectedTab = .color
+        for swatch in vm.paletteSwatches.prefix(3) {
+            vm.setSolidColor(swatch)
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertEqual(vm.selectedTab, .color)
+            XCTAssertEqual(vm.solidDraft, swatch)
+            XCTAssertEqual(vm.whiteDraft, swatch)
+        }
+        // A late echo of the first tap must not undo the second or change tabs.
+        vm.setSolidColor(vm.paletteSwatches[0])
+        let late = vm.state
+        vm.setSolidColor(vm.paletteSwatches[2])
+        vm.simTransport.onStateUpdate?(late)
+        XCTAssertEqual(vm.selectedTab, .color)
+        XCTAssertEqual(vm.solidDraft, vm.paletteSwatches[2])
+        vm.setWhiteChannel(42)
+        XCTAssertEqual(vm.solidDraft, Rgbw(r: 140, g: 170, b: 255, w: 42))
+        let hsv = PickerHSV(h: 30, s: 255, v: 255)
+        let orange = BulbCoreBridge.pickerColor(hsv, white: 12)
+        XCTAssertEqual(orange, Rgbw(driveHex: "#ff1e000c"))
+        XCTAssertEqual(BulbCoreBridge.pickerHSV(orange), hsv)
+        XCTAssertEqual(Rgbw(driveHex: "FF8000"), Rgbw(r: 255, g: 128, b: 0))
+        XCTAssertNil(Rgbw(driveHex: "#ff0000zz"))
+    }
+
+    @MainActor
+    func testStepEditsKeepTimingAndSelectionTogether() {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.selectedTab = .custom
+        vm.updateSelectedStopDuration(ds: 3)
+        vm.updateSelectedStopColor(vm.paletteSwatches[15])
+        let original = vm.sequenceStops[0]
+        vm.duplicateSequenceStop()
+        vm.moveSequenceStop(by: 1)
+        XCTAssertEqual(vm.selectedStopIndex, 2)
+        XCTAssertEqual(vm.sequenceStops[2], original)
+        vm.matchStepLengths()
+        XCTAssertEqual(vm.loopSeconds, 1.5)
+        for _ in 0..<10 { vm.duplicateSequenceStop() }
+        XCTAssertEqual(vm.sequenceStops.count, 8)
+        for _ in 0..<10 { vm.removeSequenceStop(at: vm.selectedStopIndex) }
+        XCTAssertEqual(vm.sequenceStops, [original])
+        XCTAssertEqual(vm.selectedStopIndex, 0)
     }
 
     @MainActor
@@ -366,12 +418,18 @@ final class BulbKitTests: XCTestCase {
         let vm = BulbViewModel(startBackgroundTick: false)
         let second = try XCTUnwrap(vm.simTransport.bulb(for: "sim-2"))
         let initial = try second.state().brightness
+        let mode = try second.state().mode
+        // An unconfirmed edit must not follow the user to a bulb with the old mode.
+        await vm.sendCommandNow(.recallPreset(slot: 1))
+        XCTAssertEqual(vm.state.mode, mode)
+        vm.setSolidColor(.black)
         vm.setBrightness(42)
         vm.selectSimDevice("sim-2")
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(vm.activeDeviceId, "sim-2")
         XCTAssertEqual(vm.selectedTab, .patterns)
         XCTAssertEqual(vm.state.brightness, initial)
+        XCTAssertEqual(vm.state.mode, mode)
         XCTAssertEqual(try second.state().brightness, initial)
     }
 

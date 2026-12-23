@@ -28,8 +28,9 @@ enum BulbTheme {
         (6500, "Cool", Color(red: 0.75, green: 0.87, blue: 1)),
     ]
     static let names = [
-        "Candlelight", "Warm white", "Frost", "Red", "Amber", "Gold",
+        "Candlelight", "Warm white", "Frost", "Red", "Orange", "Gold",
         "Green", "Mint", "Ice blue", "Indigo", "Magenta", "Pink",
+        "Blush", "Peach", "Butter", "Seafoam", "Sky", "Lavender",
     ]
 }
 
@@ -120,7 +121,7 @@ struct Swatch: View {
 }
 
 struct Palette: View {
-    let colors: [Rgbw]
+    let colors: ArraySlice<Rgbw>
     let selected: Rgbw?
     let choose: (Int, Rgbw) -> Void
 
@@ -141,29 +142,5 @@ struct Palette: View {
                 .accessibilityAddTraits(color == selected ? .isSelected : [])
             }
         }
-    }
-}
-
-struct ColorWell: View {
-    let title: String
-    let color: Rgbw
-    let choose: (Rgbw) -> Void
-    @Environment(\.self) private var environment
-
-    var body: some View {
-        ColorPicker(title, selection: Binding(
-            get: { color.previewColor },
-            set: { next in
-                let rgb = next.resolve(in: environment)
-                func byte(_ component: Float) -> UInt8 {
-                    UInt8((min(1, max(0, component)) * 255).rounded())
-                }
-                choose(Rgbw(r: byte(rgb.red), g: byte(rgb.green), b: byte(rgb.blue)))
-            }
-        ), supportsOpacity: false)
-        .font(.subheadline)
-        .frame(minHeight: 44)
-        .padding(.horizontal, 10)
-        .background(BulbTheme.raised, in: RoundedRectangle(cornerRadius: 12))
     }
 }

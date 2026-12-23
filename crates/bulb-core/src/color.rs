@@ -22,21 +22,54 @@ pub struct Hsv {
     pub v: u8,
 }
 
-/// Curated 12-swatch holiday & ambient palette shared across CLI, Web, and iOS UIs.
-pub const PALETTE_SWATCHES: [Rgbw; 12] = [
-    Rgbw::new(40, 12, 0, 255),     // Warm Candle White (~2400K)
-    Rgbw::new(0, 0, 0, 255),       // Pure Warm White (~3000K)
-    Rgbw::new(140, 170, 255, 180), // Crisp Frost White (~6000K)
-    Rgbw::new(255, 24, 16, 0),     // Classic Christmas Red
-    Rgbw::new(255, 90, 0, 12),     // Warm Amber / Ember
-    Rgbw::new(255, 190, 10, 40),   // Holiday Gold
-    Rgbw::new(12, 230, 36, 0),     // Pine Green
-    Rgbw::new(0, 220, 180, 10),    // Aurora Mint
-    Rgbw::new(18, 120, 255, 20),   // Winter Ice Blue
-    Rgbw::new(90, 40, 255, 0),     // Deep Indigo
-    Rgbw::new(210, 24, 240, 0),    // Sugarplum Magenta
-    Rgbw::new(255, 48, 130, 20),   // Berry Pink
+/// Stable swatch order for the two rows of classics and one row of pastels.
+pub const PALETTE_NAMES: [&str; 18] = [
+    "candlelight",
+    "white",
+    "frost",
+    "red",
+    "orange",
+    "gold",
+    "green",
+    "mint",
+    "ice",
+    "indigo",
+    "magenta",
+    "pink",
+    "blush",
+    "peach",
+    "butter",
+    "seafoam",
+    "sky",
+    "lavender",
 ];
+
+pub const PALETTE_SWATCHES: [Rgbw; PALETTE_NAMES.len()] = [
+    Rgbw::new(40, 12, 0, 255),
+    Rgbw::new(0, 0, 0, 255),
+    Rgbw::new(140, 170, 255, 180),
+    Rgbw::rgb(255, 0, 0),
+    Rgbw::rgb(255, 30, 0),
+    Rgbw::rgb(255, 62, 0),
+    Rgbw::rgb(12, 230, 36),
+    Rgbw::new(0, 220, 180, 10),
+    Rgbw::new(18, 120, 255, 20),
+    Rgbw::rgb(90, 40, 255),
+    Rgbw::rgb(210, 24, 240),
+    Rgbw::new(255, 12, 68, 10),
+    // Let the dedicated white die soften the tint instead of mixing equal RGB.
+    Rgbw::new(255, 0, 46, 164),
+    Rgbw::new(255, 18, 0, 164),
+    Rgbw::new(255, 65, 0, 192),
+    Rgbw::new(0, 84, 54, 168),
+    Rgbw::new(0, 62, 153, 164),
+    Rgbw::new(60, 0, 156, 162),
+];
+
+// Position along the red -> yellow -> green edges of the RGB cube, in
+// channel counts. At full red, just 30 green looks orange in the diffuser.
+// Leave the rest of the hue wheel, raw RGBW and pattern math untouched.
+const WARM_EDGE: [u32; 5] = [0, 30, 80, 230, 510];
 
 /// Gamma 2.2 perceptual brightness lookup table (no_std, zero float).
 const GAMMA8: [u8; 256] = [
@@ -160,6 +193,39 @@ impl Rgbw {
         Self::rgb(r as u8, g as u8, b as u8)
     }
 
+    /// User-facing hue wheel. W is always an independent channel.
+    pub fn from_bulb_hsv(h: u16, s: u8, v: u8) -> Self {
+        let h = h % 360;
+        if h >= 120 {
+            return Self::from_hsv(h, s, v);
+        }
+        let i = usize::from(h / 30);
+        let edge = WARM_EDGE[i] + ((WARM_EDGE[i + 1] - WARM_EDGE[i]) * u32::from(h % 30) + 15) / 30;
+        let min = u32::from(v) * u32::from(255 - s) / 255;
+        let channel = |n: u32| (min + ((u32::from(v) - min) * n.min(255) + 127) / 255) as u8;
+        Self::rgb(channel(510 - edge), channel(edge), min as u8)
+    }
+
+    /// Inverse for editor readback. Ignore W, including for low-value colors.
+    pub fn bulb_hsv(self) -> Hsv {
+        let Self { r, g, b, .. } = self;
+        if b > r || b > g || r.max(g) == b {
+            return Self::rgb(r, g, b).to_hsv();
+        }
+        let v = r.max(g);
+        let span = u32::from(v - b);
+        let offset = |c: u8| (u32::from(c - b) * 255 + span / 2) / span;
+        let edge = if r >= g { offset(g) } else { 510 - offset(r) };
+        let i = WARM_EDGE[1..].partition_point(|&end| end < edge);
+        let width = WARM_EDGE[i + 1] - WARM_EDGE[i];
+        let h = i as u32 * 30 + ((edge - WARM_EDGE[i]) * 30 + width / 2) / width;
+        Hsv {
+            h: h as u16,
+            s: (span * 255 / u32::from(v)) as u8,
+            v,
+        }
+    }
+
     /// Convert the sRGB preview (RGB + warm-white W ~3000K tint) to HSV.
     pub const fn to_hsv(self) -> Hsv {
         let (r, g, b) = self.to_srgb_preview();
@@ -213,6 +279,22 @@ impl Rgbw {
             }),
             _ => None,
         }
+    }
+
+    /// Approximate the warm part of the wheel for display. Reduce the hue
+    /// correction smoothly as the independent white die takes over.
+    pub fn picker_preview(self) -> (u8, u8, u8) {
+        if self.r <= self.b || self.g <= self.b {
+            return self.to_srgb_preview();
+        }
+        let Hsv { h, s, v } = self.bulb_hsv();
+        let tint = Self {
+            w: self.w,
+            ..Self::from_hsv(h, s, v)
+        };
+        let white = u16::from(self.w);
+        let mix = (white * 255 / (white + u16::from(v))) as u8;
+        tint.lerp(self, mix).to_srgb_preview()
     }
 
     /// Blend RGB + warm-white W (~3000 K `(255, 226, 180)`) into an sRGB triplet for display previews.
@@ -291,5 +373,34 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_calibrates_warm_hues_without_changing_literal_channels() {
+        assert_eq!(Rgbw::from_bulb_hsv(30, 255, 255), PALETTE_SWATCHES[4]);
+        assert_eq!(
+            Rgbw::from_hex("#ff80000c"),
+            Some(Rgbw::new(255, 128, 0, 12))
+        );
+        for h in 0..360 {
+            let color = Rgbw::from_bulb_hsv(h, 255, 255);
+            let readback = Rgbw { w: 180, ..color }.bulb_hsv();
+            assert!(h.abs_diff(readback.h) <= 1, "{h} -> {readback:?}");
+            assert_eq!((readback.s, readback.v), (255, 255));
+            if h >= 120 {
+                assert_eq!(color, Rgbw::from_hsv(h, 255, 255));
+            }
+        }
+        for h in (0..360).step_by(10) {
+            assert_eq!(Rgbw::from_bulb_hsv(h, 0, 123), Rgbw::rgb(123, 123, 123));
+        }
+        assert!(PALETTE_SWATCHES[12..]
+            .iter()
+            .all(|c| c.w > 0 && c.bulb_hsv().v > 0));
     }
 }

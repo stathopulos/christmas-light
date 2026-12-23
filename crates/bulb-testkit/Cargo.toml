@@ -1,0 +1,11 @@
+[package]
+name = "bulb-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Shared proptest generators and contracts for every crate that speaks the bulb protocol"
+
+[dependencies]
+bulb-core = { workspace = true }
+proptest = { workspace = true }

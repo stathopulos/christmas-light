@@ -128,7 +128,7 @@ impl VirtualBoard {
 
     /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
     pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
-        let mut out = FixedResponse::<4096>::new();
+        let mut out = FixedResponse::<2560>::new();
         let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
         (ok, out.as_str().to_string())
     }

@@ -113,13 +113,12 @@ impl<const N: usize> FixedResponse<N> {
 
 impl<const N: usize> core::fmt::Write for FixedResponse<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = N.saturating_sub(self.len);
-        let copy = bytes.len().min(avail);
-        if copy < bytes.len() {
-            self.truncated = true;
-        }
-        self.buf[self.len..self.len + copy].copy_from_slice(&bytes[..copy]);
+        // Cut between characters, or `as_str` would reject the whole response. Once it is cut,
+        // later text must not follow the gap.
+        let avail = if self.truncated { 0 } else { N - self.len };
+        let copy = s.floor_char_boundary(avail);
+        self.truncated |= copy < s.len();
+        self.buf[self.len..self.len + copy].copy_from_slice(&s.as_bytes()[..copy]);
         self.len += copy;
         Ok(())
     }
@@ -197,7 +196,7 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
     let _ = writeln!(out, "  hw adc [cal <permille>]         - Read IO4 VBATT_ADC or set calibration trim (850..1150)");
     let _ = writeln!(
         out,
-        "  hw batt                         - Fuel gauge: level, runtime and what it learned about the pack"
+        "  hw batt                         - Battery level, runtime and learned pack values"
     );
     let _ = writeln!(
         out,

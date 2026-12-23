@@ -26,22 +26,16 @@ pub struct BulbName {
 
 impl BulbName {
     /// Construct a `BulbName`, truncating cleanly at a UTF-8 character boundary if longer than 24 bytes.
+    ///
+    /// Surrounding whitespace is never kept, so a name reads the same over BLE, JSON and text.
     pub fn from_str_trunc(s: &str) -> Self {
         let trimmed = s.trim();
+        let text = trimmed[..trimmed.floor_char_boundary(MAX_NAME_LEN)].trim_end();
         let mut bytes = [0u8; MAX_NAME_LEN];
-        let mut len = 0usize;
-        for ch in trimmed.chars() {
-            let mut buf = [0u8; 4];
-            let enc = ch.encode_utf8(&mut buf).as_bytes();
-            if len + enc.len() > MAX_NAME_LEN {
-                break;
-            }
-            bytes[len..len + enc.len()].copy_from_slice(enc);
-            len += enc.len();
-        }
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
         Self {
             bytes,
-            len: len as u8,
+            len: text.len() as u8,
         }
     }
 
@@ -50,13 +44,7 @@ impl BulbName {
         if raw.len() > MAX_NAME_LEN {
             return None;
         }
-        let s = core::str::from_utf8(raw).ok()?;
-        let mut bytes = [0u8; MAX_NAME_LEN];
-        bytes[..s.len()].copy_from_slice(s.as_bytes());
-        Some(Self {
-            bytes,
-            len: s.len() as u8,
-        })
+        core::str::from_utf8(raw).ok().map(Self::from_str_trunc)
     }
 
     #[inline]
@@ -205,52 +193,52 @@ impl BuiltinPattern {
                 secondary: Rgbw::new(255, 140, 20, 40),
             },
             Self::Fire => PatternParams {
-                speed: 145,
-                intensity: 205,
-                primary: Rgbw::new(255, 72, 0, 12),
-                secondary: Rgbw::new(255, 200, 30, 80),
+                speed: 128,
+                intensity: 224,
+                primary: Rgbw::rgb(255, 2, 0),
+                secondary: Rgbw::rgb(255, 31, 0),
             },
             Self::Candle => PatternParams {
-                speed: 110,
-                intensity: 160,
-                primary: Rgbw::new(255, 115, 8, 175),
-                secondary: Rgbw::new(255, 175, 40, 230),
+                speed: 78,
+                intensity: 190,
+                primary: Rgbw::new(255, 15, 0, 3),
+                secondary: Rgbw::new(255, 32, 0, 24),
             },
             Self::Breathe => PatternParams {
                 speed: 90,
-                intensity: 220,
-                primary: Rgbw::new(255, 45, 20, 35),
+                intensity: 200,
+                primary: Rgbw::rgb(255, 6, 12),
                 secondary: Rgbw::BLACK,
             },
             Self::Twinkle => PatternParams {
-                speed: 135,
-                intensity: 195,
-                primary: Rgbw::new(24, 55, 140, 20),
-                secondary: Rgbw::new(120, 140, 180, 255),
+                speed: 98,
+                intensity: 190,
+                primary: Rgbw::rgb(55, 2, 54),
+                secondary: Rgbw::new(255, 102, 8, 175),
             },
             Self::Rainbow => PatternParams {
-                speed: 115,
-                intensity: 245,
+                speed: 70,
+                intensity: 84,
                 primary: Rgbw::rgb(255, 0, 0),
                 secondary: Rgbw::rgb(0, 120, 255),
             },
             Self::Aurora => PatternParams {
                 speed: 85,
                 intensity: 210,
-                primary: Rgbw::new(0, 235, 145, 12),
-                secondary: Rgbw::new(135, 35, 245, 0),
+                primary: Rgbw::rgb(0, 210, 8),
+                secondary: Rgbw::rgb(225, 0, 110),
             },
             Self::Christmas => PatternParams {
                 speed: 115,
                 intensity: 210,
-                primary: Rgbw::new(255, 18, 12, 0),
-                secondary: Rgbw::new(10, 235, 32, 0),
+                primary: Rgbw::rgb(255, 0, 0),
+                secondary: Rgbw::rgb(0, 72, 0),
             },
             Self::Snowfall => PatternParams {
                 speed: 105,
-                intensity: 190,
-                primary: Rgbw::new(12, 65, 190, 20),
-                secondary: Rgbw::new(110, 170, 255, 240),
+                intensity: 210,
+                primary: Rgbw::rgb(0, 36, 180),
+                secondary: Rgbw::new(50, 115, 216, 164),
             },
         }
     }
@@ -260,7 +248,7 @@ impl BuiltinPattern {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PatternParams {
-    /// Animation speed (`0..=255`, 128 = nominal).
+    /// Animation speed (`0..=255`, 116 = 1.0x).
     pub speed: u8,
     /// Effect depth / flicker / sparkle density / spread (`0..=255`).
     pub intensity: u8,
@@ -392,7 +380,7 @@ pub enum CustomPattern {
         /// Active number of stops (`1..=8`).
         len: u8,
         transition: TransitionMode,
-        /// Speed multiplier (`128` = 1.0x nominal).
+        /// Speed multiplier (`116` = 1.0x).
         speed: u8,
     },
     Paint3x3 {
@@ -406,23 +394,17 @@ pub enum CustomPattern {
 impl Default for CustomPattern {
     fn default() -> Self {
         let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
-        stops[0] = CustomStop {
-            color: Rgbw::new(255, 24, 16, 0),
-            duration_ds: 16,
-        };
-        stops[1] = CustomStop {
-            color: Rgbw::new(255, 190, 10, 40),
-            duration_ds: 16,
-        };
-        stops[2] = CustomStop {
-            color: Rgbw::new(12, 230, 36, 0),
-            duration_ds: 16,
-        };
+        for (stop, index) in stops.iter_mut().zip([3, 4, 13, 17]) {
+            *stop = CustomStop {
+                color: crate::PALETTE_SWATCHES[index],
+                duration_ds: 10,
+            };
+        }
         Self::Sequence {
             stops,
-            len: 3,
+            len: 4,
             transition: TransitionMode::Fade,
-            speed: 128,
+            speed: 116,
         }
     }
 }

@@ -6,6 +6,8 @@ mod bridge;
 mod canvas;
 mod icons;
 mod model;
+#[cfg(test)]
+mod properties;
 mod ui;
 mod view;
 

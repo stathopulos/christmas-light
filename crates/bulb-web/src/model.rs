@@ -2,7 +2,7 @@
 //! and shared `bulb_core::text_cmd` execution.
 
 use bulb_core::{
-    decode_frame, decode_state, decode_telemetry, encode_command,
+    decode_command, decode_frame, decode_state, decode_telemetry, encode_command,
     text_cmd::{
         bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
         parse_text_command, TextAction, TextResult, HELP_TEXT,
@@ -69,32 +69,22 @@ pub enum BuildSubMode {
     Paint3x3,
 }
 
-/// Extract `(hue, sat)` purely from RGB channels (ignoring `w`), returning `None` if RGB is black.
-pub fn rgb_only_hs(r: u8, g: u8, b: u8) -> Option<(u16, u8)> {
-    let max = r.max(g).max(b);
-    if max == 0 {
-        return None;
-    }
-    let min = r.min(g).min(b);
-    let delta = max - min;
-    let sat = ((delta as u16 * 255) / max as u16) as u8;
-    if delta == 0 {
-        return Some((0, 0));
-    }
-    let d = delta as i32;
-    let h_raw: i32 = if max == r {
-        (60 * (g as i32 - b as i32)) / d
-    } else if max == g {
-        120 + (60 * (b as i32 - r as i32)) / d
-    } else {
-        240 + (60 * (r as i32 - g as i32)) / d
-    };
-    let h = if h_raw < 0 {
-        (h_raw + 360) as u16
-    } else {
-        (h_raw % 360) as u16
-    };
-    Some((h, sat))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerMode {
+    Palette,
+    Hsv,
+    Rgbw,
+    White,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Solid,
+    White,
+    Primary,
+    Accent,
+    Step(usize),
+    Brush,
 }
 
 /// Connection status of the optional `bulb sim-server` WebSocket bridge.
@@ -125,6 +115,9 @@ pub enum BulbBackend {
         telemetry: DeviceTelemetry,
         presets: [PresetSlot; PRESET_COUNT],
         identify_until_ms: f64,
+        /// Last confirmed mode, then edits awaiting an echo.
+        unconfirmed: Vec<LightMode>,
+        edited_ms: f64,
         remote_frame: Option<[Rgbw; LED_COUNT]>,
         remote_frame_ms: f64,
     },
@@ -164,6 +157,8 @@ impl BulbDevice {
                 // GATT exposes only the active slot. Cache previews for saves we make.
                 presets: [PresetSlot::default(); PRESET_COUNT],
                 identify_until_ms: 0.0,
+                unconfirmed: Vec::new(),
+                edited_ms: 0.0,
                 remote_frame: None,
                 remote_frame_ms: 0.0,
             },
@@ -199,22 +194,30 @@ impl BulbDevice {
     }
 
     pub fn render_frame(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
+        // If the remote device streamed a fresh frame within 250ms, display it directly.
+        if let BulbBackend::Remote {
+            remote_frame: Some(frame),
+            remote_frame_ms,
+            ..
+        } = &self.backend
+        {
+            if (anim_ms - *remote_frame_ms).abs() < 250.0 {
+                return *frame;
+            }
+        }
+        self.render_preview(anim_ms)
+    }
+
+    /// Render on the app's clock, which the sequence playhead follows.
+    pub fn render_preview(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
         match &self.backend {
             BulbBackend::LocalSim(sim) => sim.render_frame_at(sim.uptime_ms),
             BulbBackend::Remote {
                 state,
                 telemetry,
                 identify_until_ms,
-                remote_frame,
-                remote_frame_ms,
                 ..
             } => {
-                // If the remote device streamed a fresh frame within 250ms, display it directly.
-                if let Some(frame) = remote_frame {
-                    if (anim_ms - *remote_frame_ms).abs() < 250.0 {
-                        return *frame;
-                    }
-                }
                 let identify = anim_ms < *identify_until_ms;
                 let fade_scale = if telemetry.is_sleeping { 0 } else { 255 };
                 PatternEngine::render_frame(state, anim_ms.max(0.0) as u64, identify, fade_scale)
@@ -222,107 +225,82 @@ impl BulbDevice {
         }
     }
 
+    /// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
+    /// newest edit until the bulb confirms it. Follow a mode this app didn't send,
+    /// or any mode once an echo is long overdue because its write was lost.
+    fn receive_state(&mut self, next: BulbState, now_ms: f64) {
+        let BulbBackend::Remote {
+            state,
+            unconfirmed,
+            edited_ms,
+            ..
+        } = &mut self.backend
+        else {
+            return;
+        };
+        let sent = unconfirmed.iter().position(|mode| *mode == next.mode);
+        match sent.filter(|_| now_ms - *edited_ms < 2000.0) {
+            Some(i) => {
+                unconfirmed.drain(..i);
+                if unconfirmed.len() > 1 {
+                    return;
+                }
+            }
+            None => unconfirmed.clear(),
+        }
+        *state = next;
+    }
+
+    /// Show a command's effect before a remote bulb reports it. The bulb runs `VirtualBulb` too,
+    /// so its rules for waking, limits and timers apply here without a second copy of them.
     pub fn apply_optimistic_remote_command(&mut self, cmd: Command, now_ms: f64) {
         if let BulbBackend::Remote {
             state,
             telemetry,
             presets,
             identify_until_ms,
+            unconfirmed,
+            edited_ms,
             ..
         } = &mut self.backend
         {
-            match cmd {
-                Command::SetPower { on } => {
-                    state.power = on;
-                    if on {
-                        telemetry.is_sleeping = false;
-                    }
+            let previous = state.mode;
+            let mut bulb = VirtualBulb::default();
+            bulb.state = *state;
+            bulb.presets = *presets;
+            bulb.is_sleeping = telemetry.is_sleeping;
+            bulb.sleep_remaining_ms = u64::from(telemetry.sleep_remaining_secs) * 1000;
+            bulb.clock_synced = telemetry.clock_synced;
+            bulb.local_minute_of_day = telemetry.local_minute_of_day;
+
+            bulb.apply_command(cmd);
+
+            // Battery readings still come only from the remote bulb.
+            let next = bulb.telemetry();
+            *state = bulb.state;
+            *presets = bulb.presets;
+            telemetry.is_sleeping = next.is_sleeping;
+            telemetry.sleep_remaining_secs = next.sleep_remaining_secs;
+            telemetry.clock_synced = next.clock_synced;
+            telemetry.local_minute_of_day = next.local_minute_of_day;
+            if bulb.identify_remaining_ms > 0 {
+                *identify_until_ms = now_ms + bulb.identify_remaining_ms as f64;
+            }
+            // A recall can change brightness while keeping the mode.
+            let recalled = match cmd {
+                Command::RecallPreset { slot } => presets.get(slot as usize).map(|p| p.occupied),
+                _ => None,
+            };
+            if recalled == Some(false) {
+                // Only the bulb knows what this slot holds.
+                unconfirmed.truncate(1);
+            }
+            if recalled == Some(true) || state.mode != previous {
+                if unconfirmed.is_empty() {
+                    unconfirmed.push(previous);
                 }
-                Command::SetBrightness { brightness } => {
-                    state.brightness = brightness;
-                    if brightness > 0 && telemetry.is_sleeping {
-                        telemetry.is_sleeping = false;
-                        state.power = true;
-                    }
-                }
-                Command::SetSolidColor { color } => {
-                    state.mode = LightMode::Solid { color };
-                    state.active_preset = None;
-                    state.power = true;
-                    telemetry.is_sleeping = false;
-                }
-                Command::SetBuiltinPattern { pattern, params } => {
-                    state.mode = LightMode::Builtin { pattern, params };
-                    state.active_preset = None;
-                    state.power = true;
-                    telemetry.is_sleeping = false;
-                }
-                Command::SetCustomPattern { custom } => {
-                    state.mode = LightMode::Custom { custom };
-                    state.active_preset = None;
-                    state.power = true;
-                    telemetry.is_sleeping = false;
-                }
-                Command::SetSleepConfig { sleep } => {
-                    state.sleep = sleep;
-                    telemetry.sleep_remaining_secs = (sleep.timer_mins as u32) * 60;
-                }
-                Command::SleepNow { fade_out_secs } => {
-                    if fade_out_secs == 0 {
-                        telemetry.is_sleeping = true;
-                        state.power = false;
-                    } else {
-                        telemetry.sleep_remaining_secs = fade_out_secs as u32;
-                    }
-                }
-                Command::Wake => {
-                    telemetry.is_sleeping = false;
-                    state.power = true;
-                }
-                Command::SyncClock {
-                    local_minute_of_day,
-                    ..
-                } => {
-                    telemetry.clock_synced = true;
-                    telemetry.local_minute_of_day = local_minute_of_day % 1440;
-                }
-                Command::SetName { name } => {
-                    if !name.is_empty() {
-                        state.name = name;
-                    }
-                }
-                Command::SavePreset { slot } => {
-                    if (slot as usize) < PRESET_COUNT {
-                        presets[slot as usize] = PresetSlot {
-                            occupied: true,
-                            mode: state.mode,
-                            brightness: state.brightness,
-                        };
-                        state.active_preset = Some(slot);
-                    }
-                }
-                Command::RecallPreset { slot } => {
-                    if (slot as usize) < PRESET_COUNT {
-                        let p = presets[slot as usize];
-                        if p.occupied {
-                            state.mode = p.mode;
-                            state.brightness = p.brightness;
-                            state.active_preset = Some(slot);
-                            state.power = true;
-                            telemetry.is_sleeping = false;
-                        }
-                    }
-                }
-                Command::Identify => {
-                    *identify_until_ms = now_ms + 1680.0;
-                }
-                Command::SetPowerLimit { limit_ma } => {
-                    state.power_limit_ma = limit_ma.clamp(50, 720);
-                }
-                Command::SetBatteryCapacity { capacity_mah } => {
-                    state.battery_capacity_mah = capacity_mah.clamp(500, 30_000);
-                }
-                Command::RequestState => {}
+                unconfirmed.push(state.mode);
+                *edited_ms = now_ms;
             }
         }
     }
@@ -340,13 +318,10 @@ pub struct AppModel {
     pub build_sub_mode: BuildSubMode,
     pub show_pcb_overlay: bool,
     pub preset_save_mode: bool,
-    /// Independent Color-mode HSV + W mix values (never clobbered by White/Kelvin mode).
-    pub hue: u16,
-    pub saturation: u8,
-    pub white_ch: u8,
-    /// Independent White-mode Kelvin temperature + W balance.
-    pub kelvin: u16,
-    pub kelvin_white_ch: u8,
+    pub solid: Rgbw,
+    pub white: Rgbw,
+    pub picker: PickerMode,
+    pub pattern_target: Option<ColorTarget>,
     /// Persistent drafts for Build tab (Sequence & 3×3 Paint).
     pub seq_stops: [CustomStop; MAX_CUSTOM_STOPS],
     pub seq_len: u8,
@@ -387,18 +362,14 @@ impl AppModel {
             sim.set_battery_mv(3960);
         }
 
-        let mut seq_stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
-        seq_stops[0] = CustomStop {
-            color: Rgbw::new(255, 24, 16, 0),
-            duration_ds: 16,
-        };
-        seq_stops[1] = CustomStop {
-            color: Rgbw::new(255, 190, 10, 40),
-            duration_ds: 16,
-        };
-        seq_stops[2] = CustomStop {
-            color: Rgbw::new(12, 230, 36, 0),
-            duration_ds: 16,
+        let CustomPattern::Sequence {
+            stops: seq_stops,
+            len: seq_len,
+            transition: seq_transition,
+            speed: seq_speed,
+        } = CustomPattern::default()
+        else {
+            unreachable!()
         };
 
         // Starter holiday 3×3 pattern (warm gold center + red/green alternating ring)
@@ -424,15 +395,14 @@ impl AppModel {
             build_sub_mode: BuildSubMode::Sequence,
             show_pcb_overlay: false,
             preset_save_mode: false,
-            hue: 22,
-            saturation: 220,
-            white_ch: 0,
-            kelvin: 2800,
-            kelvin_white_ch: 255,
+            solid: PALETTE_SWATCHES[4],
+            white: Rgbw::WARM_WHITE,
+            picker: PickerMode::Palette,
+            pattern_target: None,
             seq_stops,
-            seq_len: 3,
-            seq_transition: TransitionMode::Fade,
-            seq_speed: 128,
+            seq_len,
+            seq_transition,
+            seq_speed,
             seq_selected: 0,
             paint_leds,
             paint_motion: PaintMotion::Shimmer,
@@ -499,36 +469,162 @@ impl AppModel {
         }
     }
 
-    /// Apply the Color editor's hue and saturation at full value.
-    pub fn current_color_mode_rgbw(&self) -> Rgbw {
-        Rgbw {
-            w: self.white_ch,
-            ..Rgbw::from_hsv(self.hue, self.saturation, 255)
+    /// The same picker edits the exact RGBW bytes of each target. Browsing
+    /// targets and input modes never sends a command or quantizes a color.
+    pub fn picker_target(&self) -> Option<(ColorTarget, Rgbw)> {
+        use ColorTarget::*;
+        Some(match self.active_tab {
+            ActiveTab::White => (White, self.white),
+            ActiveTab::Color => (Solid, self.solid),
+            ActiveTab::Patterns => {
+                let LightMode::Builtin { pattern, params } = self.active_state().mode else {
+                    return None;
+                };
+                if matches!(pattern, BuiltinPattern::Rainbow | BuiltinPattern::Solid) {
+                    return None;
+                }
+                match self.pattern_target? {
+                    Primary => (Primary, params.primary),
+                    Accent => (Accent, params.secondary),
+                    _ => return None,
+                }
+            }
+            ActiveTab::Custom if self.build_sub_mode == BuildSubMode::Sequence => (
+                Step(self.seq_selected),
+                self.seq_stops[self.seq_selected].color,
+            ),
+            ActiveTab::Custom => (Brush, self.paint_brush),
+        })
+    }
+
+    pub fn edit_color(&mut self, color: Rgbw) -> Option<Command> {
+        use ColorTarget::*;
+        let (target, _) = self.picker_target()?;
+        Some(match target {
+            Solid | White => {
+                if target == Solid {
+                    self.solid = color;
+                }
+                if target == White || white_temperature(color).is_some() {
+                    self.white = color;
+                }
+                Command::SetSolidColor { color }
+            }
+            Step(i) => {
+                self.seq_stops[i].color = color;
+                Command::SetCustomPattern {
+                    custom: self.current_sequence_pattern(),
+                }
+            }
+            Brush => {
+                self.paint_brush = color;
+                return None;
+            }
+            Primary | Accent => {
+                let LightMode::Builtin {
+                    pattern,
+                    mut params,
+                } = self.active_state().mode
+                else {
+                    return None;
+                };
+                if target == Primary {
+                    params.primary = color;
+                } else {
+                    params.secondary = color;
+                }
+                Command::SetBuiltinPattern { pattern, params }
+            }
+        })
+    }
+
+    pub fn playing_custom(&self) -> bool {
+        let state = self.active_state();
+        state.power
+            && !self.active_telemetry().is_sleeping
+            && matches!(
+                (state.mode, self.build_sub_mode),
+                (
+                    LightMode::Custom {
+                        custom: CustomPattern::Sequence { .. }
+                    },
+                    BuildSubMode::Sequence
+                ) | (
+                    LightMode::Custom {
+                        custom: CustomPattern::Paint3x3 { .. }
+                    },
+                    BuildSubMode::Paint3x3
+                )
+            )
+    }
+
+    /// Base beat on the preview clock. Ripple and Sparkle offset individual LEDs.
+    pub fn preview_step(&self, now_ms: f64) -> Option<usize> {
+        if self.active_tab != ActiveTab::Custom || self.build_sub_mode != BuildSubMode::Sequence {
+            return None;
+        }
+        if !self.playing_custom() {
+            return None;
+        }
+        let time_ms = match &self.active_device().backend {
+            BulbBackend::LocalSim(sim) => sim.uptime_ms,
+            BulbBackend::Remote { .. } => now_ms as u64,
+        };
+        let mut durations = self.seq_stops[..usize::from(self.seq_len)]
+            .iter()
+            .map(|s| u64::from(s.duration_ds.max(1)) * 100);
+        let mut pos = bulb_core::pattern::scaled_time(time_ms, self.seq_speed)
+            % durations.clone().sum::<u64>();
+        durations.position(|d| {
+            if pos < d {
+                return true;
+            }
+            pos -= d;
+            false
+        })
+    }
+
+    pub fn insert_step(&mut self, duplicate: bool) {
+        let len = self.seq_len as usize;
+        if len >= MAX_CUSTOM_STOPS {
+            return;
+        }
+        let mut stop = self.seq_stops[self.seq_selected];
+        let next = if duplicate {
+            self.seq_selected + 1
+        } else {
+            len
+        };
+        if !duplicate {
+            stop.color = PALETTE_SWATCHES[12 + len % 6];
+        }
+        self.seq_stops.copy_within(next..len, next + 1);
+        self.seq_stops[next] = stop;
+        self.seq_selected = next;
+        self.seq_len += 1;
+    }
+
+    pub fn move_step(&mut self, offset: isize) {
+        let next = self.seq_selected.saturating_add_signed(offset);
+        if next < usize::from(self.seq_len) {
+            self.seq_stops.swap(self.seq_selected, next);
+            self.seq_selected = next;
         }
     }
 
-    /// Keep the exact RGB bytes from a preset or board when adjusting only W.
-    pub fn mix_white(&mut self, w: u8) -> Rgbw {
-        let white = self.active_tab == ActiveTab::White;
-        if white {
-            self.kelvin_white_ch = w;
-        } else {
-            self.white_ch = w;
+    pub fn remove_step(&mut self) {
+        let len = usize::from(self.seq_len);
+        if len > 1 {
+            let i = self.seq_selected;
+            self.seq_stops.copy_within(i + 1..len, i);
+            self.seq_len -= 1;
+            self.seq_selected = i.min(len - 2);
         }
-        // Raising W from black produces pure white. Keep RGB at zero throughout the drag.
-        let rgb = match self.active_state().mode {
-            LightMode::Solid { color } if !white && (color.r, color.g, color.b) == (0, 0, 0) => {
-                color
-            }
-            LightMode::Solid { color } if white_temperature(color).is_some() == white => color,
-            _ if white => Rgbw::from_kelvin(self.kelvin),
-            _ => self.current_color_mode_rgbw(),
-        };
-        Rgbw { w, ..rgb }
     }
 
     /// Restore the matching editor on device selection or preset recall.
     pub fn open_active_mode(&mut self) {
+        self.pattern_target = None;
         self.sync_drafts_from_active();
         self.active_tab = match self.active_state().mode {
             LightMode::Solid { color } if white_temperature(color).is_some() => ActiveTab::White,
@@ -544,24 +640,10 @@ impl AppModel {
         };
     }
 
-    pub fn sync_color_from_solid(&mut self, color: Rgbw) {
-        if let Some(k) = white_temperature(color) {
-            self.kelvin = k;
-            self.kelvin_white_ch = color.w;
-        } else {
-            if let Some((h, s)) = rgb_only_hs(color.r, color.g, color.b) {
-                if s > 0 {
-                    self.hue = h;
-                }
-                self.saturation = s;
-            }
-            self.white_ch = color.w;
-        }
-    }
-
     fn sync_drafts_from_active(&mut self) {
         match self.active_state().mode {
-            LightMode::Solid { color } => self.sync_color_from_solid(color),
+            LightMode::Solid { color } if white_temperature(color).is_some() => self.white = color,
+            LightMode::Solid { color } => self.solid = color,
             LightMode::Custom { custom } => match custom {
                 CustomPattern::Sequence {
                     stops,
@@ -591,6 +673,19 @@ impl AppModel {
         }
     }
 
+    /// The bulb only reports changes. Ask again when an edit's echo never came.
+    pub fn request_overdue_state(&mut self, now_ms: f64) -> Option<OutAction> {
+        match &self.active_device().backend {
+            BulbBackend::Remote {
+                unconfirmed,
+                edited_ms,
+                ..
+            } if unconfirmed.len() > 1 && now_ms - edited_ms >= 2000.0 => {}
+            _ => return None,
+        }
+        self.dispatch_command(Command::RequestState, now_ms).ok()?.1
+    }
+
     /// Encode `cmd` into binary GATT bytes, apply to the active bulb (directly via GATT for local sim,
     /// or optimistically + returning an `OutAction` for BLE/WS remotes).
     pub fn dispatch_command(
@@ -601,6 +696,8 @@ impl AppModel {
         let mut buf = [0u8; MAX_PACKET_LEN];
         let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
         let packet = buf[..n].to_vec();
+        // Continue with what the bulb will decode. Unused sequence stops aren't transmitted.
+        let cmd = decode_command(&packet).map_err(|e| format!("decode error: {e}"))?;
         let hex = bytes_to_hex(&packet);
         self.last_gatt_hex = hex.clone();
 
@@ -693,9 +790,16 @@ impl AppModel {
         let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) else {
             return Ok(false);
         };
-        let is_active = self.active_id == key;
+        if char_kind == "state" && matches!(dev.backend, BulbBackend::Remote { .. }) {
+            let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
+            let previous = dev.state().mode;
+            dev.receive_state(next, now_ms);
+            if dev.state().mode != previous && self.active_id == key {
+                self.open_active_mode();
+            }
+            return Ok(true);
+        }
         if let BulbBackend::Remote {
-            state,
             telemetry,
             remote_frame,
             remote_frame_ms,
@@ -703,15 +807,6 @@ impl AppModel {
         } = &mut dev.backend
         {
             match char_kind {
-                "state" => {
-                    let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
-                    let mode_changed = state.mode != next.mode;
-                    *state = next;
-                    if is_active && mode_changed {
-                        self.open_active_mode();
-                    }
-                    return Ok(true);
-                }
                 "telemetry" => {
                     *telemetry =
                         decode_telemetry(bytes).map_err(|e| format!("telemetry decode: {e}"))?;
@@ -746,7 +841,7 @@ impl AppModel {
     }
 
     /// Handle incoming WS `{"type":"devices","devices":[...]}` JSON envelope.
-    pub fn on_ws_devices_json(&mut self, json: &str) -> Result<usize, String> {
+    pub fn on_ws_devices_json(&mut self, json: &str, now_ms: f64) -> Result<usize, String> {
         let env: WsDevicesEnvelope =
             serde_json::from_str(json).map_err(|e| format!("ws devices json: {e}"))?;
         let previous_id = self.active_id.clone();
@@ -775,13 +870,14 @@ impl AppModel {
             });
 
             if let Some(existing) = self.devices.iter_mut().find(|d| d.id == key) {
+                if let Some(s) = decoded_state {
+                    existing.receive_state(s, now_ms);
+                }
                 if let BulbBackend::Remote {
                     state, telemetry, ..
                 } = &mut existing.backend
                 {
-                    if let Some(s) = decoded_state {
-                        *state = s;
-                    } else if let Some(n) = info.name {
+                    if let Some(n) = info.name.filter(|_| decoded_state.is_none()) {
                         state.name = BulbName::from_str_trunc(&n);
                     }
                     if let Some(t) = decoded_telemetry {
@@ -831,18 +927,15 @@ impl AppModel {
     }
 
     /// Handle incoming WS `text_result` or `error` envelope from `bulb sim-server`.
-    pub fn on_ws_text_result_json(&mut self, json: &str) {
+    pub fn on_ws_text_result_json(&mut self, json: &str, now_ms: f64) {
         if let Ok(env) = serde_json::from_str::<WsTextResultEnvelope>(json) {
             if let Some(result) = env.result {
                 if let Some(remote_id) = env.device_id {
                     let key = format!("ws:{remote_id}");
                     let previous_mode = self.active_state().mode;
                     if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
-                        if let BulbBackend::Remote {
-                            state, telemetry, ..
-                        } = &mut dev.backend
-                        {
-                            *state = result.state;
+                        dev.receive_state(result.state, now_ms);
+                        if let BulbBackend::Remote { telemetry, .. } = &mut dev.backend {
                             *telemetry = result.telemetry;
                         }
                     }
@@ -1117,13 +1210,12 @@ pub fn white_temperature(color: Rgbw) -> Option<u16> {
 }
 
 pub fn rgbw_to_css(c: Rgbw) -> String {
-    let (r, g, b) = c.to_srgb_preview();
+    let (r, g, b) = c.picker_preview();
     format!("rgb({r}, {g}, {b})")
 }
 
-pub fn rgbw_to_hex_rgb(c: Rgbw) -> String {
-    let (r, g, b) = c.to_srgb_preview();
-    format!("#{r:02x}{g:02x}{b:02x}")
+pub fn rgbw_hex(c: Rgbw) -> String {
+    format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.w)
 }
 
 /// Preview CSS color/gradient for a preset slot dot.
@@ -1138,7 +1230,11 @@ pub fn preset_preview_css(slot: &PresetSlot) -> String {
                 "conic-gradient(#ff3b30, #ffd60a, #34c759, #0a84ff, #bf5af2, #ff3b30)".to_string()
             }
             BuiltinPattern::Christmas => {
-                "linear-gradient(135deg, #ff2820 0%, #ffbe0a 50%, #10e030 100%)".to_string()
+                format!(
+                    "linear-gradient(135deg, {} 48%, {} 52%)",
+                    rgbw_to_css(params.primary),
+                    rgbw_to_css(params.secondary)
+                )
             }
             _ => format!(
                 "linear-gradient(135deg, {}, {})",
@@ -1257,7 +1353,10 @@ mod tests {
     #[test]
     fn preset_restores_the_white_editor_and_preserves_the_boards_rgb_tint() {
         let mut model = AppModel::new(false);
-        let color = model.mix_white(37);
+        let color = Rgbw {
+            w: 37,
+            ..model.white
+        };
         assert_eq!(
             color,
             Rgbw {
@@ -1278,12 +1377,12 @@ mod tests {
         assert_eq!(model.active_tab, ActiveTab::Patterns);
         model.select_device("local-1");
         assert_eq!(model.active_tab, ActiveTab::Color);
-        assert_eq!(model.mix_white(92), Rgbw::new(12, 80, 49, 92));
+        assert_eq!(model.solid, Rgbw::rgb(12, 80, 49));
         model
             .dispatch_command(Command::RecallPreset { slot: 7 }, 0.0)
             .unwrap();
         assert_eq!(model.active_tab, ActiveTab::White);
-        assert_eq!((model.kelvin, model.kelvin_white_ch), (2800, 37));
+        assert_eq!(model.white, color);
     }
 
     #[test]
@@ -1341,7 +1440,7 @@ mod tests {
         let mut m = AppModel::new(false);
         let listing = r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#;
         m.on_ws_status(WsStatus::Connected);
-        let count = m.on_ws_devices_json(listing).unwrap();
+        let count = m.on_ws_devices_json(listing, 0.0).unwrap();
         assert_eq!(count, 1);
         assert_eq!(m.active_id, "ws:sim-1");
         assert_eq!(m.active_device().transport(), TransportKind::Ws);
@@ -1353,7 +1452,7 @@ mod tests {
 
         // Switching back to local-1 is NOT clobbered by subsequent periodic WS devices broadcasts
         assert!(m.select_device("local-1"));
-        m.on_ws_devices_json(listing).unwrap();
+        m.on_ws_devices_json(listing, 0.0).unwrap();
         assert_eq!(m.active_id, "local-1");
         assert!(m.select_device("ws:sim-1"));
 
@@ -1408,7 +1507,7 @@ mod tests {
         m.on_ws_status(WsStatus::Connecting);
         assert!(m.select_device("local-2"));
         m.on_ws_status(WsStatus::Connected);
-        m.on_ws_devices_json(listing).unwrap();
+        m.on_ws_devices_json(listing, 0.0).unwrap();
         assert_eq!(m.active_id, "local-2");
     }
 
@@ -1435,6 +1534,7 @@ mod tests {
         m.on_ws_status(WsStatus::Connected);
         m.on_ws_devices_json(
             r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
+            0.0,
         )
         .unwrap();
 
@@ -1447,7 +1547,7 @@ mod tests {
         })
         .to_string();
 
-        m.on_ws_text_result_json(&envelope);
+        m.on_ws_text_result_json(&envelope, 0.0);
         assert!(matches!(
             m.active_state().mode,
             LightMode::Builtin {
@@ -1458,8 +1558,150 @@ mod tests {
         assert!(!m.last_gatt_hex.is_empty());
         assert!(m.console_lines.iter().any(|l| l.contains("snowfall")));
 
-        m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#);
+        m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#, 0.0);
         assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
+    }
+
+    #[test]
+    fn color_picker_keeps_its_target_on_white_and_preserves_exact_channels() {
+        let mut model = AppModel::new(false);
+        model.on_ble_connected("bulb", "Bulb");
+        model.active_tab = ActiveTab::Color;
+        for color in PALETTE_SWATCHES[..3]
+            .iter()
+            .copied()
+            .chain([Rgbw::new(140, 170, 255, 42)])
+        {
+            let cmd = model.edit_color(color).unwrap();
+            model.dispatch_command(cmd, 0.0).unwrap();
+            let mut buf = [0; MAX_PACKET_LEN];
+            let n = encode_state(&model.active_state(), &mut buf).unwrap();
+            model
+                .on_gatt_notify(TransportKind::Ble, "bulb", "state", &buf[..n], 1.0)
+                .unwrap();
+            assert_eq!(model.active_tab, ActiveTab::Color);
+            assert_eq!(model.picker_target(), Some((ColorTarget::Solid, color)));
+            assert_eq!(model.white, color);
+        }
+        model.active_tab = ActiveTab::Custom;
+        model.build_sub_mode = BuildSubMode::Paint3x3;
+        assert!(model.edit_color(Rgbw::BLACK).is_none());
+        assert_eq!(model.paint_brush, Rgbw::BLACK);
+    }
+
+    #[test]
+    fn late_echoes_keep_the_newest_edit_until_the_bulb_confirms_it() {
+        let mut m = AppModel::new(false);
+        m.on_ble_connected("bulb", "Bulb");
+        let snapshot = |m: &AppModel| {
+            let mut buf = [0; MAX_PACKET_LEN];
+            let n = encode_state(&m.active_state(), &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let notify = |m: &mut AppModel, state: &[u8], now| {
+            m.on_gatt_notify(TransportKind::Ble, "bulb", "state", state, now)
+                .unwrap();
+            m.picker_target()
+        };
+        let edit = |m: &mut AppModel, w| {
+            let cmd = m.edit_color(Rgbw::new(0, 0, 0, w)).unwrap();
+            m.dispatch_command(cmd, 0.0).unwrap();
+            snapshot(m)
+        };
+        let pattern = BuiltinPattern::Fire;
+        let params = pattern.default_params();
+        for target in [ColorTarget::Solid, ColorTarget::Accent] {
+            m.active_tab = ActiveTab::Color;
+            if target == ColorTarget::Accent {
+                m.dispatch_command(Command::SetBuiltinPattern { pattern, params }, 0.0)
+                    .unwrap();
+                m.active_tab = ActiveTab::Patterns;
+                m.pattern_target = Some(target);
+            }
+            for echo in [200, 100].map(|w| edit(&mut m, w)) {
+                let newest = Rgbw::new(0, 0, 0, 100);
+                // The second edit is already on screen when the first echo lands.
+                assert_eq!(notify(&mut m, &echo, 1.0), Some((target, newest)));
+            }
+        }
+
+        // A recalled preset outranks the echo of an edit sent before it.
+        m.dispatch_command(Command::SavePreset { slot: 0 }, 0.0)
+            .unwrap();
+        let saved = m.active_state().mode;
+        let brightness = 40;
+        m.dispatch_command(Command::SetBrightness { brightness }, 0.0)
+            .unwrap();
+        let before_recall = edit(&mut m, 50);
+        m.dispatch_command(Command::RecallPreset { slot: 0 }, 0.0)
+            .unwrap();
+        let recalled = m.active_state();
+        assert_ne!(recalled.brightness, brightness);
+        notify(&mut m, &before_recall, 1.0);
+        assert_eq!(m.active_state(), recalled);
+        // So does a recall of the mode that was just sent.
+        let echo = snapshot(&m);
+        notify(&mut m, &echo, 1.0);
+        m.pattern_target = Some(ColorTarget::Accent);
+        let first = edit(&mut m, 50);
+        m.dispatch_command(Command::SetBrightness { brightness }, 0.0)
+            .unwrap();
+        let second = edit(&mut m, 100);
+        m.dispatch_command(Command::RecallPreset { slot: 0 }, 0.0)
+            .unwrap();
+        for echo in [first, second] {
+            notify(&mut m, &echo, 1.0);
+            assert_eq!(m.active_state(), recalled);
+        }
+
+        // A lost write can't hide the bulb's real state for long. The first state
+        // is held back, so the app has to ask for another.
+        let confirmed = snapshot(&m);
+        notify(&mut m, &confirmed, 1.0);
+        m.pattern_target = Some(ColorTarget::Accent);
+        edit(&mut m, 25);
+        notify(&mut m, &confirmed, 1000.0);
+        assert!(m.request_overdue_state(1000.0).is_none());
+        assert!(m.request_overdue_state(3000.0).is_some());
+        notify(&mut m, &confirmed, 3001.0);
+        assert_eq!(m.active_state().mode, saved);
+    }
+
+    #[test]
+    fn sequence_edits_preserve_durations_and_playhead_follows_the_renderer() {
+        let mut m = AppModel::new(false);
+        m.active_tab = ActiveTab::Custom;
+        m.seq_transition = TransitionMode::Snap;
+        m.seq_stops[0].duration_ds = 3;
+        m.edit_color(PALETTE_SWATCHES[15]);
+        let first = m.seq_stops[0];
+        m.insert_step(true);
+        m.move_step(1);
+        assert_eq!(m.seq_selected, 2);
+        assert_eq!(m.seq_stops[2], first);
+        m.remove_step();
+        for _ in 0..10 {
+            m.insert_step(true);
+        }
+        assert_eq!(m.seq_len, 8);
+        m.dispatch_command(
+            Command::SetCustomPattern {
+                custom: m.current_sequence_pattern(),
+            },
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(m.preview_step(0.0), Some(0));
+        m.tick(300.0);
+        assert_eq!(m.preview_step(0.0), Some(1));
+        let LightMode::Custom { custom } = m.active_state().mode else {
+            panic!()
+        };
+        assert_eq!(custom, m.current_sequence_pattern());
+        for _ in 0..10 {
+            m.remove_step();
+        }
+        assert_eq!((m.seq_len, m.seq_selected, m.seq_stops[0]), (1, 0, first));
     }
 
     #[test]

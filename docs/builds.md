@@ -64,7 +64,7 @@ nix run .#smoke-web -- result-web
 
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 The [Pages workflow](../.github/workflows/pages.yml) builds once, loads that
-bundle in Chrome for Testing and checks for the app canvas. Only successful
+bundle in Chrome for Testing and exercises [color, sequence and preset controls](controls.md). Only successful
 runs on `main` can deploy the tested directory. Browser execution happens
 outside the Nix build sandbox.
 
@@ -97,6 +97,23 @@ own lockfile. Use `nix flake update nixpkgs` for a targeted update and review
 the lockfile diff. Keep [Trunk's tool versions](../crates/bulb-web/Trunk.toml)
 in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
 [clean firmware rebuild](firmware.md#reproduce-a-ci-build) after tool changes.
+
+### Property tests
+
+Each `properties` test checks a rule against random input, such as "every
+command survives the wire" or "firmware and simulator stay in step". They run
+with the other tests. After changing the protocol or state machine, try more
+cases with `PROPTEST_CASES=5000 cargo nextest run --workspace` here and in
+`firmware/`.
+
+[bulb-testkit](../crates/bulb-testkit/src/lib.rs) generates the shared types
+for both workspaces. Start there when adding a command, field or mode. The
+Swift copy is in
+[ProtocolPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ProtocolPropertyTests.swift).
+
+A failure prints the smallest input it can find and saves its seed in a
+`.regressions` file beside the test. Later runs replay it. Fix the bug or the
+rule, then delete the file or commit it to keep that case.
 
 ## Native builds
 

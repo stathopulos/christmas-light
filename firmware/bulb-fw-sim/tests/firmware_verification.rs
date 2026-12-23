@@ -505,6 +505,9 @@ fn usb_console_commands_and_deferred_reboot() {
     let (ok, info) = board.console_cmd("hw info");
     assert!(ok, "hw info failed: {info}");
     assert!(info.contains("ESP32-C3-MINI-1-N4"));
+    // The last line survives only if all of the help fits the board's buffer.
+    let (_, help) = board.console_cmd("help");
+    assert!(help.contains("Shared bulb_core::text_cmd grammar"));
 
     let (ok, _) = board.console_cmd("hw led raw 4 0 200 0 0");
     assert!(ok);

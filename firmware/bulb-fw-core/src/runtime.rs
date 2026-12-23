@@ -779,6 +779,10 @@ impl<H: BoardHal> FirmwareApp<H> {
             outcome.state_changed = true;
         }
 
+        // Steps 2 and 3 can both put the bulb to sleep, and BLE clients must hear about either.
+        let was_sleeping = self.bulb.is_sleeping;
+        let prev_power = self.bulb.state.power;
+
         // 2. Sample battery ADC at <= 1 Hz (respects R15||R16 = 500 kΩ, C15 = 100 nF RC time constant)
         if self.hal.is_usb_connected() {
             self.battery.clear_low_cutoff();
@@ -798,8 +802,6 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         // 3. Advance VirtualBulb timers, schedule, fade-out, and identify pulses while keeping
         //    real BatteryMonitor authoritative for battery voltage and low-batt cutoff.
-        let was_sleeping = self.bulb.is_sleeping;
-        let prev_power = self.bulb.state.power;
         let batt = self.battery_reading();
         if delta_ms > 0 {
             // Suppress VirtualBulb's synthetic discharge & low-batt cutoff; BatteryMonitor is authoritative.
@@ -865,10 +867,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             match self.hal.transmit_led_spi(&self.spi_buf) {
                 Ok(()) => {
                     self.frames_transmitted = self.frames_transmitted.saturating_add(1);
-                    if frame != self.last_rendered_frame {
-                        self.last_rendered_frame = frame;
-                        self.refresh_gatt_frame_from(&frame);
-                    }
+                    self.last_rendered_frame = frame;
+                    self.refresh_gatt_frame_from(&frame);
                     self.last_frame_tx_ms = Some(now_ms);
                     self.force_frame_tx = false;
                     outcome.led_frame_sent = true;
@@ -1220,8 +1220,11 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.refresh_gatt_frame_from(&frame);
     }
 
+    /// Publish `frame` unless it is the one clients already have.
     fn refresh_gatt_frame_from(&mut self, frame: &[Rgbw; LED_COUNT]) {
-        if encode_frame(frame, &mut self.gatt.frame_buf).is_ok() {
+        let mut buf = self.gatt.frame_buf;
+        if encode_frame(frame, &mut buf).is_ok() && buf != self.gatt.frame_buf {
+            self.gatt.frame_buf = buf;
             self.gatt.frame_dirty = true;
             self.gatt.frame_seq = self.gatt.frame_seq.wrapping_add(1);
         }

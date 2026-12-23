@@ -1,0 +1,170 @@
+//! The bulb state machine, which the firmware also runs.
+
+use bulb_core::*;
+use bulb_testkit::sim::*;
+use bulb_testkit::strategies::*;
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(bulb_testkit::config())]
+
+    #[test]
+    fn invariants_hold_after_any_history(ops in ops()) {
+        let mut bulb = VirtualBulb::default();
+        check_invariants(&bulb)?;
+        for op in ops {
+            apply(&mut bulb, op);
+            check_invariants(&bulb).map_err(|e| TestCaseError::fail(format!("after {op:?}: {e}")))?;
+        }
+    }
+
+    /// `bulb --state-file` and long-running tests save the whole simulator as JSON.
+    #[test]
+    fn a_saved_simulator_resumes_exactly(mut bulb in bulb(), next in ops()) {
+        let json = serde_json::to_string(&bulb).unwrap();
+        let mut resumed: VirtualBulb = serde_json::from_str(&json).unwrap();
+        prop_assert_eq!(&resumed, &bulb);
+        for op in next {
+            apply(&mut bulb, op);
+            apply(&mut resumed, op);
+        }
+        prop_assert_eq!(resumed, bulb);
+    }
+
+    /// The firmware ticks every few ms, the web app per frame and the CLI in one jump.
+    /// The battery is left out because its drain follows the frame shown at each tick.
+    #[test]
+    fn tick_size_does_not_change_timers(
+        mut bulb in bulb(), schedule in schedule(), total in tick_ms(),
+        cuts in prop::collection::vec(any::<prop::sample::Index>(), 0..6),
+    ) {
+        bulb.state.sleep.schedule = schedule;
+        bulb.state.sleep.low_battery_mv = 0;
+        let mut stepped = bulb.clone();
+        bulb.tick(total);
+
+        let mut stops: Vec<u64> = cuts.iter().map(|i| i.index(total as usize) as u64).collect();
+        stops.extend([0, total]);
+        stops.sort_unstable();
+        for pair in stops.windows(2) {
+            stepped.tick(pair[1] - pair[0]);
+        }
+
+        stepped.set_battery_mv(4000);
+        bulb.set_battery_mv(4000);
+        prop_assert_eq!(stepped, bulb);
+    }
+
+    /// Each day the user may have switched the schedule off and on again since it last fired.
+    #[test]
+    fn the_schedule_fires_on_every_day_it_is_enabled(
+        mut bulb in bulb(), schedule in schedule(), wake in any::<bool>(),
+        days in prop::collection::vec(any::<bool>(), 1..5),
+    ) {
+        prop_assume!(schedule.on_minute != schedule.off_minute);
+        let target = if wake { schedule.on_minute } else { schedule.off_minute };
+        let mut sleep = bulb.state.sleep;
+        sleep.timer_mins = 0;
+        sleep.fade_out_secs = 0;
+        sleep.low_battery_mv = 0;
+        bulb.apply_command(Command::SyncClock {
+            local_minute_of_day: (target + 1439) % 1440,
+            unix_secs: 0,
+        });
+        for enabled in days {
+            sleep.schedule = DailySchedule { enabled, ..schedule };
+            bulb.apply_command(Command::SetSleepConfig { sleep });
+            bulb.apply_command(Command::SetPower { on: !wake });
+            bulb.tick(60_000);
+            prop_assert_eq!(bulb.local_minute_of_day, target);
+            prop_assert_eq!(bulb.state.power, wake == enabled, "enabled={}", enabled);
+
+            sleep.schedule.enabled = false;
+            bulb.apply_command(Command::SetSleepConfig { sleep });
+            bulb.tick(1439 * 60_000);
+        }
+    }
+
+    #[test]
+    fn sleep_countdown_and_fade_run_to_the_millisecond(
+        mut bulb in bulb(), mins in 1..=1440u16, fade in 0..=600u16,
+    ) {
+        let mut sleep = bulb.state.sleep;
+        sleep.schedule.enabled = false;
+        sleep.low_battery_mv = 0;
+        sleep.timer_mins = mins;
+        sleep.fade_out_secs = fade;
+        bulb.apply_command(Command::SetSleepConfig { sleep });
+        bulb.apply_command(Command::Wake);
+        let total = u64::from(mins) * 60_000 + u64::from(fade) * 1000;
+        bulb.tick(total - 1);
+        prop_assert!(!bulb.is_sleeping);
+        bulb.tick(1);
+        prop_assert!(bulb.is_sleeping);
+    }
+
+    /// The schedule is off because its "off" minute restarts a fade that is already running.
+    #[test]
+    fn fade_only_ever_dims(
+        mut bulb in bulb(), secs in 1..=600u16, ticks in prop::collection::vec(1..=60_000u64, 1..20),
+    ) {
+        bulb.state.sleep.schedule.enabled = false;
+        bulb.apply_command(Command::Wake);
+        bulb.apply_command(Command::SleepNow { fade_out_secs: secs });
+        let mut last = bulb.current_fade_scale();
+        prop_assert_eq!(last, 255);
+        for ms in ticks {
+            bulb.tick(ms);
+            prop_assert!(bulb.current_fade_scale() <= last);
+            last = bulb.current_fade_scale();
+        }
+    }
+
+    #[test]
+    fn the_battery_only_moves_the_right_way(
+        mut bulb in bulb(), mv in prop_oneof![2400..=2800u16, 2800..=4200u16, 4200..=4250u16],
+        charging in any::<bool>(), ms in tick_ms(),
+    ) {
+        bulb.set_battery_mv(mv);
+        bulb.set_charging(charging);
+        let before = bulb.battery_uv;
+        bulb.tick(ms);
+        if charging {
+            prop_assert!(bulb.battery_uv >= before, "{} -> {} while charging", before, bulb.battery_uv);
+        } else {
+            prop_assert!(bulb.battery_uv <= before, "{} -> {} on battery", before, bulb.battery_uv);
+        }
+    }
+
+    #[test]
+    fn low_battery_puts_the_bulb_to_sleep(mut bulb in bulb(), mv in 2400..=4250u16, margin in 0..500u16) {
+        bulb.state.sleep.low_battery_mv = mv + margin;
+        bulb.apply_command(Command::Wake);
+        bulb.set_charging(false);
+        bulb.set_battery_mv(mv);
+        bulb.tick(1);
+        prop_assert!(bulb.is_sleeping, "awake at {} mV with a {} mV cutoff", mv, mv + margin);
+    }
+
+    #[test]
+    fn presets_restore_mode_and_brightness(
+        mut bulb in bulb(), slot in preset_index(), other in light_mode(), brightness in any::<u8>(),
+    ) {
+        let saved = (bulb.state.mode, bulb.state.brightness);
+        bulb.apply_command(Command::SavePreset { slot });
+        bulb.state.mode = other;
+        bulb.state.brightness = brightness;
+        bulb.apply_command(Command::RecallPreset { slot });
+        prop_assert_eq!((bulb.state.mode, bulb.state.brightness), saved);
+        prop_assert_eq!(bulb.state.active_preset, Some(slot));
+        prop_assert!(bulb.state.power && !bulb.is_sleeping);
+    }
+
+    #[test]
+    fn a_rejected_write_changes_nothing(mut bulb in bulb(), noise in prop::collection::vec(any::<u8>(), 0..64)) {
+        let before = bulb.clone();
+        if bulb.handle_gatt_write(&noise).is_err() {
+            prop_assert_eq!(bulb, before);
+        }
+    }
+}

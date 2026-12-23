@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::color::Rgbw;
+use crate::color::{Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 use crate::hardware::{
     estimate_led_current_ma, index_to_designator, xy_to_index, GRID_HEIGHT, GRID_WIDTH, LED_COUNT,
 };
@@ -92,7 +92,7 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
         "color" | "c" | "rgbw" => {
             if rest.is_empty() {
                 return Err(
-                    "usage: color <#rrggbb|#rrggbbww|r g b [w]|warm|cool|kelvin <1800-6500>|red|green|blue|gold|ice|purple|pink|orange>"
+                    "usage: color <#rrggbb|#rrggbbww|r g b [w]|hsv <0-359> <0-255> <0-255> [0-255]|kelvin <1800-6500>|<name>>"
                         .to_string(),
                 );
             }
@@ -150,8 +150,17 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
             if rest.is_empty() {
                 return Err("usage: ble <command> (prints exact GATT hex bytes)".to_string());
             }
-            let inner = rest.join(" ");
-            match parse_text_command(&inner, current)? {
+            // One quoted argument is a whole command. Otherwise keep quotes, e.g. around a name.
+            let inner = match rest {
+                [command] => command.as_str(),
+                _ => {
+                    trimmed
+                        .split_once(char::is_whitespace)
+                        .unwrap_or_default()
+                        .1
+                }
+            };
+            match parse_text_command(inner, current)? {
                 TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
                 TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
                     on: !current.power,
@@ -406,42 +415,40 @@ fn parse_pattern_cmd(args: &[String], current: &BulbState) -> Result<TextAction,
 fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, String> {
     if args.is_empty() {
         return Err(
-            "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color1> [color2..8]\n       custom paint <static|breathe|shimmer|rotate> [speed=N] <all:COLOR | x,y:COLOR | idx:COLOR ...>"
+            "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color[@ms]> [color[@ms]..8] [speed=N]\n       custom paint <static|breathe|shimmer|rotate> [speed=N] <all:COLOR | x,y:COLOR | idx:COLOR ...>"
                 .to_string(),
         );
     }
     match args[0].to_ascii_lowercase().as_str() {
         "sequence" | "seq" => {
-            if args.len() < 4 {
+            if args.len() < 3 {
                 return Err(
-                    "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color1> [color2..8]"
+                    "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color[@ms]> [color[@ms]..8] [speed=N]"
                         .to_string(),
                 );
             }
             let transition = TransitionMode::from_slug(&args[1].to_ascii_lowercase())
                 .ok_or_else(|| format!("invalid transition '{}'", args[1]))?;
-            let duration_ms: u32 = args[2]
-                .trim_end_matches("ms")
-                .parse()
-                .map_err(|_| format!("invalid duration_ms '{}'", args[2]))?;
-            let duration_ds = ((duration_ms.max(100) + 50) / 100).min(6000) as u16;
+            let (default_duration_ds, stop_args) = if args[2].contains('@') {
+                (None, &args[2..])
+            } else {
+                (Some(parse_sequence_duration_ds(&args[2])?), &args[3..])
+            };
             let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
             let mut count = 0usize;
-            let mut speed = 128u8;
-            for tok in &args[3..] {
+            let mut speed = 116u8;
+            for tok in stop_args {
                 if let Some((k, v)) = tok.split_once('=') {
                     if k.eq_ignore_ascii_case("speed") || k.eq_ignore_ascii_case("spd") {
                         speed = v.parse().map_err(|_| format!("invalid speed '{v}'"))?;
                         continue;
                     }
+                    return Err(format!("unknown sequence option '{k}'"));
                 }
                 if count >= MAX_CUSTOM_STOPS {
                     return Err("maximum 8 sequence stops supported".to_string());
                 }
-                stops[count] = CustomStop {
-                    color: parse_single_color(tok)?,
-                    duration_ds,
-                };
+                stops[count] = parse_sequence_stop(tok, default_duration_ds)?;
                 count += 1;
             }
             if count == 0 {
@@ -669,49 +676,91 @@ fn parse_brightness(s: &str) -> Result<u8, String> {
     }
 }
 
+fn parse_sequence_duration_ds(raw: &str) -> Result<u16, String> {
+    let lower = raw.to_ascii_lowercase();
+    let digits = lower.strip_suffix("ms").unwrap_or(&lower);
+    let ms = digits
+        .parse::<u32>()
+        .ok()
+        .filter(|ms| (1..=600_000).contains(ms))
+        .ok_or_else(|| format!("invalid duration '{raw}' (expected 1..=600000 ms)"))?;
+    Ok(((ms + 50) / 100).max(1) as u16)
+}
+
+fn parse_sequence_stop(tok: &str, default_duration_ds: Option<u16>) -> Result<CustomStop, String> {
+    let (name, duration_ds) = match tok.split_once('@') {
+        Some((name, ms)) => (name, parse_sequence_duration_ds(ms)?),
+        None => (
+            tok,
+            default_duration_ds.ok_or_else(|| {
+                format!("stop '{tok}' requires @duration_ms when no default duration is given")
+            })?,
+        ),
+    };
+    Ok(CustomStop {
+        color: parse_single_color(name)?,
+        duration_ds,
+    })
+}
+
 fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
     let first = tokens[0].to_ascii_lowercase();
-    if first == "kelvin" || first == "k" {
-        let ks = tokens
-            .get(1)
-            .ok_or_else(|| "usage: color kelvin <1800-6500>".to_string())?;
-        let k: u16 = ks
-            .trim_end_matches('K')
-            .trim_end_matches('k')
-            .parse()
-            .map_err(|_| format!("invalid kelvin '{ks}'"))?;
-        return Ok(Rgbw::from_kelvin(k));
-    }
-    if tokens.len() >= 3 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            tokens[0].parse::<u8>(),
-            tokens[1].parse::<u8>(),
-            tokens[2].parse::<u8>(),
-        ) {
-            let w = match tokens.get(3) {
-                Some(ws) => ws.parse::<u8>().map_err(|_| format!("invalid w '{ws}'"))?,
-                None => 0,
-            };
-            return Ok(Rgbw::new(r, g, b, w));
+    let byte = |s: &String| {
+        s.parse::<u8>()
+            .map_err(|_| format!("invalid channel '{s}' (expected 0..=255)"))
+    };
+    match (first.as_str(), tokens.len()) {
+        ("kelvin" | "k", 2) => {
+            let ks = &tokens[1];
+            let digits = ks.strip_suffix(['K', 'k']).unwrap_or(ks);
+            let k = digits
+                .parse()
+                .map_err(|_| format!("invalid kelvin '{ks}'"))?;
+            Ok(Rgbw::from_kelvin(k))
         }
+        ("hsv", 4 | 5) => {
+            let hue = tokens[1]
+                .parse::<u16>()
+                .ok()
+                .filter(|&h| h < 360)
+                .ok_or_else(|| format!("invalid hue '{}' (expected 0..=359)", tokens[1]))?;
+            Ok(Rgbw {
+                w: tokens.get(4).map(byte).transpose()?.unwrap_or(0),
+                ..Rgbw::from_bulb_hsv(hue, byte(&tokens[2])?, byte(&tokens[3])?)
+            })
+        }
+        ("kelvin" | "k", _) => Err("usage: color kelvin <1800-6500>".to_string()),
+        ("hsv", _) => Err("usage: color hsv H S V [W]".to_string()),
+        (_, 1) => parse_single_color(&tokens[0]),
+        (_, 3 | 4) => Ok(Rgbw::new(
+            byte(&tokens[0])?,
+            byte(&tokens[1])?,
+            byte(&tokens[2])?,
+            tokens.get(3).map(byte).transpose()?.unwrap_or(0),
+        )),
+        _ => Err("expected a color name, hex, r g b [w], hsv H S V [W], or kelvin K".to_string()),
     }
-    parse_single_color(&tokens[0])
 }
 
 pub fn parse_single_color(tok: &str) -> Result<Rgbw, String> {
     let lower = tok.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "candle" => "candlelight",
+        "w" => "white",
+        "amber" => "orange",
+        "yellow" => "gold",
+        "pine" => "green",
+        "cyan" => "ice",
+        "purple" => "indigo",
+        other => other,
+    };
+    if let Some(i) = PALETTE_NAMES.iter().position(|&name| name == canonical) {
+        return Ok(PALETTE_SWATCHES[i]);
+    }
     match lower.as_str() {
-        "warm" | "warmwhite" | "candle" => return Ok(Rgbw::WARM_WHITE),
-        "cool" | "coolwhite" | "frost" => return Ok(Rgbw::COOL_WHITE),
-        "white" | "w" => return Ok(Rgbw::new(0, 0, 0, 255)),
-        "red" => return Ok(Rgbw::new(255, 24, 16, 0)),
-        "green" | "pine" => return Ok(Rgbw::new(12, 230, 36, 0)),
+        "warm" | "warmwhite" => return Ok(Rgbw::WARM_WHITE),
+        "cool" | "coolwhite" => return Ok(Rgbw::COOL_WHITE),
         "blue" => return Ok(Rgbw::new(18, 95, 255, 0)),
-        "gold" | "yellow" => return Ok(Rgbw::new(255, 190, 10, 40)),
-        "orange" | "amber" => return Ok(Rgbw::new(255, 90, 0, 12)),
-        "ice" | "cyan" => return Ok(Rgbw::new(18, 175, 255, 40)),
-        "purple" | "indigo" => return Ok(Rgbw::new(110, 35, 255, 0)),
-        "pink" | "magenta" => return Ok(Rgbw::new(255, 40, 145, 10)),
         "black" | "off" => return Ok(Rgbw::BLACK),
         _ => {}
     }
@@ -789,20 +838,72 @@ fn tokenize(input: &str) -> Vec<String> {
     out
 }
 
+/// With its hardware commands, the firmware prints this from a 2,560-byte buffer.
 pub const HELP_TEXT: &str = "\
 Christmas Bulb text commands:
   status                                  Show state & battery telemetry
   frame                                   Show 3x3 SK6812RGBW LED values + mA
   on | off | toggle | wake | identify     Power & bulb locate flash
   brightness <0-100%|0-255>               Set brightness
-  color <#hex|r g b [w]|warm|cool|2700k>  Set solid RGBW color
+  color <#hex|r g b [w]|hsv H S V [W]|kelvin K|<name>>
+                                          Set solid RGBW color (hsv H=0-359 S/V/W=0-255
+                                          uses bulb hue curve; #hex & r g b [w] are literal)
   patterns                                List built-in patterns
   pattern <name> [speed=N] [intensity=N] [primary=C] [secondary=C]
-  custom sequence <snap|fade|ripple|sparkle> <ms> <c1> <c2> ...
+  custom sequence <snap|fade|ripple|sparkle> <ms> <c1[@ms]> [c2[@ms]..8] [speed=N]
   custom paint <static|breathe|shimmer|rotate> [speed=N] <all:C|x,y:C|idx:C>
   sleep timer <mins> [fade=secs] | sleep off | sleep now [fade=secs]
   sleep schedule <HH:MM> <HH:MM> | sleep schedule off | sleep lowbatt <mV>
   preset <save|load> <1-8> | presets      Manage favorite slots
   name <label> | powerlimit <mA> | batterycap <mAh> | clock <HH:MM>
   ble <command>                           Dump raw BLE GATT hex packet
-  sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>";
+  sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>
+
+Color names:
+  candlelight, white, frost, red, orange, gold, green, mint, ice, indigo, magenta, pink,
+  blush, peach, butter, seafoam, sky, lavender
+  warm, cool, candle, amber, yellow, pine, cyan, blue, purple, black, off";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swatches_and_literal_channels() {
+        for (name, expected) in PALETTE_NAMES.into_iter().zip(PALETTE_SWATCHES) {
+            assert_eq!(parse_single_color(name), Ok(expected));
+        }
+        for (line, color) in [
+            ("color hsv 30 255 255", Rgbw::rgb(255, 30, 0)),
+            ("color #ff800014", Rgbw::new(255, 128, 0, 20)),
+            ("color 255 128 0 20", Rgbw::new(255, 128, 0, 20)),
+        ] {
+            assert!(matches!(parse_text_command(line, &BulbState::default()),
+                Ok(TextAction::Command(Command::SetSolidColor { color: parsed })) if parsed==color));
+        }
+    }
+
+    #[test]
+    fn sequence_timing_and_input_bounds() {
+        let parse = |line| parse_text_command(line, &BulbState::default());
+        assert!(parse("custom sequence fade peach@50ms sky@250 lavender@600000").is_ok());
+        assert_eq!(parse_sequence_duration_ds("50"), Ok(1));
+        assert_eq!(parse_sequence_duration_ds("250ms"), Ok(3));
+        for line in [
+            "color hsv 360 0 0",
+            "color hsv 0 256 0",
+            "color hsv 0 0 0 256",
+            "color hsv 0 0",
+            "color hsv 0 0 0 20 extra",
+            "custom seq fade 4294967295 red",
+            "custom seq fade red@200 blue",
+            "custom seq fade 400 sky@",
+            "custom seq fade 400 sky@400@500",
+            "custom seq snap 100 sky@0",
+            "custom seq fade 100 lavender@4294967295",
+            "custom seq fade 100 red red red red red red red red red",
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
+}
