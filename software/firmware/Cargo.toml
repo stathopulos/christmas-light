@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "bulb-fw-core",
+    "bulb-fw-pcb",
     "bulb-fw-sim",
     "bulb-fw-test",
 ]

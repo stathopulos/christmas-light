@@ -264,6 +264,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bulb-fw-pcb"
+version = "0.1.0"
+dependencies = [
+ "bulb-core",
+]
+
+[[package]]
 name = "bulb-fw-sim"
 version = "0.1.0"
 dependencies = [
