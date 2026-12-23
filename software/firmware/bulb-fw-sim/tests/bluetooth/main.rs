@@ -10,6 +10,11 @@ use bulb_core::*;
 use bulb_fw_core::parse_advertising_packets;
 use client::*;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
+use proptest::collection::vec;
+use proptest::prelude::{any, prop_oneof, BoxedStrategy, Just, Strategy};
+use proptest::sample::{select, Index};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use sim::simulate;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -662,5 +667,179 @@ fn a_client_that_takes_no_answers_does_not_hang_the_bulb() {
         stranger.vanish();
         Timer::after(radio::SUPERVISION_TIMEOUT).await;
         sim.client(2).connect_and_subscribe().await;
+    });
+}
+
+/// One L2CAP packet of the kind that a stranger could think up. Most are what the protocol expects
+/// in some situation, and the numbers in them are what it does not.
+fn hostile_packet() -> impl Strategy<Value = Vec<u8>> {
+    let number = || {
+        let special = vec![
+            0u16, 1, 2, 3, 22, 23, 24, 0x40, 0x41, 0x80, 247, 512, 0xFFFF,
+        ];
+        prop_oneof![4 => select(special), 1 => any::<u16>()]
+    };
+    let numbers = move |count| {
+        vec(number(), count).prop_map(|all| -> Vec<u8> {
+            all.iter().flat_map(|number| number.to_le_bytes()).collect()
+        })
+    };
+    let with = |opcode: u8, fields: BoxedStrategy<Vec<u8>>| {
+        fields
+            .prop_map(move |fields| [&[opcode][..], &fields].concat())
+            .boxed()
+    };
+    let handle = || prop_oneof![9 => 0..20u16, 1 => any::<u16>()].prop_map(u16::to_le_bytes);
+    let value = || prop_oneof![vec(any::<u8>(), 0..4), vec(any::<u8>(), 0..140)];
+    let kind = select(vec![0x2800u16, 0x2801, 0x2803, 0x2902, 0x2A00]).prop_map(u16::to_le_bytes);
+    let search = (numbers(2), kind).prop_map(|(range, kind)| [&range[..], &kind].concat());
+
+    let att = prop_oneof![
+        // Exchange MTU, and the answer to it.
+        3 => with(0x02, numbers(1).boxed()),
+        1 => with(0x03, numbers(1).boxed()),
+        // Find Information, Find By Type Value, Read By Type and Read By Group Type.
+        1 => with(0x04, numbers(2).boxed()),
+        1 => with(0x06, numbers(4).boxed()),
+        1 => with(0x08, search.clone().boxed()),
+        1 => with(0x10, search.boxed()),
+        // Read and Read Blob.
+        4 => with(0x0A, handle().prop_map(Vec::from).boxed()),
+        1 => with(0x0C, (handle(), numbers(1)).prop_map(|(h, n)| [&h[..], &n].concat()).boxed()),
+        // Write, Write Command, Prepare Write and Signed Write.
+        4 => (select(vec![0x12u8, 0x52, 0x16, 0xD2]), handle(), value())
+            .prop_map(|(opcode, handle, value)| [&[opcode][..], &handle, &value].concat()),
+        // Anything else, including what only a server sends.
+        2 => vec(any::<u8>(), 0..30),
+    ];
+    // Signalling commands with the number of fields that each of them has.
+    let shapes = vec![
+        (0x01u8, 1usize),
+        (0x06, 2),
+        (0x07, 2),
+        (0x12, 4),
+        (0x13, 1),
+        (0x14, 5),
+        (0x15, 5),
+        (0x16, 2),
+        (0x17, 6),
+        (0x18, 5),
+        (0x19, 4),
+        (0x1A, 1),
+    ];
+    let signal = (select(shapes), any::<u8>()).prop_flat_map(move |((code, count), id)| {
+        numbers(count)
+            .prop_map(move |fields| [&[code, id, fields.len() as u8, 0][..], &fields].concat())
+    });
+    let signals = vec(signal, 1..3).prop_map(|signals| signals.concat());
+    let packet = prop_oneof![
+        6 => (Just(4u16), att),
+        4 => (Just(5u16), signals),
+        1 => (Just(6u16), vec(any::<u8>(), 0..20)),
+        1 => (prop_oneof![0x3A..0x44u16, any::<u16>()], vec(any::<u8>(), 0..40)),
+    ];
+    // Some get cut off or a wrong length.
+    let damage = prop_oneof![8 => Just(None), 1 => any::<Index>().prop_map(Some)];
+    (packet, damage, any::<bool>()).prop_map(|((channel, mut body), damage, honest)| {
+        let length = body.len() as u16;
+        if let Some(cut) = damage {
+            body.truncate(cut.index(body.len() + 1));
+        }
+        let length = if honest { body.len() as u16 } else { length };
+        [&length.to_le_bytes()[..], &channel.to_le_bytes(), &body].concat()
+    })
+}
+
+#[derive(Debug, Clone)]
+enum Hostility {
+    /// Send a packet in parts, or not all of them.
+    Send(Vec<Vec<u8>>),
+    /// Send the rest of a packet that never began.
+    Continue(Vec<u8>),
+    Wait(u64),
+    GoDeaf,
+    Leave,
+    Vanish,
+    Fail,
+    /// Another stranger connects at the same time.
+    Intrude,
+}
+
+fn hostility() -> impl Strategy<Value = Hostility> {
+    let parts =
+        (hostile_packet(), 0..12usize, any::<[Index; 2]>()).prop_map(|(packet, kind, cuts)| {
+            let mut cuts = cuts.map(|cut| cut.index(packet.len() + 1));
+            cuts.sort();
+            let (first, rest) = packet.split_at(cuts[0]);
+            let (second, third) = rest.split_at(cuts[1] - cuts[0]);
+            let parts = [first, second, third].map(<[u8]>::to_vec);
+            match kind {
+                0 => parts[..1].to_vec(),
+                1 => parts[..2].to_vec(),
+                2..4 => parts.to_vec(),
+                _ => vec![packet],
+            }
+        });
+    prop_oneof![
+        60 => parts.prop_map(Hostility::Send),
+        2 => vec(any::<u8>(), 0..27).prop_map(Hostility::Continue),
+        20 => (0..200u64).prop_map(Hostility::Wait),
+        1 => Just(Hostility::GoDeaf),
+        1 => Just(Hostility::Leave),
+        1 => Just(Hostility::Vanish),
+        1 => Just(Hostility::Fail),
+        1 => Just(Hostility::Intrude),
+    ]
+}
+
+#[test]
+fn no_stranger_can_crash_or_hang_the_bulb() {
+    simulate(|sim| async move {
+        let mut runner = TestRunner::deterministic();
+        let (stranger, accomplice) = (sim.client(1), sim.client(2));
+        for round in 0..100 {
+            stranger.connect().await;
+            let plan = vec(hostility(), 1..100)
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            for step in &plan {
+                match step {
+                    Hostility::Send(parts) => {
+                        let parts: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+                        stranger.send_in_parts(&parts);
+                    }
+                    Hostility::Continue(part) => stranger.send_in_parts(&[&[], part]),
+                    Hostility::Wait(ms) => Timer::after(Duration::from_millis(*ms)).await,
+                    Hostility::GoDeaf => stranger.go_deaf(),
+                    Hostility::Leave => stranger.disconnect(),
+                    Hostility::Vanish => stranger.vanish(),
+                    Hostility::Fail => stranger.fail(),
+                    Hostility::Intrude if !accomplice.is_connected() => accomplice.intrude(),
+                    Hostility::Intrude => {}
+                }
+            }
+            for client in [&stranger, &accomplice] {
+                client.disconnect();
+            }
+            Timer::after(radio::SUPERVISION_TIMEOUT + SECOND).await;
+
+            // Everything still works for the next client.
+            let phone = sim.client(3);
+            assert!(
+                phone.scan(SECOND * 11).await.is_some(),
+                "round {round}: {plan:02x?}"
+            );
+            let brightness = round as u8 + 1;
+            let bulb = with_timeout(SECOND * 5, phone.connect_and_subscribe()).await;
+            let bulb = bulb.unwrap_or_else(|_| panic!("round {round}: {plan:02x?}"));
+            phone
+                .command(&bulb, Command::SetBrightness { brightness })
+                .await;
+            let state = phone.notifications(&bulb.state, SOON).await.pop().unwrap();
+            assert_eq!(decode_state(&state).unwrap().brightness, brightness);
+            phone.disconnect();
+            Timer::after(SOON).await;
+        }
     });
 }

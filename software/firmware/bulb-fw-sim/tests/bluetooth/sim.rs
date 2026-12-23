@@ -24,9 +24,10 @@ pub const BULB_ADDRESS: Address = [1, 2, 3, 4, 5, 0xC6];
 
 const CLOCK_STEP: Duration = Duration::from_millis(1);
 /// A scenario that takes longer on the simulated clock waits for something that never happens.
-const SIMULATED_LIMIT: Duration = Duration::from_secs(20 * 60);
-/// A server that never stops working also stops the simulated clock. Scenarios take under a second.
-const REAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+const SIMULATED_LIMIT: Duration = Duration::from_secs(2 * 3600);
+/// A server that never stops working also stops the simulated clock. Scenarios take a few seconds
+/// at most.
+const REAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Marks the process that runs the scenario.
 const CHILD: &str = "BULB_BLUETOOTH_TEST";
 
