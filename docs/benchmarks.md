@@ -20,12 +20,15 @@ expensive run of that case.
 - `frame/*` is one LED frame of each pattern. At 160 MHz there are 2.56 million
   clock cycles between frames, shared with Bluetooth.
 - `minute/lit` and `minute/standby` are one minute of the main loop at its own
-  pace. They also grow when something runs more often, which costs battery.
+  pace. They also grow when something runs more often.
 - `heap_bytes` is everything the case allocated, even if it was freed again.
 
-An instruction takes one cycle or more, and QEMU does not model slow flash
-reads, so use the counts to compare versions and [a board](#on-a-board) for real
-time. Nothing here measures power. The LEDs, the radio and sleep current need
+The same cases on a Rev A board ran within 3% of these instruction counts. A
+minute took 1.3 cycles per instruction, which is 0.6% of the processor's time
+when lit and 0.3% in standby. QEMU does not model slow flash reads. Code that has
+not run for a while took up to 13 times as many cycles as instructions, so use
+the counts to compare versions and [a board](#on-a-board) for real time. Nothing
+here measures power. The LEDs, the radio and sleep current need
 the [board test](board-test.md#step-7-sleep-current-and-button-checks).
 
 ### When the check fails
@@ -67,8 +70,17 @@ CI can compare because it differs by about 1% between computers.
 `hw perf` on the [serial console](firmware.md#flashing-and-serial-console)
 prints the highest heap and stack use since boot, and the time from when each
 frame was due until the loop had sent it and finished its other work. Frame times start over with every call, so
-call it twice and read the second result. A flash save can hold up a frame, and
-so can the first `hw perf`, by a few milliseconds.
+call it twice and read the second result. A flash save that erases a sector holds
+up one frame by about 20 ms, and the first `hw perf` can by a few milliseconds.
+
+| Rev A board, frame time | Average | Longest |
+| --- | --- | --- |
+| Any built-in pattern, no Bluetooth client | 0.8 to 1.0 ms | 4.0 ms |
+| Client with live updates | 1.3 ms | 3.9 ms |
+| Client sending commands non-stop | 1.6 ms | 5.5 ms |
+
+The heap peaked at 37 of 102 kB and the stack at 10 of 217 kB.
+
 The USB test suite records the same numbers in its report.
 
 ## CLI and hub

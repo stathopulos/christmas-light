@@ -128,7 +128,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --json-report test-reports/ble-revA.json \
      --md-report test-reports/ble-revA.md
    ```
-3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000 and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
+3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000, or about 20000 if a setting was just saved, and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
 4. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
 
 ## Step 7: Sleep Current and Button Checks
