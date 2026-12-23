@@ -10,6 +10,10 @@ use bulb_core::*;
 use bulb_fw_core::parse_advertising_packets;
 use client::*;
 use embassy_time::{Duration, Instant, Timer};
+use proptest::collection::vec;
+use proptest::prelude::{any, prop_oneof, Just, Strategy};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use sim::simulate;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -434,5 +438,67 @@ fn only_the_command_can_be_written() {
             phone.read(&bulb.command).await,
             Err(AttError::Rejected(READ_NOT_PERMITTED))
         );
+    });
+}
+
+/// Anyone in range can connect and send these.
+#[test]
+fn no_message_can_crash_the_bulb() {
+    simulate(|sim| async move {
+        let stranger = sim.client(1);
+        let all_attributes = [1, 0, 0xFF, 0xFF];
+        // Every ATT opcode, cut off after each possible length.
+        for opcode in 0..=0xFF {
+            stranger.connect().await;
+            for len in 0..24 {
+                let fields = all_attributes.iter().chain(&[0; 20]).take(len);
+                let message: Vec<u8> = std::iter::once(opcode).chain(fields.copied()).collect();
+                stranger.send(&message);
+            }
+            stranger.send(&[]);
+            Timer::after(SECOND).await;
+            stranger.disconnect();
+        }
+        let phone = sim.client(2);
+        phone.connect_and_subscribe().await;
+    });
+}
+
+#[test]
+fn no_noise_can_crash_the_bulb() {
+    // Lengths and channels are often right, because the rest is ignored early.
+    let channel = prop_oneof![
+        6 => Just(4u16),
+        2 => 5..=6u16,
+        1 => 0x40..0x44u16,
+        1 => any::<u16>(),
+    ];
+    let packet = (channel, any::<u8>(), vec(any::<u8>(), 0..60), 0..64usize).prop_map(
+        |(channel, length_error, body, cut)| {
+            let error = if length_error < 230 { 0 } else { length_error };
+            let mut packet = (body.len() as u16 ^ u16::from(error))
+                .to_le_bytes()
+                .to_vec();
+            packet.extend(channel.to_le_bytes());
+            packet.extend(body);
+            let cut = cut.min(packet.len());
+            (packet, cut)
+        },
+    );
+    simulate(|sim| async move {
+        let mut runner = TestRunner::deterministic();
+        let stranger = sim.client(1);
+        for _ in 0..20_000 {
+            // The bulb may end the connection over a broken packet.
+            if !stranger.is_connected() {
+                stranger.connect().await;
+            }
+            let (packet, cut) = packet.new_tree(&mut runner).unwrap().current();
+            stranger.send_noise(&packet, cut);
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        stranger.disconnect();
+        let phone = sim.client(2);
+        phone.connect_and_subscribe().await;
     });
 }

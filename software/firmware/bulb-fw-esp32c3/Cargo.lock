@@ -113,6 +113,7 @@ dependencies = [
  "embassy-futures",
  "embassy-sync 0.8.0",
  "embassy-time",
+ "embedded-io 0.7.1",
  "heapless",
  "log",
  "static_cell",

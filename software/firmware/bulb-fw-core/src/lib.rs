@@ -11,6 +11,8 @@
 extern crate alloc;
 
 pub mod adc;
+#[cfg(feature = "ble")]
+mod att_check;
 pub mod ble;
 #[cfg(feature = "ble")]
 pub mod ble_gatt;

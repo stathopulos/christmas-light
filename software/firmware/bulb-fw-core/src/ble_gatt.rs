@@ -26,6 +26,7 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use trouble_host::prelude::*;
 
+use crate::att_check::CheckedTransport;
 use crate::{
     build_adv_data, build_scan_response, uuid_be_to_le, BoardHal, FirmwareApp, StepOutcome,
 };
@@ -94,7 +95,8 @@ where
     T::Error: From<FromHciBytesError>,
     H: BoardHal,
 {
-    let controller: ExternalController<_, 20> = ExternalController::new(connector);
+    let controller: ExternalController<_, 20> =
+        ExternalController::new(CheckedTransport(connector));
     let mut resources: HostResources<_, DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     let address = Address::random(bd_addr_bytes);

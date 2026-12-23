@@ -157,6 +157,10 @@ impl Client {
         bulb
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.radio.is_connected(self.address)
+    }
+
     pub fn disconnect(&self) {
         self.radio.disconnect(self.address);
     }
@@ -187,6 +191,14 @@ impl Client {
         let notification = (u16_at(message, 1), message[3..].to_vec());
         self.notifications.lock().unwrap().push_back(notification);
         Ok(None)
+    }
+
+    /// Send bytes that need not be a proper packet, split at `cut`.
+    pub fn send_noise(&self, packet: &[u8], cut: usize) {
+        let (first, rest) = packet.split_at(cut);
+        let parts = [first, rest];
+        let parts = parts[..1 + usize::from(!rest.is_empty())].iter().copied();
+        self.radio.send_in_parts(self.address, parts);
     }
 
     pub async fn request(&self, message: &[u8]) -> Result<Vec<u8>, AttError> {

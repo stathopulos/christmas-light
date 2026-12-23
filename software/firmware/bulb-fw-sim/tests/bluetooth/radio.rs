@@ -157,12 +157,19 @@ impl Radio {
 
     /// Send a whole L2CAP packet to the bulb. A client that is not connected sends nothing.
     pub fn send(&self, client: Address, packet: &[u8]) {
+        let data_len = self.state().link_mut(client).map(|link| link.data_len);
+        if let Some(data_len) = data_len {
+            self.send_in_parts(client, packet.chunks(data_len));
+        }
+    }
+
+    pub fn send_in_parts<'a>(&self, client: Address, parts: impl Iterator<Item = &'a [u8]>) {
         if let Some(link) = self.state().link_mut(client) {
-            for (i, chunk) in packet.chunks(link.data_len).enumerate() {
-                // First fragment of a packet, or a continuation.
+            for (i, part) in parts.enumerate() {
+                // The first part of a packet, or a continuation.
                 let boundary = if i == 0 { 0b10 } else { 0b01 };
-                let fragment = acl_packet(link.handle, boundary, chunk);
-                link.to_bulb.push_back(fragment);
+                link.to_bulb
+                    .push_back(acl_packet(link.handle, boundary, part));
             }
         }
     }
@@ -174,6 +181,10 @@ impl Radio {
             None => Some(None),
         })
         .await
+    }
+
+    pub fn is_connected(&self, client: Address) -> bool {
+        self.state().link_mut(client).is_some()
     }
 
     /// End the connection properly.
