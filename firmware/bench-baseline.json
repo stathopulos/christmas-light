@@ -88,19 +88,19 @@
     "flash_bytes": 492128,
     "ram_bytes": 103688
   },
+  "minute/lit": {
+    "heap_bytes": 0,
+    "instructions": 41981167,
+    "stack_bytes": 1564
+  },
+  "minute/standby": {
+    "heap_bytes": 0,
+    "instructions": 19677702,
+    "stack_bytes": 1564
+  },
   "save": {
     "heap_bytes": 0,
-    "instructions": 76833,
-    "stack_bytes": 4160
-  },
-  "second/lit": {
-    "heap_bytes": 0,
-    "instructions": 707401,
-    "stack_bytes": 1628
-  },
-  "second/standby": {
-    "heap_bytes": 0,
-    "instructions": 331814,
-    "stack_bytes": 1628
+    "instructions": 76827,
+    "stack_bytes": 4144
   }
 }

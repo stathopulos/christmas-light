@@ -19,7 +19,7 @@ expensive run of that case.
 
 - `frame/*` is one LED frame of each pattern. At 160 MHz there are 2.56 million
   clock cycles between frames, shared with Bluetooth.
-- `second/lit` and `second/standby` are one second of the main loop at its own
+- `minute/lit` and `minute/standby` are one minute of the main loop at its own
   pace. They also grow when something runs more often, which costs battery.
 - `heap_bytes` is everything the case allocated, even if it was freed again.
 

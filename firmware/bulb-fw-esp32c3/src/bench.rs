@@ -22,7 +22,7 @@ use bulb_fw_core::{
 
 use crate::stack;
 
-/// Stack searched below each case. A case that needs more panics.
+/// Stack searched below each case. The run panics if a case needs more.
 const STACK_WINDOW: usize = 16 * 1024;
 
 /// The most expensive run of one case.
@@ -44,7 +44,6 @@ impl Cost {
             case();
             let end = instructions_retired();
             let deepest = stack::deepest(window);
-            assert!(deepest >= window + size_of::<u32>());
             let heap = esp_alloc::HEAP.stats().total_allocated - heap;
             self.instructions = self.instructions.max(end.wrapping_sub(start));
             self.stack_bytes = self.stack_bytes.max(sp - deepest);
@@ -193,19 +192,17 @@ impl Bench {
         cost
     }
 
-    /// One second of the main loop at its own pace, so work that runs more often costs more.
-    fn second(&mut self) -> Cost {
+    /// One minute of the main loop at its own pace, so work that runs more often costs more.
+    fn minute(&mut self) -> Cost {
         self.settle();
         let mut cost = Cost::default();
-        for _ in 0..4 {
-            cost.measure(&mut || {
-                let end = self.now_ms + 1_000;
-                while self.now_ms < end {
-                    self.app.step(self.now_ms);
-                    self.now_ms += self.app.step_interval_ms();
-                }
-            });
-        }
+        cost.measure(&mut || {
+            let end = self.now_ms + 60_000;
+            while self.now_ms < end {
+                self.app.step(self.now_ms);
+                self.now_ms += self.app.step_interval_ms();
+            }
+        });
         cost
     }
 }
@@ -259,7 +256,7 @@ pub fn run(out: &mut impl Write) {
             let outcome = bench.app.step(bench.now_ms);
             assert!(outcome.telemetry_updated && !outcome.flash_committed);
         });
-        assert_eq!(bench.app.hal().samples, samples + 1);
+        assert_eq!(bench.app.hal().samples, samples + 1, "ADC samples");
     }
     cost.report(out, "battery_sample");
 
@@ -318,16 +315,22 @@ pub fn run(out: &mut impl Write) {
     bench
         .app
         .apply_command(Command::SetBuiltinPattern { pattern, params }, bench.now_ms);
-    let cost = bench.second();
+    let cost = bench.minute();
     assert!(bench.app.boost_enabled());
-    cost.report(out, "second/lit");
+    cost.report(out, "minute/lit");
 
     bench
         .app
         .apply_command(Command::SleepNow { fade_out_secs: 0 }, bench.now_ms);
-    let cost = bench.second();
+    let cost = bench.minute();
     assert!(bench.app.is_sleeping() && !bench.app.boost_enabled());
-    cost.report(out, "second/standby");
+    cost.report(out, "minute/standby");
 
+    // A large frame can skip the window without writing to it, so search the whole stack once.
+    let deepest = stack::deepest(stack::limit());
+    assert!(
+        deepest > stack::pointer() - STACK_WINDOW,
+        "a benchmark needs more than STACK_WINDOW"
+    );
     let _ = writeln!(out, "BENCH end");
 }

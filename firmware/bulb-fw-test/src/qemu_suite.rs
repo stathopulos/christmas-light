@@ -263,8 +263,12 @@ impl QemuSession {
                         }
                         return Ok(String::from_utf8_lossy(&buf).into_owned());
                     }
-                    // The panic handler prints the location and then stops.
                     if contains_complete_line(&text, "panicked at") {
+                        // The message follows the location, and then the firmware stops.
+                        while let Ok(n @ 1..) = self.stream.read(&mut chunk) {
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let text = String::from_utf8_lossy(&buf);
                         return Err(format!("the firmware panicked: {}", text.trim()));
                     }
                 }
@@ -467,7 +471,7 @@ pub fn run_qemu_tests(
     cases.push(perf_check::case(
         "QEMU-05",
         perf,
-        None,
+        &perf_check::EMULATOR,
         t0.elapsed().as_millis() as u64,
     ));
 

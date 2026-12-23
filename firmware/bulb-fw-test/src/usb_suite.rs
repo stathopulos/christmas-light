@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use bulb_fw_core::LED_FRAME_INTERVAL_MS;
-
 use crate::perf_check;
 use crate::report::{TestCaseResult, TestReport};
 
@@ -414,11 +412,15 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
         std::thread::sleep(Duration::from_secs(3));
         console.exec("hw perf", 800)
     })();
-    let _ = console.exec("hw led resume", 800);
+    let resumed = match console.exec("hw led resume", 800) {
+        Ok(r) if r.contains("OK led_override=none") => Ok(()),
+        other => Err(format!("`hw led resume` failed: {other:?}")),
+    };
+    let perf = perf.and_then(|response| resumed.map(|()| response));
     cases.push(perf_check::case(
         "USB-08",
         perf,
-        Some(LED_FRAME_INTERVAL_MS * 1_000),
+        &perf_check::BOARD,
         t0.elapsed().as_millis() as u64,
     ));
 

@@ -838,7 +838,7 @@ fn tokenize(input: &str) -> Vec<String> {
     out
 }
 
-/// With its hardware commands, the firmware prints this from a 2,560-byte buffer.
+/// With its hardware commands, the firmware prints this from a 3,072-byte buffer.
 pub const HELP_TEXT: &str = "\
 Christmas Bulb text commands:
   status                                  Show state & battery telemetry
