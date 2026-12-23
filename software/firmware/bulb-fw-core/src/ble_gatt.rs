@@ -24,6 +24,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
+use trouble_host::att::AttClient;
 use trouble_host::prelude::*;
 
 use crate::att_check::CheckedTransport;
@@ -257,6 +258,12 @@ async fn sync_server_attributes<H: BoardHal>(
     let _ = server.set(device_name_char, &name_vec);
 }
 
+/// Whether the client asked for no response. Then it must not get one, not even an error. BlueZ
+/// ends the connection when a response comes that it is not waiting for.
+fn without_response<P: PacketPool>(data: &GattData<'_, P>) -> bool {
+    matches!(data.incoming(), AttClient::Command(_))
+}
+
 async fn handle_connection<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
@@ -307,6 +314,8 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                     reply.send().await;
                                 }
                                 push_dirty_notifications(server, conn, app).await;
+                            } else if without_response(write_ev.payload()) {
+                                let _ = write_ev.into_payload();
                             } else if let Ok(reply) =
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
@@ -315,6 +324,9 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         } else if let Ok(reply) = write_ev.accept() {
                             reply.send().await;
                         }
+                    }
+                    GattEvent::NotAllowed(event) if without_response(event.payload()) => {
+                        let _ = event.into_payload();
                     }
                     other => {
                         if let Ok(reply) = other.accept() {

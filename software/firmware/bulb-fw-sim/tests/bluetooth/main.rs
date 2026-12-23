@@ -420,6 +420,19 @@ fn a_bad_command_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn a_write_without_response_gets_no_response() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        // The client panics on a response that it did not ask for.
+        phone.write_without_response(&bulb.command, &[1, 0x77]);
+        phone.write_without_response(&bulb.state, &[1, 2, 3]);
+        phone.notifications(&bulb.state, SOON).await;
+        assert!(phone.read(&bulb.state).await.is_ok());
+    });
+}
+
+#[test]
 fn only_the_command_can_be_written() {
     const READ_NOT_PERMITTED: u8 = 0x02;
     const WRITE_NOT_PERMITTED: u8 = 0x03;
