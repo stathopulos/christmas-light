@@ -7,6 +7,7 @@ on:
       - 'firmware/**'
       - 'crates/bulb-core/**'
       - 'crates/bulb-client/**'
+      - 'crates/bulb-testkit/**'
       - '.cargo/**'
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
@@ -38,7 +39,8 @@ jobs:
         with:
           dependency-hash: >-
             ${{ hashFiles('firmware/**/Cargo.toml', 'firmware/**/Cargo.lock', 'nix/esp-qemu.nix',
-            'crates/bulb-core/Cargo.toml', 'crates/bulb-client/Cargo.toml') }}
+            'crates/bulb-core/Cargo.toml', 'crates/bulb-client/Cargo.toml',
+            'crates/bulb-testkit/Cargo.toml') }}
       - name: Check both workspaces and build the production and QEMU images
         run: nix build -L --keep-going --no-link .#checks.x86_64-linux.firmware .#verify-firmware
       - name: Compare a fresh build of the entire production output

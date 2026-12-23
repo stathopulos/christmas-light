@@ -150,8 +150,17 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
             if rest.is_empty() {
                 return Err("usage: ble <command> (prints exact GATT hex bytes)".to_string());
             }
-            let inner = rest.join(" ");
-            match parse_text_command(&inner, current)? {
+            // One quoted argument is a whole command. Otherwise keep quotes, e.g. around a name.
+            let inner = match rest {
+                [command] => command.as_str(),
+                _ => {
+                    trimmed
+                        .split_once(char::is_whitespace)
+                        .unwrap_or_default()
+                        .1
+                }
+            };
+            match parse_text_command(inner, current)? {
                 TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
                 TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
                     on: !current.power,

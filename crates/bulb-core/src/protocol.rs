@@ -253,6 +253,9 @@ impl<'a> Writer<'a> {
     }
 
     fn push_sleep(&mut self, s: &SleepConfig) -> Result<(), ProtocolError> {
+        if s.schedule.on_minute >= 1440 || s.schedule.off_minute >= 1440 {
+            return Err(ProtocolError::InvalidValue);
+        }
         self.push_u16(s.timer_mins)?;
         self.push_u16(s.fade_out_secs)?;
         let flags = (u8::from(s.schedule.enabled)) | (u8::from(s.wake_on_button) << 1);
@@ -454,6 +457,9 @@ pub fn encode_command(cmd: &Command, out: &mut [u8]) -> Result<usize, ProtocolEr
             local_minute_of_day,
             unix_secs,
         } => {
+            if *local_minute_of_day >= 1440 {
+                return Err(ProtocolError::InvalidValue);
+            }
             w.push_u8(opcodes::SYNC_CLOCK)?;
             w.push_u16(*local_minute_of_day)?;
             w.push_u64(*unix_secs)?;
@@ -584,6 +590,12 @@ pub fn encode_state(state: &BulbState, out: &mut [u8]) -> Result<usize, Protocol
     w.push_u8(state.brightness)?;
     w.push_mode(&state.mode)?;
     w.push_sleep(&state.sleep)?;
+    if state
+        .active_preset
+        .is_some_and(|slot| (slot as usize) >= PRESET_COUNT)
+    {
+        return Err(ProtocolError::InvalidValue);
+    }
     w.push_u8(state.active_preset.unwrap_or(0xFF))?;
     w.push_u16(state.power_limit_ma)?;
     w.push_u16(state.battery_capacity_mah)?;

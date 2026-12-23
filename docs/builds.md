@@ -98,6 +98,23 @@ the lockfile diff. Keep [Trunk's tool versions](../crates/bulb-web/Trunk.toml)
 in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
 [clean firmware rebuild](firmware.md#reproduce-a-ci-build) after tool changes.
 
+### Property tests
+
+Each `properties` test checks a rule against random input, such as "every
+command survives the wire" or "firmware and simulator stay in step". They run
+with the other tests. After changing the protocol or state machine, try more
+cases with `PROPTEST_CASES=5000 cargo nextest run --workspace` here and in
+`firmware/`.
+
+[bulb-testkit](../crates/bulb-testkit/src/lib.rs) generates the shared types
+for both workspaces. Start there when adding a command, field or mode. The
+Swift copy is in
+[ProtocolPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ProtocolPropertyTests.swift).
+
+A failure prints the smallest input it can find and saves its seed in a
+`.regressions` file beside the test. Later runs replay it. Fix the bug or the
+rule, then delete the file or commit it to keep that case.
+
 ## Native builds
 
 With [rustup](https://rustup.rs/) and a native compiler installed, run

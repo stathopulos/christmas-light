@@ -26,22 +26,16 @@ pub struct BulbName {
 
 impl BulbName {
     /// Construct a `BulbName`, truncating cleanly at a UTF-8 character boundary if longer than 24 bytes.
+    ///
+    /// Surrounding whitespace is never kept, so a name reads the same over BLE, JSON and text.
     pub fn from_str_trunc(s: &str) -> Self {
         let trimmed = s.trim();
+        let text = trimmed[..trimmed.floor_char_boundary(MAX_NAME_LEN)].trim_end();
         let mut bytes = [0u8; MAX_NAME_LEN];
-        let mut len = 0usize;
-        for ch in trimmed.chars() {
-            let mut buf = [0u8; 4];
-            let enc = ch.encode_utf8(&mut buf).as_bytes();
-            if len + enc.len() > MAX_NAME_LEN {
-                break;
-            }
-            bytes[len..len + enc.len()].copy_from_slice(enc);
-            len += enc.len();
-        }
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
         Self {
             bytes,
-            len: len as u8,
+            len: text.len() as u8,
         }
     }
 
@@ -50,13 +44,7 @@ impl BulbName {
         if raw.len() > MAX_NAME_LEN {
             return None;
         }
-        let s = core::str::from_utf8(raw).ok()?;
-        let mut bytes = [0u8; MAX_NAME_LEN];
-        bytes[..s.len()].copy_from_slice(s.as_bytes());
-        Some(Self {
-            bytes,
-            len: s.len() as u8,
-        })
+        core::str::from_utf8(raw).ok().map(Self::from_str_trunc)
     }
 
     #[inline]

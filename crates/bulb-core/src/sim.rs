@@ -41,8 +41,6 @@ pub struct VirtualBulb {
     pub clock_synced: bool,
     pub local_minute_of_day: u16,
     clock_ms_acc: u64,
-    /// Last schedule minute already triggered so we don't double-fire within the same minute.
-    last_schedule_minute: Option<u16>,
 }
 
 impl Default for VirtualBulb {
@@ -72,7 +70,6 @@ impl VirtualBulb {
             clock_synced: false,
             local_minute_of_day: 0,
             clock_ms_acc: 0,
-            last_schedule_minute: None,
         }
     }
 
@@ -100,8 +97,7 @@ impl VirtualBulb {
             Command::SetBrightness { brightness } => {
                 self.state.brightness = brightness;
                 if brightness > 0 && self.is_sleeping {
-                    self.is_sleeping = false;
-                    self.state.power = true;
+                    self.wake_into_active();
                 }
             }
             Command::SetSolidColor { color } => {
@@ -144,7 +140,6 @@ impl VirtualBulb {
                 self.local_minute_of_day = local_minute_of_day % 1440;
                 self.clock_ms_acc = (unix_secs % 60) * 1000;
                 self.clock_synced = true;
-                self.last_schedule_minute = None;
             }
             Command::SetName { name } => {
                 if !name.is_empty() {
@@ -370,7 +365,9 @@ impl VirtualBulb {
             let num = 1_500u128 * (delta_ms as u128) * 1_200_000 + (self.battery_uv_rem as u128);
             let delta_uv = (num / den).min(u32::MAX as u128) as u32;
             self.battery_uv_rem = (num % den) as u64;
-            self.battery_uv = self.battery_uv.saturating_add(delta_uv).min(4_200_000);
+            // A battery set above the charge limit stays there instead of dropping to it.
+            let full_uv = self.battery_uv.max(4_200_000);
+            self.battery_uv = self.battery_uv.saturating_add(delta_uv).min(full_uv);
         } else if !self.is_sleeping {
             let draw_ma = estimate_total_current_ma(&self.render_frame(), self.state.power) as u128;
             let cap = self.state.battery_capacity_mah.max(500) as u128;
@@ -378,7 +375,9 @@ impl VirtualBulb {
             let num = draw_ma * (delta_ms as u128) * 1_200_000 + (self.battery_uv_rem as u128);
             let delta_uv = (num / den).min(u32::MAX as u128) as u32;
             self.battery_uv_rem = (num % den) as u64;
-            self.battery_uv = self.battery_uv.saturating_sub(delta_uv).max(2_800_000);
+            // Likewise, one set below the discharge floor stays there instead of recovering.
+            let empty_uv = self.battery_uv.min(2_400_000);
+            self.battery_uv = self.battery_uv.saturating_sub(delta_uv).max(empty_uv);
 
             // Low-battery protection soft sleep cutoff
             let low_mv = self.state.sleep.low_battery_mv;
@@ -424,17 +423,13 @@ impl VirtualBulb {
         self.fade_total_ms = 0;
     }
 
+    /// Called once per crossed minute, so each boundary applies once a day.
     fn evaluate_schedule(&mut self) {
         let sched = self.state.sleep.schedule;
         let now = self.local_minute_of_day;
-        if self.last_schedule_minute == Some(now) {
-            return;
-        }
         if now == sched.on_minute {
-            self.last_schedule_minute = Some(now);
             self.wake_into_active();
         } else if now == sched.off_minute {
-            self.last_schedule_minute = Some(now);
             self.begin_sleep(self.state.sleep.fade_out_secs);
         }
     }
