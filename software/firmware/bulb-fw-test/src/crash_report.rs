@@ -1,22 +1,16 @@
 //! Turns the output of `hw crash` into function names and lines (`bulb-fw-test crash`).
 
-use std::{fmt, fs, path::Path};
+use std::{fmt, fs, ops::Range, path::Path};
 
 use addr2line::gimli::{self, EndianSlice, LittleEndian};
 use bulb_fw_core::crash::crate_path;
-use object::{Object, ObjectSection, ObjectSymbol, SymbolKind, SymbolMap, SymbolMapName};
+use object::{
+    Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind, SymbolMap, SymbolMapName,
+};
 use sha2::{Digest, Sha256};
 
-/// Functions that run between the failure and the record.
-const CRASH_PATH: [&str; 7] = [
-    "core::panicking::",
-    "ExceptionHandler",
-    "_start_trap_rust_hal",
-    "_start_trap_rust",
-    "_pre_default_start_trap_ret",
-    "handle_interrupts",
-    "_continue_interrupt_trap",
-];
+/// ROM of the ESP32-C3. Its functions are not in the ELF file.
+const ROM: Range<u64> = 0x4000_0000..0x4006_0000;
 
 /// What the console prints about one crash.
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +31,12 @@ impl Crash {
         let start = lines
             .iter()
             .rposition(|line| line.contains("crash="))
-            .ok_or("there is no `hw crash` response. The firmware may be too old to have one")?;
+            .ok_or(if output.trim().is_empty() {
+                "the bulb did not answer. After several crashes in a row it waits up to 10 minutes \
+                 before it starts again. Press SW1 to start it now"
+            } else {
+                "there is no `hw crash` response. The firmware may be too old to have one"
+            })?;
         let field = |name| {
             lines[start]
                 .split_whitespace()
@@ -120,22 +119,35 @@ pub fn decode(crash: &Crash, elf: &Path) -> Result<Vec<Frame>, String> {
     }
 
     let symbols = Symbols::read(&bytes).map_err(|err| format!("{}: {err}", elf.display()))?;
+    let name = |address, probe| {
+        symbols
+            .functions(address, probe)
+            .map_err(|err| format!("0x{address:08x}: {err}"))
+    };
     let mut frames = Vec::new();
-    let mut handling = true;
-    for (i, &address) in crash.addresses.iter().enumerate() {
-        // An exception or a hang starts with the place itself. All others are return addresses,
-        // which can already belong to the next line.
-        let place = i == 0 && crash.kind != "panic";
-        let functions = symbols
-            .functions(address, if place { address } else { address - 1 })
-            .map_err(|err| format!("0x{address:08x}: {err}"))?;
-        handling &= place
-            || functions.iter().any(|frame| {
-                CRASH_PATH
-                    .iter()
-                    .any(|name| frame.function.starts_with(name))
-            });
-        if place || !handling {
+    let calls = match crash.addresses[..] {
+        // An exception or a hang starts with where the processor was and what `ra` held there.
+        [at, ra, ref calls @ ..] if crash.kind != "panic" => {
+            frames.extend(name(at, at)?);
+            // `ra` is the only trace of the caller while a function has no stack frame, like those
+            // in ROM. Later it repeats the next call, or points back into the function itself.
+            let inside = symbols.function_start(at);
+            let own = inside.is_some() && symbols.function_start(ra - ra.min(1)) == inside;
+            if ra != 0 && !own && calls.first() != Some(&ra) {
+                frames.extend(name(ra, ra - 1)?);
+            }
+            calls
+        }
+        ref calls => calls,
+    };
+    // Return addresses can already belong to the next line.
+    let mut panicking = crash.kind == "panic";
+    for &address in calls {
+        let functions = name(address, address - 1)?;
+        panicking &= functions
+            .iter()
+            .any(|frame| frame.function.starts_with("core::panicking::"));
+        if !panicking {
             frames.extend(functions);
         }
     }
@@ -153,6 +165,7 @@ pub fn is_idle(frames: &[Frame]) -> bool {
 struct Symbols<'a> {
     lines: addr2line::Context<EndianSlice<'a, LittleEndian>>,
     names: SymbolMap<SymbolMapName<'a>>,
+    code: Vec<Range<u64>>,
 }
 
 impl<'a> Symbols<'a> {
@@ -175,11 +188,39 @@ impl<'a> Symbols<'a> {
                     })
                     .collect(),
             ),
+            code: elf
+                .sections()
+                .filter(|section| section.kind() == SectionKind::Text)
+                .map(|section| section.address()..section.address() + section.size())
+                .collect(),
         })
+    }
+
+    /// The symbol whose code contains `probe`.
+    fn symbol(&self, probe: u64) -> Option<&SymbolMapName<'a>> {
+        // Anywhere else, the nearest symbol has nothing to do with the address.
+        let in_code = self.code.iter().any(|section| section.contains(&probe));
+        self.names.before(probe).filter(|_| in_code)
+    }
+
+    fn function_start(&self, probe: u64) -> Option<u64> {
+        self.symbol(probe).map(|symbol| symbol.address())
     }
 
     /// The function at `probe` and those it is inlined into, innermost first.
     fn functions(&self, address: u64, probe: u64) -> Result<Vec<Frame>, gimli::Error> {
+        let unnamed = |function: &str| Frame {
+            address,
+            function: function.into(),
+            place: None,
+        };
+        let Some(symbol) = self.symbol(probe) else {
+            return Ok(vec![unnamed(if ROM.contains(&probe) {
+                "(a function in ROM, such as memcpy)"
+            } else {
+                "(no code at this address)"
+            })]);
+        };
         let mut found = Vec::new();
         let mut frames = self.lines.find_frames(probe).skip_all_loads()?;
         while let Some(frame) = frames.next()? {
@@ -196,15 +237,7 @@ impl<'a> Symbols<'a> {
             });
         }
         if found.is_empty() {
-            let name = self
-                .names
-                .before(probe)
-                .map_or("unknown", |name| name.name());
-            found.push(Frame {
-                address,
-                function: name.into(),
-                place: None,
-            });
+            found.push(unnamed(symbol.name()));
         }
         Ok(found)
     }
@@ -261,7 +294,9 @@ mod tests {
         };
         assert_eq!(Crash::parse(&printed), Ok(Some(crash)));
         assert_eq!(Crash::parse("OK crash=none\r\n"), Ok(None));
-        assert!(Crash::parse("ERR unknown hw subcommand 'crash'").is_err());
+        let error = |output| Crash::parse(output).unwrap_err();
+        assert!(error("ERR unknown hw subcommand 'crash'").contains("too old"));
+        assert!(error("\r\n").contains("Press SW1"));
         assert!(Crash::parse(printed.split_once("CRASH pc").unwrap().0).is_err());
     }
 

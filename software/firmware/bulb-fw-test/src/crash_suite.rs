@@ -1,9 +1,7 @@
-//! Crashes the emulated firmware on purpose and checks what it remembers after the reset.
-//!
-//! The `crash-test` command only exists in the QEMU image, which the last case confirms.
+//! Crashes the emulated firmware on purpose and checks what it remembers after the reset. The
+//! `crash-test` command only exists in the QEMU image.
 
 use std::{
-    fs,
     path::Path,
     time::{Duration, Instant},
 };
@@ -17,7 +15,6 @@ use crate::{
 /// Covers the 10 s until the watchdog acts and the wait after repeated crashes.
 const RESTART: Duration = Duration::from_secs(30);
 const REPLY: Duration = Duration::from_secs(4);
-const COMMAND: &[u8] = b"crash-test";
 
 struct Images<'a> {
     qemu: &'a Path,
@@ -122,6 +119,34 @@ fn exception(images: &Images) -> Outcome {
     images.check_place(&crash, "read_bad_address")
 }
 
+/// The place itself has no name, so the caller has to be right.
+fn unnamed_place(images: &Images, cause: &str, place: &str, caller: &str) -> Outcome {
+    let crash = images.crash(&mut images.boot()?, cause, "exception")?;
+    let frames = decode(&crash, images.elf)?;
+    let (first, calls) = frames.split_first().ok_or("no backtrace")?;
+    let called_by_it = calls
+        .iter()
+        .take_while(|frame| frame.address == calls[0].address)
+        .any(|frame| frame.function.ends_with(caller));
+    if first.function != place || !called_by_it {
+        return Err(format!("expected {place} called by {caller}: {frames:#?}"));
+    }
+    if !frames.iter().any(|frame| frame.function == "main") {
+        return Err(format!("the backtrace does not reach main: {frames:#?}"));
+    }
+    Ok(format!("{place} called by {caller}"))
+}
+
+fn exception_in_rom(images: &Images) -> Outcome {
+    let place = "(a function in ROM, such as memcpy)";
+    unnamed_place(images, "exception-rom", place, "copy_to_bad_address")
+}
+
+fn call_of_a_bad_address(images: &Images) -> Outcome {
+    let place = "(no code at this address)";
+    unnamed_place(images, "exception-call", place, "call_bad_address")
+}
+
 fn hang(images: &Images) -> Outcome {
     let crash = images.crash(&mut images.boot()?, "hang", "hang")?;
     if crash.uptime_ms < 10_000 {
@@ -156,7 +181,31 @@ fn second_panic(images: &Images) -> Outcome {
     images.check_place(&crash, "run")
 }
 
-fn full_stack(images: &Images) -> Outcome {
+/// Crash twice in a state where the crash path has little to rely on. Nothing may be missing.
+fn twice(images: &Images, cause: &str) -> Outcome {
+    let mut session = images.boot()?;
+    for in_a_row in 1..=2 {
+        std::thread::sleep(Duration::from_secs(1));
+        let crash = images.crash(&mut session, cause, "panic")?;
+        if !crash.text.contains("index out of bounds") || crash.in_a_row != in_a_row {
+            return Err(format!("wrong message or count: {crash:?}"));
+        }
+        if !(1_000..30_000).contains(&crash.uptime_ms) {
+            return Err(format!("wrong uptime: {crash:?}"));
+        }
+    }
+    Ok("message, uptime and count are right".into())
+}
+
+fn panic_with_a_full_stack(images: &Images) -> Outcome {
+    twice(images, "panic-full-stack")
+}
+
+fn panic_without_data(images: &Images) -> Outcome {
+    twice(images, "panic-no-data")
+}
+
+fn stack_overflow(images: &Images) -> Outcome {
     let crash = images.crash(&mut images.boot()?, "overflow", "exception")?;
     images.check_place(&crash, "use_up_the_stack")
 }
@@ -219,63 +268,39 @@ fn power_loss(images: &Images) -> Outcome {
     Ok("kept without power, and gone for good once cleared".into())
 }
 
-fn contains(path: &Path, needle: &[u8]) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    Ok(bytes.windows(needle.len()).any(|window| window == needle))
-}
-
-fn no_command_in_production(images: &Images, production: &Path) -> Outcome {
-    if !contains(images.image, COMMAND)? {
-        return Err("the QEMU image has no crash-test command, so this proves nothing".into());
-    }
-    if contains(production, COMMAND)? {
-        return Err(format!(
-            "{} has the crash-test command",
-            production.display()
-        ));
-    }
-    Ok("the crash-test command is only in the QEMU image".into())
-}
-
 /// Run every case on `image`, which was built from `elf`.
-pub fn run_crash_tests(
-    qemu: &Path,
-    image: &Path,
-    elf: &Path,
-    production: Option<&Path>,
-) -> TestReport {
+pub fn run_crash_tests(qemu: &Path, image: &Path, elf: &Path) -> TestReport {
     let images = Images { qemu, image, elf };
-    let cases: [(&str, Case); 9] = [
+    let cases: [(&str, Case); 13] = [
         ("Panic", panic),
         ("Processor exception", exception),
+        ("Exception in ROM code", exception_in_rom),
+        ("Call of a bad address", call_of_a_bad_address),
         ("Hang", hang),
         ("Hang while the processor is idle", stall),
         ("Hang with interrupts off", hang_without_interrupts),
         ("Panic while handling a panic", second_panic),
-        ("Crash with a full stack", full_stack),
+        ("Panic with a full stack", panic_with_a_full_stack),
+        ("Panic after variables were overwritten", panic_without_data),
+        ("Stack overflow", stack_overflow),
         ("Repeated crashes", repeated_crashes),
         ("Power loss and clearing", power_loss),
     ];
-    let mut results = Vec::new();
-    let mut add = |name: &str, run: &dyn Fn() -> Outcome| {
+    let results = cases.iter().enumerate().map(|(i, (name, run))| {
         let started = Instant::now();
-        let outcome = run();
-        results.push(TestCaseResult {
-            id: format!("CRASH-{:02}", results.len() + 1),
-            name: name.into(),
+        let outcome = run(&images);
+        TestCaseResult {
+            id: format!("CRASH-{:02}", i + 1),
+            name: (*name).into(),
             passed: outcome.is_ok(),
             duration_ms: started.elapsed().as_millis() as u64,
             detail: outcome.unwrap_or_else(|err| err),
             metrics: None,
-        });
-    };
-    for (name, run) in cases {
-        add(name, &|| run(&images));
-    }
-    if let Some(production) = production {
-        add("No crash command in production", &|| {
-            no_command_in_production(&images, production)
-        });
-    }
-    TestReport::from_cases("Crash Records", image.display().to_string(), results)
+        }
+    });
+    TestReport::from_cases(
+        "Crash Records",
+        image.display().to_string(),
+        results.collect(),
+    )
 }

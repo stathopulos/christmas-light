@@ -99,8 +99,10 @@ nix run .#fw-test -- crash result
 Or send `hw crash` on the [serial console](#flashing-and-serial-console), save the reply and add `--log <file>`. Closing the port or restarting the bulb does not lose the record. It stays until `hw crash clear` or a newer crash.
 
 - **Where it is kept:** the crash itself only writes to RTC memory, which survives a reset. The next start copies the record to the third sector of `bulb_cfg`. People take the batteries out or press `SW2` before they look for a cable, and both clear RTC memory. A factory reset keeps the record.
-- **Repeated crashes:** the first two restart at once. If they keep coming within a minute of starting, the bulb waits 10 seconds with the LEDs off before the next try, then twice as long each time, up to 10 minutes. It can still be flashed over USB meanwhile, but does not answer.
+- **Repeated crashes:** the first two restart at once. If they keep coming within a minute of starting, the bulb waits 10 seconds before the next try, then twice as long each time, up to 10 minutes. It looks dead meanwhile: the LEDs are off, and neither Bluetooth nor the console answers. Press and release `SW1` to start it now. `SW2` or removing all power also resets the count.
+- **A setting that crashes the bulb:** it is saved, so it survives a restart, and also new firmware from the web installer or `flash-and-test`. If the bulb runs for 8 seconds, hold `SW1` that long for a factory reset. Otherwise connect USB-C and erase the settings with `espflash erase-region 0x3F0000 0x2000`. This keeps the crash record.
 - **Hangs:** if the processor was idle, something never woke the main loop, and the record cannot tell what. If interrupts were off, the watchdog resets the chip a second later and only the kind and an approximate time are left.
+- **ROM code:** functions in the chip's ROM, such as `memcpy`, have no names, so look at the function below them, which called them. If one ROM function calls another, the caller of the first is missing.
 - **After the restart:** as after any other reset, a bulb that was off stays off, and a daily schedule stops until an app sets the clock again.
 - **Not recorded:** a crash while flash is being written looks like a hang without a backtrace, because the code that saves records is in flash itself.
 

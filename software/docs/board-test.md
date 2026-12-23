@@ -160,7 +160,8 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 2. Measure `J3` (`+5V`) during the restart. See [note 4](#rev-a-notes-for-rev-b).
 3. Check that the serial monitor shows the record after the restart, and that `nix run .#fw-test -- crash <dir>` names the function.
 4. Repeat with an endless loop and with a function that calls itself until the stack is full. The record should say `hang` after 10 seconds, and `exception` with `stack` in the message.
-5. Press `SW2`, then remove all power. `hw crash` should still have the record. Then send `hw crash clear`.
+5. Crash it three times in a row. The third restart should wait 10 seconds with `J3` below 0.2 V, and pressing and releasing `SW1` should end the wait without switching the light off.
+6. Press `SW2`, then remove all power. `hw crash` should still have the record. Then send `hw crash clear`.
 
 ## Rev A Notes for Rev B
 
@@ -169,4 +170,4 @@ These items came up while checking the Rev A KiCad netlist. The firmware works a
 1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. The firmware uses [Light Sleep](firmware.md#6-sleep-policy-and-sw1-io9) instead, which draws more and has to stop the radio and the USB console first. For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
 2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware [infers charging](firmware.md#battery-level) from USB host presence and how the battery voltage responds to the load. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
 3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.
-4. **`IO6` (`BOOST_EN`) has a pull-up after every reset**: It is also the JTAG pin `MTCK`, which the ESP32-C3 pulls up with about 45 kΩ until the firmware sets the pin. Against `R14` (100 kΩ to GND) that is about 2.3 V, and `U5` (`TPS61023`) turns on at 1.2 V or less. So the 5 V rail is probably on for the first moments of every start. The LEDs should stay dark, because they power up dark. For Rev B, use 10 kΩ for `R14` or another pin.
+4. **`IO6` (`BOOST_EN`) has a pull-up after every reset**: It is also the JTAG pin `MTCK`, which the ESP32-C3 pulls up with about 45 kΩ until the firmware sets the pin. Against `R14` (100 kΩ to GND) that is about 2.3 V, and `U5` (`TPS61023`) turns on at 1.2 V or less. So the 5 V rail is probably on for the first moments of every start. The LEDs should stay dark, because they power up dark. For Rev B, use 3.3 kΩ for `R14`, which gives about 0.23 V, or a pin without a pull-up at reset. The converter is only sure to be off at 0.35 V or less, so 10 kΩ (0.6 V) is not enough.

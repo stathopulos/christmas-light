@@ -5,7 +5,6 @@
 //! a crash. `bulb-fw-test crash` turns the addresses into function names.
 
 use core::fmt::{self, Write};
-use core::ops::Range;
 
 use crate::hal::{BoardHal, FlashError, NorFlash};
 use crate::storage::{crc32, MIN_STORAGE_BYTES};
@@ -83,6 +82,11 @@ pub struct CrashText {
 }
 
 impl CrashText {
+    pub const EMPTY: Self = Self {
+        buf: [0; MAX_CRASH_TEXT],
+        len: 0,
+    };
+
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
@@ -135,10 +139,7 @@ impl CrashRecord {
             in_a_row: 1,
             reported: false,
             build_id,
-            text: CrashText {
-                buf: [0; MAX_CRASH_TEXT],
-                len: 0,
-            },
+            text: CrashText::EMPTY,
             frames: [0; MAX_CRASH_FRAMES],
             frame_count: 0,
         }
@@ -164,7 +165,8 @@ impl CrashRecord {
         }
     }
 
-    /// Addresses of the calls that led to the crash, innermost first.
+    /// Return addresses of the calls that led to the crash, innermost first. For an exception or a
+    /// hang, two more come before them: where the processor was, and what `ra` held there.
     pub fn frames(&self) -> &[u32] {
         &self.frames[..self.frame_count]
     }
@@ -263,28 +265,43 @@ pub fn crate_path(path: &str) -> &str {
     krate.map_or(path, |slash| &path[slash + 1..])
 }
 
-/// Visit the return addresses on the stack, starting from the frame pointer `fp` of a function
-/// built with frame pointers.
+/// Visit the functions on the stack, each with its frame pointer and its return address. Starts
+/// with the function that `fp` belongs to. All of them must be built with frame pointers.
 ///
-/// Only reads aligned words inside `memory` and only moves toward the caller, so a damaged stack
-/// ends the walk instead of causing another crash or an endless loop.
+/// `read` returns `None` for anything but an aligned word of the stack's memory, and the walk only
+/// moves toward the caller. So a damaged stack ends it instead of causing another crash or an
+/// endless loop.
 pub fn walk_stack(
     mut fp: u32,
-    memory: Range<u32>,
-    read: impl Fn(u32) -> u32,
-    mut visit: impl FnMut(u32) -> bool,
+    read: impl Fn(u32) -> Option<u32>,
+    mut visit: impl FnMut(u32, u32) -> bool,
 ) {
     for _ in 0..MAX_FRAME_STEPS {
         // The return address and the caller's frame pointer are right below `fp`.
-        if !fp.is_multiple_of(4) || fp < memory.start.saturating_add(8) || fp > memory.end {
+        let saved = (read(fp.wrapping_sub(4)), read(fp.wrapping_sub(8)));
+        let (Some(return_address), Some(caller)) = saved else {
             return;
-        }
-        let return_address = read(fp - 4);
-        let caller = read(fp - 8);
-        if return_address == 0 || !visit(return_address) || caller <= fp {
+        };
+        if return_address == 0 || !visit(fp, return_address) || caller <= fp {
             return;
         }
         fp = caller;
+    }
+}
+
+/// Waits for a button to be pressed and let go. One that is held or stuck from the start does not
+/// count until it was released once.
+#[derive(Debug, Default)]
+pub struct PressWatch(u8);
+
+impl PressWatch {
+    /// Returns `true` once a whole press is over.
+    pub fn poll(&mut self, pressed: bool) -> bool {
+        // Released, pressed, released.
+        if pressed == (self.0 == 1) {
+            self.0 += 1;
+        }
+        self.0 >= 3
     }
 }
 
@@ -384,26 +401,53 @@ mod tests {
     fn a_damaged_stack_ends_the_walk() {
         let walk = |stack: &[u32], fp: u32| {
             let mut found = std::vec::Vec::new();
-            let memory = 0x100..0x100 + 4 * stack.len() as u32;
-            let read = |address: u32| stack[(address as usize - 0x100) / 4];
-            walk_stack(fp, memory, read, |address| {
-                found.push(address);
+            let read = |address: u32| {
+                let offset = address.checked_sub(0x100)? as usize;
+                stack
+                    .get(offset / 4)
+                    .copied()
+                    .filter(|_| offset.is_multiple_of(4))
+            };
+            walk_stack(fp, read, |fp, return_address| {
+                found.push((fp, return_address));
                 true
             });
             found
         };
         // Saved frame pointer and return address of two functions, then the end of the chain.
         let good = [0x110, 0xA1, 0x118, 0xA2, 0, 0];
-        assert_eq!(walk(&good, 0x108), [0xA1, 0xA2]);
+        assert_eq!(walk(&good, 0x108), [(0x108, 0xA1), (0x110, 0xA2)]);
         // Points at itself, back, out of memory, and between two words.
         for caller in [0x108, 0x100, 0xFFFF_FFFC, 0x111] {
-            assert_eq!(walk(&[caller, 0xA1, 0x118, 0xA2, 0, 0], 0x108), [0xA1]);
+            let bad = [caller, 0xA1, 0x118, 0xA2, 0, 0];
+            assert_eq!(walk(&bad, 0x108), [(0x108, 0xA1)]);
         }
         for fp in [0, 4, 0x100, 0x104, 0x109, 0x11C, u32::MAX] {
             assert_eq!(walk(&good, fp), []);
         }
         let endless: std::vec::Vec<u32> = (0..1_000).map(|word| 0x100 + 4 * (word + 4)).collect();
         assert_eq!(walk(&endless, 0x108).len(), MAX_FRAME_STEPS);
+    }
+
+    #[test]
+    fn only_a_whole_press_ends_the_wait() {
+        let presses = |levels: &[bool]| {
+            let mut watch = PressWatch::default();
+            levels
+                .iter()
+                .map(|&pressed| watch.poll(pressed))
+                .collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(
+            presses(&[false, false, true, true, false, false]),
+            [false, false, false, false, true, true]
+        );
+        // Held or stuck since before the wait, then a real press.
+        assert_eq!(presses(&[true; 5]), [false; 5]);
+        assert_eq!(
+            presses(&[true, false, true, false]),
+            [false, false, false, true]
+        );
     }
 
     #[test]

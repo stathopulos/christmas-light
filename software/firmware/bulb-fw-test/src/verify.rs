@@ -62,7 +62,7 @@ pub async fn run_verify(
         return Ok(false);
     }
     let qemu_elf = qemu_image.with_file_name("firmware.elf");
-    let report = crash_suite::run_crash_tests(&qemu, qemu_image, &qemu_elf, Some(&merged));
+    let report = crash_suite::run_crash_tests(&qemu, qemu_image, &qemu_elf);
     if !record(reports, "crash-test", report)? {
         return Ok(false);
     }

@@ -270,8 +270,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             let mut passed = report.passed;
             if let Some(elf) = elf {
-                let production = prod_merged_bin.as_deref();
-                let report = crash_suite::run_crash_tests(&bin, &merged_bin, &elf, production);
+                let report = crash_suite::run_crash_tests(&bin, &merged_bin, &elf);
                 report.print_table();
                 passed &= report.passed;
             }

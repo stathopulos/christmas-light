@@ -1,11 +1,12 @@
 //! What happens when the firmware panics, faults or hangs.
 //!
 //! The crash path turns the LED power off, writes a [`CrashRecord`] to RTC memory and resets the
-//! chip. It uses no heap, no lock and no flash. The record is complete before the panic message is
-//! formatted, because that runs code from whatever crashed. A second crash on the way resets at
+//! chip. It uses no heap, no lock and no flash. It saves what it knows in steps, the riskiest last,
+//! because the panic message runs code from whatever crashed. A second crash on the way resets at
 //! once and keeps what was saved.
 //!
-//! Its own variables are in RTC memory too, out of reach of a stack that grew too far.
+//! The rest of RAM may be damaged and the stack may be full, so the crash path has its own stack
+//! and variables in RTC memory.
 
 use core::arch::asm;
 use core::fmt::{self, Write};
@@ -13,12 +14,13 @@ use core::panic::{Location, PanicInfo};
 use core::ptr::{addr_of, addr_of_mut, with_exposed_provenance};
 
 use bulb_core::hardware::pins;
-use bulb_fw_core::crash::{crate_path, walk_stack, CrashText, RESTART_NOTICE};
+use bulb_fw_core::crash::{crate_path, walk_stack, CrashText, PressWatch, RESTART_NOTICE};
 use bulb_fw_core::{CrashKind, CrashRecord, ResetReason, CRASH_RECORD_BYTES};
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::interrupt::{InterruptConfigurable, InterruptHandler, Priority};
-use esp_hal::peripherals::{GPIO, GPIO6, TIMG1};
-use esp_hal::time::{Duration, Instant};
+use esp_hal::peripherals::{GPIO, GPIO6, GPIO9, TIMG1};
+use esp_hal::time::Duration;
+use esp_hal::timer::systimer::{SystemTimer, Unit};
 use esp_hal::timer::timg::{MwdtStage, MwdtStageAction, Wdt};
 use esp_rtos::CurrentThreadHandle;
 
@@ -32,9 +34,13 @@ const RECORD_TIMEOUT: Duration = Duration::from_secs(1);
 const WATCHDOG_PRIORITY: Priority = Priority::Priority14;
 /// How long the LEDs stay without power, so that they lose the frame they were showing.
 const LEDS_OFF_US: u32 = 20_000;
+/// Longer than the contacts of the button bounce.
+const BUTTON_POLL: Duration = Duration::from_millis(25);
 /// Panics from this file are processor exceptions.
 const EXCEPTION_HANDLER: &str = "/src/exception_handler/mod.rs";
 const DRAM: core::ops::Range<u32> = 0x3FC8_0000..0x3FCE_0000;
+/// The system timer runs at 16 MHz whatever the processor does.
+const TICKS_PER_MS: u64 = 16_000;
 
 /// The last crash since power-on, as an encoded [`CrashRecord`].
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
@@ -43,6 +49,10 @@ static mut RECORD: [u8; CRASH_RECORD_BYTES] = [0; CRASH_RECORD_BYTES];
 /// in a row before that run, and a check of both.
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut HEARTBEAT: [u32; 3] = [0; 3];
+
+/// The stack for handling a crash. Formatting a float needs more than a kilobyte.
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut STACK: [u128; 256] = [0; 256];
 
 /// Words that every start clears.
 #[esp_hal::ram(unstable(rtc_fast, zeroed))]
@@ -71,15 +81,17 @@ fn build_id() -> [u8; 32] {
     *crate::ESP_APP_DESC.app_elf_sha256()
 }
 
+/// Time on the hardware timer. `Instant` also needs a value in normal RAM.
 fn clock_ms() -> u64 {
-    Instant::now().duration_since_epoch().as_millis()
+    SystemTimer::unit_value(Unit::Unit0) / TICKS_PER_MS
 }
 
 // Volatile access to a whole array would copy it with separate code for every byte.
 pub fn load() -> Option<CrashRecord> {
     let mut raw = [0; CRASH_RECORD_BYTES];
     for (i, byte) in raw.iter_mut().enumerate() {
-        // SAFETY: Any bytes are valid, and only a crash writes them at another time than startup.
+        // SAFETY: Any bytes are valid. Only startup, `hw crash clear` and a crash write them, and
+        // nothing runs at the same time as a crash.
         *byte = unsafe { addr_of!(RECORD[i]).read_volatile() };
     }
     CrashRecord::decode(&raw)
@@ -120,16 +132,78 @@ fn panic(info: &PanicInfo) -> ! {
         Some(at) if at.file().ends_with(EXCEPTION_HANDLER) => CrashKind::Exception,
         _ => CrashKind::Panic,
     };
-    crash(kind, frame_pointer(), at, &info.message())
+    crash(&Cause {
+        kind,
+        fp: frame_pointer(),
+        at,
+        message: &info.message(),
+    })
 }
 
 extern "C" fn watchdog_expired() {
-    crash(
-        CrashKind::Hang,
-        frame_pointer(),
-        None,
-        &"the main loop stopped",
-    )
+    crash(&Cause {
+        kind: CrashKind::Hang,
+        fp: frame_pointer(),
+        at: None,
+        message: &"the main loop stopped",
+    })
+}
+
+struct Cause<'a> {
+    kind: CrashKind,
+    /// Frame pointer of the function that noticed.
+    fp: u32,
+    at: Option<&'a Location<'a>>,
+    message: &'a dyn fmt::Display,
+}
+
+/// Turn interrupts off and go on in [`record_and_restart`] on its own stack.
+fn crash(cause: &Cause) -> ! {
+    // SAFETY: Never returns, so nothing misses the old stack. `cause` and what it points to stay
+    // intact on it. If this is a second crash, it only takes the stack from the first.
+    unsafe {
+        asm!(
+            "csrci mstatus, 8",
+            "mv sp, {stack}",
+            "call {handler}",
+            stack = in(reg) addr_of!(STACK).wrapping_add(1),
+            handler = sym record_and_restart,
+            in("a0") cause,
+            options(noreturn),
+        )
+    }
+}
+
+/// A word of the main memory, where all stacks are.
+fn read_word(address: u32) -> Option<u32> {
+    (DRAM.contains(&address) && address.is_multiple_of(4)).then(|| {
+        // SAFETY: The address is mapped and aligned.
+        unsafe { with_exposed_provenance::<u32>(address as usize).read_volatile() }
+    })
+}
+
+/// `ra` and the frame pointer of the code that an exception or an interrupt stopped.
+fn interrupted_registers(handler_fp: u32) -> Option<(u32, u32)> {
+    unsafe extern "C" {
+        static _pre_default_start_trap_ret: u8;
+        static _continue_interrupt_trap: u8;
+    }
+    // Both save 16 registers and then call a function, which takes 40 to 76 bytes of code.
+    let entries = [
+        addr_of!(_pre_default_start_trap_ret),
+        addr_of!(_continue_interrupt_trap),
+    ];
+    let mut found = None;
+    walk_stack(handler_fp, read_word, |fp, return_address| {
+        let from_trap =
+            |entry: *const u8| (40..=76).contains(&return_address.wrapping_sub(entry as u32));
+        if entries.into_iter().any(from_trap) {
+            // The called function's frame starts right below the saved registers. `ra` is first.
+            found = read_word(fp).zip(read_word(fp - 8));
+        }
+        found.is_none()
+    });
+    found
 }
 
 /// Passes on the first line and ends the formatting there.
@@ -144,9 +218,7 @@ impl Write for FirstLine<'_> {
     }
 }
 
-fn crash(kind: CrashKind, fp: u32, at: Option<&Location>, message: &dyn fmt::Display) -> ! {
-    // SAFETY: Only disables interrupts. The chip resets before anything needs them again.
-    unsafe { asm!("csrci mstatus, 8", options(nomem, nostack)) };
+extern "C" fn record_and_restart(cause: &Cause) -> ! {
     // SAFETY: Clears one output bit. No other code runs until the reset.
     GPIO::regs()
         .out_w1tc()
@@ -154,20 +226,23 @@ fn crash(kind: CrashKind, fp: u32, at: Option<&Location>, message: &dyn fmt::Dis
 
     if get(CRASHING) == 0 {
         set(CRASHING, 1);
+        let kind = cause.kind;
         let now = clock_ms();
         let mut record = CrashRecord::new(kind, now - get(BOOTED_AT), build_id());
         record.follow(get(CRASHES_BEFORE) as u8, now - get(STARTED_AT));
+        let _ = record.text.write_str("(saving the rest crashed too)");
+        store(&record.encode());
+
+        let mut fp = cause.fp;
         if kind != CrashKind::Panic {
+            let (ra, interrupted_fp) = interrupted_registers(fp).unwrap_or((0, fp));
             record.push_frame(interrupted_at());
+            record.push_frame(ra);
+            fp = interrupted_fp;
         }
-        walk_stack(
-            fp,
-            DRAM,
-            // SAFETY: `walk_stack` only asks for aligned words in DRAM.
-            |addr| unsafe { with_exposed_provenance::<u32>(addr as usize).read_volatile() },
-            |address| record.push_frame(address),
-        );
-        if let Some(at) = at.filter(|_| kind == CrashKind::Panic) {
+        walk_stack(fp, read_word, |_, address| record.push_frame(address));
+        record.text = CrashText::EMPTY;
+        if let Some(at) = cause.at.filter(|_| kind == CrashKind::Panic) {
             let _ = write!(record.text, "{}:{}: ", crate_path(at.file()), at.line());
         }
         let location = record.text;
@@ -177,6 +252,7 @@ fn crash(kind: CrashKind, fp: u32, at: Option<&Location>, message: &dyn fmt::Dis
         store(&record.encode());
 
         record.text = location;
+        let message = cause.message;
         let _ = match kind {
             // The other lines are a dump of the registers.
             CrashKind::Exception => write!(FirstLine(&mut record.text), "{message}"),
@@ -232,20 +308,25 @@ pub fn reset_reason() -> Option<ResetReason> {
     })
 }
 
-/// Keep a bulb that crashes at every start from restarting nonstop. The scheduler must run, so that
-/// the processor can idle meanwhile.
+/// Keep a bulb that crashes at every start from restarting nonstop. A press of `SW1` ends the wait.
+/// The scheduler must run, so that the processor can idle meanwhile.
 pub fn wait_after_repeated_crashes() {
     let Some(record) = load().filter(|_| get(CRASHES_BEFORE) > 0) else {
         return;
     };
     let secs = record.restart_wait_secs();
     if secs > 0 {
-        esp_println::println!("waiting {secs} s before the next try");
-        // SAFETY: The board takes the pin over later. A reset leaves it with a pull-up that is
+        esp_println::println!("waiting {secs} s before the next try, or until SW1 is pressed");
+        // SAFETY: The board takes both pins over later. A reset leaves `IO6` with a pull-up that is
         // stronger than the pull-down on the board, which would turn the LED power on.
-        let led_power = unsafe { GPIO6::steal() };
+        let (led_power, sw1) = unsafe { (GPIO6::steal(), GPIO9::steal()) };
         let _off = Output::new(led_power, Level::Low, OutputConfig::default());
-        CurrentThreadHandle::get().delay(Duration::from_secs(secs.into()));
+        let sw1 = Input::new(sw1, InputConfig::default().with_pull(Pull::Up));
+        let mut press = PressWatch::default();
+        let end = clock_ms() + u64::from(secs) * 1_000;
+        while clock_ms() < end && !press.poll(sw1.is_low()) {
+            CurrentThreadHandle::get().delay(BUTTON_POLL);
+        }
         set(STARTED_AT, clock_ms());
     }
 }
