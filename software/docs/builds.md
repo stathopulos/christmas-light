@@ -175,6 +175,12 @@ A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the
 rule, then delete the file or commit it to keep that case.
 
+### Format fixtures
+
+The `formats` tests read what [earlier versions](../crates/bulb-testkit/fixtures/README.md)
+sent and saved. If one fails, a change would break an installed app or erase
+the settings of a bulb. The fixture is right, so don't edit it.
+
 ## Native builds
 
 With [rustup](https://rustup.rs/) and a native compiler installed, run

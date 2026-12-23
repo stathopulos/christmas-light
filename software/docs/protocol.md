@@ -104,3 +104,12 @@ pattern breathe primary=peach secondary=sky
 custom sequence fade 1200 red@400 blush lavender@2500 speed=160
 custom paint static all:seafoam 1,1:butter
 ```
+
+## 4. Changing a Format
+
+Bulbs, apps and saved data are not updated together, so every version has to understand what earlier ones wrote. An installed app also has to understand a newer bulb.
+
+- **Readers ignore bytes after the fields they know** in commands, state and telemetry, and unknown fields in JSON.
+- **New fields go at the end of a packet** and are optional when reading.
+
+Tests check both against [packets, saved settings and messages from earlier versions](../crates/bulb-testkit/fixtures/README.md). Follow the rules there before changing a format.

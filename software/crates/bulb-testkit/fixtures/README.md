@@ -1,0 +1,55 @@
+# What earlier versions wrote
+
+Bulbs, apps and saved data are not updated together. Each directory here holds what the software wrote at one commit, which is its name. The `formats` tests check that today's software still reads the same values from it, and still writes something that the earlier version can read. Only the bulb's own memory works in one direction: older firmware may refuse newer settings.
+
+| File | What it is | Read by |
+| --- | --- | --- |
+| `bluetooth.json` | Every command, state, telemetry and frame packet, and the Bluetooth IDs | `bulb-core`, iPhone app |
+| `flash.json` | The bulb's settings partition after a save | Firmware |
+| `sleep.json` | What the bulb keeps in RTC memory during deep sleep | Firmware |
+| `hub.json` | Messages between `bulb sim-server` and each app | `bulb-client` (hub and CLI), web app, iPhone app |
+| `state-file.json` | The simulated bulbs that the CLI saves | `bulb-client` |
+
+Next to the bytes in `hex` is the `value` they stand for. Unused sequence stops and empty presets are left out of it. `ff*612` means 612 bytes of `ff`, which is erased flash.
+
+## Changing a format
+
+1. **Never edit or replace a fixture.** It stands for a bulb or phone that already exists. If a test fails, change the code.
+2. **Only add.** New packet fields go at the end and are optional when reading. New JSON fields are an `Option` or have `#[serde(default)]`. Never move, rename, resize or reuse a field, flag, opcode or ID.
+3. **Record the new format** in a new directory, in the same pull request. The old fixtures stay and must pass too.
+
+Some changes look like additions but are not:
+
+- **A new pattern, light mode, transition or motion.** Earlier apps refuse the whole state packet while the bulb uses it, and show an old state or an error. A new opcode is safe, because an earlier bulb refuses only that command.
+- **A higher `SCHEMA_VERSION`.** The firmware ignores saved settings with any other version and starts from the defaults. Read the earlier version too, and convert it.
+- **A higher `PROTOCOL_VERSION`.** It locks out every installed app. It also erases settings like the point above, because the saved settings contain a state packet.
+
+### Record a new fixture
+
+Commit the change first, then name the directory after that commit. From `software/`:
+
+```sh
+export CAPTURE=$(git rev-parse --short HEAD)
+cargo test -p bulb-core --test formats capture -- --ignored
+(cd firmware && cargo test -p bulb-fw-sim --test formats capture -- --ignored)
+```
+
+This writes `bluetooth.json`, `flash.json` and `sleep.json`. Add new fields to the values in those tests first, and only keep the files whose format changed. For `state-file.json`, run the CLI with `--state-file`. For `hub.json`, copy the messages from a session between the app and `bulb sim-server`.
+
+### Breaking a format on purpose
+
+Sometimes the old data isn't worth supporting. Then make sure it is refused and not misread:
+
+1. Raise the version (`PROTOCOL_VERSION`, `SCHEMA_VERSION`) or change the marker (`BLB1`, `BLBR`).
+2. Delete the fixtures that no longer apply, without changing the others.
+3. Say in the pull request who loses what, such as "bulbs return to their default settings".
+
+`sleep.json` is the exception. Installing firmware resets the chip, and any start except a timed wake clears this memory, so no version reads another's. Its test allows a new layout to refuse the old one, but not to misread it.
+
+## Versions
+
+| Directory | Contains |
+| --- | --- |
+| `901da6e` | The first fixtures. None of these formats had changed since they were introduced, apart from the fuel gauge data that #18 added to `flash.json` and `sleep.json`. |
+
+The messages in its `hub.json` were recorded between the real hub and the CLI, `ble_bridge.js` and the iPhone app's `WsSimTransport`. Its `state-file.json` was saved by the CLI, with only the line breaks changed.

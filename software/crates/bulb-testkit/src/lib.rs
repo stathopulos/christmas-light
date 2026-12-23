@@ -3,9 +3,11 @@
 //! - [`strategies`]: valid (and deliberately invalid) values of every `bulb-core` protocol type
 //! - [`text`]: text command lines paired with the [`bulb_core::Command`] they must parse to
 //! - [`sim`]: operations on a `VirtualBulb` and the invariants that hold after any of them
+//! - [`fixtures`]: bytes and JSON from earlier versions, which later ones must still understand
 //!
 //! Add a new command, field or mode here first. Every crate's tests then cover it.
 
+pub mod fixtures;
 pub mod sim;
 pub mod strategies;
 pub mod text;
