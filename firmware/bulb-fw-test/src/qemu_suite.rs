@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::perf_check;
 use crate::report::{TestCaseResult, TestReport};
 
 /// Required SPI flash image size for `qemu-system-riscv32 -M esp32c3` (4 MiB).
 pub const QEMU_FLASH_SIZE_BYTES: usize = 4 * 1024 * 1024;
 
-const BOOT_BANNER: &str = "[christmas-bulb] ESP32-C3 Rev A (QEMU) ready";
+pub const BOOT_BANNER: &str = "[christmas-bulb] ESP32-C3 Rev A (QEMU) ready";
 
 /// Discover an Espressif `qemu-system-riscv32` binary that supports `-M esp32c3`.
 pub fn find_esp_qemu(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -141,7 +142,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-struct QemuSession {
+pub struct QemuSession {
     child: Child,
     stream: TcpStream,
     _flash_guard: TempFileGuard,
@@ -155,7 +156,12 @@ impl Drop for QemuSession {
 }
 
 impl QemuSession {
-    fn spawn(qemu_bin: &Path, merged_bin: &Path, tag: &str) -> Result<Self, String> {
+    pub fn spawn(
+        qemu_bin: &Path,
+        merged_bin: &Path,
+        tag: &str,
+        extra_args: &[&str],
+    ) -> Result<Self, String> {
         let temp_flash = env::temp_dir().join(format!(
             "bulb-fw-test-qemu-{}-{}.bin",
             std::process::id(),
@@ -189,6 +195,7 @@ impl QemuSession {
                 "-monitor",
                 "none",
             ])
+            .args(extra_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -235,7 +242,7 @@ impl QemuSession {
         })
     }
 
-    fn read_until(&mut self, needle: &str, timeout: Duration) -> Result<String, String> {
+    pub fn read_until(&mut self, needle: &str, timeout: Duration) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
@@ -268,7 +275,7 @@ impl QemuSession {
         ))
     }
 
-    fn exec_until(
+    pub fn exec_until(
         &mut self,
         cmd: &str,
         expected_needle: &str,
@@ -298,7 +305,7 @@ pub fn run_qemu_tests(
     if let Some(prod_bin) = prod_merged_bin {
         let t0 = Instant::now();
         let res = (|| -> Result<String, String> {
-            let mut sess = QemuSession::spawn(qemu_bin, prod_bin, "prod")?;
+            let mut sess = QemuSession::spawn(qemu_bin, prod_bin, "prod", &[])?;
             let log = sess.read_until(
                 "Loaded app from partition at offset 0x10000",
                 Duration::from_secs(8),
@@ -320,7 +327,7 @@ pub fn run_qemu_tests(
     }
 
     // Launch the interactive QEMU runtime image (same RV32IMC esp-hal + esp-rtos + EspFlashStore + FirmwareApp).
-    let mut session = match QemuSession::spawn(qemu_bin, qemu_merged_bin, "runtime") {
+    let mut session = match QemuSession::spawn(qemu_bin, qemu_merged_bin, "runtime", &[]) {
         Ok(s) => s,
         Err(err) => {
             cases.push(TestCaseResult {
@@ -486,6 +493,16 @@ pub fn run_qemu_tests(
         },
         metrics: reboot_res.ok().map(|(_, v)| v),
     });
+
+    // QEMU-06: Heap and main stack use after the commands above. QEMU's timing means nothing.
+    let t0 = Instant::now();
+    let perf = session.exec_until("hw perf", "OK frames=", Duration::from_secs(4));
+    cases.push(perf_check::case(
+        "QEMU-06",
+        perf,
+        None,
+        t0.elapsed().as_millis() as u64,
+    ));
 
     Ok(TestReport::from_cases(
         "ESP32-C3 QEMU Emulation Test",

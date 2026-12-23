@@ -62,12 +62,31 @@ fn find_llvm_size() -> Result<String, String> {
     Ok("llvm-size".into())
 }
 
-pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
+/// Section sizes in bytes.
+#[derive(Default)]
+struct Sections {
+    appdesc: u64,
+    text: u64,
+    rodata: u64,
+    rwtext: u64,
+    data: u64,
+    iram: u64,
+    dram_static: u64,
+    dram_reclaimed: u64,
+    stack_free: u64,
+}
+
+/// RAM taken by code and static data in bytes, which the stack cannot use.
+pub fn static_ram_bytes(elf_path: &Path) -> Result<u64, String> {
+    let sections = read_sections(elf_path)?;
+    Ok(sections.iram + sections.dram_static)
+}
+
+fn read_sections(elf_path: &Path) -> Result<Sections, String> {
     if !elf_path.exists() {
         return Err(format!("ELF file not found: {}", elf_path.display()));
     }
     let llvm_size = find_llvm_size()?;
-    let t0 = Instant::now();
     let out = Command::new(&llvm_size)
         .args(["-A", elf_path.to_str().ok_or("invalid path")?])
         .output()
@@ -80,15 +99,7 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut appdesc = 0u64;
-    let mut text = 0u64;
-    let mut rodata = 0u64;
-    let mut rwtext = 0u64;
-    let mut data = 0u64;
-    let mut iram = 0u64;
-    let mut dram_static = 0u64;
-    let mut dram_reclaimed = 0u64;
-    let mut stack_free = 0u64;
+    let mut sections = Sections::default();
 
     for line in stdout.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -100,20 +111,20 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
         };
         let sec = cols[0];
         match sec {
-            ".flash.appdesc" => appdesc += sz,
-            ".text" => text += sz,
-            s if s.starts_with(".rodata") => rodata += sz,
+            ".flash.appdesc" => sections.appdesc += sz,
+            ".text" => sections.text += sz,
+            s if s.starts_with(".rodata") => sections.rodata += sz,
             ".trap" => {
-                iram += sz;
-                rwtext += sz;
+                sections.iram += sz;
+                sections.rwtext += sz;
             }
             s if s.starts_with(".rwtext") => {
-                iram += sz;
-                rwtext += sz;
+                sections.iram += sz;
+                sections.rwtext += sz;
             }
             s if s.starts_with(".data") => {
-                dram_static += sz;
-                data += sz;
+                sections.dram_static += sz;
+                sections.data += sz;
             }
             s if s == ".bss"
                 || s == ".uninit"
@@ -121,13 +132,29 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
                 || s.starts_with(".uninit.")
                 || s.starts_with(".noinit.") =>
             {
-                dram_static += sz;
+                sections.dram_static += sz;
             }
-            ".dram2_uninit" => dram_reclaimed += sz,
-            ".stack" => stack_free += sz,
+            ".dram2_uninit" => sections.dram_reclaimed += sz,
+            ".stack" => sections.stack_free += sz,
             _ => {}
         }
     }
+    Ok(sections)
+}
+
+pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
+    let t0 = Instant::now();
+    let Sections {
+        appdesc,
+        text,
+        rodata,
+        rwtext,
+        data,
+        iram,
+        dram_static,
+        dram_reclaimed,
+        stack_free,
+    } = read_sections(elf_path)?;
 
     let flash_total = appdesc + text + rodata + rwtext + data;
     let flash_pct = (flash_total as f64 / FACTORY_PARTITION_BYTES as f64) * 100.0;

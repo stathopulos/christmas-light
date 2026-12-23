@@ -1,8 +1,32 @@
 //! Validate a built bundle and load it in a real browser.
 use axum::{response::Html, routing::get, Router};
-use std::{env, error::Error, fs, path::PathBuf, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{net::TcpListener, time::timeout};
 use tower_http::services::ServeDir;
+
+/// The bundle was 560 kB when this limit was set. Raise it when a feature is worth the download.
+const MAX_BUNDLE_BYTES: u64 = 620_000;
+
+fn check_size(dist: &Path) -> Result<(), Box<dyn Error>> {
+    let mut total = 0;
+    for entry in fs::read_dir(dist)? {
+        let entry = entry?;
+        let bytes = entry.metadata()?.len();
+        println!("{bytes:>8} {}", entry.file_name().display());
+        total += bytes;
+    }
+    println!("{total:>8} total, {MAX_BUNDLE_BYTES} allowed");
+    if total > MAX_BUNDLE_BYTES {
+        return Err("the bundle is over its size limit".into());
+    }
+    Ok(())
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -18,6 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if fs::metadata(dist.join("icon.svg"))?.len() == 0 {
         return Err("empty icon.svg".into());
     }
+    check_size(&dist)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/", listener.local_addr()?);
     let mut page = fs::read_to_string(dist.join("index.html"))?;

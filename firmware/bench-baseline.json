@@ -1,0 +1,96 @@
+{
+  "battery_sample": {
+    "heap_bytes": 0,
+    "instructions": 214033,
+    "stack_bytes": 1612
+  },
+  "ble_command": {
+    "heap_bytes": 0,
+    "instructions": 15264,
+    "stack_bytes": 648
+  },
+  "boot": {
+    "heap_bytes": 0,
+    "instructions": 826722,
+    "stack_bytes": 9364
+  },
+  "console/pattern": {
+    "heap_bytes": 440,
+    "instructions": 26482,
+    "stack_bytes": 2168
+  },
+  "console/state_json": {
+    "heap_bytes": 0,
+    "instructions": 10268,
+    "stack_bytes": 1976
+  },
+  "console/status": {
+    "heap_bytes": 384,
+    "instructions": 14472,
+    "stack_bytes": 1948
+  },
+  "frame/aurora": {
+    "heap_bytes": 0,
+    "instructions": 7871,
+    "stack_bytes": 616
+  },
+  "frame/breathe": {
+    "heap_bytes": 0,
+    "instructions": 6841,
+    "stack_bytes": 504
+  },
+  "frame/candle": {
+    "heap_bytes": 0,
+    "instructions": 7364,
+    "stack_bytes": 504
+  },
+  "frame/christmas": {
+    "heap_bytes": 0,
+    "instructions": 5950,
+    "stack_bytes": 504
+  },
+  "frame/fire": {
+    "heap_bytes": 0,
+    "instructions": 7981,
+    "stack_bytes": 632
+  },
+  "frame/paint": {
+    "heap_bytes": 0,
+    "instructions": 7031,
+    "stack_bytes": 504
+  },
+  "frame/rainbow": {
+    "heap_bytes": 0,
+    "instructions": 6677,
+    "stack_bytes": 504
+  },
+  "frame/sequence": {
+    "heap_bytes": 0,
+    "instructions": 9796,
+    "stack_bytes": 504
+  },
+  "frame/snowfall": {
+    "heap_bytes": 0,
+    "instructions": 6654,
+    "stack_bytes": 572
+  },
+  "frame/solid": {
+    "heap_bytes": 0,
+    "instructions": 5653,
+    "stack_bytes": 504
+  },
+  "frame/twinkle": {
+    "heap_bytes": 0,
+    "instructions": 7200,
+    "stack_bytes": 504
+  },
+  "image": {
+    "flash_bytes": 496832,
+    "ram_bytes": 103688
+  },
+  "save": {
+    "heap_bytes": 0,
+    "instructions": 76827,
+    "stack_bytes": 4144
+  }
+}

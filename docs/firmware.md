@@ -9,7 +9,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 | `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
 | `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
-| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
+| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
 
 These tools run automated firmware, simulator, QEMU, and basic board checks. They are not a full hardware validation test.
 
@@ -137,8 +137,9 @@ checks that `app.bin` matches the merged image, audits the production ELF,
 tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
 Espressif QEMU loads the production image through ROM and the bootloader.
 A separate `--no-default-features --features qemu` image exercises UART
-commands and flash persistence across reset. The diagnostic build stubs
-peripherals that QEMU cannot emulate. Physical RF, power and LED behavior
+commands and flash persistence across reset, and runs the
+[benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
+cannot emulate. Physical RF, power and LED behavior
 still need a [bench test](board-test.md).
 
 For fast local iterations on Linux or macOS, use the firmware shell.
@@ -192,6 +193,7 @@ hw button                                Current SW1 (IO9) state and press count
 hw flash <info|save|verify|erase|factory-reset>
 hw ble                                   BLE link and GATT command counters
 hw sleep <status|light [s]|deep [s]>     Sleep status and manual sleep test
+hw perf                                  Heap and stack use, frame times since the last call
 diag selfcheck                           JSON firmware self-check (prefixed DIAG_JSON)
 diag state                               JSON live state snapshot (prefixed DIAG_JSON)
 reboot                                   Flush NOR flash and reset the chip

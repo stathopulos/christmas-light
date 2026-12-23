@@ -8,8 +8,8 @@
 //! - `IO18 / IO19`       -> Native USB Serial/JTAG (owned by `usb_console` task)
 
 use bulb_fw_core::{
-    BoardHal, HalError, ResetReason, SleepMode, SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN,
-    SLEEP_RETENTION_BYTES,
+    BoardHal, HalError, MemoryStats, ResetReason, SleepMode, SleepRetention, WakeEvent,
+    SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES,
 };
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::{UsbSofTracker, SK6812_SPI_HZ};
@@ -34,6 +34,7 @@ use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 
 use crate::flash_store::EspFlashStore;
+use crate::stack;
 
 /// Hardware watchdog timeout (seconds). Main loop feeds at ~60 Hz.
 const WDT_TIMEOUT_SECS: u64 = 10;
@@ -302,6 +303,17 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
 
     fn reset_reason(&self) -> ResetReason {
         self.boot_reason
+    }
+
+    fn memory_stats(&self) -> Option<MemoryStats> {
+        let heap = esp_alloc::HEAP.stats();
+        Some(MemoryStats {
+            heap_used: heap.current_usage,
+            heap_peak: heap.max_usage,
+            heap_size: heap.size,
+            stack_peak: stack::top() - stack::deepest(stack::limit()),
+            stack_size: stack::top() - stack::limit(),
+        })
     }
 
     fn feed_watchdog(&mut self) {

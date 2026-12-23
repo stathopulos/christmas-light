@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use crate::{ble_suite, elf_audit, qemu_suite, report::TestReport, virtual_suite};
+use crate::{bench_suite, ble_suite, elf_audit, qemu_suite, report::TestReport, virtual_suite};
 
 type Result = std::result::Result<bool, Box<dyn std::error::Error>>;
 
@@ -56,7 +56,26 @@ pub async fn run_verify(
     }
 
     let report = qemu_suite::run_qemu_tests(&qemu, qemu_image, Some(&merged))?;
-    record(reports, "qemu-test", report)
+    if !record(reports, "qemu-test", report)? {
+        return Ok(false);
+    }
+    run_benchmarks(Some(firmware), qemu_image, Some(&qemu), reports)
+}
+
+/// Compare the images with the recorded benchmarks and write both reports.
+pub fn run_benchmarks(
+    firmware: Option<&Path>,
+    qemu_image: &Path,
+    qemu_bin: Option<&Path>,
+    reports: &Path,
+) -> Result {
+    let qemu = qemu_suite::find_esp_qemu(qemu_bin)?;
+    let measured = bench_suite::measure(&qemu, qemu_image, firmware)?;
+    let passed = record(reports, "benchmarks", bench_suite::compare(&measured)?)?;
+    let path = reports.join(bench_suite::BASELINE_FILE);
+    fs::write(&path, serde_json::to_string_pretty(&measured)? + "\n")?;
+    println!("Wrote measurements: {}", path.display());
+    Ok(passed)
 }
 
 #[test]

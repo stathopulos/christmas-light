@@ -4,7 +4,7 @@
 //! sole wired flashing, and diagnostic interface. Plugging in USB-C immediately
 //! gives full access to `hw ...`, `diag ...`, and every shared `bulb_core::text_cmd` command.
 
-use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer};
+use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::usb::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
 use esp_hal::Async;
@@ -19,7 +19,7 @@ pub async fn usb_console_task(
     app: &'static SharedApp,
 ) -> ! {
     let mut line_buf = LineBuffer::<256>::new();
-    let mut resp = FixedResponse::<2560>::new();
+    let mut resp = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
     let mut read_chunk = [0u8; 64];
 
     // Send an initial non-blocking boot banner if a host terminal is already listening.

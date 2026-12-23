@@ -7,12 +7,15 @@
 
 extern crate alloc;
 
+#[cfg(feature = "qemu")]
+mod bench;
 #[cfg(not(feature = "qemu"))]
 mod ble_gatt;
 mod board;
 mod flash_store;
 #[cfg(feature = "qemu")]
 mod qemu_console;
+mod stack;
 #[cfg(not(feature = "qemu"))]
 mod usb_console;
 
@@ -59,6 +62,9 @@ pub static BLE_ADV_CTRL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
+    // Lets `hw perf` find the deepest stack use.
+    stack::fill(stack::limit());
+
     // 1. Configure ESP32-C3 at 160 MHz (required for BLE radio + 80 MHz APB -> exact 3.2 MHz SPI2)
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
@@ -152,12 +158,16 @@ async fn main(spawner: Spawner) -> ! {
 async fn firmware_loop_task(app: &'static SharedApp) -> ! {
     #[cfg(not(feature = "qemu"))]
     let mut last_should_adv = true;
+    let mut due = Instant::now();
 
     loop {
         let now_ms = Instant::now().as_millis();
         let sleeping = {
             let mut guard = app.lock().await;
             let outcome = guard.step(now_ms);
+            if outcome.led_frame_sent {
+                guard.record_frame_time(due.elapsed().as_micros());
+            }
             #[cfg(not(feature = "qemu"))]
             {
                 let should_adv = guard.should_ble_advertise(now_ms);
@@ -169,12 +179,11 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
                     BLE_ADV_CTRL.signal(());
                 }
             }
-            #[cfg(feature = "qemu")]
-            let _ = outcome;
             guard.is_sleeping()
         };
         // Poll at 20 ms during active-idle standby so short SW1 presses pass 30 ms debounce cleanly.
         let period_ms = if sleeping { 20 } else { LED_FRAME_INTERVAL_MS };
-        Timer::after(Duration::from_millis(period_ms)).await;
+        due = Instant::now() + Duration::from_millis(period_ms);
+        Timer::at(due).await;
     }
 }

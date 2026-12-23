@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use bulb_fw_core::LED_FRAME_INTERVAL_MS;
+
+use crate::perf_check;
 use crate::report::{TestCaseResult, TestReport};
 
 struct SerialConsole {
@@ -397,6 +400,22 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
             metrics: None,
         }),
     }
+
+    // 8. Frame times and memory use. Save first, because a flash erase holds up a frame.
+    let t0 = Instant::now();
+    let perf = console
+        .exec("hw flash save", 1_500)
+        .and_then(|_| console.exec("hw perf", 800))
+        .and_then(|_| {
+            std::thread::sleep(Duration::from_secs(3));
+            console.exec("hw perf", 800)
+        });
+    cases.push(perf_check::case(
+        "USB-08",
+        perf,
+        Some(LED_FRAME_INTERVAL_MS * 1_000),
+        t0.elapsed().as_millis() as u64,
+    ));
 
     Ok(TestReport::from_cases(
         "USB Serial/JTAG Hardware Test",

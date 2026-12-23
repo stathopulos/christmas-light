@@ -75,6 +75,9 @@ impl<const N: usize> LineBuffer<N> {
     }
 }
 
+/// Response buffer of the serial consoles. The longest response is `help`.
+pub const CONSOLE_RESPONSE_BYTES: usize = 3072;
+
 /// Fixed-capacity text response writer (`no_std`, zero heap allocation).
 pub struct FixedResponse<const N: usize = 1024> {
     buf: [u8; N],
@@ -212,6 +215,10 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
         "  hw ble                          - BLE advertising/connection/GATT counters"
     );
     let _ = writeln!(out, "  hw sleep <status|light [s]|deep [s]>");
+    let _ = writeln!(
+        out,
+        "  hw perf                         - Heap and stack use, frame times since the last call"
+    );
     let _ = writeln!(
         out,
         "  diag selfcheck                   - Machine-readable JSON firmware/HW self-check"
@@ -401,6 +408,28 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         true
     } else if sub.eq_ignore_ascii_case("sleep") {
         handle_hw_sleep(app, parts, now_ms, out)
+    } else if sub.eq_ignore_ascii_case("perf") {
+        let timing = app.take_frame_timing();
+        let _ = write!(
+            out,
+            "OK frames={} frame_avg_us={} frame_max_us={}",
+            timing.frames,
+            timing.average_us(),
+            timing.max_us
+        );
+        if let Some(memory) = app.hal().memory_stats() {
+            let _ = write!(
+                out,
+                " heap_used={} heap_peak={} heap_size={} stack_peak={} stack_size={}",
+                memory.heap_used,
+                memory.heap_peak,
+                memory.heap_size,
+                memory.stack_peak,
+                memory.stack_size
+            );
+        }
+        let _ = writeln!(out);
+        true
     } else {
         let _ = writeln!(out, "ERR unknown hw subcommand '{sub}' (try 'hw help')");
         false

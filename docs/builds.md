@@ -98,6 +98,9 @@ the lockfile diff. Keep [Trunk's tool versions](../crates/bulb-web/Trunk.toml)
 in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
 [clean firmware rebuild](firmware.md#reproduce-a-ci-build) after tool changes.
 
+[Benchmarks](benchmarks.md) cover the firmware's instruction counts and memory,
+the size of the web app, and the speed of the CLI.
+
 ### Property tests
 
 Each `properties` test checks a rule against random input, such as "every

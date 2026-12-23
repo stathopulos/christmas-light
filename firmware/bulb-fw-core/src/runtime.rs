@@ -72,6 +72,20 @@ pub struct StepOutcome {
     pub button_event: Option<ButtonEvent>,
 }
 
+/// Time from when LED frames were due until they were sent, including waits for other tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameTiming {
+    pub frames: u32,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl FrameTiming {
+    pub fn average_us(&self) -> u64 {
+        self.total_us / u64::from(self.frames.max(1))
+    }
+}
+
 /// Structured firmware/hardware self-check result returned by `diag selfcheck`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelfCheckReport {
@@ -129,6 +143,7 @@ pub struct FirmwareApp<H: BoardHal> {
     last_rendered_frame: [Rgbw; LED_COUNT],
     spi_buf: [u8; SK6812_SPI_BUF_LEN],
     frames_transmitted: u32,
+    frame_timing: FrameTiming,
     led_tx_errors: u32,
     adc_errors: u32,
     flash_errors: u32,
@@ -311,6 +326,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             last_rendered_frame: [Rgbw::BLACK; LED_COUNT],
             spi_buf: [0u8; SK6812_SPI_BUF_LEN],
             frames_transmitted: 0,
+            frame_timing: FrameTiming::default(),
             led_tx_errors: 0,
             adc_errors,
             flash_errors,
@@ -453,6 +469,19 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     pub fn frames_transmitted(&self) -> u32 {
         self.frames_transmitted
+    }
+
+    /// Platform loops call this after a step that sent a frame.
+    pub fn record_frame_time(&mut self, elapsed_us: u64) {
+        let timing = &mut self.frame_timing;
+        timing.frames = timing.frames.saturating_add(1);
+        timing.total_us = timing.total_us.saturating_add(elapsed_us);
+        timing.max_us = timing.max_us.max(elapsed_us);
+    }
+
+    /// Return the frame timing since the last call and start over.
+    pub fn take_frame_timing(&mut self) -> FrameTiming {
+        core::mem::take(&mut self.frame_timing)
     }
 
     pub fn led_tx_errors(&self) -> u32 {
