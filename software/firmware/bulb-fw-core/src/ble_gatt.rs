@@ -13,7 +13,7 @@
 
 use core::convert::Infallible;
 
-use bt_hci_transport::{ReadHciError, Transport};
+use bt_hci_transport::{PacketToController, PacketToHost, ReadHciError, Transport};
 use bulb_core::protocol::{
     CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
@@ -21,10 +21,12 @@ use bulb_core::protocol::{
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
+use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
+use embedded_io::ErrorType;
 use heapless::Vec;
 use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
@@ -46,9 +48,6 @@ const CONNECTIONS_MAX: usize = 2;
 const L2CAP_CHANNELS_MAX: usize = 0;
 /// Time for the controller to stop advertising and report a last connection.
 const ADVERTISING_STOP_TIME: Duration = Duration::from_millis(20);
-/// How often to start advertising again. The controller stops on its own when a client connects, and
-/// a connection that fails before the server has seen it leaves nothing else to react to.
-const ADVERTISING_REFRESH: Duration = Duration::from_secs(10);
 /// How often to look for changes that a client should hear about.
 const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -74,6 +73,27 @@ struct BulbService {
 
     #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,
+}
+
+/// Lets the server deal with each packet before the host stack takes the next one. The stack keeps
+/// eight messages for the server and ends the connection when there are more, which happens when a
+/// burst of commands arrives while the firmware is busy. The server also has to see a connection
+/// that fails at once. The controller has stopped advertising for it.
+struct OneByOne<T>(T);
+
+impl<T: ErrorType> ErrorType for OneByOne<T> {
+    type Error = T::Error;
+}
+
+impl<T: Transport> Transport for OneByOne<T> {
+    async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
+        yield_now().await;
+        self.0.read(rx).await
+    }
+
+    async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Self::Error> {
+        self.0.write(tx).await
+    }
 }
 
 /// Signal the BLE peripheral task if this firmware step changed what it should advertise.
@@ -105,7 +125,7 @@ where
     T::Error: From<ReadHciError<Infallible>>,
     H: BoardHal,
 {
-    let controller: ExternalController<_, 20> = ExternalController::new(connector);
+    let controller: ExternalController<_, 20> = ExternalController::new(OneByOne(connector));
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     let address = Address::random(bd_addr_bytes);
@@ -204,14 +224,13 @@ where
 
             // Race connection accept against sleep-pause or live rename signals.
             // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
-            let refresh = Timer::after(ADVERTISING_REFRESH);
-            let conn = match select(advertiser.accept(), select(adv_ctrl.wait(), refresh)).await {
+            let conn = match select(advertiser.accept(), adv_ctrl.wait()).await {
                 Either::First(Ok(c)) => c,
                 Either::First(Err(err)) => {
                     log::warn!("BLE accept error: {:?}", err);
                     continue;
                 }
-                Either::Second(_) => {
+                Either::Second(()) => {
                     app.lock().await.set_ble_connection_state(false, false);
                     // A client can still connect until the controller has stopped. Left alone, it
                     // would get no answers, and advertising again would invite another one.

@@ -5,10 +5,13 @@ mod client;
 mod radio;
 mod sim;
 
+use std::cell::Cell;
+
 use bulb_client::BulbController;
 use bulb_core::*;
 use bulb_fw_core::parse_advertising_packets;
 use client::*;
+use embassy_futures::join::join;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_oneof, BoxedStrategy, Just, Strategy};
@@ -324,6 +327,44 @@ fn a_dragged_slider_ends_where_it_was_released() {
     });
 }
 
+/// Computers fit many packets into one exchange, and more of them pile up while the firmware is
+/// busy.
+#[test]
+fn a_burst_of_any_size_is_applied() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        let sent = Cell::new(0);
+        let send = |count| {
+            for _ in 0..count {
+                sent.set(sent.get() + 1);
+                let brightness = sent.get() as u8;
+                let command = encoded(&Command::SetBrightness { brightness });
+                phone.write_without_response(&bulb.command, &command);
+            }
+        };
+        for (at_once, burst) in [(20, 9), (20, 12), (20, 20), (100, 200), (3, 100), (1, 30)] {
+            phone.set_packets_per_event(at_once);
+            send(burst / 2);
+            // A request among them has to be answered as well.
+            let (state, ()) = join(phone.read(&bulb.state), async {
+                Timer::after(Duration::from_millis(1)).await;
+                send(burst - burst / 2);
+            })
+            .await;
+            assert!(state.is_ok());
+            phone.notifications(&bulb.state, SECOND).await;
+            let received = sim.firmware(|app| app.ble_stats().commands_received);
+            assert_eq!(
+                received.await,
+                sent.get(),
+                "{burst} commands, {at_once} at once"
+            );
+            assert_eq!(sim.state().await.brightness, sent.get() as u8);
+        }
+    });
+}
+
 #[test]
 fn a_client_that_reads_all_the_time_still_gets_notifications() {
     simulate(|sim| async move {
@@ -470,13 +511,13 @@ fn a_connection_that_fails_at_once_does_not_hide_the_bulb() {
         let phone = sim.client(1);
         phone.connect().await;
         phone.fail();
-        assert!(phone.scan(SECOND * 11).await.is_some());
+        assert!(phone.scan(SECOND).await.is_some());
 
         // More happens at once than the server has room to remember.
         phone.connect_and_subscribe().await;
         phone.tune_link();
         phone.fail();
-        assert!(phone.scan(SECOND * 11).await.is_some());
+        assert!(phone.scan(SECOND).await.is_some());
     });
 }
 
@@ -827,7 +868,7 @@ fn no_stranger_can_crash_or_hang_the_bulb() {
             // Everything still works for the next client.
             let phone = sim.client(3);
             assert!(
-                phone.scan(SECOND * 11).await.is_some(),
+                phone.scan(SECOND).await.is_some(),
                 "round {round}: {plan:02x?}"
             );
             let brightness = round as u8 + 1;
