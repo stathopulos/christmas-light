@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths-ignore: &unrelated
+      - 'apps/flasher/**'
       - 'firmware/**'
       - 'docs/**'
       - 'img/**'
@@ -13,6 +14,7 @@ on:
       - '.github/workflows/pages.yml'
       - 'nix/firmware.nix'
       - 'nix/esp-qemu.nix'
+      - 'nix/flasher.nix'
   pull_request:
     branches: [main]
     paths-ignore: *unrelated
