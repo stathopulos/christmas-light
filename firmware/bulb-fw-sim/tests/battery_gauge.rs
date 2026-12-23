@@ -127,15 +127,16 @@ fn packs() -> Vec<Pack> {
     packs
 }
 
-/// Load of an animated pattern: the controller plus LEDs that average `led_a`.
-fn pattern_load(second: usize, led_a: f64) -> f64 {
-    0.035 + led_a * (1.0 + 0.4 * (second as f64 * 0.7).sin())
+/// Load of the controller plus LEDs that average `led_a`, varying by `swing` for a pattern.
+fn led_load(second: usize, led_a: f64, swing: f64) -> f64 {
+    0.035 + led_a * (1.0 + swing * (second as f64 * 0.7).sin())
 }
 
 struct Run {
     pack: Pack,
     gauge: FuelGauge,
     second: usize,
+    swing: f64,
 }
 
 impl Run {
@@ -145,11 +146,12 @@ impl Run {
             pack,
             gauge: FuelGauge::new(5000),
             second: 0,
+            swing: 0.4,
         }
     }
 
     fn step(&mut self, plugged: bool, led_a: f64) -> f64 {
-        let load_a = pattern_load(self.second, led_a);
+        let load_a = led_load(self.second, led_a, self.swing);
         self.pack.plugged = plugged;
         let volts = self.pack.step(load_a);
         self.gauge.update(
@@ -258,6 +260,23 @@ fn a_finished_charge_reads_full_and_stays_on_usb_power() {
 }
 
 #[test]
+fn waiting_on_the_charger_does_not_change_the_learned_capacity() {
+    // Neither a steady color nor dark LEDs show which supply carries the load.
+    for led_a in [0.0, 0.2] {
+        let mut run = Run::new(packs()[4]);
+        run.swing = 0.0;
+        run.advance(HOUR_S / 2, false, 0.3);
+        run.advance(24 * HOUR_S, true, led_a);
+        let learned = run.gauge.learned_capacity_mah();
+        assert!(
+            (4000..6500).contains(&learned),
+            "5000 mAh read as {learned} with LEDs at {led_a} A"
+        );
+        assert!(run.gauge.percent() >= 97);
+    }
+}
+
+#[test]
 fn a_smaller_pack_than_configured_is_noticed() {
     let mut pack = packs()[1];
     pack.soc = 0.85;
@@ -281,12 +300,31 @@ fn a_checkpoint_keeps_the_level_but_not_for_another_pack() {
     run.advance(60, false, 0.3);
     assert!(run.gauge.percent().abs_diff(before) <= 2);
 
-    // Swap in a nearly empty pack while the power is off.
-    run.gauge = FuelGauge::restore(5000, &checkpoint).unwrap();
-    run.pack.soc = 0.15;
-    run.advance(5, false, 0.3);
-    let error = f64::from(run.gauge.percent()) - run.pack.level();
-    assert!(error.abs() < 12.0, "off by {error:.0} points");
+    // Saved on the charger, but unplugged before the restart.
+    run.advance(HOUR_S / 2, true, 0.3);
+    let charging = run.gauge.checkpoint();
+    run.advance(60, false, 0.3);
+    let before = run.gauge.percent();
+    run.gauge = FuelGauge::restore(5000, &charging).unwrap();
+    run.advance(60, false, 0.3);
+    assert!(run.gauge.percent().abs_diff(before) <= 2);
+    assert!(!run.gauge.on_usb_power());
+
+    // Swap in an emptier or fuller pack while the power is off.
+    for (checkpoint, soc) in [
+        (checkpoint, 0.15),
+        (checkpoint, 0.85),
+        (charging, 0.15),
+        (charging, 0.85),
+    ] {
+        run.gauge = FuelGauge::restore(5000, &checkpoint).unwrap();
+        run.pack.soc = soc;
+        run.pack.polarization = [0.0; 2];
+        run.advance(5, false, 0.3);
+        let error = f64::from(run.gauge.percent()) - run.pack.level();
+        assert!(error.abs() < 12.0, "off by {error:.0} points at {soc}");
+        assert!(!run.gauge.on_usb_power());
+    }
 }
 
 /// The bulb lit in warm white on a pack at `mv`, after a few minutes on battery.
