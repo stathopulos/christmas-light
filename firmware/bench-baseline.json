@@ -92,5 +92,15 @@
     "heap_bytes": 0,
     "instructions": 76827,
     "stack_bytes": 4144
+  },
+  "second/lit": {
+    "heap_bytes": 0,
+    "instructions": 707401,
+    "stack_bytes": 1628
+  },
+  "second/standby": {
+    "heap_bytes": 0,
+    "instructions": 331814,
+    "stack_bytes": 1628
   }
 }

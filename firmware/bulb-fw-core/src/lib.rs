@@ -42,7 +42,7 @@ pub use power::{
 pub use runtime::{
     FirmwareApp, FrameTiming, SelfCheckReport, StepOutcome, TestLedMode, BLE_SLEEP_FLUSH_GRACE_MS,
     BLE_WAKE_WINDOW_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, LED_FRAME_INTERVAL_MS,
-    TELEMETRY_NOTIFY_INTERVAL_MS,
+    STANDBY_POLL_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 pub use sk6812::{
     decode_and_verify_spi_waveform, encode_black_spi, encode_byte_to_spi, encode_frame_spi,

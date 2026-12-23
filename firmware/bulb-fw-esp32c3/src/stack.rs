@@ -5,19 +5,18 @@ use core::ptr::{addr_of, with_exposed_provenance, with_exposed_provenance_mut};
 
 const FILL: u32 = 0x5AFE_57AC;
 const WORD: usize = size_of::<u32>();
-/// esp-hal traps writes to a guard word 60 bytes above the end of the stack.
-const GUARD_BYTES: usize = 64;
 /// Room for the frame of `fill`. The compiler may read `sp` before it reserves that frame.
 const FILL_FRAME_BYTES: usize = 128;
 
 unsafe extern "C" {
-    static _stack_end: u32;
+    /// esp-hal traps writes to this word near the end of the stack.
+    static __stack_chk_guard: u32;
     static _stack_start: u32;
 }
 
 /// Lowest address the main stack may use.
 pub fn limit() -> usize {
-    addr_of!(_stack_end) as usize + GUARD_BYTES
+    addr_of!(__stack_chk_guard) as usize + WORD
 }
 
 /// Address the main stack grows down from.

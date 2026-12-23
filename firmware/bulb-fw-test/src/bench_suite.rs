@@ -1,6 +1,12 @@
 //! Firmware benchmarks that repeat exactly: instruction counts, stack, heap and image size.
 
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use serde_json::json;
 
@@ -10,7 +16,9 @@ use crate::{
     report::{TestCaseResult, TestReport},
 };
 
-pub const BASELINE_FILE: &str = "bench-baseline.json";
+const BASELINE_FILE: &str = "bench-baseline.json";
+/// New measurements, to review before they replace the baseline.
+pub const CANDIDATE_FILE: &str = "bench-candidate.json";
 const BASELINE: &str = include_str!("../../bench-baseline.json");
 const IMAGE: &str = "image";
 /// Count instructions instead of time, and skip through idle waits.
@@ -26,7 +34,7 @@ fn limit(metric: &str, baseline: u64) -> u64 {
         "flash_bytes" | "ram_bytes" => baseline * 102 / 100,
         // One more saved register can be 10% of a shallow stack.
         "stack_bytes" => (baseline * 110 / 100).max(baseline + 256),
-        _ => baseline * 110 / 100,
+        _ => baseline * 103 / 100,
     }
 }
 
@@ -54,6 +62,26 @@ fn parse_bench_output(output: &str) -> Result<Measurements, String> {
             Ok((name.to_string(), metrics))
         })
         .collect()
+}
+
+/// Build the QEMU image from this checkout, so a local run cannot measure an old build.
+pub fn build_qemu_image() -> Result<PathBuf, String> {
+    let device = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bulb-fw-esp32c3");
+    let build =
+        "build --locked --release --no-default-features --features qemu --target-dir target";
+    let package = "save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv \
+                   --merge target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3 target/qemu.bin";
+    for (program, args) in [("cargo", build), ("espflash", package)] {
+        let status = Command::new(program)
+            .args(args.split_whitespace())
+            .current_dir(&device)
+            .status()
+            .map_err(|err| format!("{program} in {}: {err}", device.display()))?;
+        if !status.success() {
+            return Err(format!("{program} failed to build the QEMU image"));
+        }
+    }
+    Ok(device.join("target/qemu.bin"))
 }
 
 /// Run the `bench` command of the QEMU image and size the production `firmware`, if given.
@@ -90,7 +118,7 @@ pub fn compare(measured: &Measurements) -> Result<TestReport, String> {
     }
     Ok(TestReport::from_cases(
         "Firmware Benchmarks",
-        format!("firmware/{BASELINE_FILE}"),
+        format!("firmware/{BASELINE_FILE}, explained in docs/benchmarks.md"),
         compare_with(&baseline, measured),
     ))
 }
@@ -128,14 +156,18 @@ fn compare_with(baseline: &Measurements, measured: &Measurements) -> Vec<TestCas
 fn compare_metric(metric: &str, old: Option<&u64>, new: Option<&u64>) -> (bool, String) {
     match (old, new) {
         (Some(&old), Some(&new)) => {
-            let detail = match (new as f64 / old as f64 - 1.0) * 100.0 {
+            let limit = limit(metric, old);
+            let mut detail = match (new as f64 / old as f64 - 1.0) * 100.0 {
                 _ if new == old => format!("{metric} {new}"),
                 percent if percent.is_finite() => {
                     format!("{metric} {new} ({percent:+.1}% from {old})")
                 }
                 _ => format!("{metric} {new} (was {old})"),
             };
-            (new <= limit(metric, old), detail)
+            if new > limit {
+                detail += &format!(" OVER THE LIMIT OF {limit}");
+            }
+            (new <= limit, detail)
         }
         (None, Some(new)) => (false, format!("{metric} {new} is not in {BASELINE_FILE}")),
         (_, None) => (false, format!("{metric} was not measured")),
@@ -160,8 +192,8 @@ mod tests {
     #[test]
     fn growth_past_the_limit_fails() {
         let old = frame(1_000, 400, 0);
-        assert!(passes(&old, &frame(1_100, 656, 0)));
-        assert!(!passes(&old, &frame(1_101, 400, 0)));
+        assert!(passes(&old, &frame(1_030, 656, 0)));
+        assert!(!passes(&old, &frame(1_031, 400, 0)));
         assert!(!passes(&old, &frame(1_000, 657, 0)));
         assert!(passes(&old, &frame(10, 10, 0)));
         // A frame that starts to allocate has no percentage to hide behind.

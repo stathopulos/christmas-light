@@ -56,9 +56,9 @@ enum Commands {
 
     /// Compare instruction counts, memory and image size with the recorded benchmarks.
     Bench {
-        /// Merged image built with the QEMU feature.
+        /// Merged image built with the QEMU feature. Built from this checkout by default.
         #[arg(long)]
-        qemu_image: PathBuf,
+        qemu_image: Option<PathBuf>,
         /// Production bundle to measure as well. Without it, image size is skipped.
         #[arg(long)]
         firmware: Option<PathBuf>,
@@ -201,12 +201,18 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             firmware,
             qemu_bin,
             report_dir,
-        } => verify::run_benchmarks(
-            firmware.as_deref(),
-            &qemu_image,
-            qemu_bin.as_deref(),
-            &report_dir,
-        ),
+        } => {
+            let qemu_image = match qemu_image {
+                Some(image) => image,
+                None => bench_suite::build_qemu_image()?,
+            };
+            verify::run_benchmarks(
+                firmware.as_deref(),
+                &qemu_image,
+                qemu_bin.as_deref(),
+                &report_dir,
+            )
+        }
         Commands::FlashAndTest {
             firmware,
             report_dir,

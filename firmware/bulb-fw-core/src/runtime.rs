@@ -34,6 +34,8 @@ use crate::storage::{PersistedConfig, StorageManager, StorageStats};
 
 /// Target LED refresh cadence (~60 FPS).
 pub const LED_FRAME_INTERVAL_MS: u64 = 16;
+/// Loop interval during active-idle standby. Short SW1 presses still pass the 30 ms debounce.
+pub const STANDBY_POLL_INTERVAL_MS: u64 = 20;
 /// Telemetry GATT notification refresh cadence (1 Hz).
 pub const TELEMETRY_NOTIFY_INTERVAL_MS: u64 = 1_000;
 /// Step interval for the `hw led walk` serpentine verification pattern.
@@ -72,7 +74,8 @@ pub struct StepOutcome {
     pub button_event: Option<ButtonEvent>,
 }
 
-/// Time from when LED frames were due until they were sent, including waits for other tasks.
+/// Time from when LED frames were due until the step that sent them ended, including waits for
+/// other tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameTiming {
     pub frames: u32,
@@ -783,6 +786,15 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.refresh_gatt_state();
         self.refresh_gatt_telemetry();
         self.refresh_gatt_frame_at(now_ms);
+    }
+
+    /// How long the platform loop waits before the next `step`.
+    pub fn step_interval_ms(&self) -> u64 {
+        if self.is_sleeping() {
+            STANDBY_POLL_INTERVAL_MS
+        } else {
+            LED_FRAME_INTERVAL_MS
+        }
     }
 
     /// Execute one deterministic firmware loop iteration at monotonic timestamp `now_ms`.

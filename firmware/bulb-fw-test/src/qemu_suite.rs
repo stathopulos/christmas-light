@@ -263,6 +263,10 @@ impl QemuSession {
                         }
                         return Ok(String::from_utf8_lossy(&buf).into_owned());
                     }
+                    // The panic handler prints the location and then stops.
+                    if contains_complete_line(&text, "panicked at") {
+                        return Err(format!("the firmware panicked: {}", text.trim()));
+                    }
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(e) => return Err(format!("QEMU serial read error: {e}")),
@@ -456,7 +460,18 @@ pub fn run_qemu_tests(
         metrics: None,
     });
 
-    // QEMU-05: Software reset (`reboot`) and verified NOR flash recovery across reset
+    // QEMU-05: Heap and main stack use of the commands above, before a reboot clears the peaks.
+    // QEMU's timing means nothing.
+    let t0 = Instant::now();
+    let perf = session.exec_until("hw perf", "OK frames=", Duration::from_secs(4));
+    cases.push(perf_check::case(
+        "QEMU-05",
+        perf,
+        None,
+        t0.elapsed().as_millis() as u64,
+    ));
+
+    // QEMU-06: Software reset (`reboot`) and verified NOR flash recovery across reset
     let t0 = Instant::now();
     let reboot_res = (|| -> Result<(String, Value), String> {
         let reboot_log = session.exec_until("reboot", BOOT_BANNER, Duration::from_secs(8))?;
@@ -483,7 +498,7 @@ pub fn run_qemu_tests(
         ))
     })();
     cases.push(TestCaseResult {
-        id: "QEMU-05".into(),
+        id: "QEMU-06".into(),
         name: "Software reboot & NOR persistence".into(),
         passed: reboot_res.is_ok(),
         duration_ms: t0.elapsed().as_millis() as u64,
@@ -493,16 +508,6 @@ pub fn run_qemu_tests(
         },
         metrics: reboot_res.ok().map(|(_, v)| v),
     });
-
-    // QEMU-06: Heap and main stack use after the commands above. QEMU's timing means nothing.
-    let t0 = Instant::now();
-    let perf = session.exec_until("hw perf", "OK frames=", Duration::from_secs(4));
-    cases.push(perf_check::case(
-        "QEMU-06",
-        perf,
-        None,
-        t0.elapsed().as_millis() as u64,
-    ));
 
     Ok(TestReport::from_cases(
         "ESP32-C3 QEMU Emulation Test",

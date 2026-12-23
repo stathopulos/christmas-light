@@ -16,12 +16,13 @@ use bulb_core::{
 use bulb_fw_core::storage::{MIN_STORAGE_BYTES, SAVE_DEBOUNCE_MS};
 use bulb_fw_core::{
     execute_console_line, BoardHal, FirmwareApp, FixedResponse, FlashError, HalError, NorFlash,
-    ResetReason, ADC_SAMPLE_INTERVAL_MS, CONSOLE_RESPONSE_BYTES, LED_FRAME_INTERVAL_MS,
+    ResetReason, SleepMode, WakeEvent, ADC_SAMPLE_INTERVAL_MS, CONSOLE_RESPONSE_BYTES,
+    LED_FRAME_INTERVAL_MS,
 };
 
 use crate::stack;
 
-/// Stack searched below each case.
+/// Stack searched below each case. A case that needs more panics.
 const STACK_WINDOW: usize = 16 * 1024;
 
 /// The most expensive run of one case.
@@ -37,14 +38,16 @@ impl Cost {
         critical_section::with(|_| {
             let sp = stack::pointer();
             let window = sp - STACK_WINDOW;
-            stack::fill(window);
             let heap = esp_alloc::HEAP.stats().total_allocated;
+            stack::fill(window);
             let start = instructions_retired();
             case();
             let end = instructions_retired();
+            let deepest = stack::deepest(window);
+            assert!(deepest >= window + size_of::<u32>());
             let heap = esp_alloc::HEAP.stats().total_allocated - heap;
             self.instructions = self.instructions.max(end.wrapping_sub(start));
-            self.stack_bytes = self.stack_bytes.max(sp - stack::deepest(window));
+            self.stack_bytes = self.stack_bytes.max(sp - deepest);
             self.heap_bytes = self.heap_bytes.max(heap);
         });
     }
@@ -118,6 +121,11 @@ impl BoardHal for BenchBoard {
     fn reset_reason(&self) -> ResetReason {
         ResetReason::PowerOn
     }
+
+    /// Stay awake in standby, as the board does while Bluetooth or USB holds a wake lock.
+    fn enter_sleep(&mut self, _mode: SleepMode) -> WakeEvent {
+        WakeEvent::BleOrConsole
+    }
 }
 
 struct BenchFlash(Vec<u8>);
@@ -184,6 +192,22 @@ impl Bench {
         }
         cost
     }
+
+    /// One second of the main loop at its own pace, so work that runs more often costs more.
+    fn second(&mut self) -> Cost {
+        self.settle();
+        let mut cost = Cost::default();
+        for _ in 0..4 {
+            cost.measure(&mut || {
+                let end = self.now_ms + 1_000;
+                while self.now_ms < end {
+                    self.app.step(self.now_ms);
+                    self.now_ms += self.app.step_interval_ms();
+                }
+            });
+        }
+        cost
+    }
 }
 
 fn longest_sequence() -> CustomPattern {
@@ -230,10 +254,12 @@ pub fn run(out: &mut impl Write) {
     let mut cost = Cost::default();
     for _ in 0..120 {
         bench.now_ms += ADC_SAMPLE_INTERVAL_MS;
+        let samples = bench.app.hal().samples;
         cost.measure(&mut || {
             let outcome = bench.app.step(bench.now_ms);
             assert!(outcome.telemetry_updated && !outcome.flash_committed);
         });
+        assert_eq!(bench.app.hal().samples, samples + 1);
     }
     cost.report(out, "battery_sample");
 
@@ -285,6 +311,23 @@ pub fn run(out: &mut impl Write) {
         assert!(app.boot_count() > 1);
     });
     cost.report(out, "boot");
+
+    let mut bench = Bench::boot();
+    let pattern = BuiltinPattern::Fire;
+    let params = pattern.default_params();
+    bench
+        .app
+        .apply_command(Command::SetBuiltinPattern { pattern, params }, bench.now_ms);
+    let cost = bench.second();
+    assert!(bench.app.boost_enabled());
+    cost.report(out, "second/lit");
+
+    bench
+        .app
+        .apply_command(Command::SleepNow { fade_out_secs: 0 }, bench.now_ms);
+    let cost = bench.second();
+    assert!(bench.app.is_sleeping() && !bench.app.boost_enabled());
+    cost.report(out, "second/standby");
 
     let _ = writeln!(out, "BENCH end");
 }

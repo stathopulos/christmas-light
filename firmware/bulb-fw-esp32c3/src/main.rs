@@ -19,7 +19,7 @@ mod stack;
 #[cfg(not(feature = "qemu"))]
 mod usb_console;
 
-use bulb_fw_core::{FirmwareApp, LED_FRAME_INTERVAL_MS};
+use bulb_fw_core::FirmwareApp;
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -162,7 +162,7 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
 
     loop {
         let now_ms = Instant::now().as_millis();
-        let sleeping = {
+        let interval_ms = {
             let mut guard = app.lock().await;
             let outcome = guard.step(now_ms);
             if outcome.led_frame_sent {
@@ -179,11 +179,9 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
                     BLE_ADV_CTRL.signal(());
                 }
             }
-            guard.is_sleeping()
+            guard.step_interval_ms()
         };
-        // Poll at 20 ms during active-idle standby so short SW1 presses pass 30 ms debounce cleanly.
-        let period_ms = if sleeping { 20 } else { LED_FRAME_INTERVAL_MS };
-        due = Instant::now() + Duration::from_millis(period_ms);
+        due = Instant::now() + Duration::from_millis(interval_ms);
         Timer::at(due).await;
     }
 }

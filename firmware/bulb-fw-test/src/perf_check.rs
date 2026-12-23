@@ -31,8 +31,13 @@ fn check(response: &str, max_frame_us: Option<u64>) -> Result<String, String> {
         return Err("no LED frames were sent".into());
     }
     let frame_max_us = get("frame_max_us")?;
+    let frame_avg_us = get("frame_avg_us")?;
     if max_frame_us.is_some_and(|max| frame_max_us > max) {
         return Err(format!("an LED frame took {frame_max_us} us"));
+    }
+    // The wait for the next frame starts after this one, so slow frames lower the frame rate.
+    if max_frame_us.is_some_and(|max| frame_avg_us * 4 > max) {
+        return Err(format!("LED frames took {frame_avg_us} us on average"));
     }
     let (heap, heap_size) = (get("heap_peak")?, get("heap_size")?);
     if heap * 100 > heap_size * MAX_HEAP_PERCENT {
@@ -44,8 +49,7 @@ fn check(response: &str, max_frame_us: Option<u64>) -> Result<String, String> {
     }
     let mut detail = format!("heap peak {heap}/{heap_size} B, stack peak {stack}/{stack_size} B");
     if max_frame_us.is_some() {
-        let average = get("frame_avg_us")?;
-        detail = format!("frame {average} us average, {frame_max_us} us max, {detail}");
+        detail = format!("frame {frame_avg_us} us average, {frame_max_us} us max, {detail}");
     }
     Ok(detail)
 }
@@ -84,6 +88,8 @@ fn slow_frames_and_full_memory_fail() {
     assert!(check(&response(16_001, 0, 0), None).is_ok());
     assert!(check(&response(0, 901, 0), limit).is_err());
     assert!(check(&response(0, 0, 751), limit).is_err());
+    let slow_average = response(16_000, 0, 0).replace("=800", "=4001");
+    assert!(check(&slow_average, limit).is_err());
     assert!(check("OK frames=0 frame_max_us=0", limit).is_err());
     assert!(check("ERR unknown hw subcommand 'perf'", limit).is_err());
 }

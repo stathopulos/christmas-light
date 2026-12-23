@@ -401,15 +401,20 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
         }),
     }
 
-    // 8. Frame times and memory use. Save first, because a flash erase holds up a frame.
+    // 8. Frame times and memory use. The walk lights a bulb that is off or asleep, as after the
+    //    button check. Save first, because a flash erase holds up a frame.
     let t0 = Instant::now();
-    let perf = console
-        .exec("hw flash save", 1_500)
-        .and_then(|_| console.exec("hw perf", 800))
-        .and_then(|_| {
-            std::thread::sleep(Duration::from_secs(3));
-            console.exec("hw perf", 800)
-        });
+    let perf = (|| {
+        for command in ["hw led walk", "hw flash save", "hw perf"] {
+            let response = console.exec(command, 1_500)?;
+            if !response.contains("OK ") {
+                return Err(format!("`{command}` failed: {response:?}"));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        console.exec("hw perf", 800)
+    })();
+    let _ = console.exec("hw led resume", 800);
     cases.push(perf_check::case(
         "USB-08",
         perf,

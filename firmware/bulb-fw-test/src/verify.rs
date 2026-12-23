@@ -72,7 +72,7 @@ pub fn run_benchmarks(
     let qemu = qemu_suite::find_esp_qemu(qemu_bin)?;
     let measured = bench_suite::measure(&qemu, qemu_image, firmware)?;
     let passed = record(reports, "benchmarks", bench_suite::compare(&measured)?)?;
-    let path = reports.join(bench_suite::BASELINE_FILE);
+    let path = reports.join(bench_suite::CANDIDATE_FILE);
     fs::write(&path, serde_json::to_string_pretty(&measured)? + "\n")?;
     println!("Wrote measurements: {}", path.display());
     Ok(passed)

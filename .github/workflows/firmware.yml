@@ -49,11 +49,17 @@ jobs:
           nix build -L --no-link --rebuild .#firmware
       - name: Audit and boot the production image and run the simulator, QEMU tests and benchmarks
         run: nix run -L .#verify-firmware -- --report-dir "$RUNNER_TEMP/verified-firmware/test-reports"
-      - name: Show the benchmarks in the job summary
+      - name: Show the benchmarks in the job summary and point out changes
         if: ${{ !cancelled() }}
         run: |
           report="$RUNNER_TEMP/verified-firmware/test-reports/benchmarks.md"
-          if [[ -f "$report" ]]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+          [[ -f "$report" ]] || exit 0
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          changes=$(grep -E '% from|was |not in' "$report" | cut -d '|' -f 3,4,6 || true)
+          if [[ -n "$changes" ]]; then
+            changes=${changes//'%'/%25}
+            echo "::notice title=Benchmarks that differ from the baseline::${changes//$'\n'/%0A}"
+          fi
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

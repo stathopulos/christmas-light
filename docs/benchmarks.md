@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | Firmware instructions, stack and heap | Emulated ESP32-C3, same result every run | Yes |
 | Firmware flash and RAM | Size of the release image | Yes |
-| Web app download | Size of the release bundle | Yes |
+| Web controller and installer downloads | Size of the release bundle | Yes |
 | Frame time and memory with the radio on | `hw perf` on a real board | No |
 | CLI startup and hub speed | Wall clock on an idle computer | Only that they run |
 
@@ -15,24 +15,39 @@ the job summary. On x86-64 Linux, `nix run -L .#verify-firmware` does the same.
 
 The [benchmark cases](../firmware/bulb-fw-esp32c3/src/bench.rs) run on the
 emulated chip, which counts instructions exactly. Each result is the most
-expensive run of that case. `frame/*` is one LED frame of each pattern. At
-160 MHz there are 2.56 million clock cycles between frames, shared with
-Bluetooth. An instruction takes one cycle or more, and QEMU does not model
-slow flash reads, so use the counts to compare versions and
-[a board](#on-a-board) for real time.
+expensive run of that case.
+
+- `frame/*` is one LED frame of each pattern. At 160 MHz there are 2.56 million
+  clock cycles between frames, shared with Bluetooth.
+- `second/lit` and `second/standby` are one second of the main loop at its own
+  pace. They also grow when something runs more often, which costs battery.
+- `heap_bytes` is everything the case allocated, even if it was freed again.
+
+An instruction takes one cycle or more, and QEMU does not model slow flash
+reads, so use the counts to compare versions and [a board](#on-a-board) for real
+time. Nothing here measures power. The LEDs, the radio and sleep current need
+the [board test](board-test.md#step-7-sleep-current-and-button-checks).
 
 ### When the check fails
 
 Results are compared with
-[bench-baseline.json](../firmware/bench-baseline.json). Growth of more than
-10% fails, or 2% for the image. Stack can always grow by 256 bytes.
+[bench-baseline.json](../firmware/bench-baseline.json), and the report marks
+what went over its limit.
 
-If the growth is worth it, download `firmware-test-reports` from the failed
-run and commit its `bench-baseline.json` in place of the old one. Do the same
-after adding a benchmark. To keep an improvement from slipping back, take the
-file from `test-reports` in the `bulb-fw-esp32c3` download of the passing run.
+| Result | Allowed growth |
+| --- | --- |
+| Instructions, heap | 3% |
+| Stack | 10%, or 256 bytes if that is more |
+| Image flash and RAM | 2% |
 
-### On a Mac or without Nix
+If the growth is worth it, download `firmware-test-reports` from the failed run
+and copy the results you meant to change from `bench-candidate.json` into the
+baseline. Leave the others, so that unrelated growth still adds up to a failure.
+Do the same after adding a benchmark. To keep an improvement from slipping back,
+use the file from `test-reports` in the `bulb-fw-esp32c3` download of the
+passing run.
+
+### On your computer
 
 Get the `riscv32` build of [Espressif's QEMU](https://github.com/espressif/qemu/releases)
 in the version that [esp-qemu.nix](../nix/esp-qemu.nix) pins, and install
@@ -40,20 +55,20 @@ in the version that [esp-qemu.nix](../nix/esp-qemu.nix) pins, and install
 
 ```sh
 export ESP_QEMU_BIN=/path/to/qemu/bin/qemu-system-riscv32
-cd firmware/bulb-fw-esp32c3
-cargo build --locked --release --no-default-features --features qemu
-espflash save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv \
-  --merge target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3 target/qemu.bin
-cd ..
-cargo fw bench --qemu-image bulb-fw-esp32c3/target/qemu.bin
+cd firmware
+cargo fw bench
 ```
+
+This builds the current checkout first. It leaves out the image size, which only
+CI can compare because it differs by about 1% between computers.
 
 ### On a board
 
 `hw perf` on the [serial console](firmware.md#flashing-and-serial-console)
 prints the highest heap and stack use since boot, and the time from when each
-frame was due until it was sent. Frame times start over with every call, so
-call it twice and read the second result. A flash save can hold up a frame.
+frame was due until the loop had sent it and finished its other work. Frame times start over with every call, so
+call it twice and read the second result. A flash save can hold up a frame, and
+so can the first `hw perf`, by a few milliseconds.
 The USB test suite records the same numbers in its report.
 
 ## CLI and hub
@@ -73,5 +88,5 @@ update.
 ## Web app
 
 [smoke-web](../crates/smoke-web/src/main.rs) lists the size of each file and
-fails above a fixed limit. The [Pages workflow](../.github/workflows/pages.yml)
-runs it.
+fails above a fixed limit, one for the controller and one for the installer.
+The [Pages workflow](../.github/workflows/pages.yml) runs it.
