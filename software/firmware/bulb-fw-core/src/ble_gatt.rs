@@ -2,17 +2,20 @@
 //!
 //! The board runs it on `esp-radio`. The tests in `bulb-fw-sim` run it on a virtual controller.
 //!
-//! Exposes the exact `bulb-core` GATT service and characteristics:
-//! - Service:   `c1050001-b01b-4c48-9a54-786d61730001`
-//! - Command:   `c1050002-b01b-4c48-9a54-786d61730001` (Write, WriteWithoutResponse, `<= 128 B`)
-//! - State:     `c1050003-b01b-4c48-9a54-786d61730001` (Read, Notify, `<= 128 B`)
-//! - Telemetry: `c1050004-b01b-4c48-9a54-786d61730001` (Read, Notify, `23 B`)
-//! - Frame:     `c1050005-b01b-4c48-9a54-786d61730001` (Read, Notify, `36 B`)
+//! Exposes the GATT service and characteristics from `bulb_core::protocol`:
+//! - Command (Write, WriteWithoutResponse, `<= 128 B`)
+//! - State (Read, Notify, `<= 128 B`)
+//! - Telemetry (Read, Notify, `23 B`)
+//! - Frame (Read, Notify, `36 B`)
 //!
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
 
 use bt_hci::{transport::Transport, FromHciBytesError};
+use bulb_core::protocol::{
+    CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
+    CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
+};
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
@@ -23,7 +26,9 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use trouble_host::prelude::*;
 
-use crate::{build_adv_data, build_scan_response, BoardHal, FirmwareApp, StepOutcome};
+use crate::{
+    build_adv_data, build_scan_response, uuid_be_to_le, BoardHal, FirmwareApp, StepOutcome,
+};
 
 /// Firmware runtime shared by the core loop, BLE GATT and console.
 pub type SharedApp<H> = Mutex<CriticalSectionRawMutex, FirmwareApp<H>>;
@@ -41,22 +46,22 @@ struct BulbGattServer {
     bulb: BulbService,
 }
 
-#[gatt_service(uuid = "c1050001-b01b-4c48-9a54-786d61730001")]
+#[gatt_service(uuid = uuid_be_to_le(SERVICE_UUID_BYTES))]
 struct BulbService {
     #[characteristic(
-        uuid = "c1050002-b01b-4c48-9a54-786d61730001",
+        uuid = uuid_be_to_le(CHAR_COMMAND_UUID_BYTES),
         write,
         write_without_response
     )]
     command: Vec<u8, MAX_PACKET_LEN>,
 
-    #[characteristic(uuid = "c1050003-b01b-4c48-9a54-786d61730001", read, notify)]
+    #[characteristic(uuid = uuid_be_to_le(CHAR_STATE_UUID_BYTES), read, notify)]
     state: Vec<u8, MAX_PACKET_LEN>,
 
-    #[characteristic(uuid = "c1050004-b01b-4c48-9a54-786d61730001", read, notify)]
+    #[characteristic(uuid = uuid_be_to_le(CHAR_TELEMETRY_UUID_BYTES), read, notify)]
     telemetry: [u8; 23],
 
-    #[characteristic(uuid = "c1050005-b01b-4c48-9a54-786d61730001", read, notify)]
+    #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,
 }
 
