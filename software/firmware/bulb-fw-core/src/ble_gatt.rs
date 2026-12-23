@@ -280,7 +280,14 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
 
     let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
     loop {
-        match select(conn.next(), Timer::at(notify_at)).await {
+        // Messages from the client come first. One that arrives while a notification waits for
+        // room in the send queue interrupts it, and what was not sent stays marked as changed.
+        // Otherwise a burst of writes overflows the receive queue, which drops the last ones.
+        let notify = async {
+            Timer::at(notify_at).await;
+            push_dirty_notifications(server, conn, app).await;
+        };
+        match select(conn.next(), notify).await {
             Either::First(event) => match event {
                 GattConnectionEvent::Disconnected { .. } => break,
                 GattConnectionEvent::Gatt { event } => match event {
@@ -316,7 +323,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                 if let Ok(reply) = write_ev.accept() {
                                     reply.send().await;
                                 }
-                                push_dirty_notifications(server, conn, app).await;
+                                notify_at = Instant::now();
                             } else if without_response(write_ev.payload()) {
                                 let _ = write_ev.into_payload();
                             } else if let Ok(reply) =
@@ -339,11 +346,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                 },
                 _ => {}
             },
-            Either::Second(()) => {
-                // Periodic notification push for live telemetry / frame / state changes
-                push_dirty_notifications(server, conn, app).await;
-                notify_at = Instant::now() + NOTIFY_INTERVAL;
-            }
+            Either::Second(()) => notify_at = Instant::now() + NOTIFY_INTERVAL,
         }
     }
 }

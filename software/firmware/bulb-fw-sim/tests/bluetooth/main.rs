@@ -304,6 +304,26 @@ fn a_second_client_waits_for_the_first_to_leave() {
 }
 
 #[test]
+fn a_dragged_slider_ends_where_it_was_released() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        phone.notifications(&bulb.state, SOON).await;
+        for brightness in 1..=200 {
+            let command = encoded(&Command::SetBrightness { brightness });
+            phone.write_without_response(&bulb.command, &command);
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        let states = phone.notifications(&bulb.state, SECOND).await;
+        let received = sim.firmware(|app| app.ble_stats().commands_received);
+        assert_eq!(received.await, 200);
+        assert_eq!(sim.state().await.brightness, 200);
+        let last = decode_state(states.last().unwrap()).unwrap();
+        assert_eq!(last.brightness, 200);
+    });
+}
+
+#[test]
 fn a_client_that_reads_all_the_time_still_gets_notifications() {
     simulate(|sim| async move {
         let phone = sim.client(1);
