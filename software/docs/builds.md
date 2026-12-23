@@ -139,7 +139,7 @@ nix run -L .#verify-firmware
 
 The workspace checks cover formatting, Clippy, rustdoc, doctests, core feature
 combinations and the Nextest suite with LLVM coverage. The LCOV report is
-in `result-checks/tests/coverage` and uses repository-relative paths.
+in `result-checks/tests/coverage` and uses paths relative to `software/`.
 Both CLI variants run integration tests. In `nix develop`, use
 `cargo nextest run --locked --workspace --all-features` for a quick test
 cycle. Chrome, Apple builds, the firmware rebuild comparison and physical

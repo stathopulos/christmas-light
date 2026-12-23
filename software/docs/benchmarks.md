@@ -54,7 +54,8 @@ passing run.
 
 Get the `riscv32` build of [Espressif's QEMU](https://github.com/espressif/qemu/releases)
 in the version that [esp-qemu.nix](../nix/esp-qemu.nix) pins, and install
-`espflash`. The Mac build needs `brew install pixman libgcrypt sdl2`.
+`espflash`. The Mac build needs `brew install pixman libgcrypt sdl2`. Then, from
+the `software/` directory:
 
 ```sh
 export ESP_QEMU_BIN=/path/to/qemu/bin/qemu-system-riscv32
@@ -85,7 +86,8 @@ The USB test suite records the same numbers in its report.
 
 ## CLI and hub
 
-Close other programs, then compare two versions on the same computer.
+Close other programs, then compare two versions on the same computer, from the
+`software/` directory.
 
 ```sh
 git switch main
