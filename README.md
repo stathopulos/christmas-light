@@ -1,4 +1,9 @@
 # Rechargable RGB Christmas Bulb
+
+[![CI](https://github.com/stathopulos/christmas-light/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/stathopulos/christmas-light/actions/workflows/ci.yml?query=branch%3Amain)
+[![Firmware](https://github.com/stathopulos/christmas-light/actions/workflows/firmware.yml/badge.svg?branch=main)](https://github.com/stathopulos/christmas-light/actions/workflows/firmware.yml?query=branch%3Amain)
+[![GitHub Pages](https://github.com/stathopulos/christmas-light/actions/workflows/pages.yml/badge.svg?branch=main)](https://github.com/stathopulos/christmas-light/actions/workflows/pages.yml?query=branch%3Amain)
+
 > [!NOTE]
 > This is a work-in-progress. I haven't received boards yet.
 
