@@ -1,15 +1,38 @@
 //! Validate a built bundle and load it in a real browser.
-use axum::{response::Html, routing::get, Router};
-use std::{env, error::Error, fs, path::PathBuf, time::Duration};
-use tokio::{net::TcpListener, time::timeout};
+use axum::{
+    response::Html,
+    routing::{get, post},
+    Router,
+};
+use std::{
+    env,
+    error::Error,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{net::TcpListener, process::Command, sync::mpsc, time::timeout};
 use tower_http::services::ServeDir;
 
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let dist = PathBuf::from(env::args_os().nth(1).ok_or("usage: smoke-web <bundle>")?);
-    if !dist.join("index.html").is_file() {
-        return Err(format!("no index.html in {}", dist.display()).into());
+async fn main() -> Result {
+    let mut args = env::args_os().skip(1);
+    let dist = PathBuf::from(
+        args.next()
+            .ok_or("usage: smoke-web <bundle> [<esp-qemu>]")?,
+    );
+    controls(&dist).await?;
+    if let Some(qemu) = args.next() {
+        install(&dist.join("flash"), &qemu).await?;
     }
+    Ok(())
+}
+
+async fn controls(dist: &Path) -> Result {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(dist.join("manifest.json"))?)?;
     if manifest["name"].as_str().is_none_or(str::is_empty) {
@@ -18,33 +41,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if fs::metadata(dist.join("icon.svg"))?.len() == 0 {
         return Err("empty icon.svg".into());
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/", listener.local_addr()?);
-    let mut page = fs::read_to_string(dist.join("index.html"))?;
-    // Register before Trunk's deferred module runs. Leave the release bundle untouched.
-    page.push_str(concat!(
-        "<script>",
-        include_str!("controls.js"),
-        "</script>"
-    ));
-    let app = Router::new()
-        .route("/", get(move || async move { Html(page) }))
-        .fallback_service(ServeDir::new(dist));
-    tokio::spawn(async move { axum::serve(listener, app).await });
-
+    // Register before Trunk's deferred module runs.
+    let url = serve(dist, include_str!("controls.js"), Router::new()).await?;
     let profile = tempfile::tempdir()?;
-    let chrome = env::var_os("CHROME").unwrap_or_else(|| "google-chrome".into());
-    let mut cmd = tokio::process::Command::new(chrome);
-    cmd.kill_on_drop(true)
-        .arg(format!("--user-data-dir={}", profile.path().display()))
-        .args([
-            "--headless",
-            "--window-size=1280,860",
-            "--enable-logging=stderr",
-            "--virtual-time-budget=5000",
-            "--dump-dom",
-            &url,
-        ]);
+    let mut cmd = chrome(profile.path());
+    cmd.args([
+        "--window-size=1280,860",
+        "--virtual-time-budget=5000",
+        "--dump-dom",
+        &url,
+    ]);
     let output = timeout(Duration::from_secs(60), cmd.output()).await??;
     let dom = String::from_utf8_lossy(&output.stdout);
     if !output.status.success()
@@ -59,4 +65,103 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     Ok(())
+}
+
+/// Install the bundled firmware through the page onto an emulated ESP32-C3 running its real ROM.
+async fn install(dist: &Path, qemu: &OsStr) -> Result {
+    // Offsets from partitions.csv.
+    const NVS: usize = 0x9000;
+    const APP: usize = 0x10000;
+    const SETTINGS: usize = 0x3f0000;
+    const FLASH_SIZE: usize = 4 << 20;
+    const OLD: u8 = 0x5a;
+
+    let dir = tempfile::tempdir()?;
+    let flash = dir.path().join("flash.bin");
+    fs::write(&flash, vec![OLD; FLASH_SIZE])?;
+    // Reserve a port for the emulated chip's serial connection.
+    let serial = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    let mut chip = Command::new(qemu)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .args(["-nographic", "-monitor", "none", "-M", "esp32c3"])
+        .args([
+            "-global",
+            "driver=esp32c3.gpio,property=strap_mode,value=0x02",
+        ])
+        .arg("-drive")
+        .arg(format!("file={},if=mtd,format=raw", flash.display()))
+        .arg("-chardev")
+        .arg(format!(
+            "socket,id=usb,host=127.0.0.1,port={},server=on,wait=off,websocket=on",
+            serial.port()
+        ))
+        .args(["-serial", "chardev:usb"])
+        .spawn()?;
+    timeout(Duration::from_secs(10), async {
+        while tokio::net::TcpStream::connect(serial).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+
+    let (send, mut result) = mpsc::unbounded_channel::<String>();
+    let results = post(move |body: String| async move { drop(send.send(body)) });
+    let script = format!(
+        "const SERIAL_URL = \"ws://{serial}\";{}",
+        include_str!("install.js")
+    );
+    let url = serve(dist, &script, Router::new().route("/result", results)).await?;
+    let mut browser = chrome(dir.path())
+        .args(["--remote-debugging-port=0", &url])
+        .stdout(Stdio::null())
+        .spawn()?;
+    let result = timeout(Duration::from_secs(180), result.recv()).await;
+    browser.kill().await?;
+    chip.kill().await?;
+    match result?.as_deref() {
+        Some("installed") => {}
+        other => return Err(format!("the installer failed: {}", other.unwrap_or_default()).into()),
+    }
+
+    let image = fs::read(dist.join("firmware.bin"))?;
+    let written = fs::read(&flash)?;
+    if written[..NVS] != image[..NVS] || written[APP..image.len()] != image[APP..] {
+        return Err("the flash does not match firmware.bin".into());
+    }
+    if [&written[NVS..APP], &written[SETTINGS..]]
+        .concat()
+        .iter()
+        .any(|&byte| byte != OLD)
+    {
+        return Err("the installer overwrote saved data".into());
+    }
+    Ok(())
+}
+
+/// Serve a bundle with a test script added to its page. Leave the bundle itself untouched.
+async fn serve(dist: &Path, script: &str, routes: Router) -> Result<String> {
+    let index = dist.join("index.html");
+    let mut page =
+        fs::read_to_string(&index).map_err(|err| format!("{}: {err}", index.display()))?;
+    page.push_str(&format!("<script>{script}</script>"));
+    let app = routes
+        .route("/", get(move || async move { Html(page) }))
+        .fallback_service(ServeDir::new(dist));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok(url)
+}
+
+fn chrome(profile: &Path) -> Command {
+    let mut cmd = Command::new(env::var_os("CHROME").unwrap_or_else(|| "google-chrome".into()));
+    cmd.kill_on_drop(true)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args([
+            "--headless",
+            "--enable-logging=stderr",
+            "--use-mock-keychain",
+        ]);
+    cmd
 }

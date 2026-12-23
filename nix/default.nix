@@ -70,6 +70,12 @@ let
         postBuild = "node --check dist/ble_bridge.js";
       }
     );
+  flasher = pkgs.callPackage ./flasher.nix { firmware = firmware.production; };
+  # Everything GitHub Pages serves. Each tool is a self-contained directory.
+  site = pkgs.runCommand "bulb-site" { } ''
+    cp -r --no-preserve=mode ${web} "$out"
+    cp -r ${flasher} "$out/flash"
+  '';
 in
 {
   packages = {
@@ -89,6 +95,8 @@ in
     fw-test = firmware.runner;
   }
   // lib.optionalAttrs canonical {
+    inherit flasher site;
+    esp-qemu = firmware.qemu;
     firmware = firmware.production;
     verify-firmware = firmware.verify;
   };
@@ -114,6 +122,7 @@ in
     web-bundle = web;
   }
   // lib.optionalAttrs canonical {
+    inherit site;
     firmware = firmware.quality;
     inherit (firmware) emulation;
   };

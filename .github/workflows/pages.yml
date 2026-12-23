@@ -7,9 +7,11 @@ on:
       - '.cargo/**'
       - '.github/actions/setup-nix/**'
       - 'flake.*'
-      - 'nix/default.nix'
+      - 'nix/**'
+      - 'apps/flasher/**'
       - 'crates/bulb-web/**'
       - 'crates/bulb-core/**'
+      - 'firmware/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -29,25 +31,33 @@ concurrency:
 
 jobs:
   build:
-    name: WebAssembly app
+    name: Web controller and installer
     # Chrome for Testing needs user namespaces for its sandbox outside the system install path.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-nix
-      - name: Check the WASM target and build the release bundle
+        with:
+          dependency-hash: >-
+            ${{ hashFiles('Cargo.lock', 'crates/*/Cargo.toml', 'xtask/Cargo.toml',
+            'firmware/**/Cargo.toml', 'firmware/**/Cargo.lock', 'nix/esp-qemu.nix', 'nix/flasher.nix') }}
+      - name: Check the WASM target and build the site
         run: |
-          nix build -L --no-link .#checks.x86_64-linux.web .#smoke-web
-          nix build -L .#web
+          nix build -L --no-link .#checks.x86_64-linux.web .#smoke-web .#esp-qemu .#verify-firmware
+          nix build -L .#site
           cp -R --no-preserve=mode result/. "$RUNNER_TEMP/web"
+      - name: Audit and boot the firmware that the installer offers
+        run: nix run -L .#verify-firmware -- --report-dir "$RUNNER_TEMP/test-reports"
       - uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
         id: chrome
         with:
           chrome-version: '159.0.8154.112'
-      - name: Load the exact bundle that Pages will serve
+      - name: Load the exact bundle that Pages will serve and install its firmware on an emulated chip
         env:
           CHROME: ${{ steps.chrome.outputs.chrome-path }}
-        run: nix run -L .#smoke-web -- "$RUNNER_TEMP/web"
+        run: |
+          qemu=$(nix path-info .#esp-qemu)
+          nix run -L .#smoke-web -- "$RUNNER_TEMP/web" "$qemu/bin/qemu-system-riscv32"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bulb-web
