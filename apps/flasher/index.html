@@ -13,6 +13,7 @@
   <main>
     <h1>Install bulb firmware</h1>
     <p>Connect the controller board to this computer with a USB-C cable. Settings saved on the bulb are kept.</p>
+    <p>Unplug any other ESP32-C3 boards first. They look the same in the list, and installing replaces their firmware.</p>
     <button id="install" disabled>Install</button>
     <progress id="progress" max="1" value="0" aria-label="Install progress" hidden></progress>
     <p id="status" role="status"></p>

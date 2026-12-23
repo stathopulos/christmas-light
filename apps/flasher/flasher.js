@@ -45,6 +45,7 @@ async function readImage(bytes) {
 
 async function install({ version, files }) {
   $("open").hidden = true;
+  $("progress").hidden = true;
   let port;
   try {
     port = await navigator.serial.requestPort({
