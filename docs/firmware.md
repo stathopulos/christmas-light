@@ -161,10 +161,15 @@ curl -s http://127.0.0.1:9754/api/hardware
 
 ## Flashing and Serial Console
 
-For first power-up, follow the [board test sequence](board-test.md). To audit
-and flash a production build after the bench is ready, connect the Rev A board
-over USB-C and pass the verified directory to the test tool. Replace `result`
-with the extracted release directory on a different host.
+For first power-up, follow the [board test sequence](board-test.md).
+
+The [web installer](https://stathopulos.github.io/christmas-light/flash/) writes
+the latest build from `main` over USB-C and keeps saved settings. It needs Chrome
+or Edge on a computer. See [how it is built and embedded](builds.md#web-installer).
+
+To audit and flash a production build after the bench is ready, connect the
+Rev A board over USB-C and pass the verified directory to the test tool. Replace
+`result` with the extracted release directory on a different host.
 
 ```sh
 nix run .#fw-test -- ports

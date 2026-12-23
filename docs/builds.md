@@ -63,10 +63,65 @@ nix run .#smoke-web -- result-web
 ```
 
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
-The [Pages workflow](../.github/workflows/pages.yml) builds once, loads that
-bundle in Chrome for Testing and exercises [color, sequence and preset controls](controls.md). Only successful
-runs on `main` can deploy the tested directory. Browser execution happens
-outside the Nix build sandbox.
+
+## Web installer
+
+[apps/flasher](../apps/flasher/) is a static page that writes the production
+firmware to the controller over Web Serial. On x86-64 Linux, build it with the
+image it installs, then serve `result-flasher/` over HTTPS or localhost.
+
+```sh
+nix build .#flasher --out-link result-flasher
+```
+
+On another system, use the `flash` directory of the `bulb-web`
+[download](#download-builds).
+
+The [Pages workflow](../.github/workflows/pages.yml) serves the controller with
+the installer under `flash/` (`nix build .#site`). Before a deploy it verifies
+the firmware and tests the finished site in Chrome for Testing. The test
+exercises [color, sequence and preset controls](controls.md), then installs the
+firmware from the page onto an ESP32-C3 in QEMU. Only successful runs on `main`
+can deploy the tested directory. Browser execution happens outside the Nix
+build sandbox.
+
+## Embed the web tools
+
+Each tool works alone in an `<iframe>`, with no script or styles to add to your
+site. Your page must use HTTPS.
+
+Controller:
+
+```html
+<iframe
+  src="https://stathopulos.github.io/christmas-light/"
+  title="Christmas bulb controller"
+  allow="bluetooth; loopback-network"
+  loading="lazy"
+  style="width: 100%; height: 800px; border: 0; border-radius: 16px"
+></iframe>
+```
+
+Installer:
+
+```html
+<iframe
+  src="https://stathopulos.github.io/christmas-light/flash/"
+  title="Christmas bulb firmware installer"
+  allow="serial"
+  loading="lazy"
+  style="width: 100%; height: 480px; border: 0; border-radius: 16px"
+></iframe>
+```
+
+The browser blocks Bluetooth and USB in the frame without `allow`.
+`loopback-network` is only for connecting to `bulb sim-server`, so you can leave
+it out. If your site sends a `Permissions-Policy` header, it must allow the same
+features for `https://stathopulos.github.io`.
+
+Embedded tools update with this site. To host your own copy, serve the output of
+`nix build .#web` or `nix build .#flasher` from any directory. Neither needs the
+other.
 
 ## Targeted checks
 
@@ -151,7 +206,7 @@ Downloads expire after 14 days.
 | `bulb-linux-x86_64.tar.gz` | Release CLI for x86-64 Linux, built on Ubuntu 24.04 |
 | `bulb-macos-arm64.tar.gz` | Release CLI for Apple silicon Macs |
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
-| `bulb-web` | GitHub Pages job. Serve the extracted bundle over HTTPS or localhost for Web Bluetooth |
+| `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
 | `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |
 | `bulb-apple.tar.gz` | BulbFFI XCFramework and unsigned debug app for the Apple silicon iOS Simulator |
