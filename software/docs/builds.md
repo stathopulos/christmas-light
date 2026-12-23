@@ -142,6 +142,8 @@ nix run -L .#verify-firmware
 The workspace checks cover formatting, Clippy, rustdoc, doctests, core feature
 combinations and the Nextest suite with LLVM coverage. The LCOV report is
 in `result-checks/tests/coverage` and uses paths relative to `software/`.
+The firmware check does the same for its workspace, with paths relative to
+`software/firmware/`. It leaves out the code that only runs on the ESP32-C3.
 Both CLI variants run integration tests. In `nix develop`, use
 `cargo nextest run --locked --workspace --all-features` for a quick test
 cycle. Chrome, Apple builds, the firmware rebuild comparison and physical
@@ -208,6 +210,7 @@ Downloads expire after 14 days.
 | `bulb-linux-x86_64.tar.gz` | Release CLI for x86-64 Linux, built on Ubuntu 24.04 |
 | `bulb-macos-arm64.tar.gz` | Release CLI for Apple silicon Macs |
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
+| `firmware-coverage.lcov` | Firmware job. Coverage of the firmware logic, board simulator and test tool |
 | `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
 | `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |

@@ -476,7 +476,7 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bulb sim-server");
-    let _guard = ChildGuard(child);
+    let mut hub = ChildGuard(child);
 
     // Wait for HTTP /health to become ready
     let mut ready = false;
@@ -723,6 +723,23 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
     );
     let blewake_res: TextResult = serde_json::from_slice(&out_blewake.stdout).unwrap();
     assert_eq!(blewake_res.state.sleep.ble_wake_interval_secs, 20);
+
+    // 9. Ctrl-C stops the hub while clients are connected. A killed hub writes no coverage data.
+    #[cfg(unix)]
+    {
+        let interrupt = format!("kill -INT {}", hub.0.id());
+        let sent = Command::new("sh").args(["-c", &interrupt]).status();
+        assert!(sent.unwrap().success());
+        let mut stopped = None;
+        for _ in 0..200 {
+            stopped = hub.0.try_wait().unwrap();
+            if stopped.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(stopped.expect("sim-server ignored Ctrl-C").success());
+    }
 }
 
 #[test]

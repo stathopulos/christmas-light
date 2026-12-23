@@ -96,6 +96,8 @@ rec {
     host
     // {
       cargoArtifacts = hostDeps;
+      # `tests` runs the suite.
+      doCheck = false;
       meta.mainProgram = "bulb-fw-test";
       nativeBuildInputs = host.nativeBuildInputs ++ [ pkgs.makeWrapper ];
       postFixup = ''
@@ -103,6 +105,19 @@ rec {
           --set LLVM_SIZE ${llvmSize} \
           --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.espflash ]}
       '';
+    }
+  );
+  # Run the test suite once, with coverage instrumentation.
+  tests = rust.cargoNextest (
+    host
+    // {
+      cargoArtifacts = hostDeps;
+      doInstallCargoArtifacts = false;
+      withLlvmCov = true;
+      # Only the workspace is instrumented, so the prebuilt dependencies still fit.
+      CARGO_LLVM_COV_TARGET_DIR = "target";
+      cargoLlvmCovExtraArgs = "--lcov --output-path $out/coverage --remap-path-prefix";
+      cargoNextestExtraArgs = "--no-fail-fast";
     }
   );
   verify = pkgs.writeShellApplication {
@@ -117,7 +132,7 @@ rec {
     touch "$out"
   '';
   quality = pkgs.linkFarm "firmware-checks" {
-    inherit runner;
+    inherit runner tests;
     host = rust.mkCargoDerivation (
       host
       // {
