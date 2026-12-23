@@ -177,6 +177,34 @@ A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the
 rule, then delete the file or commit it to keep that case.
 
+### Mutation tests
+
+Coverage shows which lines ran, not whether a test would notice if they were
+wrong. [cargo-mutants](https://mutants.rs/) breaks the code in small ways, such
+as `<` for `<=`, and lists the breaks that pass every test. Run it on a file
+from `nix develop`, starting in `software/`. The first command covers the shared
+crates and the second the firmware.
+
+```sh
+cargo mutants --jobs 4 --file crates/bulb-core/src/sim.rs
+(cd firmware && cargo mutants --in-place --file bulb-fw-core/src/power.rs)
+```
+
+`--in-place` edits your checkout and restores it afterwards. The firmware needs
+it because it uses crates outside its workspace. Commit first, and look at
+`git diff` if you interrupt it. The list is in `mutants.out/missed.txt`. Both
+workspaces have their settings in `.cargo/mutants.toml`.
+
+Many survivors are harmless. The two versions may do the same thing, or differ
+by a rounding step or the wording of a message. Ask what a person would notice.
+If the answer is a dark bulb, a drained battery or lost settings, add a test
+that fails on the break. Prefer a rule that covers many breaks to one case each.
+The `behavior.rs` tests started this way.
+
+On a pull request, the [mutation tests](../../.github/workflows/mutants.yml) try
+only the changed lines and stop after eight minutes. They point out survivors in
+the diff and never fail.
+
 ## Native builds
 
 With [rustup](https://rustup.rs/) and a native compiler installed, run
