@@ -666,10 +666,13 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.bulb.is_sleeping = false;
         self.bulb.state.power = true;
         self.test_led_override = None;
+        self.power.set_override(BoostOverride::Auto);
         self.battery.set_gain_permille(1000);
         self.battery.clear_low_cutoff();
         self.apply_command(Command::Identify, now_ms);
         self.gatt.adv_name_dirty = true;
+        // If the erase fails, the next deferred save replaces the old settings instead.
+        self.storage.mark_dirty(now_ms);
         self.erase_storage_all()?;
         self.flush_storage_now(true)
     }
