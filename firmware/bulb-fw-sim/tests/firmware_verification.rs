@@ -222,6 +222,41 @@ fn nor_flash_wear_leveling_multi_offset_torn_writes_and_mid_erase_recovery() {
 }
 
 #[test]
+fn factory_reset_restores_automatic_led_power() {
+    let mut board = VirtualBoard::new();
+    board.advance(20, 4);
+    assert!(board.console_cmd("hw boost off").0);
+    board.advance(100, 10);
+    assert!(!board.app.boost_enabled());
+
+    assert!(board.console_cmd("hw flash factory-reset").0);
+    board.advance(100, 10);
+    assert!(board.app.boost_enabled());
+}
+
+#[test]
+fn factory_reset_survives_a_reboot_after_a_failed_erase() {
+    let mut board = VirtualBoard::new();
+    let name = BulbName::from_str_trunc("Old Name");
+    board.send_ble_command(&Command::SetName { name }).unwrap();
+    // Fill the first sector so the newest record is in the second, past the failed erase.
+    for _ in 0..5 {
+        board.app.flush_storage_now(true).unwrap();
+    }
+
+    let flash = board.app.hal_mut().flash();
+    flash.inject_fault(FlashFault::PowerLossDuringErase);
+    board.app.hal_mut().button_pressed = true;
+    board.advance(8_200, 50);
+    board.app.hal_mut().button_pressed = false;
+    assert_eq!(board.app.flash_errors(), 1);
+    board.advance(3_000, 50);
+
+    let board = board.reboot(ResetReason::PowerOn);
+    assert_eq!(board.app.state().name.as_str(), "Christmas Bulb");
+}
+
+#[test]
 fn button_all_four_gestures_and_debounce_timing() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
