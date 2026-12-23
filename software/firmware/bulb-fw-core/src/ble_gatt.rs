@@ -24,7 +24,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
-use trouble_host::att::AttClient;
+use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 
 use crate::att_check::CheckedTransport;
@@ -266,6 +266,14 @@ fn without_response<P: PacketPool>(data: &GattData<'_, P>) -> bool {
     matches!(data.incoming(), AttClient::Command(_))
 }
 
+/// Whether this asks for a further part of a value that is too long for one response.
+fn continues_long_read<P: PacketPool>(data: &GattData<'_, P>) -> bool {
+    matches!(
+        data.incoming(),
+        AttClient::Request(AttReq::ReadBlob { offset: 1.., .. })
+    )
+}
+
 async fn handle_connection<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
@@ -273,10 +281,6 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     app: &SharedApp<H>,
 ) {
     let cmd_handle = server.bulb.command.handle;
-    let state_handle = server.bulb.state.handle;
-    let telem_handle = server.bulb.telemetry.handle;
-    let frame_handle = server.bulb.frame.handle;
-    let name_handle = device_name_char.handle;
 
     let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
     loop {
@@ -292,13 +296,9 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                 GattConnectionEvent::Disconnected { .. } => break,
                 GattConnectionEvent::Gatt { event } => match event {
                     GattEvent::Read(read_ev) => {
-                        let handle = read_ev.handle();
-                        // Refresh attribute buffer right before read response so reads are always fresh
-                        if handle == state_handle
-                            || handle == telem_handle
-                            || handle == frame_handle
-                            || handle == name_handle
-                        {
+                        // Refresh the values right before a read, but not between the parts of a
+                        // long one. The client would put together pieces of different states.
+                        if !continues_long_read(read_ev.payload()) {
                             sync_server_attributes(server, device_name_char, app).await;
                         }
                         if let Ok(reply) = read_ev.accept() {
@@ -319,7 +319,6 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                 guard.handle_gatt_command(&cmd_copy, now_ms)
                             };
                             if res.is_ok() {
-                                sync_server_attributes(server, device_name_char, app).await;
                                 if let Ok(reply) = write_ev.accept() {
                                     reply.send().await;
                                 }
@@ -339,6 +338,8 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         let _ = event.into_payload();
                     }
                     other => {
+                        // Android reads the device name by its type, which ends up here.
+                        sync_server_attributes(server, device_name_char, app).await;
                         if let Ok(reply) = other.accept() {
                             reply.send().await;
                         }
@@ -383,7 +384,7 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
 
     if let Some((sv, seq)) = state_opt {
         let subscribed = server.bulb.state.should_notify(conn);
-        if server.bulb.state.notify(conn, &sv, true).await.is_ok() {
+        if server.bulb.state.notify(conn, &sv, false).await.is_ok() {
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(Some((seq, subscribed)), None, None);
@@ -391,7 +392,7 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     }
     if let Some((tb, seq)) = telem_opt {
         let subscribed = server.bulb.telemetry.should_notify(conn);
-        if server.bulb.telemetry.notify(conn, &tb, true).await.is_ok() {
+        if server.bulb.telemetry.notify(conn, &tb, false).await.is_ok() {
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(None, Some((seq, subscribed)), None);
@@ -399,7 +400,7 @@ async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     }
     if let Some((fb, seq)) = frame_opt {
         let subscribed = server.bulb.frame.should_notify(conn);
-        if server.bulb.frame.notify(conn, &fb, true).await.is_ok() {
+        if server.bulb.frame.notify(conn, &fb, false).await.is_ok() {
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(None, None, Some((seq, subscribed)));

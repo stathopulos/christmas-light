@@ -418,6 +418,15 @@ impl Client {
             .await
     }
 
+    /// Read a standard characteristic without looking for it first.
+    pub async fn read_by_uuid(&self, uuid: u16) -> Result<Vec<u8>, AttError> {
+        let [lo, hi] = uuid.to_le_bytes();
+        let message = [READ_BY_TYPE, 1, 0, 0xFF, 0xFF, lo, hi];
+        let response = self.request(&message).await?;
+        // The length of an entry, then the entry with its handle.
+        Ok(response[3..].to_vec())
+    }
+
     /// Read a whole value, in as many requests as its length takes.
     pub async fn read(&self, from: &Characteristic) -> Result<Vec<u8>, AttError> {
         let mut value = self.read_start(from).await?;

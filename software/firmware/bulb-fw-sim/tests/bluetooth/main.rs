@@ -340,6 +340,29 @@ fn a_client_that_reads_all_the_time_still_gets_notifications() {
 }
 
 #[test]
+fn a_long_read_is_not_a_mix_of_two_states() {
+    simulate(|sim| async move {
+        let client = sim.client(1);
+        client.connect().await;
+        let bulb = client.find_bulb().await;
+        for command in longest_state() {
+            sim.apply(command).await;
+        }
+        let before = client.read(&bulb.state).await.unwrap();
+
+        let mut value = client.read_start(&bulb.state).await.unwrap();
+        sim.apply(name("Another name of the bulb")).await;
+        // Long enough for the server to notice the change.
+        Timer::after(SOON).await;
+        while value.len() < before.len() {
+            value.extend(client.read_more(&bulb.state, value.len()).await.unwrap());
+        }
+        assert_eq!(value, before);
+        assert_ne!(client.read(&bulb.state).await.unwrap(), before);
+    });
+}
+
+#[test]
 fn a_new_name_shows_up_everywhere() {
     simulate(|sim| async move {
         let phone = sim.client(1);
@@ -361,6 +384,8 @@ fn a_new_name_shows_up_everywhere() {
         assert_eq!(device_name.uuid, "2a00");
         assert_eq!(phone.read(device_name).await.unwrap(), b"Tree");
         phone.command(&bulb, name("Porch")).await;
+        // Android does it this way.
+        assert_eq!(phone.read_by_uuid(0x2A00).await.unwrap(), b"Porch");
         assert_eq!(phone.read(device_name).await.unwrap(), b"Porch");
         phone.disconnect();
         Timer::after(SOON).await;
