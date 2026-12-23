@@ -39,7 +39,11 @@ CLI demo
 nix run .#headless -- --state-file none status
 ```
 
-See [docs/builds.md](docs/builds.md) for setup, downloads, and iPhone builds.
+See [docs/builds.md](docs/builds.md) for setup, downloads, iPhone builds, and [embedding the web tools](docs/builds.md#embed-the-web-tools) in another site.
+
+## Install firmware
+
+Plug the controller into a computer over USB-C and open the [web installer](https://stathopulos.github.io/christmas-light/flash/) in Chrome or Edge.
 
 ## Build and test firmware
 
