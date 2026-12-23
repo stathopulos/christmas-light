@@ -274,6 +274,31 @@ fn button_all_four_gestures_and_debounce_timing() {
 }
 
 #[test]
+fn factory_reset_cancels_running_sleep_timer_and_fade() {
+    for cmd in [
+        Command::SetSleepConfig {
+            sleep: SleepConfig {
+                timer_mins: 1,
+                ..SleepConfig::default()
+            },
+        },
+        Command::SleepNow { fade_out_secs: 60 },
+    ] {
+        let mut board = VirtualBoard::new();
+        board.advance(20, 4);
+        board.send_ble_command(&cmd).unwrap();
+        board.app.hal_mut().button_pressed = true;
+        board.advance(8_200, 50);
+        board.app.hal_mut().button_pressed = false;
+        assert_eq!(board.app.telemetry().sleep_remaining_secs, 0, "{cmd:?}");
+
+        board.advance(120_000, 50);
+        assert!(!board.app.is_sleeping(), "{cmd:?}");
+        assert!(board.app.state().power, "{cmd:?}");
+    }
+}
+
+#[test]
 fn low_battery_debounce_does_not_trip_on_single_sample() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
