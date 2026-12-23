@@ -1,5 +1,6 @@
 [target.riscv32imc-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32c3 --partition-table partitions.csv"
+# Erasing otadata starts the app that this writes, even if a Bluetooth update runs from the other slot.
+runner = "espflash flash --monitor --chip esp32c3 --bootloader bootloader/bootloader.bin --partition-table partitions.csv --erase-parts otadata"
 
 [env]
 # esp_app_desc! otherwise embeds the wall clock in the flash image.
@@ -11,4 +12,6 @@ target = "riscv32imc-unknown-none-elf"
 rustflags = [
   "-C", "link-arg=-Tlinkall.x",
   "-C", "force-frame-pointers",
+  # Unrolled SHA-2 would add 47 KB to the image.
+  "--cfg", "sha2_backend_soft=\"compact\"",
 ]

@@ -17,6 +17,7 @@ mod flash_store;
 #[cfg(feature = "qemu")]
 mod qemu_console;
 mod stack;
+mod update_flash;
 #[cfg(not(feature = "qemu"))]
 mod usb_console;
 
@@ -39,7 +40,7 @@ use esp_hal::uart::{Config as UartConfig, RxConfig, Uart};
 use esp_radio::ble::controller::BleConnector;
 use static_cell::StaticCell;
 
-use crate::board::Esp32C3Board;
+use crate::board::{start_watchdog, Esp32C3Board};
 
 // esp_app_desc! takes the version from this isolated package. Reject drift from telemetry.
 const _: () = {
@@ -73,6 +74,9 @@ async fn main(spawner: Spawner) -> ! {
     // 1. Configure ESP32-C3 at 160 MHz (required for BLE radio + 80 MHz APB -> exact 3.2 MHz SPI2)
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     crash::check_last_run();
+    let mut wdt = start_watchdog(peripherals.TIMG1);
+    #[cfg(feature = "qemu")]
+    qemu_console::fail_on_request();
 
     // 2. Initialize dynamic heap (reclaimed bootloader RAM + DRAM for esp-radio BLE & text_cmd)
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
@@ -81,7 +85,7 @@ async fn main(spawner: Spawner) -> ! {
     // 3. Start esp-rtos preemptive scheduler + Embassy time driver BEFORE radio init
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
-    crash::wait_after_repeated_crashes();
+    crash::wait_after_repeated_crashes(&mut wdt);
 
     // 4. Initialize Rev A board peripherals safely (IO6 BOOST_EN = LOW, IO7 idle LOW)
     #[cfg(not(feature = "qemu"))]
@@ -96,7 +100,7 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.FLASH,
         peripherals.LPWR,
         peripherals.RTC_TIMER,
-        peripherals.TIMG1,
+        wdt,
     );
     #[cfg(feature = "qemu")]
     let board = Esp32C3Board::init_qemu(
@@ -105,7 +109,7 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.FLASH,
         peripherals.LPWR,
         peripherals.RTC_TIMER,
-        peripherals.TIMG1,
+        wdt,
     );
 
     // 5. Boot portable FirmwareApp (loads CRC-verified NOR flash config + initial ADC sample)
@@ -123,8 +127,10 @@ async fn main(spawner: Spawner) -> ! {
     #[cfg(feature = "qemu")]
     {
         spawner.spawn(firmware_loop_task(app).expect("spawn firmware_loop_task"));
-        let uart_cfg =
-            UartConfig::default().with_rx(RxConfig::default().with_fifo_full_threshold(1));
+        // QEMU keeps to the baud rate, which decides how long the update tests take.
+        let uart_cfg = UartConfig::default()
+            .with_baudrate(2_000_000)
+            .with_rx(RxConfig::default().with_fifo_full_threshold(1));
         let uart = Uart::new(peripherals.UART0, uart_cfg).expect("UART0 init");
         let (rx, tx) = uart.into_async().split();
         qemu_console::run_uart_console(rx, tx, app).await

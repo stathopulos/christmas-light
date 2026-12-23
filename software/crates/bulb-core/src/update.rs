@@ -7,6 +7,9 @@ use core::fmt;
 
 /// Update characteristic (Read / Write). Older apps ignore it.
 pub const CHAR_UPDATE_UUID: &str = "c1050006-b01b-4c48-9a54-786d61730001";
+pub const CHAR_UPDATE_UUID_BYTES: [u8; 16] = [
+    0xc1, 0x05, 0x00, 0x06, 0xb0, 0x1b, 0x4c, 0x48, 0x9a, 0x54, 0x78, 0x6d, 0x61, 0x73, 0x00, 0x01,
+];
 /// Leading byte of every update message.
 pub const UPDATE_VERSION: u8 = 1;
 

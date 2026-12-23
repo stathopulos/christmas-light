@@ -7,6 +7,7 @@
 //! - State (Read, Notify, `<= 128 B`)
 //! - Telemetry (Read, Notify, `23 B`)
 //! - Frame (Read, Notify, `36 B`)
+//! - Update (Read, Write, `<= 244 B`)
 //!
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
@@ -19,6 +20,7 @@ use bulb_core::protocol::{
     CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
 };
+use bulb_core::update::{CHAR_UPDATE_UUID_BYTES, MAX_UPDATE_LEN};
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
 use embassy_futures::select::{select, Either};
 use embassy_futures::yield_now;
@@ -33,7 +35,7 @@ use trouble_host::prelude::*;
 
 use crate::{
     build_adv_data, build_scan_response, uuid_be_to_le, BleGattSnapshot, BoardHal, FirmwareApp,
-    StepOutcome,
+    StepOutcome, UpdateLink,
 };
 
 /// Firmware runtime shared by the core loop, BLE GATT and console.
@@ -74,6 +76,10 @@ struct BulbService {
 
     #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,
+
+    // Last, so that the handles above stay the same for phones that remember them.
+    #[characteristic(uuid = uuid_be_to_le(CHAR_UPDATE_UUID_BYTES), read, write)]
+    update: Vec<u8, MAX_UPDATE_LEN>,
 }
 
 /// Lets the server deal with each packet before the host stack takes the next one. The stack keeps
@@ -361,6 +367,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     app: &SharedApp<H>,
 ) {
     let cmd_handle = server.bulb.command.handle;
+    let update_handle = server.bulb.update.handle;
 
     let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
     // The values that the client was last notified of.
@@ -388,7 +395,13 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             }
                             _ => (read_ev.handle(), 0),
                         };
-                        if offset == 0 {
+                        if handle == update_handle {
+                            // An ATT write leaves three bytes less than the MTU for its value.
+                            let room = usize::from(conn.raw().att_mtu()) - 3;
+                            let status = app.lock().await.update_status(room).encode();
+                            let _ =
+                                server.set(&server.bulb.update, &status.iter().copied().collect());
+                        } else if offset == 0 {
                             sync_server_attributes(server, device_name_char, app).await;
                         } else if next_part != Some((handle, offset)) {
                             // Not a read that began here, so the rest of a notification that was
@@ -422,6 +435,27 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             } else if let Ok(reply) =
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
+                                reply.send().await;
+                            }
+                        } else if handle == update_handle {
+                            let now_ms = Instant::now().as_millis();
+                            let message = write_ev.with_data(|_offset, raw| {
+                                raw.iter()
+                                    .copied()
+                                    .take(MAX_UPDATE_LEN)
+                                    .collect::<Vec<u8, MAX_UPDATE_LEN>>()
+                            });
+                            let result = app.lock().await.handle_update(
+                                &message,
+                                UpdateLink::Bluetooth,
+                                now_ms,
+                            );
+                            // The sender waits for the reply, which paces it to the flash.
+                            let reply = match result {
+                                Ok(()) => write_ev.accept(),
+                                Err(_) => write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED),
+                            };
+                            if let Ok(reply) = reply {
                                 reply.send().await;
                             }
                         } else if let Ok(reply) = write_ev.accept() {

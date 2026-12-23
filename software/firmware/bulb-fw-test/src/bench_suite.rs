@@ -70,6 +70,7 @@ pub fn build_qemu_image() -> Result<PathBuf, String> {
     let build =
         "build --locked --release --no-default-features --features qemu --target-dir target";
     let package = "save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv \
+                   --bootloader bootloader/bootloader.bin \
                    --merge target/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3 target/qemu.bin";
     for (program, args) in [("cargo", build), ("espflash", package)] {
         let status = Command::new(program)

@@ -1,0 +1,27 @@
+name: Bootloader
+
+on:
+  push:
+    branches: [main]
+    paths: &bootloader-paths
+      - 'software/firmware/bulb-fw-esp32c3/bootloader/**'
+      - '.github/workflows/bootloader.yml'
+  pull_request:
+    branches: [main]
+    paths: *bootloader-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bootloader-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bootloader:
+    name: Bootloader matches its source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: software/firmware/bulb-fw-esp32c3/bootloader/build.sh
