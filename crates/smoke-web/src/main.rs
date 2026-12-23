@@ -18,6 +18,11 @@ use tower_http::services::ServeDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+/// Download limits in bytes, 5 to 7% above the sizes when they were set. Raise one when a feature
+/// is worth the download.
+const MAX_CONTROLLER_BYTES: u64 = 600_000;
+const MAX_INSTALLER_BYTES: u64 = 370_000;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result {
     let mut args = env::args_os().skip(1);
@@ -25,9 +30,40 @@ async fn main() -> Result {
         args.next()
             .ok_or("usage: smoke-web <bundle> [<esp-qemu>]")?,
     );
+    let installer = dist.join("flash");
+    check_size(&dist, "flash", MAX_CONTROLLER_BYTES)?;
+    if installer.is_dir() {
+        // The firmware benchmarks limit the size of the image.
+        check_size(&installer, "firmware.bin", MAX_INSTALLER_BYTES)?;
+    }
     controls(&dist).await?;
     if let Some(qemu) = args.next() {
-        install(&dist.join("flash"), &qemu).await?;
+        install(&installer, &qemu).await?;
+    }
+    Ok(())
+}
+
+/// Limit the total size of the files in `dist`, leaving out the entry named `skip`.
+fn check_size(dist: &Path, skip: &str, max: u64) -> Result {
+    let mut total = 0;
+    let mut paths = vec![dist.to_path_buf()];
+    while let Some(path) = paths.pop() {
+        if path == dist.join(skip) {
+            continue;
+        }
+        if path.is_dir() {
+            for entry in fs::read_dir(path)? {
+                paths.push(entry?.path());
+            }
+            continue;
+        }
+        let bytes = fs::metadata(&path)?.len();
+        println!("{bytes:>8} {}", path.strip_prefix(dist)?.display());
+        total += bytes;
+    }
+    println!("{total:>8} total without {skip}, {max} allowed");
+    if total > max {
+        return Err(format!("{} is over its size limit", dist.display()).into());
     }
     Ok(())
 }

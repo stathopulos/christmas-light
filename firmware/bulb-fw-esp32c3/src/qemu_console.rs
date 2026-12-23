@@ -1,7 +1,7 @@
 //! UART0 interactive & diagnostic console used only under `--features qemu` with Espressif's
 //! open-source `qemu-system-riscv32 -M esp32c3` emulator (`-serial stdio` or `-serial tcp:...`).
 
-use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer};
+use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::uart::{UartRx, UartTx};
 use esp_hal::Async;
@@ -15,7 +15,7 @@ pub async fn run_uart_console(
     app: &'static SharedApp,
 ) -> ! {
     let mut line_buf = LineBuffer::<256>::new();
-    let mut resp = FixedResponse::<2560>::new();
+    let mut resp = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
     let mut read_chunk = [0u8; 64];
 
     let _ = write_all(
@@ -33,6 +33,11 @@ pub async fn run_uart_console(
                 for &byte in &read_chunk[..n] {
                     if let Some(line) = line_buf.push_byte(byte) {
                         resp.clear();
+                        if line == "bench" {
+                            crate::bench::run(&mut resp);
+                            let _ = write_all(&mut tx, resp.as_str().as_bytes()).await;
+                            continue;
+                        }
                         let now_ms = Instant::now().as_millis();
                         let should_reboot = {
                             let mut guard = app.lock().await;

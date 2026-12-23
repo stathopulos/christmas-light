@@ -191,6 +191,16 @@ impl SleepRetention {
     }
 }
 
+/// Heap and main stack use in bytes. Peaks are since boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryStats {
+    pub heap_used: usize,
+    pub heap_peak: usize,
+    pub heap_size: usize,
+    pub stack_peak: usize,
+    pub stack_size: usize,
+}
+
 /// USB Full-Speed SOF activity window in milliseconds (host sends SOF every 1 ms).
 pub const USB_SOF_TIMEOUT_MS: u64 = 50;
 
@@ -259,6 +269,11 @@ pub trait BoardHal {
 
     /// Reset/boot reason recorded at startup.
     fn reset_reason(&self) -> ResetReason;
+
+    /// Measure heap and stack use, on boards that can.
+    fn memory_stats(&self) -> Option<MemoryStats> {
+        None
+    }
 
     /// Feed hardware watchdog timer.
     fn feed_watchdog(&mut self) {}

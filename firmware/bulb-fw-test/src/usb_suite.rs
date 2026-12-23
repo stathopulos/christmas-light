@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::perf_check;
 use crate::report::{TestCaseResult, TestReport};
 
 struct SerialConsole {
@@ -397,6 +398,32 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
             metrics: None,
         }),
     }
+
+    // 8. Frame times and memory use. The walk lights a bulb that is off or asleep, as after the
+    //    button check. Save first, because a flash erase holds up a frame.
+    let t0 = Instant::now();
+    let perf = (|| {
+        for command in ["hw led walk", "hw flash save", "hw perf"] {
+            let response = console.exec(command, 1_500)?;
+            if !response.contains("OK ") {
+                return Err(format!("`{command}` failed: {response:?}"));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        console.exec("hw perf", 800)
+    })();
+    let mut case = perf_check::case(
+        "USB-08",
+        perf,
+        &perf_check::BOARD,
+        t0.elapsed().as_millis() as u64,
+    );
+    let resumed = console.exec("hw led resume", 800);
+    if !matches!(&resumed, Ok(r) if r.contains("OK led_override=none")) {
+        case.passed = false;
+        case.detail += &format!(", then `hw led resume` failed: {resumed:?}");
+    }
+    cases.push(case);
 
     Ok(TestReport::from_cases(
         "USB Serial/JTAG Hardware Test",

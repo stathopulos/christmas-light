@@ -1,0 +1,106 @@
+{
+  "battery_sample": {
+    "heap_bytes": 0,
+    "instructions": 213894,
+    "stack_bytes": 1564
+  },
+  "ble_command": {
+    "heap_bytes": 0,
+    "instructions": 15721,
+    "stack_bytes": 648
+  },
+  "boot": {
+    "heap_bytes": 0,
+    "instructions": 828481,
+    "stack_bytes": 7540
+  },
+  "console/pattern": {
+    "heap_bytes": 440,
+    "instructions": 26491,
+    "stack_bytes": 2168
+  },
+  "console/state_json": {
+    "heap_bytes": 0,
+    "instructions": 10245,
+    "stack_bytes": 1976
+  },
+  "console/status": {
+    "heap_bytes": 384,
+    "instructions": 14679,
+    "stack_bytes": 1948
+  },
+  "frame/aurora": {
+    "heap_bytes": 0,
+    "instructions": 7873,
+    "stack_bytes": 568
+  },
+  "frame/breathe": {
+    "heap_bytes": 0,
+    "instructions": 6820,
+    "stack_bytes": 456
+  },
+  "frame/candle": {
+    "heap_bytes": 0,
+    "instructions": 7364,
+    "stack_bytes": 456
+  },
+  "frame/christmas": {
+    "heap_bytes": 0,
+    "instructions": 5941,
+    "stack_bytes": 456
+  },
+  "frame/fire": {
+    "heap_bytes": 0,
+    "instructions": 7967,
+    "stack_bytes": 584
+  },
+  "frame/paint": {
+    "heap_bytes": 0,
+    "instructions": 7030,
+    "stack_bytes": 456
+  },
+  "frame/rainbow": {
+    "heap_bytes": 0,
+    "instructions": 6671,
+    "stack_bytes": 456
+  },
+  "frame/sequence": {
+    "heap_bytes": 0,
+    "instructions": 9787,
+    "stack_bytes": 456
+  },
+  "frame/snowfall": {
+    "heap_bytes": 0,
+    "instructions": 6632,
+    "stack_bytes": 524
+  },
+  "frame/solid": {
+    "heap_bytes": 0,
+    "instructions": 5644,
+    "stack_bytes": 456
+  },
+  "frame/twinkle": {
+    "heap_bytes": 0,
+    "instructions": 7154,
+    "stack_bytes": 456
+  },
+  "image": {
+    "flash_bytes": 492112,
+    "ram_bytes": 103688
+  },
+  "minute/lit": {
+    "heap_bytes": 0,
+    "instructions": 41999912,
+    "stack_bytes": 1564
+  },
+  "minute/standby": {
+    "heap_bytes": 0,
+    "instructions": 19677702,
+    "stack_bytes": 1564
+  },
+  "save": {
+    "heap_bytes": 0,
+    "instructions": 76826,
+    "stack_bytes": 4144
+  }
+}

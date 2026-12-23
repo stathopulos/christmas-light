@@ -1,8 +1,10 @@
 //! `bulb-fw-test` — Firmware test runner for simulator, QEMU, USB, and BLE checks.
 
+mod bench_suite;
 mod ble_suite;
 mod elf_audit;
 mod flash_and_test;
+mod perf_check;
 mod qemu_suite;
 mod report;
 mod usb_suite;
@@ -48,6 +50,22 @@ enum Commands {
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
         /// Destination for JSON and Markdown reports.
+        #[arg(long, default_value = "test-reports")]
+        report_dir: PathBuf,
+    },
+
+    /// Compare instruction counts, memory and image size with the recorded benchmarks.
+    Bench {
+        /// Merged image built with the QEMU feature. Built from this checkout by default.
+        #[arg(long)]
+        qemu_image: Option<PathBuf>,
+        /// Production bundle to measure as well. Without it, image size is skipped.
+        #[arg(long)]
+        firmware: Option<PathBuf>,
+        /// Espressif QEMU executable (also accepts ESP_QEMU_BIN or PATH).
+        #[arg(long)]
+        qemu_bin: Option<PathBuf>,
+        /// Destination for the reports and new measurements.
         #[arg(long, default_value = "test-reports")]
         report_dir: PathBuf,
     },
@@ -178,6 +196,23 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             qemu_bin,
             report_dir,
         } => verify::run_verify(&firmware, &qemu_image, qemu_bin.as_deref(), &report_dir).await,
+        Commands::Bench {
+            qemu_image,
+            firmware,
+            qemu_bin,
+            report_dir,
+        } => {
+            let qemu_image = match qemu_image {
+                Some(image) => image,
+                None => bench_suite::build_qemu_image()?,
+            };
+            verify::run_benchmarks(
+                firmware.as_deref(),
+                &qemu_image,
+                qemu_bin.as_deref(),
+                &report_dir,
+            )
+        }
         Commands::FlashAndTest {
             firmware,
             report_dir,

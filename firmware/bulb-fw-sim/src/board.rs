@@ -5,7 +5,10 @@ use bulb_core::{
     decode_frame, decode_state, decode_telemetry, encode_command, BulbState, Command,
     DeviceTelemetry, ProtocolError, Rgbw, LED_COUNT, MAX_PACKET_LEN,
 };
-use bulb_fw_core::{execute_console_line, FirmwareApp, FixedResponse, ResetReason, StepOutcome};
+use bulb_fw_core::{
+    execute_console_line, FirmwareApp, FixedResponse, ResetReason, StepOutcome,
+    CONSOLE_RESPONSE_BYTES,
+};
 
 use crate::nor_flash::VirtualNorFlash;
 use crate::virtual_pcb::{PcbTelemetrySnapshot, VirtualPcbHal};
@@ -127,7 +130,7 @@ impl VirtualBoard {
 
     /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
     pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
-        let mut out = FixedResponse::<2560>::new();
+        let mut out = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
         let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
         (ok, out.as_str().to_string())
     }

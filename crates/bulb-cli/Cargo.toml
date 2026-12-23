@@ -26,5 +26,12 @@ tower-http = { version = "0.6", features = ["cors"] }
 futures = "0.3"
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
+
+[[bench]]
+name = "cli"
+harness = false
+# Run each benchmark once with the other tests.
+test = true

@@ -601,6 +601,18 @@ fn usb_console_commands_and_deferred_reboot() {
 }
 
 #[test]
+fn hw_perf_reports_frame_times_since_the_last_call() {
+    let mut board = VirtualBoard::new();
+    for elapsed_us in [800, 900, 4_000] {
+        board.app.record_frame_time(elapsed_us);
+    }
+    let (_, first) = board.console_cmd("hw perf");
+    assert_eq!(first, "OK frames=3 frame_avg_us=1900 frame_max_us=4000\n");
+    let (_, second) = board.console_cmd("hw perf");
+    assert_eq!(second, "OK frames=0 frame_avg_us=0 frame_max_us=0\n");
+}
+
+#[test]
 fn manual_overrides_cannot_defeat_low_battery_shutdown() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);

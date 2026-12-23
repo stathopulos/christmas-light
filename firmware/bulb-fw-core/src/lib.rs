@@ -28,10 +28,10 @@ pub use ble::{
     MAX_LEGACY_ADV_LEN,
 };
 pub use button::{ButtonEvent, ButtonStateMachine};
-pub use console::{execute_console_line, FixedResponse, LineBuffer};
+pub use console::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
 pub use gauge::{FuelGauge, GaugeCheckpoint, GaugeSample, GAUGE_CHECKPOINT_BYTES};
 pub use hal::{
-    BoardHal, FlashError, HalError, NorFlash, ResetReason, SleepMode, SleepRetention,
+    BoardHal, FlashError, HalError, MemoryStats, NorFlash, ResetReason, SleepMode, SleepRetention,
     UsbSofTracker, WakeEvent, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
     SLEEP_RETENTION_BYTES, USB_SOF_TIMEOUT_MS,
 };
@@ -40,9 +40,9 @@ pub use power::{
     PowerSequencer, BOOST_SETTLE_MS, BOOST_SHUTDOWN_DWELL_MS,
 };
 pub use runtime::{
-    FirmwareApp, SelfCheckReport, StepOutcome, TestLedMode, BLE_SLEEP_FLUSH_GRACE_MS,
+    FirmwareApp, FrameTiming, SelfCheckReport, StepOutcome, TestLedMode, BLE_SLEEP_FLUSH_GRACE_MS,
     BLE_WAKE_WINDOW_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, LED_FRAME_INTERVAL_MS,
-    TELEMETRY_NOTIFY_INTERVAL_MS,
+    STANDBY_POLL_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 pub use sk6812::{
     decode_and_verify_spi_waveform, encode_black_spi, encode_byte_to_spi, encode_frame_spi,

@@ -47,8 +47,27 @@ jobs:
         run: |
           nix build -L .#firmware
           nix build -L --no-link --rebuild .#firmware
-      - name: Audit and boot the production image and run the simulator and QEMU tests
+      - name: Audit and boot the production image and run the simulator, QEMU tests and benchmarks
         run: nix run -L .#verify-firmware -- --report-dir "$RUNNER_TEMP/verified-firmware/test-reports"
+      - name: Show the benchmarks in the job summary and point out changes
+        if: ${{ !cancelled() }}
+        run: |
+          report="$RUNNER_TEMP/verified-firmware/test-reports/benchmarks.md"
+          [[ -f "$report" ]] || exit 0
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          # Any new build can shift an instruction count by less than 1%.
+          changes=$(grep -E '[+-][1-9][0-9.]*% from|image .*% from|was |not in' "$report" | cut -d '|' -f 3,4,6 || true)
+          if [[ -n "$changes" ]]; then
+            changes=${changes//'%'/%25}
+            echo "::notice title=Benchmarks that differ from the baseline::${changes//$'\n'/%0A}"
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: firmware-test-reports
+          path: ${{ runner.temp }}/verified-firmware/test-reports
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Export the verified files and record the source and derivation
         run: |
           out="$RUNNER_TEMP/verified-firmware"
