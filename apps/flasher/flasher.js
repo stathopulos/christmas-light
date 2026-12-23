@@ -24,11 +24,14 @@ const terminal = {
 // The image starts at flash address 0. Skip the data partitions between the
 // partition table and the app, and stop where the image ends, so that saved
 // settings survive.
-function readImage(bytes) {
+async function readImage(bytes) {
   const view = new DataView(bytes.buffer);
   for (let at = PARTITION_TABLE; view.getUint16(at, true) === PARTITION_MAGIC; at += 32) {
     if (view.getUint8(at + 2) !== 0) continue; // type 0 is an app
     const app = view.getUint32(at + 4, true);
+    // The app ends with its own SHA-256, so a cut or padded file fails here.
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(app, -32)));
+    if (!hash.every((byte, i) => byte === bytes.at(i - 32))) throw new Error("firmware.bin is damaged");
     // esp_app_desc_t follows the image and segment headers.
     const version = new TextDecoder().decode(bytes.subarray(app + 48, app + 80)).split("\0")[0];
     const files = [
@@ -90,6 +93,7 @@ async function install({ version, files }) {
         progress.value = (before + (written / size) * files[index].data.length) / total;
       },
     });
+    failure = `Version ${version} is installed, but the bulb didn't restart. Tap SW2.`;
     // The library's hard_reset only releases RTS, which never resets a chip on native USB.
     await loader.after("custom_reset", undefined, "D0|R1|W100|R0");
     status(`Version ${version} is installed. If the bulb doesn't start, tap SW2.`, "done");
@@ -111,7 +115,7 @@ if (!navigator.serial) {
   try {
     const response = await fetch("./firmware.bin");
     if (!response.ok) throw new Error(`firmware.bin: HTTP ${response.status}`);
-    const image = readImage(new Uint8Array(await response.arrayBuffer()));
+    const image = await readImage(new Uint8Array(await response.arrayBuffer()));
     button.textContent = `Install version ${image.version}`;
     button.onclick = () => install(image);
     button.disabled = false;

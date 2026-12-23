@@ -17,16 +17,21 @@ let
   md5 =
     npm "js-md5" "0.11.0"
       "sha512-/H/cS7fFxJvOy/oIlkEdfWBOxggi8MQ24rZWUFCOfNYV0Y5E3hepUacQ0kbpdmsItul7l9gfiHa04hZnZR+osA==";
+  # Bundled into esptool-js, which leaves out its license.
+  pako =
+    npm "pako" "2.1.0"
+      "sha512-w+eufiZ1WuJYgPXbV/PO3NCMEc3xqylkKHzp8bxp1uW4qaSNQUkwmLLEc3kKsfz8lpV1F8Ht3U1Cm+9Srog2ug==";
 in
 runCommand "bulb-flasher" { } ''
-  mkdir -p "$out" esptool md5
+  mkdir -p "$out" esptool md5 pako
   tar -xzf ${esptool} -C esptool --strip-components=1
   tar -xzf ${md5} -C md5 --strip-components=1
+  tar -xzf ${pako} -C pako --strip-components=1
   cp ${../apps/flasher}/* "$out/"
   cp ${../crates/bulb-web/icon.svg} "$out/icon.svg"
   cp esptool/bundle.js "$out/esptool.js"
   cp md5/build/md5.min.mjs "$out/md5.js"
-  cat esptool/LICENSE md5/LICENSE.txt > "$out/LICENSES.txt"
+  tail -n +1 esptool/LICENSE pako/LICENSE md5/LICENSE.txt > "$out/LICENSES.txt"
   # merged.bin is padded to the size of the flash. Keep the verified bytes up to the end of the app.
   head -c $((0x10000 + $(stat -c %s ${firmware}/app.bin))) ${firmware}/merged.bin > "$out/firmware.bin"
 ''
