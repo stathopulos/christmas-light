@@ -3,7 +3,8 @@
 use std::{fs, path::Path};
 
 use crate::{
-    bench_suite, ble_suite, crash_suite, elf_audit, qemu_suite, report::TestReport, virtual_suite,
+    bench_suite, ble_suite, crash_suite, elf_audit, qemu_suite, report::TestReport, update_suite,
+    virtual_suite,
 };
 
 type Result = std::result::Result<bool, Box<dyn std::error::Error>>;
@@ -17,18 +18,18 @@ fn record(dir: &Path, name: &str, report: TestReport) -> Result {
     Ok(report.passed)
 }
 
-// The rest of the factory partition must still contain erased flash.
+// Everything after the app, up to the settings, must still contain erased flash.
 fn check_images(app: &[u8], merged: &[u8]) -> std::result::Result<(), &'static str> {
     if merged.len() != qemu_suite::QEMU_FLASH_SIZE_BYTES {
         return Err("merged.bin must be a complete 4 MiB flash image");
     }
-    let factory = &merged[0x10000..0x3f0000];
+    let slots = &merged[0x10000..0x3f0000];
     if app.is_empty()
-        || !factory
+        || !slots
             .strip_prefix(app)
             .is_some_and(|padding| padding.iter().all(|&byte| byte == 0xff))
     {
-        return Err("app.bin does not match the factory application in merged.bin");
+        return Err("app.bin does not match the application in merged.bin");
     }
     Ok(())
 }
@@ -64,6 +65,10 @@ pub async fn run_verify(
     let qemu_elf = qemu_image.with_file_name("firmware.elf");
     let report = crash_suite::run_crash_tests(&qemu, qemu_image, &qemu_elf);
     if !record(reports, "crash-test", report)? {
+        return Ok(false);
+    }
+    let report = update_suite::run(&qemu, qemu_image).await?;
+    if !record(reports, "update-test", report)? {
         return Ok(false);
     }
     run_benchmarks(Some(firmware), qemu_image, Some(&qemu), reports)

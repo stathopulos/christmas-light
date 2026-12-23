@@ -10,6 +10,7 @@ mod perf_check;
 mod qemu_suite;
 mod reboot_suite;
 mod report;
+mod update_suite;
 mod usb_suite;
 mod verify;
 mod virtual_suite;
@@ -75,7 +76,7 @@ enum Commands {
 
     /// Audit and flash an existing firmware bundle, then test a physical Rev A board.
     FlashAndTest {
-        /// Directory containing firmware.elf and partitions.csv.
+        /// Directory containing firmware.elf, bootloader.bin and partitions.csv.
         #[arg(required_unless_present = "skip_flash", conflicts_with = "skip_flash")]
         firmware: Option<PathBuf>,
         /// Destination for JSON and Markdown reports.
@@ -123,6 +124,16 @@ enum Commands {
         json_report: Option<PathBuf>,
         #[arg(long)]
         md_report: Option<PathBuf>,
+    },
+
+    /// Update an emulated ESP32-C3 with good, bad and interrupted images.
+    UpdateTest {
+        /// Merged image built with the QEMU feature. Built from this checkout by default.
+        #[arg(long)]
+        qemu_image: Option<PathBuf>,
+        /// Espressif QEMU executable (also accepts ESP_QEMU_BIN or PATH).
+        #[arg(long)]
+        qemu_bin: Option<PathBuf>,
     },
 
     /// Run live USB Serial/JTAG tests against a physical Rev A board.
@@ -276,6 +287,19 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 passed &= report.passed;
             }
             Ok(passed)
+        }
+        Commands::UpdateTest {
+            qemu_image,
+            qemu_bin,
+        } => {
+            let bin = qemu_suite::find_esp_qemu(qemu_bin.as_deref())?;
+            let image = match qemu_image {
+                Some(image) => image,
+                None => bench_suite::build_qemu_image()?,
+            };
+            let report = update_suite::run(&bin, &image).await?;
+            report.print_table();
+            Ok(report.passed)
         }
         Commands::Usb {
             port,

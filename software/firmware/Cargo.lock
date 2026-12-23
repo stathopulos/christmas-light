@@ -296,7 +296,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -323,7 +323,7 @@ dependencies = [
  "embedded-io",
  "heapless",
  "log",
- "sha2 0.11.3",
+ "sha2",
  "static_cell",
  "trouble-host",
 ]
@@ -349,7 +349,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tokio",
 ]
 
@@ -358,17 +358,19 @@ name = "bulb-fw-test"
 version = "0.1.0"
 dependencies = [
  "addr2line",
+ "async-trait",
  "bulb-client",
  "bulb-core",
  "bulb-fw-core",
  "bulb-fw-sim",
  "chrono",
  "clap",
+ "ed25519-dalek",
  "object",
  "serde",
  "serde_json",
  "serialport",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
 ]
 
@@ -752,7 +754,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "zeroize",
 ]
@@ -1823,17 +1825,6 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
