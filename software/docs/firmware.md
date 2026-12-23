@@ -50,7 +50,7 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 `hw batt` prints the level and what the gauge has learned.
 
 ### 4. Dual-Sector NOR Flash Storage (`bulb_cfg`)
-- `partitions.csv` sets aside a 64 KiB `bulb_cfg` partition at `0x3F0000` in the 4 MiB flash. This leaves 3.875 MiB for the `factory` app.
+- `partitions.csv` sets aside a 64 KiB `bulb_cfg` partition at `0x3F0000` in the 4 MiB flash. Two app slots of 1.875 MiB each hold the running firmware and room for [an update](#updates-over-bluetooth).
 - `StorageManager` writes 1024-byte CRC32 records across two 4 KiB sectors (4 slots per sector). It erases the other sector only before wrapping, so a power loss during write or erase keeps the previous valid record.
 - Deep-sleep metadata (sleep state, low-battery latch, wall clock, sub-minute ms, and fuel gauge) lives in CRC32-checked RTC-FAST RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so 30 s wake cycles do not wear flash.
 - Saves are delayed by 2 seconds (`SAVE_DEBOUNCE_MS`) so slider drags do not wear flash.
@@ -122,6 +122,55 @@ Or send `hw crash` on the [serial console](#flashing-and-serial-console), save t
 
 The code is in [crash.rs](../firmware/bulb-fw-core/src/crash.rs) and its [device part](../firmware/bulb-fw-esp32c3/src/crash.rs).
 
+## Updates over Bluetooth
+
+> [!WARNING]
+> Nobody has tried this on a board yet. Don't claim a bulb before
+> [step 9 of the board test](board-test.md#step-9-updates-over-bluetooth) has passed.
+
+A bulb only takes updates from its owner. To become the owner, connect the bulb over USB once.
+Whoever can plug in a cable can replace the firmware anyway, so the cable is proof enough.
+
+```sh
+bulb owner claim                        # with the bulb on a USB cable
+bulb --transport ble update result/     # from then on, without one
+```
+
+`result/` is a [production image](#production-images) or an unpacked download. The bulb stays lit
+during the transfer, restarts, and keeps the new firmware once `bulb` has reached it again. Until
+somebody claims a bulb, it refuses every update.
+
+**Your key.** The first claim makes a key pair. The bulb gets the public half. The private half
+stays in `~/.christmas-bulb-owner.key`, a standard OpenSSH key file encrypted with a password that
+you choose. Nothing secret ever goes over Bluetooth or to the bulb. One key works for all your bulbs.
+
+| To | Do this |
+| --- | --- |
+| Use another computer | Copy the key file there, or anywhere else and pass `--key` |
+| Change the password | `ssh-keygen -p -f ~/.christmas-bulb-owner.key` |
+| Pass a bulb on | `bulb owner release` over USB, or hold `SW1` for 8 seconds |
+| Recover from a lost key or password | Move the old key file away, then `bulb owner claim --replace` over USB |
+| See who owns a bulb | `bulb owner status` over USB |
+
+A claim survives updates, USB installs and losing power. A factory reset ends it, so that whoever
+had the bulb before can't change its firmware any more. A damaged claim counts as none.
+
+**Older firmware and replays.** Each signature covers a random number that the bulb makes for that
+update, so somebody who records an update can't send it again later. The owner can go back to an
+older version on purpose with `--allow-older`.
+
+**If the new firmware is broken.** The image goes to the app slot that isn't running. Its first 256
+bytes are written last, after the signature and SHA-256 were checked, so the bootloader never sees
+unchecked data as firmware. The bootloader then starts the new image once. If it crashes, hangs,
+loses power or can't be reached over Bluetooth before `bulb` confirms it, the next start is the
+previous firmware again. That needs [our own build of the bootloader](../firmware/bulb-fw-esp32c3/bootloader/README.md),
+because the one in `espflash` leaves this feature out. Firmware on trial doesn't save settings, in
+case the previous version can't read them.
+
+**Limits.** The bulb needs 20% charge or USB power. The LEDs skip a frame or so for every 4 KiB,
+when flash is erased, and stop for about half a second before the restart. Anybody in range can
+still connect and send junk, as with any other command, but can't erase or start anything.
+
 ## Production images
 
 Use [Nix](builds.md#quick-start) on **x86-64 Linux** for releases. From the
@@ -133,8 +182,9 @@ nix build -L --no-update-lock-file .#firmware
 ```
 
 The `result` link points to an immutable directory. It contains `firmware.elf`
-with debug information, `app.bin` for the factory partition at `0x10000`,
-`merged.bin` for a full 4 MiB flash, `partitions.csv` and `SHA256SUMS`.
+with debug information, `app.bin` for the first app slot at `0x10000` and for
+[updates](#updates-over-bluetooth), `merged.bin` for a full 4 MiB flash, `bootloader.bin`,
+`partitions.csv` and `SHA256SUMS`.
 For another host, download the [CI artifact](builds.md#download-builds) or
 copy the contents of this directory. Flashing and local development can run
 on a different machine from the release build.
@@ -196,8 +246,10 @@ tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
 Espressif QEMU loads the production image through ROM and the bootloader.
 A separate `--no-default-features --features qemu` image exercises UART
 commands and flash persistence across reset, crashes on purpose to check the
-[crash records](#7-crash-records), and runs the [benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
-cannot emulate. Physical RF, power and LED behavior
+[crash records](#7-crash-records), and runs the [benchmarks](benchmarks.md). It also
+takes firmware updates over the serial console: good ones, damaged ones, ones that
+crash or hang, and 20 that lose power on the way.
+The diagnostic build stubs peripherals that QEMU cannot emulate. Physical RF, power and LED behavior
 still need a [bench test](board-test.md).
 
 For fast local iterations on Linux or macOS, use the firmware shell.
@@ -259,9 +311,13 @@ nix run .#fw-test -- ports
 nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
-The tool uses the selected ELF and partition table. `--skip-flash` runs tests
+The tool uses the selected ELF, bootloader and partition table. `--skip-flash` runs tests
 on the installed firmware and takes no image directory. Writing `merged.bin`
-at address zero replaces the whole flash, including saved settings.
+at address zero replaces the whole flash, including saved settings and the owner.
+
+A USB install writes the first app slot. If you run `espflash` yourself, pass the bundle's
+`--bootloader`, and `--erase-parts otadata`. Otherwise a bulb that last updated over Bluetooth
+keeps starting that firmware from its second slot. The web installer and the tools here do this.
 
 For a local development image, run `nix develop .#firmware`, then
 `cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
@@ -283,6 +339,8 @@ hw ble                                   BLE link and GATT command counters
 hw sleep <status|light [s]|deep [s]>     Sleep totals since boot and manual sleep test
 hw perf                                  Heap and stack use, frame times since the last call
 hw crash [clear]                         What stopped the firmware last time, or forget it
+owner [claim <key> [replace]|release]    Who may update this bulb over Bluetooth
+update [hex]                             Update status, or one message of the update protocol
 diag selfcheck                           JSON firmware self-check (prefixed DIAG_JSON)
 diag state                               JSON live state snapshot (prefixed DIAG_JSON)
 reboot                                   Flush NOR flash and reset the chip
