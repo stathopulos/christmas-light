@@ -42,6 +42,8 @@ pub type AdvertisingSignal = Signal<CriticalSectionRawMutex, ()>;
 const CONNECTIONS_MAX: usize = 1;
 /// L2CAP channels (ATT + signaling).
 const L2CAP_CHANNELS_MAX: usize = 2;
+/// Time for the controller to stop advertising and report a last connection.
+const ADVERTISING_STOP_TIME: Duration = Duration::from_millis(20);
 /// How often to look for changes that a client should hear about.
 const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -205,9 +207,14 @@ where
                     continue;
                 }
                 Either::Second(()) => {
-                    let mut guard = app.lock().await;
-                    guard.set_ble_connection_state(false, false);
-                    continue;
+                    app.lock().await.set_ble_connection_state(false, false);
+                    // A client can still connect until the controller has stopped. Left alone, it
+                    // would get no answers, and advertising again would invite another one.
+                    Timer::after(ADVERTISING_STOP_TIME).await;
+                    match peripheral.try_accept() {
+                        Some(c) => c,
+                        None => continue,
+                    }
                 }
             };
 

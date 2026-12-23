@@ -144,6 +144,10 @@ impl Client {
             .expect("the bulb is not advertising");
     }
 
+    pub fn connect_at_the_last_moment(&self) {
+        self.radio.connect_at_the_last_moment(self.address);
+    }
+
     /// Connect like a phone, which agrees on longer packets first and then looks for the bulb's
     /// characteristics and turns on their notifications.
     pub async fn connect_and_subscribe(&self) -> Bulb {

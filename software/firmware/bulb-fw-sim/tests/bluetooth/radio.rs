@@ -86,6 +86,7 @@ struct State {
     advertising: Advertising,
     links: Vec<Link>,
     advertising_requests: VecDeque<bool>,
+    last_moment_client: Option<Address>,
     to_host: VecDeque<Vec<u8>>,
     wakers: Vec<Waker>,
 }
@@ -112,7 +113,11 @@ impl Radio {
             let request = self.when(|state| state.advertising_requests.pop_front());
             let on = request.await;
             Timer::after(ADVERTISING_SWITCH_TIME).await;
-            self.state().switch_advertising(on);
+            let mut state = self.state();
+            if let Some(client) = state.last_moment_client.take_if(|_| !on) {
+                state.connect(client);
+            }
+            state.switch_advertising(on);
         }
     }
 
@@ -153,6 +158,11 @@ impl Radio {
     pub async fn connect(&self, client: Address) {
         self.next_advertisement().await;
         self.state().connect(client);
+    }
+
+    /// Connect the next time the bulb stops advertising, just before the controller does so.
+    pub fn connect_at_the_last_moment(&self, client: Address) {
+        self.state().last_moment_client = Some(client);
     }
 
     /// Send a whole L2CAP packet to the bulb. A client that is not connected sends nothing.

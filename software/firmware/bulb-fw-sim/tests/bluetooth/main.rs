@@ -9,7 +9,7 @@ use bulb_client::BulbController;
 use bulb_core::*;
 use bulb_fw_core::parse_advertising_packets;
 use client::*;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{with_timeout, Duration, Instant, Timer};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_oneof, Just, Strategy};
 use proptest::strategy::ValueTree;
@@ -440,6 +440,26 @@ fn advertising_follows_sleep() {
         assert_eq!(phone.scan(SECOND * 600).await, None);
         sim.apply(Command::Wake).await;
         assert!(phone.scan(SECOND).await.is_some());
+    });
+}
+
+#[test]
+fn a_client_that_connects_as_advertising_stops_is_served() {
+    simulate(|sim| async move {
+        let (phone, tablet) = (sim.client(1), sim.client(2));
+        // The bulb stops advertising to change its name and to sleep.
+        for command in [name("Tree"), Command::SleepNow { fade_out_secs: 0 }] {
+            assert!(phone.scan(SECOND).await.is_some());
+            phone.connect_at_the_last_moment();
+            sim.apply(command).await;
+            Timer::after(SOON).await;
+            let bulb = with_timeout(SECOND, phone.find_bulb()).await;
+            let bulb = bulb.expect("the bulb ignores its client");
+            assert_eq!(tablet.scan(SECOND).await, None);
+            phone.command(&bulb, Command::Wake).await;
+            phone.disconnect();
+            Timer::after(SOON).await;
+        }
     });
 }
 
