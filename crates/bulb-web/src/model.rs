@@ -1209,8 +1209,21 @@ pub fn white_temperature(color: Rgbw) -> Option<u16> {
         .find(|&k| same_tint(Rgbw::from_kelvin(k)))
 }
 
+/// Display color of a mix, up to 1 per channel. Swatches and the live bulb share
+/// it so they agree. Clipping suits the palette's strong mixes, but would turn
+/// every cooler white temperature into the same plain white.
+pub fn preview_rgb(c: Rgbw, white: bool) -> [f64; 3] {
+    if !white {
+        let (r, g, b) = c.picker_preview();
+        return [r, g, b].map(|c| f64::from(c) / 255.0);
+    }
+    let (r, g, b) = c.scale(127).picker_preview();
+    let peak = f64::from(r.max(g).max(b)).max(127.0);
+    [r, g, b].map(|c| f64::from(c) / peak)
+}
+
 pub fn rgbw_to_css(c: Rgbw) -> String {
-    let (r, g, b) = c.picker_preview();
+    let [r, g, b] = preview_rgb(c, white_temperature(c).is_some()).map(|c| (c * 255.0).round());
     format!("rgb({r}, {g}, {b})")
 }
 

@@ -7,6 +7,12 @@ window.addEventListener("TrunkApplicationStarted", () => {
     if (!value) throw new Error(message);
   };
 
+  const bulbTop = () => element("bulb-canvas").getBoundingClientRect().top;
+  const top = bulbTop();
+  for (const tab of ["tab-patterns", "tab-custom", "tab-white"]) {
+    click(tab);
+    check(bulbTop() === top, `Bulb moved on ${tab}`);
+  }
   click("tab-color");
   click("swatch-1");
   check(element("tab-color").getAttribute("aria-pressed") === "true", "White changed tabs");

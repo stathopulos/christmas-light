@@ -10,20 +10,14 @@ struct BulbHeroCanvas: View {
             viewModel.showLedInspector.toggle()
         } label: {
             VStack(spacing: 0) {
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !viewModel.animatesPreview)) { _ in
-                    let light = viewModel.renderFrame().map(Emission.init)
-                    let board = viewModel.showLedInspector
-                    Canvas { context, size in
-                        let scale = min(size.width, size.height) / 320
-                        context.translateBy(x: size.width / 2, y: size.height / 2)
-                        context.scaleBy(x: scale, y: scale)
-                        if board {
-                            drawBoard(in: &context, lights: light)
-                        } else {
-                            drawBulb(in: &context, lights: light)
-                        }
-                    }
+                GeometryReader { geo in
+                    // The glow fades out in the extra space around the lamp.
+                    // The bulb and the LED grid stay inside its frame.
+                    let size = CGSize(width: geo.size.width + 48, height: geo.size.height * 1.5)
+                    lamp.frame(width: size.width, height: size.height)
+                        .position(x: geo.size.width / 2, y: geo.size.height / 2)
                 }
+                .allowsHitTesting(false)
                 HStack(spacing: 8) {
                     Text(status)
                     Image(systemName: viewModel.showLedInspector ? "lightbulb" : "square.grid.3x3")
@@ -41,6 +35,23 @@ struct BulbHeroCanvas: View {
         .disabled(!viewModel.readyForCommands)
     }
 
+    private var lamp: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !viewModel.animatesPreview)) { _ in
+            let lights = viewModel.renderFrame().map { Light($0, brightness: viewModel.state.brightness, white: isWhite) }
+            let board = viewModel.showLedInspector
+            Canvas { context, size in
+                let scale = min(size.width / 300, size.height / 435)
+                context.translateBy(x: size.width / 2, y: size.height / 2)
+                context.scaleBy(x: scale, y: scale)
+                if board {
+                    drawBoard(in: context, lights: lights)
+                } else {
+                    drawBulb(in: context, lights: lights, reach: size.width / scale / 2)
+                }
+            }
+        }
+    }
+
     private var status: String {
         if !viewModel.readyForCommands { return viewModel.transportLabel }
         if viewModel.telemetry.isSleeping { return "Sleeping" }
@@ -48,137 +59,266 @@ struct BulbHeroCanvas: View {
         return viewModel.state.mode.label(palette: viewModel.paletteSwatches)
     }
 
-    /// The pattern engine has already gamma-corrected PWM. Restore perceptual
-    /// brightness separately from hue so saturated colors survive dimming.
-    private struct Emission: Equatable {
-        let rgb: SIMD3<Double>
+    private var isWhite: Bool {
+        if case let .solid(color) = viewModel.state.mode { return color.whiteTemperature != nil }
+        return false
+    }
+
+    // MARK: - Light
+
+    private static let gamma = 2.2
+    /// The unlit white shell in a dark room.
+    private static let shell = SIMD3(0.27, 0.28, 0.305)
+    /// What an unlit LED looks like in the grid.
+    private static let unlit = SIMD3<Double>(30, 34, 43) / 255
+
+    /// A display hue with its brightest channel at 1, kept apart from perceptual
+    /// brightness so that dimmed colors stay saturated instead of going muddy.
+    private struct Light: Equatable {
+        let hue: SIMD3<Double>
         let level: Double
 
-        init(_ pixel: Rgbw) {
-            let c = BulbCoreBridge.pickerRGB(pixel)
-            let peak = max(c.r, c.g, c.b)
-            rgb = peak == 0 ? .zero : SIMD3(c.r, c.g, c.b) / peak
-            level = pow(peak, 1 / 2.2)
+        private init(rgb: SIMD3<Double>, level: Double) {
+            let peak = rgb.max()
+            hue = peak > 0 ? rgb / peak : .zero
+            self.level = level
         }
 
-        init(_ lights: [Emission]) {
-            let total = lights.reduce(0) { $0 + $1.level }
-            rgb = total == 0 ? .zero : lights.reduce(.zero) { $0 + $1.rgb * $1.level } / total
-            level = total / Double(BulbHardware.ledCount)
+        /// Undo the brightness already applied by the pattern engine, so that a dimmed
+        /// pixel converts to the same color as its swatch.
+        init(_ pixel: Rgbw, brightness: UInt8, white: Bool) {
+            // Identify flashes ignore the brightness setting.
+            let peak = Double(max(pixel.r, pixel.g, pixel.b, pixel.w))
+            // The engine's brightness table follows a 2.8 curve.
+            let scale = max(pow(Double(brightness) / 255, 2.8) * 255, peak, 1)
+            let full = { (c: UInt8) in UInt8((Double(c) * 255 / scale).rounded()) }
+            let color = Rgbw(r: full(pixel.r), g: full(pixel.g), b: full(pixel.b), w: full(pixel.w))
+            let rgb = color.previewRGB(white: white)
+            self.init(rgb: rgb, level: pow(rgb.max() * scale / 255, 1 / gamma))
         }
 
-        var hue: Color { Color(red: rgb.x, green: rgb.y, blue: rgb.z) }
+        /// Add up light the way the diffuser does. Averaging display values instead
+        /// would turn neighboring red and green LEDs olive rather than yellow.
+        init(mixing lights: [Light], weight: (Int) -> Double = { _ in 1 }) {
+            var sum = SIMD3<Double>.zero
+            var total = 0.0
+            for (i, light) in lights.enumerated() {
+                let w = weight(i)
+                total += w
+                let drive = light.hue * light.level
+                sum += SIMD3(pow(drive.x, gamma), pow(drive.y, gamma), pow(drive.z, gamma)) * w
+            }
+            sum /= total
+            let rgb = SIMD3(pow(sum.x, 1 / gamma), pow(sum.y, 1 / gamma), pow(sum.z, 1 / gamma))
+            self.init(rgb: rgb, level: rgb.max())
+        }
 
-        func diffuse(_ amount: Double) -> Color {
-            let mixed = SIMD3<Double>(30, 34, 43) / 255 * (1 - amount) + rgb * amount
-            return Color(red: mixed.x, green: mixed.y, blue: mixed.z)
+        /// The shell where this light shines through it. The shell's own gray fades
+        /// out first, or dimmed colors would look dusty.
+        var onShell: Color {
+            let dark = 1 - level
+            return color(mix(shell * dark, hue, 1 - dark * dark))
         }
     }
 
-    private func drawBoard(in ctx: inout GraphicsContext, lights: [Emission]) {
+    private static func mix(_ a: SIMD3<Double>, _ b: SIMD3<Double>, _ t: Double) -> SIMD3<Double> {
+        a + (b - a) * t
+    }
+
+    private static func color(_ rgb: SIMD3<Double>) -> Color {
+        Color(red: rgb.x, green: rgb.y, blue: rgb.z)
+    }
+
+    // MARK: - LED grid
+
+    private func drawBoard(in ctx: GraphicsContext, lights: [Light]) {
         for (idx, light) in lights.enumerated() {
             let (x, y) = BulbHardware.ledCoords[idx]
             let center = CGPoint(x: (x - 1) * 84, y: (y - 1) * 84)
             let rect = CGRect(x: center.x - 37, y: center.y - 37, width: 74, height: 74)
-            ctx.fill(Path(roundedRect: rect, cornerRadius: 16), with: .color(light.diffuse(light.level)))
-            let luminance = (light.rgb.x * 0.3 + light.rgb.y * 0.6 + light.rgb.z * 0.1) * light.level
+            let rgb = Self.mix(Self.unlit, light.hue, light.level)
+            ctx.fill(Path(roundedRect: rect, cornerRadius: 16), with: .color(Self.color(rgb)))
+            let bright = rgb.x * 0.3 + rgb.y * 0.6 + rgb.z * 0.1 > 0.53
             let label = Text(BulbHardware.ledDesignators[idx].dropFirst(3))
                 .font(.system(size: 16, weight: .medium))
-                .foregroundColor(luminance > 0.53 ? .black : .white)
+                .foregroundColor(bright ? .black : .white)
             ctx.draw(label, at: center)
         }
     }
 
-    private func drawBulb(in ctx: inout GraphicsContext, lights: [Emission]) {
-        let glow = Emission(lights)
+    // MARK: - Bulb
+
+    /// A blunt tip, full shoulders and sides that run straight into the socket.
+    private static let glass = Path { path in
+        path.move(to: CGPoint(x: 0, y: -140))
+        path.addCurve(to: CGPoint(x: 66, y: 4), control1: CGPoint(x: 25, y: -140), control2: CGPoint(x: 66, y: -62))
+        path.addCurve(to: CGPoint(x: 40, y: 76), control1: CGPoint(x: 66, y: 40), control2: CGPoint(x: 50, y: 58))
+        path.addLine(to: CGPoint(x: -40, y: 76))
+        path.addCurve(to: CGPoint(x: -66, y: 4), control1: CGPoint(x: -50, y: 58), control2: CGPoint(x: -66, y: 40))
+        path.addCurve(to: CGPoint(x: 0, y: -140), control1: CGPoint(x: -66, y: -62), control2: CGPoint(x: -25, y: -140))
+        path.closeSubpath()
+    }
+
+    /// `reach` is the distance from the center to the side of the canvas.
+    private func drawBulb(in ctx: GraphicsContext, lights: [Light], reach: CGFloat) {
+        let glow = Light(mixing: lights)
         let level = glow.level
-        let hue = glow.hue
+        let lit = level > 0
+        let hue = Self.color(glow.hue)
+        let shade = { (at: Double, alpha: Double) in Gradient.Stop(color: .black.opacity(alpha), location: at) }
 
-        func radial(_ ctx: inout GraphicsContext, _ x: CGFloat, _ y: CGFloat, _ radius: CGFloat,
-                    _ colors: [Gradient.Stop], aspect: CGFloat = 1) {
-            var layer = ctx
-            layer.translateBy(x: x, y: y)
-            layer.scaleBy(x: 1, y: aspect)
-            let bounds = CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2)
-            layer.fill(Path(bounds), with: .radialGradient(Gradient(stops: colors), center: .zero,
-                                                          startRadius: 0, endRadius: radius))
+        // Light on the air and the ground, then the shadow under the base.
+        if lit {
+            radial(ctx, y: -14, radius: min(186, reach), color: hue, alpha: 0.52 * level)
+            radial(ctx, y: 124, radius: 150, aspect: 0.17, color: hue, alpha: 0.30 * level)
         }
+        radial(ctx, y: 123, radius: 66, aspect: 0.13, color: .black, alpha: 0.85)
 
-        radial(&ctx, 0, 118, 150, [
-            .init(color: hue.opacity(level * 0.31), location: 0),
-            .init(color: hue.opacity(level * 0.10), location: 0.5),
-            .init(color: hue.opacity(0), location: 1),
-        ], aspect: 0.19)
-        radial(&ctx, 0, -7, 152, [
-            .init(color: hue.opacity(level * 0.75), location: 0),
-            .init(color: hue.opacity(level * 0.39), location: 0.4),
-            .init(color: hue.opacity(level * 0.105), location: 0.69),
-            .init(color: hue.opacity(0), location: 1),
-        ])
-        radial(&ctx, 0, 121, 82, [
-            .init(color: .black.opacity(0.93), location: 0),
-            .init(color: .black.opacity(0.60), location: 0.55),
-            .init(color: .black.opacity(0), location: 1),
-        ], aspect: 0.13)
-
-        let glass = Path { path in
-            path.move(to: CGPoint(x: 0, y: -133))
-            path.addCurve(to: CGPoint(x: 68, y: 2), control1: CGPoint(x: 20, y: -133), control2: CGPoint(x: 68, y: -48))
-            path.addCurve(to: CGPoint(x: 39, y: 73), control1: CGPoint(x: 68, y: 46), control2: CGPoint(x: 39, y: 53))
-            path.addLine(to: CGPoint(x: -39, y: 73))
-            path.addCurve(to: CGPoint(x: -68, y: 2), control1: CGPoint(x: -39, y: 53), control2: CGPoint(x: -68, y: 46))
-            path.addCurve(to: CGPoint(x: 0, y: -133), control1: CGPoint(x: -68, y: -48), control2: CGPoint(x: -20, y: -133))
-        }
-        ctx.fill(glass, with: .color(glow.diffuse(1 - pow(1 - level, 2))))
-        ctx.stroke(glass, with: .color(level > 0 ? hue.opacity(level * 0.8) : .white.opacity(0.16)), lineWidth: 1.5)
+        ctx.fill(Self.glass, with: .color(glow.onShell))
         var clipped = ctx
-        clipped.clip(to: glass)
-        if lights.contains(where: { $0 != lights.first }) {
-            for (idx, light) in lights.enumerated() {
-                let (x, y) = BulbHardware.ledCoords[idx]
-                radial(&clipped, CGFloat(x - 1) * 46, CGFloat(y - 1) * 58 - 20, 90, [
-                    .init(color: light.hue.opacity(light.level * 0.95), location: 0),
-                    .init(color: light.hue.opacity(light.level * 0.45), location: 0.5),
-                    .init(color: light.hue.opacity(0), location: 1),
-                ])
+        clipped.clip(to: Self.glass)
+        if lights.contains(where: { $0 != lights[0] }) {
+            drawMixedLight(in: clipped, lights: lights)
+        }
+        if lit {
+            let core = Self.color(Self.mix(glow.hue, .one, 0.66))
+            radial(clipped, y: 0, radius: 84, aspect: 1.6, color: core, alpha: 0.92 * level)
+        }
+        // The shell turns away from the viewer at both sides and above the socket.
+        let depth = lit ? 0.55 : 1
+        let sides = [(0, 0.30), (0.10, 0.13), (0.26, 0.03), (0.42, 0), (0.62, 0), (0.80, 0.05), (0.92, 0.17), (1, 0.36)]
+        clipped.fill(Self.glass, with: .linearGradient(
+            Gradient(stops: sides.map { shade($0, $1 * depth) }),
+            startPoint: CGPoint(x: -66, y: 0), endPoint: CGPoint(x: 66, y: 0)
+        ))
+        let neck = [(0, 0), (0.4, 0.08), (0.75, 0.42), (1, 1)]
+        clipped.fill(Self.glass, with: .linearGradient(
+            Gradient(stops: neck.map { shade($0, $1 * (lit ? 0.30 : 0.45)) }),
+            startPoint: CGPoint(x: 0, y: 14), endPoint: CGPoint(x: 0, y: 76)
+        ))
+        // A soft sheen along the left shoulder, feathered by stacking strokes.
+        let shoulder = Path { path in
+            path.move(to: CGPoint(x: -22, y: -104))
+            path.addCurve(to: CGPoint(x: -50, y: -12), control1: CGPoint(x: -36, y: -82), control2: CGPoint(x: -49, y: -46))
+        }
+        for (width, alpha) in [(20.0, 0.035), (14, 0.045), (9, 0.05), (4, 0.05)] {
+            let sheen = Gradient(stops: [
+                .init(color: .white.opacity(0), location: 0),
+                .init(color: .white.opacity(alpha * (lit ? 1.5 : 1)), location: 0.35),
+                .init(color: .white.opacity(0), location: 1),
+            ])
+            clipped.stroke(shoulder, with: .linearGradient(
+                sheen, startPoint: CGPoint(x: -22, y: -110), endPoint: CGPoint(x: -50, y: -6)
+            ), style: StrokeStyle(lineWidth: width, lineCap: .round))
+        }
+        let rim = lit ? Self.color(Self.mix(glow.hue, .one, 0.45)).opacity(0.05 + 0.35 * level) : .white.opacity(0.14)
+        ctx.stroke(Self.glass, with: .color(rim), lineWidth: 1)
+        drawSocket(in: ctx, glow: glow)
+    }
+
+    /// Let each LED tint its part of the shell and fade into its neighbors.
+    /// Narrow strips with vertical gradients cover the shell in any LED order.
+    private func drawMixedLight(in ctx: GraphicsContext, lights: [Light]) {
+        let strip = 4.0
+        let spread = 0.55
+        for x in stride(from: -68.0, to: 68, by: strip) {
+            let stops = (0...6).map { i in
+                let at = Double(i) / 6
+                let (gx, gy) = ((x + strip / 2) / 44, (216 * at - 122) / 66)
+                let light = Light(mixing: lights) { led in
+                    let spot = BulbHardware.ledCoords[led]
+                    let (dx, dy) = (Double(spot.x) - 1 - gx, Double(spot.y) - 1 - gy)
+                    return exp(-(dx * dx + dy * dy) / (2 * spread * spread))
+                }
+                return Gradient.Stop(color: light.onShell, location: at)
+            }
+            // Overlap slightly so no seam shows between strips.
+            ctx.fill(Path(CGRect(x: x, y: -142, width: strip + 0.6, height: 222)), with: .linearGradient(
+                Gradient(stops: stops), startPoint: CGPoint(x: 0, y: -140), endPoint: CGPoint(x: 0, y: 76)
+            ))
+        }
+    }
+
+    /// Screw threads under a collar, both catching a little of the light above.
+    private func drawSocket(in ctx: GraphicsContext, glow: Light) {
+        let top = 86.0, pitch = 9.5, turns = 4
+        let reflect = { (lit: Double, unlit: Double) in
+            glow.level > 0 ? Self.color(glow.hue).opacity(lit * glow.level) : Color.white.opacity(unlit)
+        }
+        let metal = GraphicsContext.Shading.linearGradient(Gradient(stops: [
+            .init(color: Color(red: 0.106, green: 0.106, blue: 0.118), location: 0),
+            .init(color: Color(red: 0.235, green: 0.235, blue: 0.255), location: 0.14),
+            .init(color: Color(red: 0.408, green: 0.408, blue: 0.435), location: 0.30),
+            .init(color: Color(red: 0.290, green: 0.290, blue: 0.314), location: 0.44),
+            .init(color: Color(red: 0.165, green: 0.165, blue: 0.180), location: 0.72),
+            .init(color: Color(red: 0.110, green: 0.110, blue: 0.122), location: 0.92),
+            .init(color: Color(red: 0.216, green: 0.216, blue: 0.231), location: 1),
+        ]), startPoint: CGPoint(x: -44, y: 0), endPoint: CGPoint(x: 44, y: 0))
+
+        let barrel = Path { path in
+            path.move(to: CGPoint(x: -37, y: top))
+            for i in 0..<turns {
+                let y = top + Double(i) * pitch
+                path.addCurve(to: CGPoint(x: -37, y: y + pitch), control1: CGPoint(x: -41.5, y: y + 1),
+                              control2: CGPoint(x: -41.5, y: y + pitch - 2.5))
+            }
+            path.addLine(to: CGPoint(x: -31, y: 128))
+            path.addQuadCurve(to: CGPoint(x: -27, y: 130), control: CGPoint(x: -30, y: 130))
+            path.addLine(to: CGPoint(x: 27, y: 130))
+            path.addQuadCurve(to: CGPoint(x: 31, y: 128), control: CGPoint(x: 30, y: 130))
+            path.addLine(to: CGPoint(x: 37, y: top + Double(turns) * pitch))
+            for i in (0..<turns).reversed() {
+                let y = top + Double(i) * pitch
+                path.addCurve(to: CGPoint(x: 37, y: y), control1: CGPoint(x: 41.5, y: y + pitch - 2.5),
+                              control2: CGPoint(x: 41.5, y: y + 1))
+            }
+            path.closeSubpath()
+        }
+        ctx.fill(barrel, with: metal)
+        var threads = ctx
+        threads.clip(to: barrel)
+        for i in 0...turns {
+            let y = top + Double(i) * pitch - 1
+            for (offset, width, color) in [(-1.5, 2.6, Color.black.opacity(0.55)), (1, 1.1, reflect(0.5, 0.10))] {
+                threads.stroke(Path { path in
+                    path.move(to: CGPoint(x: -44, y: y + offset))
+                    path.addQuadCurve(to: CGPoint(x: 44, y: y + offset), control: CGPoint(x: 0, y: y + offset + 7))
+                }, with: .color(color), lineWidth: width)
             }
         }
-        radial(&clipped, -3, -6, 78, [
-            .init(color: .white.opacity(0.06 + level * 0.94), location: 0),
-            .init(color: .white.opacity(0.015 + level * 0.44), location: 0.62),
-            .init(color: .white.opacity(0), location: 0.96),
-        ], aspect: 1.56)
-        clipped.fill(glass, with: .linearGradient(
-            Gradient(colors: [.black.opacity(0), .black.opacity(0.32)]),
-            startPoint: CGPoint(x: 0, y: 52), endPoint: CGPoint(x: 0, y: 74)
-        ))
-        let reflection = Path { path in
-            path.move(to: CGPoint(x: -18, y: -96))
-            path.addCurve(to: CGPoint(x: -48, y: -16), control1: CGPoint(x: -40, y: -59), control2: CGPoint(x: -55, y: -19))
-            path.addCurve(to: CGPoint(x: -18, y: -96), control1: CGPoint(x: -42, y: -12), control2: CGPoint(x: -38, y: -52))
-        }
-        clipped.fill(reflection, with: .color(.white.opacity(level > 0 ? 0.16 : 0.07)))
 
-        ctx.fill(Path(roundedRect: CGRect(x: -38, y: 67, width: 76, height: 55), cornerRadius: 10),
-                 with: .color(Color(white: 0.04)))
-        let metal = Gradient(stops: [
-            .init(color: Color(white: 0.14), location: 0),
-            .init(color: Color(white: 0.27), location: 0.17),
-            .init(color: Color(white: 0.38), location: 0.32),
-            .init(color: Color(white: 0.23), location: 0.53),
-            .init(color: Color(white: 0.11), location: 0.86),
-            .init(color: Color(white: 0.27), location: 1),
-        ])
-        let ribs: [(CGFloat, CGFloat, CGFloat)] = [(66,44,14), (81,40,9), (91,40,9), (101,40,9), (111,37,8)]
-        for (y, half, height) in ribs {
-            let rib = Path(roundedRect: CGRect(x: -half, y: y, width: 2 * half, height: height), cornerRadius: 4)
-            ctx.fill(rib, with: .linearGradient(metal, startPoint: CGPoint(x: -44, y: 0), endPoint: CGPoint(x: 44, y: 0)))
-            let ridge = Gradient(stops: [
-                .init(color: hue.opacity(level * 0.44), location: 0),
-                .init(color: .clear, location: 0.24),
-                .init(color: .black.opacity(0.60), location: 1),
-            ])
-            ctx.fill(rib, with: .linearGradient(ridge, startPoint: CGPoint(x: 0, y: y), endPoint: CGPoint(x: 0, y: y + height)))
+        let collar = Path { path in
+            path.move(to: CGPoint(x: -43, y: 71))
+            path.addQuadCurve(to: CGPoint(x: 43, y: 71), control: CGPoint(x: 0, y: 77))
+            path.addQuadCurve(to: CGPoint(x: 46, y: 75), control: CGPoint(x: 46, y: 71.5))
+            path.addLine(to: CGPoint(x: 45, y: 83))
+            path.addQuadCurve(to: CGPoint(x: 41, y: 87), control: CGPoint(x: 44.5, y: 86.5))
+            path.addQuadCurve(to: CGPoint(x: -41, y: 87), control: CGPoint(x: 0, y: 92))
+            path.addQuadCurve(to: CGPoint(x: -45, y: 83), control: CGPoint(x: -44.5, y: 86.5))
+            path.addLine(to: CGPoint(x: -46, y: 75))
+            path.addQuadCurve(to: CGPoint(x: -43, y: 71), control: CGPoint(x: -46, y: 71.5))
+            path.closeSubpath()
         }
+        ctx.fill(collar, with: metal)
+        ctx.fill(collar, with: .linearGradient(Gradient(stops: [
+            .init(color: reflect(0.6, 0.14), location: 0),
+            .init(color: reflect(0.05, 0.02), location: 0.4),
+            .init(color: .black.opacity(0.45), location: 1),
+        ]), startPoint: CGPoint(x: 0, y: 71), endPoint: CGPoint(x: 0, y: 91)))
+    }
+
+    /// A glow with an eased falloff, so no edge shows where it ends.
+    private func radial(_ ctx: GraphicsContext, y: CGFloat, radius: CGFloat, aspect: CGFloat = 1,
+                        color: Color, alpha: Double) {
+        var layer = ctx
+        layer.translateBy(x: 0, y: y)
+        layer.scaleBy(x: 1, y: aspect)
+        let falloff = (0...8).map { i in
+            let at = Double(i) / 8
+            return Gradient.Stop(color: color.opacity(alpha * pow(1 - at * at, 2.6)), location: at)
+        }
+        let bounds = CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2)
+        layer.fill(Path(bounds), with: .radialGradient(Gradient(stops: falloff), center: .zero,
+                                                      startRadius: 0, endRadius: radius))
     }
 }

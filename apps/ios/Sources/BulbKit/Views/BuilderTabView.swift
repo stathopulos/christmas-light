@@ -125,7 +125,7 @@ struct BuilderTabView: View {
             BulbHaptics.tap()
         } label: {
             VStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 5).fill(stop.color.previewColor).frame(height: 16)
+                Chip(color: stop.color.previewColor, shape: RoundedRectangle(cornerRadius: 5)).frame(height: 16)
                 Text("\(index + 1)").font(.subheadline.bold())
                 Text(duration).font(.caption).foregroundStyle(BulbTheme.muted)
                 Capsule().fill(current ? BulbTheme.accent : Color.clear).frame(width: 24, height: 3)
@@ -142,10 +142,12 @@ struct BuilderTabView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    /// The grid matches the LED view in the preview, and the tools line up with its rows.
     @ViewBuilder
     private var paint: some View {
-        HStack(spacing: 20) {
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(48), spacing: 6), count: 3), spacing: 6) {
+        let cell: CGFloat = 60
+        HStack(spacing: 14) {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: 8), count: 3), spacing: 8) {
                 ForEach(BulbHardware.rowMajorWireIndices, id: \.self) { index in
                     let color = viewModel.paintLeds[index]
                     let name = BulbHardware.ledDesignators[index]
@@ -155,22 +157,22 @@ struct BuilderTabView: View {
                         Text(name.dropFirst(3))
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(color.previewLuminance > 0.53 ? Color.black : .white)
-                            .frame(width: 48, height: 48)
-                            .background(color.previewColor, in: RoundedRectangle(cornerRadius: 12))
+                            .frame(width: cell, height: cell)
+                            .background(Chip(color: color.previewColor, shape: RoundedRectangle(cornerRadius: 14)))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(name)
                     .accessibilityValue(color == .black ? "Off" : LightMode.solid(color: color).label(palette: viewModel.paletteSwatches))
                 }
             }
-            .frame(width: 156)
-            VStack(spacing: 6) {
-                Button { viewModel.selectedBrush = .black } label: { Text("Eraser").frame(maxWidth: .infinity) }
+            .frame(width: cell * 3 + 16)
+            .tray(cornerRadius: 22, padding: 8)
+            VStack(spacing: 8) {
+                Button { viewModel.selectedBrush = .black } label: { tool("Eraser", height: cell) }
                     .buttonStyle(ControlButtonStyle(selected: viewModel.selectedBrush == .black))
-                Button { viewModel.fillAllPaint() } label: { Text("Fill all").frame(maxWidth: .infinity) }
-                Button { viewModel.clearPaint() } label: { Text("Clear").frame(maxWidth: .infinity) }
+                Button { viewModel.fillAllPaint() } label: { tool("Fill all", height: cell) }
+                Button { viewModel.clearPaint() } label: { tool("Clear", height: cell) }
             }
-            .frame(maxWidth: 120)
             .buttonStyle(ControlButtonStyle())
         }
 
@@ -187,5 +189,9 @@ struct BuilderTabView: View {
                 viewModel.applyCustomPaint(debounced: true)
             }
         }
+    }
+
+    private func tool(_ title: String, height: CGFloat) -> some View {
+        Text(title).minimumScaleFactor(0.7).frame(maxWidth: .infinity, minHeight: height)
     }
 }
