@@ -8,8 +8,9 @@ use bulb_core::{
         parse_text_command, TextAction, TextResult, HELP_TEXT,
     },
     BuiltinPattern, BulbName, BulbState, Command, CustomPattern, CustomStop, DeviceTelemetry,
-    LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw, TransitionMode,
-    VirtualBulb, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN, PALETTE_SWATCHES, PRESET_COUNT,
+    LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw, SleepConfig,
+    TransitionMode, VirtualBulb, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN, PALETTE_SWATCHES,
+    PRESET_COUNT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,8 +116,8 @@ pub enum BulbBackend {
         telemetry: DeviceTelemetry,
         presets: [PresetSlot; PRESET_COUNT],
         identify_until_ms: f64,
-        /// Last confirmed mode and brightness, then edits awaiting an echo.
-        unconfirmed: Vec<(LightMode, u8)>,
+        /// Last confirmed settings, then edits awaiting an echo.
+        unconfirmed: Vec<Settings>,
         edited_ms: f64,
         remote_frame: Option<[Rgbw; LED_COUNT]>,
         remote_frame_ms: f64,
@@ -279,12 +280,13 @@ impl BulbDevice {
         else {
             return;
         };
-        let look = (next.mode, next.brightness);
-        let sent = unconfirmed.iter().position(|edit| *edit == look);
+        let reported = settings(&next);
+        let sent = unconfirmed.iter().position(|edit| *edit == reported);
         match sent.filter(|_| now_ms - *edited_ms < 2000.0) {
             Some(i) => {
                 unconfirmed.drain(..i);
-                if unconfirmed.len() > 1 {
+                // A drag can return to a value it just passed. Either way this is what's on screen.
+                if unconfirmed.last() != Some(&reported) {
                     return;
                 }
             }
@@ -306,7 +308,7 @@ impl BulbDevice {
             ..
         } = &mut self.backend
         {
-            let previous = (state.mode, state.brightness);
+            let previous = settings(state);
             let mut bulb = VirtualBulb::default();
             bulb.state = *state;
             bulb.presets = *presets;
@@ -336,16 +338,29 @@ impl BulbDevice {
                 // Only the bulb knows what this slot holds.
                 unconfirmed.truncate(1);
             }
-            let look = (state.mode, state.brightness);
-            if look != previous {
+            let edited = settings(state);
+            if edited != previous {
                 if unconfirmed.is_empty() {
                     unconfirmed.push(previous);
                 }
-                unconfirmed.push(look);
+                unconfirmed.push(edited);
                 *edited_ms = now_ms;
             }
         }
     }
+}
+
+/// What the sliders and color controls change. Power isn't one of them. The bulb can refuse to
+/// turn on, and that would look like a late echo.
+type Settings = (LightMode, u8, SleepConfig, u16);
+
+fn settings(state: &BulbState) -> Settings {
+    (
+        state.mode,
+        state.brightness,
+        state.sleep,
+        state.power_limit_ma,
+    )
 }
 
 /// Complete client-side application model.
@@ -832,9 +847,17 @@ impl AppModel {
         let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) else {
             return Ok(false);
         };
-        if char_kind == "state" && matches!(dev.backend, BulbBackend::Remote { .. }) {
+        if matches!(char_kind, "state" | "reread")
+            && matches!(dev.backend, BulbBackend::Remote { .. })
+        {
             let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
             let previous = dev.state().mode;
+            // The bridge reads the state again after losing a write. No echo is on its way then.
+            if let ("reread", BulbBackend::Remote { unconfirmed, .. }) =
+                (char_kind, &mut dev.backend)
+            {
+                unconfirmed.clear();
+            }
             dev.receive_state(next, now_ms);
             if dev.state().mode != previous && self.active_id == key {
                 self.open_active_mode();
@@ -1706,6 +1729,28 @@ mod tests {
             notify(&mut m, &echo, 1.0);
             assert_eq!(m.active_state().brightness, 30);
         }
+
+        // The bulb's button still works right after a drag that crossed its own path.
+        let echoes = [60, 100, 60].map(|brightness| {
+            m.dispatch_command(Command::SetBrightness { brightness }, 0.0)
+                .unwrap();
+            snapshot(&m)
+        });
+        notify(&mut m, &echoes[2], 1.0);
+        let mut pressed = m.active_state();
+        pressed.power = false;
+        let mut buf = [0; MAX_PACKET_LEN];
+        let n = encode_state(&pressed, &mut buf).unwrap();
+        notify(&mut m, &buf[..n], 2.0);
+        assert_eq!(m.active_state(), pressed);
+
+        // Once the bridge knows that a write was lost, the bulb's state counts right away.
+        m.dispatch_command(Command::SetBrightness { brightness: 90 }, 3.0)
+            .unwrap();
+        m.on_gatt_notify(TransportKind::Ble, "bulb", "reread", &buf[..n], 4.0)
+            .unwrap();
+        assert_eq!(m.active_state(), pressed);
+        assert!(m.request_overdue_state(3000.0).is_none());
 
         // A lost write can't hide the bulb's real state for long. The first state
         // is held back, so the app has to ask for another.

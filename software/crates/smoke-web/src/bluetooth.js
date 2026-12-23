@@ -193,10 +193,31 @@
     click("btn-device");
     document.querySelector("[data-disconnect]").click();
   };
-  const slide = value => {
-    const slider = element("sl-bri");
+  const slide = (value, id = "sl-bri") => {
+    const slider = element(id);
     slider.value = value;
     slider.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  // The app stops waiting for the bulb after 2 seconds. Don't blame it if the machine was that slow.
+  const checkSince = (start, value, message) => check(value, performance.now() - start < 2000
+    ? message
+    : `The machine stalled, so this may not be the app's fault. ${message}`);
+  // Faster than the bulb can answer. It should get the first and the last step.
+  const drag = async (id, steps, setting) => {
+    const [sent, reported, start] = [writes, reports, performance.now()];
+    const first = hold("write");
+    for (const value of steps) slide(value, id);
+    const second = hold("write");
+    first();
+    await until(() => reports > reported, "The bulb should report the first step");
+    check(setting((await bulb()).state) === steps[0], "The first step should go out right away");
+    const [shown, last] = [element(id).value, steps.at(-1)];
+    checkSince(start, shown === `${last}`, `The ${id} slider jumped back from ${last} to ${shown}`);
+    second();
+    await until(async () => setting((await bulb()).state) === last, `The bulb should get the last ${id} step`);
+    await showsBulb("Red");
+    checkSince(start, writes === sent + 2, `The bulb got ${writes - sent} steps from ${id} instead of 2`);
   };
 
   const tests = {
@@ -204,6 +225,10 @@
       for (const line of ["color indigo", "brightness 40", "sim battery 3700"]) await bulb(line);
       fail("choose", error("NotFoundError", "User cancelled the requestDevice() chooser."));
       connect();
+      const unavailable = error("NotFoundError", "Bluetooth adapter not available.");
+      fail("choose", unavailable);
+      connect();
+      await said(unavailable.message);
       await connected("Indigo");
       await until(async () => (await bulb()).telemetry.clock_synced, "The bulb's clock should be set");
       await changeBulb("sim button");
@@ -222,40 +247,62 @@
       await showsBulb("Red");
     },
 
-    async "drag a slider faster than the bulb can follow"() {
-      const [sent, reported] = [writes, reports];
-      const first = hold("write");
-      for (let value = 200; value >= 60; value -= 10) slide(value);
-      const second = hold("write");
-      first();
-      await until(() => reports > reported, "The bulb should report the first step");
-      check((await bulb()).state.brightness === 200, "The first step should go out right away");
-      check(app().brightness === 60, `The slider jumped back to ${app().brightness}`);
+    async "drag sliders faster than the bulb can follow"() {
+      await drag("sl-bri", [200, 170, 140, 110, 80, 60], state => state.brightness);
+      click("btn-timer");
+      await drag("sl-fade", [100, 200, 300, 400, 500], state => state.sleep.fade_out_secs);
+      click("btn-settings");
+      await drag("sl-power-cap", [440, 430, 420, 410, 400], state => state.power_limit_ma);
+      document.querySelector("dialog[open]").close();
+    },
+
+    async "make other changes while the bulb is busy"() {
+      const sent = writes;
+      const busy = hold("write");
       slide(50);
-      // Steps can be skipped, but not across another change.
       click("swatch-6");
       click("btn-power");
       click("swatch-9");
+      for (const slot of ["slot-0", "slot-1"]) {
+        click("btn-presets");
+        click("save-mode");
+        click(slot);
+      }
       slide(40);
       slide(30);
-      second();
-      await until(() => writes >= sent + 7, "The rest should follow");
+      busy();
+      await until(() => writes >= sent + 7, "The changes should follow");
       await showsBulb("Indigo");
-      const { state } = await bulb();
+      await said("Saved preset 1", "Saved preset 2");
+      const { state, message } = await bulb("presets");
       check(state.power && state.brightness === 30, "The last changes should win");
-      check(writes === sent + 7, "Steps the bulb has no time for should be skipped");
+      check(message.match(/\(bri=50\)/g)?.length === 2, `Both presets should be saved. The bulb has ${message}`);
+      check(writes === sent + 7, "Only the slider step should be skipped");
     },
 
     async "lose a change"() {
-      fail("write", error("NetworkError", "GATT operation failed for unknown reason."));
-      click("btn-power");
-      await said("GATT operation failed for unknown reason.");
+      const lost = error("NetworkError", "GATT operation failed for unknown reason.");
+      const sent = writes;
+      for (const change of [() => click("btn-power"), () => slide(90), () => click("swatch-3")]) {
+        fail("write", lost);
+        change();
+        await said(lost.message);
+        await showsBulb("Indigo");
+      }
+      check(writes === sent, "The app waited 2 seconds and asked for the bulb's state, instead of reading it right away");
+      // Reading the bulb's state must not undo a newer change.
+      fail("write", lost);
+      slide(90);
+      const read = hold("read state");
+      await said(lost.message);
+      const newer = hold("write");
+      slide(120);
+      read();
+      await until(() => !before.has("write"), "The next change should still go out");
+      check(app().brightness === 120, `The slider jumped back to ${app().brightness}`);
+      newer();
       await showsBulb("Indigo");
-      click("btn-power");
-      await until(async () => !(await bulb()).state.power, "The next change should still work");
-      await showsBulb("Off");
-      click("btn-power");
-      await showsBulb("Indigo");
+      check((await bulb()).state.brightness === 120, "The next change should work");
     },
 
     async "drop out with changes waiting, then come back"() {
@@ -287,7 +334,7 @@
       before.set("choose", () => { setTimeout(found); });
       connect();
       await showsBulb("Indigo");
-      await said("Connected to Mantel");
+      await said("Still connecting to Mantel", "Connected to Mantel");
       // It can be busy, and another bulb can be on screen.
       const written = hold("write");
       click("btn-power");
@@ -310,10 +357,12 @@
       connect();
       await said(missing.message);
       check(!link, "A bulb without a characteristic is still connected");
-      before.set("read telemetry", drop);
-      connect();
-      await said("Bluetooth disconnected");
-      check(app().via === "Simulator", "The app shows a bulb that dropped out");
+      for (const moment of ["find state", "read telemetry"]) {
+        before.set(moment, drop);
+        connect();
+        await said("Bluetooth disconnected");
+        check(app().via === "Simulator", "The app shows a bulb that dropped out");
+      }
       // Someone presses the button after the app has read the state.
       before.set("read telemetry", () => changeBulb("sim button"));
       await connected("Off");

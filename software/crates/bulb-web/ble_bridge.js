@@ -18,8 +18,9 @@
   };
 
   // High-rate drag opcodes safe to coalesce when already queued behind an in-flight BLE write:
-  // 0x02 = SetBrightness, 0x03 = SetSolidColor, 0x04 = SetBuiltinPattern, 0x05 = SetCustomPattern
-  const COALESCE_OPCODES = new Set([0x02, 0x03, 0x04, 0x05]);
+  // 0x02 = SetBrightness, 0x03 = SetSolidColor, 0x04 = SetBuiltinPattern, 0x05 = SetCustomPattern,
+  // 0x06 = SetSleepConfig, 0x0E = SetPowerLimit
+  const COALESCE_OPCODES = new Set([0x02, 0x03, 0x04, 0x05, 0x06, 0x0e]);
 
   function isBleSupported() {
     return typeof navigator !== "undefined" && !!navigator.bluetooth;
@@ -77,9 +78,10 @@
         filters: [{ services: [serviceUuid] }],
       });
     } catch (err) {
-      // Closing the chooser is not an error. A connected bulb without one of our
-      // characteristics also gives a NotFoundError, which must be reported.
-      if (!err || err.name !== "NotFoundError") emitBleError(err);
+      // Closing the chooser is not an error. A missing adapter or permission is, but only the
+      // message tells them apart.
+      const closed = err && err.name === "NotFoundError" && /cancel/i.test(err.message);
+      if (!closed) emitBleError(err);
       return;
     }
     const id = device.id || ("ble-" + Math.random().toString(36).slice(2, 8));
@@ -90,6 +92,7 @@
     const existing = bleDevices.get(id);
     if (existing) {
       if (existing.ready) invokeAsync(callbacks.onBleConnected, id, name);
+      else emitBleError("Still connecting to " + name);
       return;
     }
 
@@ -109,7 +112,9 @@
       device.addEventListener(
         "gattserverdisconnected",
         () => {
-          if (closeBle(entry) && entry.ready) invokeAsync(callbacks.onBleDisconnected, id);
+          if (!closeBle(entry)) return;
+          if (entry.ready) invokeAsync(callbacks.onBleDisconnected, id);
+          else emitBleError("Bluetooth disconnected");
         },
         { once: true }
       );
@@ -155,15 +160,15 @@
       try {
         initTelem = dataViewToBytes(await telemChar.readValue());
       } catch (_) {}
-      if (!isOpen(entry)) throw new Error("Bluetooth disconnected");
+      if (!isOpen(entry)) return;
 
       entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
       if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
       if (initTelem) invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
     } catch (err) {
-      closeBle(entry);
-      emitBleError(err);
+      // A disconnect was already reported.
+      if (closeBle(entry)) emitBleError(err);
     }
   }
 
@@ -191,18 +196,20 @@
       try {
         await writeCharacteristic(entry.cmdChar, entry.writeQueue.shift());
       } catch (err) {
-        // The disconnect was already reported.
+        // A disconnect was already reported.
         if (!isOpen(entry)) break;
         failed = true;
         emitBleError(err);
       }
       if (failed && entry.writeQueue.length === 0) {
-        // The app already shows the lost change. Correct it with what the bulb has.
-        failed = false;
+        // The app already shows the lost change. Replace it with what the bulb has.
         try {
           const state = dataViewToBytes(await entry.stateChar.readValue());
-          invokeAsync(callbacks.onBleNotify, entry.id, "state", state);
+          // A change made during the read is newer. Read again after sending it.
+          if (entry.writeQueue.length > 0) continue;
+          invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
         } catch (_) {}
+        failed = false;
       }
     }
     entry.writing = false;
