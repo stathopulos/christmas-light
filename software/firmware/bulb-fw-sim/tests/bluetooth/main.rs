@@ -613,6 +613,38 @@ fn a_tiny_mtu_cannot_crash_the_bulb() {
 }
 
 #[test]
+fn a_connection_that_ends_slowly_does_not_hang_the_bulb() {
+    simulate(|sim| async move {
+        let (stranger, phone) = (sim.client(1), sim.client(2));
+        stranger.connect().await;
+        // Two beginnings in a row make the host stack end the connection, but the stranger is gone
+        // and the controller keeps trying until its timeout.
+        stranger.send_in_parts(&[&[9, 0, 4, 0, 0x12]]);
+        stranger.send_in_parts(&[&[9, 0, 4, 0, 0x12]]);
+        Timer::after(radio::CONNECTION_INTERVAL).await;
+        stranger.vanish();
+        assert_eq!(phone.scan(SECOND * 3).await, None);
+        phone.connect_and_subscribe().await;
+    });
+}
+
+#[test]
+fn a_second_connection_does_not_disturb_the_first() {
+    simulate(|sim| async move {
+        let (phone, stranger) = (sim.client(1), sim.client(2));
+        let bulb = phone.connect_and_subscribe().await;
+        stranger.intrude();
+        Timer::after(SOON).await;
+        assert!(!stranger.is_connected());
+        phone
+            .command(&bulb, Command::SetBrightness { brightness: 9 })
+            .await;
+        phone.disconnect();
+        phone.connect_and_subscribe().await;
+    });
+}
+
+#[test]
 fn a_client_that_takes_no_answers_does_not_hang_the_bulb() {
     simulate(|sim| async move {
         let stranger = sim.client(1);

@@ -39,8 +39,9 @@ pub type SharedApp<H> = Mutex<CriticalSectionRawMutex, FirmwareApp<H>>;
 /// Wakes the BLE peripheral task when advertising should pause, resume, or refresh its local name.
 pub type AdvertisingSignal = Signal<CriticalSectionRawMutex, ()>;
 
-/// Maximum simultaneous BLE connections (1 control app at a time keeps SRAM lean).
-const CONNECTIONS_MAX: usize = 1;
+/// One client at a time, and room for one more connection in order to refuse it. The host stack
+/// hangs for good when a client connects that it has no room for.
+const CONNECTIONS_MAX: usize = 2;
 /// L2CAP channels, besides the fixed ones that every connection has.
 const L2CAP_CHANNELS_MAX: usize = 0;
 /// Time for the controller to stop advertising and report a last connection.
@@ -236,7 +237,11 @@ where
             }
             sync_server_attributes(&server, &device_name_char, app).await;
 
-            handle_connection(&server, &device_name_char, &gatt_conn, app).await;
+            select(
+                handle_connection(&server, &device_name_char, &gatt_conn, app),
+                refuse_others(&mut peripheral),
+            )
+            .await;
 
             {
                 let mut guard = app.lock().await;
@@ -247,6 +252,14 @@ where
 
     join(runner_fut, peripheral_fut).await;
     unreachable!()
+}
+
+/// Turn away every client that connects while another one is being served.
+async fn refuse_others<C: Controller, P: PacketPool>(peripheral: &mut Peripheral<'_, C, P>) {
+    loop {
+        drop(peripheral.try_accept());
+        Timer::after(NOTIFY_INTERVAL).await;
+    }
 }
 
 async fn sync_server_attributes<H: BoardHal>(
@@ -347,13 +360,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                 },
                 _ => {}
             },
-            Either::Second(()) => {
-                notify_at = Instant::now() + NOTIFY_INTERVAL;
-                // The event for this gets lost when too many others came with it.
-                if !conn.raw().is_connected() {
-                    break;
-                }
-            }
+            Either::Second(()) => notify_at = Instant::now() + NOTIFY_INTERVAL,
         }
     }
 }
