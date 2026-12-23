@@ -11,13 +11,13 @@
   },
   "boot": {
     "heap_bytes": 0,
-    "instructions": 828481,
-    "stack_bytes": 7540
+    "instructions": 899694,
+    "stack_bytes": 7620
   },
   "console/pattern": {
-    "heap_bytes": 440,
-    "instructions": 26491,
-    "stack_bytes": 2168
+    "heap_bytes": 464,
+    "instructions": 28572,
+    "stack_bytes": 2200
   },
   "console/state_json": {
     "heap_bytes": 0,
@@ -25,9 +25,9 @@
     "stack_bytes": 1976
   },
   "console/status": {
-    "heap_bytes": 384,
-    "instructions": 14679,
-    "stack_bytes": 1948
+    "heap_bytes": 408,
+    "instructions": 16726,
+    "stack_bytes": 2076
   },
   "frame/aurora": {
     "heap_bytes": 0,
