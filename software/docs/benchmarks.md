@@ -65,8 +65,9 @@ cd firmware
 cargo fw bench
 ```
 
-This builds the current checkout first. It leaves out the image size, which only
-CI can compare because it differs by about 1% between computers.
+This builds the current checkout first. It leaves out the image size, because a
+plain Cargo build differs by about 1% between computers. The Nix build
+[does not](firmware.md#how-builds-stay-identical).
 
 ### On a board
 
