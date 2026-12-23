@@ -17,13 +17,13 @@ use bulb_fw_core::storage::{MIN_STORAGE_BYTES, SAVE_DEBOUNCE_MS};
 use bulb_fw_core::{
     execute_console_line, BoardHal, FirmwareApp, FixedResponse, FlashError, HalError, NorFlash,
     ResetReason, SleepMode, WakeEvent, ADC_SAMPLE_INTERVAL_MS, CONSOLE_RESPONSE_BYTES,
-    LED_FRAME_INTERVAL_MS,
+    LED_FRAME_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 
 use crate::stack;
 
-/// Stack searched below each case. The run panics if a case needs more.
-const STACK_WINDOW: usize = 16 * 1024;
+/// Top of the main stack that is searched after each case. The run panics if a case goes deeper.
+const STACK_WINDOW: usize = 32 * 1024;
 
 /// The most expensive run of one case.
 #[derive(Default)]
@@ -37,7 +37,7 @@ impl Cost {
     fn measure(&mut self, case: &mut dyn FnMut()) {
         critical_section::with(|_| {
             let sp = stack::pointer();
-            let window = sp - STACK_WINDOW;
+            let window = stack::top() - STACK_WINDOW;
             let heap = esp_alloc::HEAP.stats().total_allocated;
             stack::fill(window);
             let start = instructions_retired();
@@ -176,7 +176,11 @@ impl Bench {
 
     /// Plain LED frames of `cmd`, without the once-a-second work.
     fn frames(&mut self, cmd: Command) -> Cost {
-        const FRAMES: u64 = (ADC_SAMPLE_INTERVAL_MS - 1) / LED_FRAME_INTERVAL_MS;
+        const FRAMES: u64 = if ADC_SAMPLE_INTERVAL_MS < TELEMETRY_NOTIFY_INTERVAL_MS {
+            (ADC_SAMPLE_INTERVAL_MS - 1) / LED_FRAME_INTERVAL_MS
+        } else {
+            (TELEMETRY_NOTIFY_INTERVAL_MS - 1) / LED_FRAME_INTERVAL_MS
+        };
         let mut cost = Cost::default();
         self.app.apply_command(cmd, self.now_ms);
         for _ in 0..4 {
@@ -234,6 +238,9 @@ pub fn run(out: &mut impl Write) {
         });
         cost.report(out, &alloc::format!("frame/{}", pattern.slug()));
     }
+
+    // Start over, so that another pattern does not change the results below.
+    let mut bench = Bench::boot();
     let custom = longest_sequence();
     bench
         .frames(Command::SetCustomPattern { custom })
@@ -271,6 +278,7 @@ pub fn run(out: &mut impl Write) {
     cost.report(out, "ble_command");
 
     // Eight saves fill both sectors, so this includes the sector change.
+    bench.app.erase_storage_all().expect("erase the settings");
     let mut cost = Cost::default();
     for _ in 0..8 {
         cost.measure(&mut || {
@@ -329,7 +337,7 @@ pub fn run(out: &mut impl Write) {
     // A large frame can skip the window without writing to it, so search the whole stack once.
     let deepest = stack::deepest(stack::limit());
     assert!(
-        deepest > stack::pointer() - STACK_WINDOW,
+        deepest >= stack::top() - STACK_WINDOW,
         "a benchmark needs more than STACK_WINDOW"
     );
     let _ = writeln!(out, "BENCH end");

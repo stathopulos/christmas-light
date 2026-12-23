@@ -412,17 +412,18 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
         std::thread::sleep(Duration::from_secs(3));
         console.exec("hw perf", 800)
     })();
-    let resumed = match console.exec("hw led resume", 800) {
-        Ok(r) if r.contains("OK led_override=none") => Ok(()),
-        other => Err(format!("`hw led resume` failed: {other:?}")),
-    };
-    let perf = perf.and_then(|response| resumed.map(|()| response));
-    cases.push(perf_check::case(
+    let mut case = perf_check::case(
         "USB-08",
         perf,
         &perf_check::BOARD,
         t0.elapsed().as_millis() as u64,
-    ));
+    );
+    let resumed = console.exec("hw led resume", 800);
+    if !matches!(&resumed, Ok(r) if r.contains("OK led_override=none")) {
+        case.passed = false;
+        case.detail += &format!(", then `hw led resume` failed: {resumed:?}");
+    }
+    cases.push(case);
 
     Ok(TestReport::from_cases(
         "USB Serial/JTAG Hardware Test",

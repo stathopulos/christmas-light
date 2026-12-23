@@ -55,7 +55,8 @@ jobs:
           report="$RUNNER_TEMP/verified-firmware/test-reports/benchmarks.md"
           [[ -f "$report" ]] || exit 0
           cat "$report" >> "$GITHUB_STEP_SUMMARY"
-          changes=$(grep -E '% from|was |not in' "$report" | cut -d '|' -f 3,4,6 || true)
+          # Any new build can shift an instruction count by less than 1%.
+          changes=$(grep -E '[+-][1-9][0-9.]*% from|image .*% from|was |not in' "$report" | cut -d '|' -f 3,4,6 || true)
           if [[ -n "$changes" ]]; then
             changes=${changes//'%'/%25}
             echo "::notice title=Benchmarks that differ from the baseline::${changes//$'\n'/%0A}"

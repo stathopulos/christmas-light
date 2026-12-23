@@ -1,88 +1,88 @@
 {
   "battery_sample": {
     "heap_bytes": 0,
-    "instructions": 214033,
-    "stack_bytes": 1612
+    "instructions": 214061,
+    "stack_bytes": 1564
   },
   "ble_command": {
     "heap_bytes": 0,
-    "instructions": 15264,
+    "instructions": 13824,
     "stack_bytes": 648
   },
   "boot": {
     "heap_bytes": 0,
-    "instructions": 826722,
+    "instructions": 828574,
     "stack_bytes": 9364
   },
   "console/pattern": {
     "heap_bytes": 440,
-    "instructions": 26479,
+    "instructions": 26484,
     "stack_bytes": 2168
   },
   "console/state_json": {
     "heap_bytes": 0,
-    "instructions": 10302,
+    "instructions": 10269,
     "stack_bytes": 1976
   },
   "console/status": {
     "heap_bytes": 384,
-    "instructions": 14495,
+    "instructions": 13776,
     "stack_bytes": 1948
   },
   "frame/aurora": {
     "heap_bytes": 0,
-    "instructions": 7871,
-    "stack_bytes": 616
+    "instructions": 7855,
+    "stack_bytes": 568
   },
   "frame/breathe": {
     "heap_bytes": 0,
-    "instructions": 6841,
-    "stack_bytes": 504
+    "instructions": 6825,
+    "stack_bytes": 456
   },
   "frame/candle": {
     "heap_bytes": 0,
-    "instructions": 7364,
-    "stack_bytes": 504
+    "instructions": 7348,
+    "stack_bytes": 456
   },
   "frame/christmas": {
     "heap_bytes": 0,
-    "instructions": 5950,
-    "stack_bytes": 504
+    "instructions": 5934,
+    "stack_bytes": 456
   },
   "frame/fire": {
     "heap_bytes": 0,
-    "instructions": 7981,
-    "stack_bytes": 632
+    "instructions": 7965,
+    "stack_bytes": 584
   },
   "frame/paint": {
     "heap_bytes": 0,
-    "instructions": 7031,
-    "stack_bytes": 504
+    "instructions": 7012,
+    "stack_bytes": 456
   },
   "frame/rainbow": {
     "heap_bytes": 0,
-    "instructions": 6677,
-    "stack_bytes": 504
+    "instructions": 6661,
+    "stack_bytes": 456
   },
   "frame/sequence": {
     "heap_bytes": 0,
-    "instructions": 9796,
-    "stack_bytes": 504
+    "instructions": 9769,
+    "stack_bytes": 456
   },
   "frame/snowfall": {
     "heap_bytes": 0,
-    "instructions": 6654,
-    "stack_bytes": 572
+    "instructions": 6638,
+    "stack_bytes": 524
   },
   "frame/solid": {
     "heap_bytes": 0,
-    "instructions": 5653,
-    "stack_bytes": 504
+    "instructions": 5637,
+    "stack_bytes": 456
   },
   "frame/twinkle": {
     "heap_bytes": 0,
-    "instructions": 7200,
-    "stack_bytes": 504
+    "instructions": 7184,
+    "stack_bytes": 456
   },
   "image": {
     "flash_bytes": 492128,
@@ -100,7 +100,7 @@
   },
   "save": {
     "heap_bytes": 0,
-    "instructions": 76827,
+    "instructions": 76826,
     "stack_bytes": 4144
   }
 }
