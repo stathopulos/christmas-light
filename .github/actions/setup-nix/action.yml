@@ -18,8 +18,9 @@ runs:
       with:
         primary-key: >-
           nix-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{
-          hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{
-          inputs.dependency-hash || hashFiles('Cargo.lock', 'crates/*/Cargo.toml', 'xtask/Cargo.toml') }}
+          hashFiles('software/flake.lock', 'software/rust-toolchain.toml', 'software/Cargo.toml') }}-${{
+          inputs.dependency-hash || hashFiles('software/Cargo.lock', 'software/crates/*/Cargo.toml', 'software/xtask/Cargo.toml') }}
     - name: Require the committed flake lock
       shell: bash
+      working-directory: software
       run: nix flake metadata --no-update-lock-file > /dev/null

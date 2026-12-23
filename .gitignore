@@ -34,21 +34,3 @@ fp-info-cache
 
 # OS
 .DS_Store
-
-# Rust / Cargo
-/target
-/test-reports
-crates/bulb-web/dist
-*.xcframework
-
-# iOS / Swift
-/.build
-apps/ios/.build
-apps/ios/DerivedData
-apps/ios/build
-*.xcuserdatad
-/apps/ios/Signing.local.xcconfig
-
-# Nix build outputs
-/result
-/result-*

@@ -45,7 +45,7 @@ Do the steps in order. This helps you find assembly faults before you connect a 
 
 ## Step 2: Flash Firmware and Check Serial Console (No Battery, No LED Board)
 
-1. From the repository root, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
+1. From the `software/` directory, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
    ```bash
    nix develop .#firmware
    espflash flash --chip esp32c3 --flash-size 4mb --partition-table result/partitions.csv result/firmware.elf

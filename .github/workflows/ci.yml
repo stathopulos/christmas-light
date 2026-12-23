@@ -4,17 +4,18 @@ on:
   push:
     branches: [main]
     paths-ignore: &unrelated
-      - 'apps/flasher/**'
-      - 'firmware/**'
-      - 'docs/**'
-      - 'img/**'
+      - 'software/apps/flasher/**'
+      - 'software/firmware/**'
+      - 'software/docs/**'
+      - 'software/img/**'
       - 'pcb/**'
       - '*.md'
+      - 'img/**'
       - '.github/workflows/firmware.yml'
       - '.github/workflows/pages.yml'
-      - 'nix/firmware.nix'
-      - 'nix/esp-qemu.nix'
-      - 'nix/flasher.nix'
+      - 'software/nix/firmware.nix'
+      - 'software/nix/esp-qemu.nix'
+      - 'software/nix/flasher.nix'
   pull_request:
     branches: [main]
     paths-ignore: *unrelated
@@ -31,6 +32,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
+
+defaults:
+  run:
+    working-directory: software
 
 jobs:
   rust:
@@ -58,10 +63,10 @@ jobs:
         include:
           - name: XCFramework, Swift tests and iOS app
             task: check-ios
-            artifact: target/bulb-apple.tar.gz
+            artifact: software/target/bulb-apple.tar.gz
           - name: iPhone release IPA
             task: ipa
-            artifact: target/ChristmasBulb-unsigned.ipa
+            artifact: software/target/ChristmasBulb-unsigned.ipa
     runs-on: macos-26
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -72,11 +77,12 @@ jobs:
           cache-bin: false
           # Both jobs build the same Rust targets. Only one needs to save them.
           key: ios-xcode-26.6
+          workspaces: software
           save-if: ${{ matrix.task == 'check-ios' }}
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - run: cargo xtask ${{ matrix.task }}
       - if: matrix.task == 'check-ios'
-        run: tar -czf target/bulb-apple.tar.gz -C apps/ios/Frameworks BulbFFI.xcframework -C "$GITHUB_WORKSPACE/apps/ios/build/CI/Build/Products/Debug-iphonesimulator" ChristmasBulb.app
+        run: tar -czf target/bulb-apple.tar.gz -C apps/ios/Frameworks BulbFFI.xcframework -C "$GITHUB_WORKSPACE/software/apps/ios/build/CI/Build/Products/Debug-iphonesimulator" ChristmasBulb.app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: false
@@ -106,6 +112,7 @@ jobs:
         with:
           cache-bin: false
           key: ${{ matrix.platform }}
+          workspaces: software
       - if: runner.os == 'Linux'
         run: sudo apt-get update
       - if: runner.os == 'Linux'
@@ -131,6 +138,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           archive: false
-          path: target/bulb-${{ matrix.platform }}.tar.gz
+          path: software/target/bulb-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
           retention-days: 14

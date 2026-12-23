@@ -7,7 +7,7 @@ an Apple silicon Mac. CI uses Nix 2.36.1. Enable flakes if your installation
 doesn't already include them. For the current terminal, run
 `export NIX_CONFIG='extra-experimental-features = nix-command flakes'`.
 
-From the repository root, try a simulated bulb without installing a global
+From the `software/` directory, try a simulated bulb without installing a global
 Rust toolchain or connecting hardware.
 
 ```sh
@@ -54,7 +54,7 @@ trunk serve --locked
 ```
 
 Open [localhost:8080](http://127.0.0.1:8080/). To test a deployable build,
-run these commands from the repository root. Set `CHROME` to the browser
+run these commands from the `software/` directory. Set `CHROME` to the browser
 executable if `google-chrome` is unavailable on `PATH`.
 
 ```sh
@@ -77,7 +77,7 @@ nix build .#flasher --out-link result-flasher
 On another system, use the `flash` directory of the `bulb-web`
 [download](#download-builds).
 
-The [Pages workflow](../.github/workflows/pages.yml) serves the controller with
+The [Pages workflow](../../.github/workflows/pages.yml) serves the controller with
 the installer under `flash/` (`nix build .#site`). Before a deploy it verifies
 the firmware and tests the finished site in Chrome for Testing. The test
 exercises [color, sequence and preset controls](controls.md), then installs the
@@ -182,7 +182,7 @@ a simulator and WebSocket build without D-Bus. On Windows use a Visual Studio
 developer shell with MSVC C++ tools and a Windows SDK, then run
 `target\release\bulb.exe`. WSL2 is the Linux option.
 
-The [native CLI jobs](../.github/workflows/ci.yml) use the same Rust release,
+The [native CLI jobs](../../.github/workflows/ci.yml) use the same Rust release,
 remap build paths, smoke-test the executable and normalize archive metadata.
 Changes to the host SDK or linker can affect these builds. The byte comparison
 applies to [firmware](firmware.md#production-images).

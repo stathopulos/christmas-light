@@ -10,7 +10,7 @@
 
 ## Firmware
 
-[Firmware CI](../.github/workflows/firmware.yml) runs these and shows them in
+[Firmware CI](../../.github/workflows/firmware.yml) runs these and shows them in
 the job summary. On x86-64 Linux, `nix run -L .#verify-firmware` does the same.
 
 The [benchmark cases](../firmware/bulb-fw-esp32c3/src/bench.rs) run on the
@@ -101,4 +101,4 @@ update.
 
 [smoke-web](../crates/smoke-web/src/main.rs) lists the size of each file and
 fails above a fixed limit, one for the controller and one for the installer.
-The [Pages workflow](../.github/workflows/pages.yml) runs it.
+The [Pages workflow](../../.github/workflows/pages.yml) runs it.
