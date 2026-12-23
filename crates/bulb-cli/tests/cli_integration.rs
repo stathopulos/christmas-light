@@ -793,3 +793,50 @@ fn cli_clock_sync_sleep_extensions_blank_device_and_watch_edge_cases() {
     assert!(watch_out.contains("Preset: #2"));
     assert!(watch_out.contains("FW: v0.1.0"));
 }
+
+#[test]
+fn cli_accepts_calibrated_hue_and_individually_timed_pastels() {
+    let run = |args: &[&str]| {
+        let mut flags = vec!["--state-file", "none", "--json"];
+        flags.extend(args);
+        let out = run_bulb(&flags);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<TextResult>(&out.stdout)
+            .unwrap()
+            .state
+            .mode
+    };
+    assert_eq!(
+        run(&["color", "hsv", "30", "255", "255", "40"]),
+        LightMode::Solid {
+            color: Rgbw::new(255, 30, 0, 40)
+        }
+    );
+    let mode = run(&[
+        "custom",
+        "sequence",
+        "snap",
+        "1200",
+        "red@400",
+        "blush",
+        "lavender@2500",
+        "speed=116",
+    ]);
+    let LightMode::Custom {
+        custom: bulb_core::CustomPattern::Sequence {
+            stops, len, speed, ..
+        },
+    } = mode
+    else {
+        panic!("expected a sequence");
+    };
+    assert_eq!((len, speed), (3, 116));
+    for (stop, (index, duration)) in stops.iter().zip([(3, 4), (12, 12), (17, 25)]) {
+        assert_eq!(stop.color, bulb_core::PALETTE_SWATCHES[index]);
+        assert_eq!(stop.duration_ds, duration);
+    }
+}

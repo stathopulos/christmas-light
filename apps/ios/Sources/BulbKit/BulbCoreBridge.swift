@@ -206,6 +206,21 @@ public enum BulbCoreBridge {
         )
     }
 
+    static func pickerRGB(_ color: Rgbw) -> (r: Double, g: Double, b: Double) {
+        let packed = bulb_picker_preview(color.r, color.g, color.b, color.w)
+        return (Double(packed >> 16) / 255, Double(packed >> 8 & 255) / 255, Double(packed & 255) / 255)
+    }
+
+    static func pickerHSV(_ color: Rgbw) -> PickerHSV {
+        let packed = bulb_rgb_to_hsv(color.r, color.g, color.b)
+        return PickerHSV(h: UInt16(packed >> 16), s: UInt8(packed >> 8 & 255), v: UInt8(packed & 255))
+    }
+
+    static func pickerColor(_ hsv: PickerHSV, white: UInt8) -> Rgbw {
+        let packed = bulb_hsv_to_rgb(hsv.h, hsv.s, hsv.v)
+        return Rgbw(r: UInt8(packed >> 16), g: UInt8(packed >> 8 & 255), b: UInt8(packed & 255), w: white)
+    }
+
     /// Convert a color temperature in Kelvin (`1800...6500`) to `Rgbw` via Rust.
     public static func kelvinToRgbw(_ kelvin: UInt16) -> Rgbw {
         var raw = [UInt8](repeating: 0, count: 4)
@@ -215,12 +230,12 @@ public enum BulbCoreBridge {
         return Rgbw(r: raw[0], g: raw[1], b: raw[2], w: raw[3])
     }
 
-    /// Fetch the 12 curated festive palette swatches directly from Rust `PALETTE_SWATCHES`.
+    /// Fetch the curated festive palette swatches directly from Rust `PALETTE_SWATCHES`.
     public static func paletteSwatches() -> [Rgbw] {
         guard let json = takeOwnedString(bulb_palette_swatches_json()),
-              let decoded = try? decodeJSON([Rgbw].self, from: json)
+              let decoded = try? decodeJSON([Rgbw].self, from: json), decoded.count == 18
         else {
-            return [.warmWhite, .coolWhite]
+            return Array(repeating: .warmWhite, count: 18)
         }
         return decoded
     }

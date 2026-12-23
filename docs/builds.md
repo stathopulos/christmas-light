@@ -64,7 +64,7 @@ nix run .#smoke-web -- result-web
 
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 The [Pages workflow](../.github/workflows/pages.yml) builds once, loads that
-bundle in Chrome for Testing and checks for the app canvas. Only successful
+bundle in Chrome for Testing and exercises [color, sequence and preset controls](controls.md). Only successful
 runs on `main` can deploy the tested directory. Browser execution happens
 outside the Nix build sandbox.
 

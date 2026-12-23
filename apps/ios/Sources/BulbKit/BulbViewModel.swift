@@ -85,36 +85,32 @@ public final class BulbViewModel: ObservableObject {
     @Published public var lastError: String?
 
     // Independent drafts for color and white light.
-    @Published public var selectedHue: Double = 22.0 / 360.0
-    @Published public var selectedSat: Double = 220.0 / 255.0
-    @Published public var colorWhiteMix: UInt8 = 0
-    @Published public var selectedKelvin: Double = 2800
-    @Published public var whiteModeWhiteCh: UInt8 = 255
+    @Published public var solidDraft = Rgbw(r: 255, g: 30, b: 0)
+    @Published public var whiteDraft = Rgbw.warmWhite
+    public var selectedKelvin: Double { Double(whiteDraft.whiteTemperature ?? 3000) }
+    public var whiteModeWhiteCh: UInt8 { whiteDraft.w }
     @Published public var paletteSwatches: [Rgbw]
 
     // Custom Pattern Builder draft state
     @Published public var builderSubmode: BuilderSubmode = .sequence
-    @Published public var sequenceStops: [CustomStop] = [
-        CustomStop(color: Rgbw(r: 255, g: 24, b: 16, w: 0), durationDs: 16),
-        CustomStop(color: Rgbw(r: 255, g: 190, b: 10, w: 40), durationDs: 16),
-        CustomStop(color: Rgbw(r: 12, g: 230, b: 36, w: 0), durationDs: 16),
-    ]
+    @Published public var sequenceStops: [CustomStop] = []
     @Published public var selectedStopIndex: Int = 0
     @Published public var sequenceTransition: TransitionMode = .fade
-    @Published public var sequenceSpeed: UInt8 = 128
+    @Published public var sequenceSpeed: UInt8 = 116
 
-    @Published public var paintLeds: [Rgbw] = (0..<BulbHardware.ledCount).map { index in
-        if index == BulbHardware.centerLedIndex { return Rgbw(r: 255, g: 190, b: 10, w: 40) }
-        return index.isMultiple(of: 2) ? Rgbw(r: 255, g: 24, b: 16) : Rgbw(r: 12, g: 230, b: 36)
-    }
+    @Published public var paintLeds: [Rgbw] = []
     @Published public var paintMotion: PaintMotion = .shimmer
     @Published public var paintSpeed: UInt8 = 128
-    @Published public var selectedBrush: Rgbw = Rgbw(r: 255, g: 24, b: 16, w: 0)
+    @Published public var selectedBrush: Rgbw = Rgbw(r: 255, g: 0, b: 0)
 
     // Debounce & animation clock
     private let clockStart = Date()
     private var connectionTask: Task<Void, Never>?
     private var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
+    /// Last confirmed mode, then edits awaiting an echo.
+    private var unconfirmed: [LightMode] = []
+    private var lastEdit = Date.distantPast
+    private var lastStateRequest = Date.distantPast
     private let debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
     @Published private var localIdentifyUntil: Date?
     private var localFadeStart: Date?
@@ -134,7 +130,14 @@ public final class BulbViewModel: ObservableObject {
         self.telemetry = (try? initialBulb?.telemetry()) ?? DeviceTelemetry()
         self.presets = (try? initialBulb?.presets()) ?? Self.fallbackPresets()
         self.paletteSwatches = BulbCoreBridge.paletteSwatches()
+        if case let .sequence(stops, len, _, _) = CustomPattern.defaultSequence() {
+            self.sequenceStops = Array(stops.prefix(Int(len)))
+        }
+        if case let .paint3x3(leds, _, _) = CustomPattern.defaultPaint3x3() {
+            self.paintLeds = leds
+        }
         self.simDevices = sim.devices
+        self.unconfirmed = [state.mode]
 
         wireTransportCallbacks()
     }
@@ -203,6 +206,13 @@ public final class BulbViewModel: ObservableObject {
 
     private func applyIncomingTelemetry(_ next: DeviceTelemetry) {
         self.telemetry = next
+        // The bulb only reports changes. Ask again when an edit's echo never came.
+        // Each request also returns telemetry, so space them out.
+        let now = Date()
+        if unconfirmed.count > 1, now.timeIntervalSince(lastEdit) >= 2, now.timeIntervalSince(lastStateRequest) >= 0.5 {
+            lastStateRequest = now
+            sendCommand(.requestState)
+        }
         if next.isSleeping || (state.power && next.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
             clearLocalFade()
         }
@@ -218,6 +228,15 @@ public final class BulbViewModel: ObservableObject {
             merged.mode = state.mode
             merged.activePreset = state.activePreset
         }
+        // Echoes arrive in order and can lag behind quick edits. Keep the newest
+        // until the bulb confirms it. Follow a mode this app didn't send, or any
+        // mode once an echo is long overdue because its write was lost.
+        if Date().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: next.mode) {
+            unconfirmed.removeFirst(index)
+            if unconfirmed.count > 1 { merged = state }
+        } else {
+            unconfirmed = [next.mode]
+        }
         let modeChanged = merged.mode != state.mode
         self.state = merged
         if !merged.power || (merged.power && !telemetry.isSleeping && telemetry.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
@@ -231,16 +250,12 @@ public final class BulbViewModel: ObservableObject {
     private func openActiveMode() {
         switch state.mode {
         case let .solid(color):
-            if let temperature = color.whiteTemperature {
+            if color.whiteTemperature != nil {
                 selectedTab = .white
-                selectedKelvin = Double(temperature)
-                whiteModeWhiteCh = color.w
+                whiteDraft = color
             } else {
                 selectedTab = .color
-                let hsv = color.toHSV()
-                if hsv.saturation > 0 { selectedHue = hsv.hue }
-                selectedSat = hsv.saturation
-                colorWhiteMix = color.w
+                solidDraft = color
             }
         case .builtin:
             selectedTab = .patterns
@@ -359,11 +374,13 @@ public final class BulbViewModel: ObservableObject {
         if let key = debounceKey {
             pendingWrites.removeValue(forKey: key)?.task.cancel()
         }
+        if debounceKey == nil { trackEdits(writes) }
         let task = Task { [weak self] in
             if let key = debounceKey {
                 try? await Task.sleep(nanoseconds: self?.debounceNanoseconds ?? 55_000_000)
                 guard !Task.isCancelled else { return }
                 self?.pendingWrites[key] = nil
+                self?.trackEdits(writes)
             }
             await self?.dispatchGatt(writes, kind: kind, id: id)
         }
@@ -374,7 +391,34 @@ public final class BulbViewModel: ObservableObject {
 
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     public func sendCommandNow(_ command: BulbCommand) async {
-        await dispatchGatt(orderedWrites(for: command), kind: activeTransportKind, id: activeDeviceId)
+        let writes = orderedWrites(for: command)
+        trackEdits(writes)
+        await dispatchGatt(writes, kind: activeTransportKind, id: activeDeviceId)
+    }
+
+    private func trackEdits(_ writes: [BulbCommand]) {
+        for command in writes {
+            let mode: LightMode
+            var recall = false
+            switch command {
+            case let .setSolidColor(color): mode = .solid(color: color)
+            case let .setBuiltinPattern(pattern, params): mode = .builtin(pattern: pattern, params: params)
+            case let .setCustomPattern(custom): mode = .custom(custom: custom)
+            case let .recallPreset(slot):
+                guard presets.indices.contains(Int(slot)), presets[Int(slot)].occupied else {
+                    // Only the bulb knows what this slot holds.
+                    unconfirmed = Array(unconfirmed.prefix(1))
+                    continue
+                }
+                mode = presets[Int(slot)].mode
+                recall = true // It can change brightness while keeping the mode.
+            default: continue
+            }
+            if recall || unconfirmed.last != mode {
+                unconfirmed.append(mode)
+                lastEdit = Date()
+            }
+        }
     }
 
     private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String) async {
@@ -425,6 +469,8 @@ public final class BulbViewModel: ObservableObject {
 
     public func setSolidColor(_ color: Rgbw, debounced: Bool = false) {
         clearLocalFade()
+        if selectedTab != .white { solidDraft = color }
+        if selectedTab == .white || color.whiteTemperature != nil { whiteDraft = color }
         state.mode = .solid(color: color)
         state.activePreset = nil
         state.power = true
@@ -432,56 +478,15 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setSolidColor(color: color), debounceKey: debounced ? "color" : nil)
     }
 
-    /// Update Color sub-mode Hue & Saturation directly without touching `colorWhiteMix`.
-    public func setColorHS(hue: Double, saturation: Double, debounced: Bool = true) {
-        selectedTab = .color
-        selectedHue = ((hue.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0)
-        selectedSat = min(max(saturation, 0.0), 1.0)
-        let color = Rgbw.fromHSV(hue: selectedHue, saturation: selectedSat, value: 1.0, white: colorWhiteMix)
-        setSolidColor(color, debounced: debounced)
-    }
-
     public func setKelvin(_ kelvin: UInt16, debounced: Bool = true) {
         selectedTab = .white
-        selectedKelvin = Double(min(max(kelvin, 1800), 6500))
-        let color = BulbCoreBridge.kelvinToRgbw(UInt16(selectedKelvin.rounded()))
-        whiteModeWhiteCh = color.w
-        setSolidColor(color, debounced: debounced)
+        setSolidColor(BulbCoreBridge.kelvinToRgbw(kelvin), debounced: debounced)
     }
 
-    /// Keep the exact RGB bytes from a preset or board when adjusting only W.
     public func setWhiteChannel(_ white: UInt8, debounced: Bool = true) {
-        let temperature = selectedTab == .white
-        if temperature { whiteModeWhiteCh = white } else { colorWhiteMix = white }
-        var color: Rgbw
-        if case let .solid(active) = state.mode,
-           (active.whiteTemperature != nil) == temperature || (!temperature && (active.r, active.g, active.b) == (0, 0, 0)) {
-            color = active
-        } else if temperature {
-            color = BulbCoreBridge.kelvinToRgbw(UInt16(selectedKelvin.rounded()))
-        } else {
-            color = Rgbw.fromHSV(hue: selectedHue, saturation: selectedSat)
-        }
+        var color = selectedTab == .white ? whiteDraft : solidDraft
         color.w = white
         setSolidColor(color, debounced: debounced)
-    }
-
-    /// Select one of the 12 curated swatches cleanly.
-    public func selectSwatch(_ swatch: Rgbw, index: Int) {
-        if index < 3 {
-            selectedTab = .white
-            selectedKelvin = index == 0 ? 2400 : (index == 1 ? 3000 : 6000)
-            whiteModeWhiteCh = swatch.w
-        } else {
-            selectedTab = .color
-            let hsv = swatch.toHSV()
-            if hsv.saturation > 0.02 {
-                selectedHue = hsv.hue
-            }
-            selectedSat = hsv.saturation
-            colorWhiteMix = swatch.w
-        }
-        setSolidColor(swatch, debounced: false)
     }
 
     // MARK: Built-in Patterns
@@ -535,12 +540,49 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func addSequenceStop(color: Rgbw? = nil) {
-        guard sequenceStops.count < BulbHardware.maxCustomStops else { return }
-        let nextColor = color ?? paletteSwatches[sequenceStops.count % paletteSwatches.count]
-        let dur = sequenceStops.last?.durationDs ?? 16
+        guard sequenceStops.count < BulbHardware.maxCustomStops, sequenceStops.indices.contains(selectedStopIndex) else { return }
+        let nextColor = color ?? paletteSwatches[12 + sequenceStops.count % 6]
+        let dur = sequenceStops[selectedStopIndex].durationDs
         sequenceStops.append(CustomStop(color: nextColor, durationDs: dur))
         selectedStopIndex = sequenceStops.count - 1
         applyCustomSequence()
+    }
+
+    public func matchStepLengths() {
+        guard sequenceStops.indices.contains(selectedStopIndex) else { return }
+        let length = sequenceStops[selectedStopIndex].durationDs
+        for index in sequenceStops.indices { sequenceStops[index].durationDs = length }
+        applyCustomSequence()
+    }
+
+    public func duplicateSequenceStop() {
+        guard sequenceStops.count < BulbHardware.maxCustomStops, sequenceStops.indices.contains(selectedStopIndex) else { return }
+        sequenceStops.insert(sequenceStops[selectedStopIndex], at: selectedStopIndex + 1)
+        selectedStopIndex += 1
+        applyCustomSequence()
+    }
+
+    public func moveSequenceStop(by offset: Int) {
+        let next = selectedStopIndex + offset
+        guard sequenceStops.indices.contains(next), sequenceStops.indices.contains(selectedStopIndex) else { return }
+        sequenceStops.swapAt(selectedStopIndex, next)
+        selectedStopIndex = next
+        applyCustomSequence()
+    }
+
+    var sequenceRate: Double { (24 + 2 * Double(sequenceSpeed)) / 256 }
+    var loopSeconds: Double {
+        sequenceStops.reduce(0.0) { $0 + Double(max(1, $1.durationDs)) } / 10 / sequenceRate
+    }
+
+    /// Base beat on the preview clock, before Ripple and Sparkle offset individual LEDs.
+    func previewStep(at date: Date) -> Int? {
+        guard !sequenceStops.isEmpty else { return nil }
+        var position = max(0, date.timeIntervalSince(clockStart)).truncatingRemainder(dividingBy: loopSeconds) * sequenceRate * 10
+        return sequenceStops.firstIndex { stop in
+            position -= Double(max(1, stop.durationDs))
+            return position < 0
+        }
     }
 
     public func removeSequenceStop(at index: Int) {
@@ -550,10 +592,10 @@ public final class BulbViewModel: ObservableObject {
         applyCustomSequence()
     }
 
-    public func updateSelectedStopColor(_ color: Rgbw) {
+    public func updateSelectedStopColor(_ color: Rgbw, debounced: Bool = false) {
         guard sequenceStops.indices.contains(selectedStopIndex) else { return }
         sequenceStops[selectedStopIndex].color = color
-        applyCustomSequence()
+        applyCustomSequence(debounced: debounced)
     }
 
     public func updateSelectedStopDuration(ds: UInt16, debounced: Bool = true) {
@@ -715,6 +757,7 @@ public final class BulbViewModel: ObservableObject {
         consoleHistory.removeAll()
         activeTransportKind = .simulator
         activeDeviceId = id
+        unconfirmed = []
         do {
             try simTransport.connect(deviceId: id)
             localIdentifyUntil = nil
@@ -759,6 +802,7 @@ public final class BulbViewModel: ObservableObject {
             state = wsTransport.cachedState(for: id) ?? BulbState(name: "Simulator hub")
             telemetry = wsTransport.cachedTelemetry(for: id) ?? DeviceTelemetry()
         }
+        unconfirmed = [state.mode]
         openActiveMode()
         lastError = nil
     }

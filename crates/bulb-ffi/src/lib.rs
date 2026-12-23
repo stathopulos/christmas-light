@@ -384,6 +384,27 @@ pub unsafe extern "C" fn bulb_rgbw_to_srgb_preview(r: u8, g: u8, b: u8, w: u8, o
     });
 }
 
+/// Convert the picker hue to RGB drive levels, packed as 0x00RRGGBB.
+#[no_mangle]
+pub extern "C" fn bulb_hsv_to_rgb(h: u16, s: u8, v: u8) -> u32 {
+    let Rgbw { r, g, b, .. } = Rgbw::from_bulb_hsv(h, s, v);
+    u32::from_be_bytes([0, r, g, b])
+}
+
+/// Read back picker HSV, packed as 0xHHHHSSVV.
+#[no_mangle]
+pub extern "C" fn bulb_rgb_to_hsv(r: u8, g: u8, b: u8) -> u32 {
+    let hsv = Rgbw::rgb(r, g, b).bulb_hsv();
+    (u32::from(hsv.h) << 16) | (u32::from(hsv.s) << 8) | u32::from(hsv.v)
+}
+
+/// Approximate swatch color, packed as 0x00RRGGBB.
+#[no_mangle]
+pub extern "C" fn bulb_picker_preview(r: u8, g: u8, b: u8, w: u8) -> u32 {
+    let (r, g, b) = Rgbw::new(r, g, b, w).picker_preview();
+    u32::from_be_bytes([0, r, g, b])
+}
+
 /// Convert color temperature in Kelvin (`1800..=6500`) to `[r, g, b, w]` in `out_rgbw_4`.
 ///
 /// # Safety
@@ -403,7 +424,7 @@ pub unsafe extern "C" fn bulb_kelvin_to_rgbw(kelvin: u16, out_rgbw_4: *mut u8) {
     });
 }
 
-/// Return a newly allocated JSON array of the 12 curated `PALETTE_SWATCHES` `Rgbw` structs.
+/// Return a newly allocated JSON array of the curated `PALETTE_SWATCHES` `Rgbw` structs.
 #[no_mangle]
 pub extern "C" fn bulb_palette_swatches_json() -> *mut c_char {
     ffi_guard_ptr(|| json_to_c_ptr!(&PALETTE_SWATCHES))
@@ -969,7 +990,7 @@ mod tests {
         // Palette swatches JSON
         let swatches_json = unsafe { take_owned_c_string(bulb_palette_swatches_json()) };
         let swatches: Vec<Rgbw> = serde_json::from_str(&swatches_json).unwrap();
-        assert_eq!(swatches.len(), 12);
+        assert_eq!(swatches.len(), 18);
         assert_eq!(swatches.as_slice(), &PALETTE_SWATCHES);
 
         // Default pattern params for every valid pattern + invalid pattern ID

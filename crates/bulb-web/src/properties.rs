@@ -141,7 +141,7 @@ proptest! {
         let listing = WsServerMessage::Devices {
             devices: vec![WsDeviceSnapshot::from_virtual_bulb("sim-9", &bulb)],
         };
-        prop_assert_eq!(app.on_ws_devices_json(&serde_json::to_string(&listing).unwrap()), Ok(1));
+        prop_assert_eq!(app.on_ws_devices_json(&serde_json::to_string(&listing).unwrap(), 0.0), Ok(1));
         prop_assert_eq!(&app.active_id, "ws:sim-9");
         prop_assert_eq!(app.active_state(), bulb.state);
         prop_assert_eq!(app.active_telemetry(), bulb.telemetry());
@@ -150,7 +150,7 @@ proptest! {
         bulb.state = line.state;
         let result = execute_text_on_sim(&mut bulb, &line.text).unwrap();
         let reply = WsServerMessage::TextResult { device_id: "sim-9".into(), result };
-        app.on_ws_text_result_json(&serde_json::to_string(&reply).unwrap());
+        app.on_ws_text_result_json(&serde_json::to_string(&reply).unwrap(), 0.0);
         prop_assert_eq!(app.active_state(), bulb.state);
         prop_assert_eq!(app.active_telemetry(), bulb.telemetry());
     }
@@ -227,7 +227,7 @@ proptest! {
                         WsDeviceSnapshot::from_virtual_bulb(format!("s{id}"), &VirtualBulb::default())
                     });
                     let listing = WsServerMessage::Devices { devices: devices.collect() };
-                    app.on_ws_devices_json(&serde_json::to_string(&listing).unwrap()).unwrap();
+                    app.on_ws_devices_json(&serde_json::to_string(&listing).unwrap(), 0.0).unwrap();
                 }
                 Event::Select(index) => {
                     let id = index.get(&app.devices).id.clone();
