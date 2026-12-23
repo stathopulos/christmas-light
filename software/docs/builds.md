@@ -170,6 +170,9 @@ cases with `PROPTEST_CASES=5000 cargo nextest run --workspace` here and in
 for both workspaces. Start there when adding a command, field or mode. The
 Swift copy is in
 [ProtocolPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ProtocolPropertyTests.swift).
+[ViewModelPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ViewModelPropertyTests.swift)
+checks that what the iPhone app shows after a tap is what the bulb then does.
+For more cases there, use `BULB_TEST_CASES=2000 swift test --package-path apps/ios`.
 
 A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the

@@ -114,6 +114,23 @@ char *bulb_palette_swatches_json(void);
 char *bulb_default_pattern_params_json(uint8_t pattern_id);
 
 /* =========================================================================
+ * Command Preview
+ * ========================================================================= */
+
+/* Apply raw BLE GATT command bytes to a JSON `BulbSnapshot`, to show their
+ * effect before the bulb reports it. The snapshot holds the bulb's last
+ * `state`, `telemetry` and `presets`, and `fade_until_ms`, `fade_total_ms` and
+ * `identify_until_ms` on the caller's own clock (0 when not running).
+ * Returns a newly allocated JSON `BulbSnapshot` (free with `bulb_string_free`),
+ * or NULL on invalid input. */
+char *bulb_snapshot_apply_json(
+    const char *snapshot_json,
+    uint64_t now_ms,
+    const uint8_t *data,
+    size_t len
+);
+
+/* =========================================================================
  * Opaque Virtual Bulb Simulator (`BulbSim`)
  * ========================================================================= */
 
@@ -146,9 +163,6 @@ int32_t bulb_sim_render_frame(
     uint8_t out_rgbw_36[36]
 );
 
-/* Current sleep fade multiplier (0 = dark, 255 = full). */
-int32_t bulb_sim_fade_scale(const BulbSim *sim);
-
 /* Advance simulator clock, sleep timer, fade-out, schedule, and battery model. */
 void bulb_sim_tick(BulbSim *sim, uint64_t delta_ms);
 
@@ -172,6 +186,10 @@ char *bulb_sim_telemetry_json(const BulbSim *sim);
 /* Return a newly allocated JSON array string of the simulator's 8 `PresetSlot`s
  * (free with `bulb_string_free`), or NULL if `sim` is NULL. */
 char *bulb_sim_presets_json(const BulbSim *sim);
+
+/* Return a newly allocated JSON `BulbSnapshot` of the simulator, with times
+ * relative to `now_ms` (free with `bulb_string_free`), or NULL if `sim` is NULL. */
+char *bulb_sim_snapshot_json(const BulbSim *sim, uint64_t now_ms);
 
 /* Execute a shared `bulb_core::text_cmd` line against the simulator.
  * Returns a newly allocated JSON string of `TextResult` (with `ok: false` and

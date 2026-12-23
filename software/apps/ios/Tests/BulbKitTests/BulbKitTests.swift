@@ -301,7 +301,7 @@ final class BulbKitTests: XCTestCase {
 
         vm.savePreset(7)
         try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(vm.simTransport.readPresets()?[7].mode, vm.state.mode)
+        XCTAssertEqual(try vm.simTransport.bulb()?.presets()[7].mode, vm.state.mode)
         XCTAssertEqual(vm.state.activePreset, 7)
 
         // Switching pattern during a local fade-out clears the fade overlay cleanly
@@ -447,10 +447,47 @@ final class BulbKitTests: XCTestCase {
     @MainActor
     func testTimerFadeMatchesSimulatedFrame() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
+        let now = Date()
+        vm.now = { now }
         await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 10)))
         vm.simTransport.stepTick(deltaMs: 65_000)
         let bulb = try XCTUnwrap(vm.simTransport.bulb())
-        XCTAssertEqual(vm.renderFrame(), bulb.renderFrame(timeMs: 65_000))
+        XCTAssertEqual(vm.renderFrame(at: now), bulb.renderFrame(timeMs: 65_000))
+    }
+
+    @MainActor
+    func testEchoesFollowBrightnessAndRepeatedPresets() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        // A late echo of the first level must not undo the second.
+        vm.setBrightness(40, debounced: false)
+        let late = vm.state
+        vm.setBrightness(90, debounced: false)
+        vm.simTransport.onStateUpdate?(late)
+        XCTAssertEqual(vm.state.brightness, 90)
+
+        // Tapping a preset twice must not hide what someone else does next.
+        vm.recallPreset(1)
+        vm.recallPreset(1)
+        try await Task.sleep(for: .milliseconds(20))
+        _ = await vm.runTextCommand("brightness 10%")
+        XCTAssertEqual(vm.state.brightness, 26)
+    }
+
+    @MainActor
+    func testDragOnASleepingBulbIgnoresReportsFromBeforeIt() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        await vm.sendCommandNow(.sleepNow(fadeOutSecs: 0))
+        vm.setKelvin(3000)
+        vm.simTransport.stepTick(deltaMs: 250) // Reports a bulb that is still asleep.
+        XCTAssertTrue(vm.state.power)
+        XCTAssertFalse(vm.telemetry.isSleeping)
+        XCTAssertNotEqual(vm.renderFrame()[0], .black)
+
+        // Only the last value of a drag is sent, and zero doesn't wake the bulb.
+        vm.selectSimDevice("sim-1")
+        vm.setBrightness(80)
+        vm.setBrightness(0)
+        XCTAssertTrue(vm.telemetry.isSleeping)
     }
 
     func testFfiErrorHandlingAndHexCodec() {

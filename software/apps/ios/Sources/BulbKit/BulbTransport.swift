@@ -80,7 +80,6 @@ public protocol BulbTransport: AnyObject {
     func readState() async throws -> BulbState
     func readTelemetry() async throws -> DeviceTelemetry
     func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw]
-    func readPresets() async -> [PresetSlot]?
     func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult
 }
 
@@ -246,11 +245,6 @@ public final class SimBulbTransport: BulbTransport {
         }
         return (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
             ?? Array(repeating: .black, count: BulbHardware.ledCount)
-    }
-
-    public func readPresets() -> [PresetSlot]? {
-        guard let target = bulb() else { return nil }
-        return try? target.presets()
     }
 
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
@@ -501,10 +495,6 @@ public final class CoreBluetoothTransport: NSObject, BulbTransport {
         (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
             ?? latestFrame
             ?? Array(repeating: .black, count: BulbHardware.ledCount)
-    }
-
-    public func readPresets() async -> [PresetSlot]? {
-        nil
     }
 
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
@@ -1017,16 +1007,19 @@ public final class WsSimTransport: BulbTransport {
     }
 
     public func writeGattCommand(_ bytes: Data) async throws {
-        guard isConnected else {
+        guard isConnected, let socketTask else {
             throw BulbTransportError.notConnected
         }
         let deviceId = activeDeviceId ?? devices.first?.id ?? "sim-1"
         activeDeviceId = deviceId
-        try await sendJSON([
+        let message = try Self.message([
             "type": "gatt_write",
             "device_id": deviceId,
             "hex": BulbCoreBridge.dataToHex(bytes),
         ])
+        // Awaiting the send would let the next tap's write overtake this one.
+        // The receive loop notices when the socket breaks.
+        socketTask.send(message) { _ in }
     }
 
     public func readState() async throws -> BulbState {
@@ -1048,10 +1041,6 @@ public final class WsSimTransport: BulbTransport {
     public func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw] {
         (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
             ?? Array(repeating: .black, count: BulbHardware.ledCount)
-    }
-
-    public func readPresets() async -> [PresetSlot]? {
-        nil
     }
 
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
@@ -1142,11 +1131,15 @@ public final class WsSimTransport: BulbTransport {
         guard let socketTask else {
             throw BulbTransportError.notConnected
         }
+        try await socketTask.send(Self.message(payload))
+    }
+
+    private static func message(_ payload: [String: String]) throws -> URLSessionWebSocketTask.Message {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
         guard let text = String(data: data, encoding: .utf8) else {
             throw BulbTransportError.webSocketError("UTF-8 encoding failed")
         }
-        try await socketTask.send(.string(text))
+        return .string(text)
     }
 
     private func startReceiveLoop(task: URLSessionWebSocketTask) {
