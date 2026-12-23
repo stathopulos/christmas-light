@@ -108,19 +108,25 @@ version = "0.1.0"
 name = "bulb-fw-core"
 version = "0.1.0"
 dependencies = [
+ "bt-hci",
  "bulb-core",
+ "embassy-futures",
+ "embassy-sync 0.8.0",
+ "embassy-time",
+ "heapless",
+ "log",
+ "static_cell",
+ "trouble-host",
 ]
 
 [[package]]
 name = "bulb-fw-esp32c3"
 version = "0.1.0"
 dependencies = [
- "bt-hci",
  "bulb-core",
  "bulb-fw-core",
  "critical-section",
  "embassy-executor",
- "embassy-futures",
  "embassy-sync 0.8.0",
  "embassy-time",
  "esp-alloc",
@@ -130,11 +136,9 @@ dependencies = [
  "esp-println",
  "esp-radio",
  "esp-rtos",
- "heapless",
  "log",
  "nb 1.1.0",
  "static_cell",
- "trouble-host",
 ]
 
 [[package]]

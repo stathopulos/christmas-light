@@ -1,4 +1,6 @@
-//! BLE 5.0 GATT Peripheral Server built on `esp-radio` + `trouble-host`.
+//! BLE 5.0 GATT Peripheral Server built on `trouble-host`.
+//!
+//! The board runs it on `esp-radio`. The tests in `bulb-fw-sim` run it on a virtual controller.
 //!
 //! Exposes the exact `bulb-core` GATT service and characteristics:
 //! - Service:   `c1050001-b01b-4c48-9a54-786d61730001`
@@ -7,19 +9,27 @@
 //! - Telemetry: `c1050004-b01b-4c48-9a54-786d61730001` (Read, Notify, `23 B`)
 //! - Frame:     `c1050005-b01b-4c48-9a54-786d61730001` (Read, Notify, `36 B`)
 //!
-//! Legacy Advertising carries AD Flags + 128-bit Service UUID (`bulb_fw_core::build_adv_data`),
-//! and Scan Response carries the live `BulbName` (`bulb_fw_core::build_scan_response`).
+//! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
+//! and Scan Response carries the live `BulbName` (`build_scan_response`).
 
+use bt_hci::{transport::Transport, FromHciBytesError};
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
-use bulb_fw_core::{build_adv_data, build_scan_response};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use esp_radio::ble::controller::BleConnector;
 use heapless::Vec;
 use trouble_host::prelude::*;
 
-use crate::{SharedApp, BLE_ADV_CTRL};
+use crate::{build_adv_data, build_scan_response, BoardHal, FirmwareApp, StepOutcome};
+
+/// Firmware runtime shared by the core loop, BLE GATT and console.
+pub type SharedApp<H> = Mutex<CriticalSectionRawMutex, FirmwareApp<H>>;
+
+/// Wakes the BLE peripheral task when advertising should pause, resume, or refresh its local name.
+pub type AdvertisingSignal = Signal<CriticalSectionRawMutex, ()>;
 
 /// Maximum simultaneous BLE connections (1 control app at a time keeps SRAM lean).
 const CONNECTIONS_MAX: usize = 1;
@@ -50,12 +60,35 @@ struct BulbService {
     frame: Vec<u8, 36>,
 }
 
+/// Signal the BLE peripheral task if this firmware step changed what it should advertise.
+/// `was_allowed` is the caller's record of the last answer and starts out `true`.
+pub fn signal_advertising<H: BoardHal>(
+    app: &FirmwareApp<H>,
+    outcome: &StepOutcome,
+    now_ms: u64,
+    was_allowed: &mut bool,
+    adv_ctrl: &AdvertisingSignal,
+) {
+    let should_adv = app.should_ble_advertise(now_ms);
+    let connected = app.ble_stats().connected;
+    if should_adv != *was_allowed || (should_adv && !connected && outcome.adv_name_changed) {
+        *was_allowed = should_adv;
+        adv_ctrl.signal(());
+    }
+}
+
 /// Run the BLE HCI runner + GATT peripheral advertising/connection loop indefinitely.
-pub async fn run_ble_peripheral(
-    connector: BleConnector<'static>,
-    app: &'static SharedApp,
+pub async fn run_ble_peripheral<T, H>(
+    connector: T,
+    app: &SharedApp<H>,
+    adv_ctrl: &AdvertisingSignal,
     bd_addr_bytes: [u8; 6],
-) -> ! {
+) -> !
+where
+    T: Transport,
+    T::Error: From<FromHciBytesError>,
+    H: BoardHal,
+{
     let controller: ExternalController<_, 20> = ExternalController::new(connector);
     let mut resources: HostResources<_, DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
@@ -109,10 +142,10 @@ pub async fn run_ble_peripheral(
         let adv_data = build_adv_data();
         loop {
             // Check whether advertising is allowed right now and capture the latest BulbName.
-            // Resetting BLE_ADV_CTRL inside the lock avoids missing a wake/sleep/rename signal.
+            // Resetting `adv_ctrl` inside the lock avoids missing a wake/sleep/rename signal.
             let adv_prep = {
                 let mut guard = app.lock().await;
-                BLE_ADV_CTRL.reset();
+                adv_ctrl.reset();
                 let now_ms = Instant::now().as_millis();
                 if !guard.should_ble_advertise(now_ms) {
                     guard.set_ble_connection_state(false, false);
@@ -130,7 +163,7 @@ pub async fn run_ble_peripheral(
 
             let Some((scan_buf, scan_len, name_vec)) = adv_prep else {
                 // Sleeping outside a BLE wake window: keep advertising paused until signaled.
-                BLE_ADV_CTRL.wait().await;
+                adv_ctrl.wait().await;
                 continue;
             };
 
@@ -155,7 +188,7 @@ pub async fn run_ble_peripheral(
 
             // Race connection accept against sleep-pause or live rename signals.
             // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
-            let conn = match select(advertiser.accept(), BLE_ADV_CTRL.wait()).await {
+            let conn = match select(advertiser.accept(), adv_ctrl.wait()).await {
                 Either::First(Ok(c)) => c,
                 Either::First(Err(err)) => {
                     log::warn!("BLE accept error: {:?}", err);
@@ -195,10 +228,10 @@ pub async fn run_ble_peripheral(
     unreachable!()
 }
 
-async fn sync_server_attributes(
+async fn sync_server_attributes<H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
-    app: &'static SharedApp,
+    app: &SharedApp<H>,
 ) {
     let (state_vec, telemetry, frame_vec, name_vec) = {
         let guard = app.lock().await;
@@ -217,11 +250,11 @@ async fn sync_server_attributes(
     let _ = server.set(device_name_char, &name_vec);
 }
 
-async fn handle_connection<P: PacketPool>(
+async fn handle_connection<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     conn: &GattConnection<'_, '_, P>,
-    app: &'static SharedApp,
+    app: &SharedApp<H>,
 ) {
     let cmd_handle = server.bulb.command.handle;
     let state_handle = server.bulb.state.handle;
@@ -292,10 +325,10 @@ async fn handle_connection<P: PacketPool>(
     }
 }
 
-async fn push_dirty_notifications<P: PacketPool>(
+async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     conn: &GattConnection<'_, '_, P>,
-    app: &'static SharedApp,
+    app: &SharedApp<H>,
 ) {
     let (state_opt, telem_opt, frame_opt) = {
         let guard = app.lock().await;
