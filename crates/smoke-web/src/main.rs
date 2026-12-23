@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .arg(format!("--user-data-dir={}", profile.path().display()))
         .args([
             "--headless",
+            "--window-size=1280,860",
             "--enable-logging=stderr",
             "--virtual-time-budget=5000",
             "--dump-dom",

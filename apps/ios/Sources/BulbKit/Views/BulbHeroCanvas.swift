@@ -37,7 +37,9 @@ struct BulbHeroCanvas: View {
 
     private var lamp: some View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: !viewModel.animatesPreview)) { _ in
-            let lights = viewModel.renderFrame().map { Light($0) }
+            let now = Date()
+            let lights = zip(viewModel.renderFrame(at: now), viewModel.undimmedFrame(at: now))
+                .map { Light($0, undimmed: $1) }
             let board = viewModel.showLedInspector
             Canvas { context, size in
                 let scale = min(size.width / 300, size.height / 435)
@@ -79,15 +81,15 @@ struct BulbHeroCanvas: View {
             self.level = level
         }
 
-        /// Undo the PWM gamma already applied by the pattern engine. Read the hue at full
-        /// scale, where a very dim pixel still has the precision for it.
-        init(_ pixel: Rgbw) {
-            let peak = max(pixel.r, pixel.g, pixel.b, pixel.w, 1)
-            let full = { (c: UInt8) in UInt8(Int(c) * 255 / Int(peak)) }
-            let hue = BulbCoreBridge.pickerRGB(
-                Rgbw(r: full(pixel.r), g: full(pixel.g), b: full(pixel.b), w: full(pixel.w)))
-            let c = BulbCoreBridge.pickerRGB(pixel)
-            self.init(rgb: SIMD3(hue.r, hue.g, hue.b), level: pow(max(c.r, c.g, c.b), 1 / gamma))
+        /// Take the brightness from the PWM pixel and undo its gamma. Take the hue from
+        /// the same pixel before dimming. Without one, during a flash, use the pixel.
+        init(_ pixel: Rgbw, undimmed: Rgbw) {
+            let c = undimmed == .black ? pixel : undimmed
+            // Scale a dark color up as far as it fits, or rounding would tint it.
+            let gain = UInt8(max(1, 255 / max(1, Int(max(c.r, c.g, c.b)) + Int(c.w))))
+            let hue = BulbCoreBridge.pickerRGB(Rgbw(r: c.r * gain, g: c.g * gain, b: c.b * gain, w: c.w * gain))
+            let light = BulbCoreBridge.pickerRGB(pixel)
+            self.init(rgb: SIMD3(hue.r, hue.g, hue.b), level: pow(max(light.r, light.g, light.b), 1 / gamma))
         }
 
         /// Add up light the way the diffuser does. Averaging display values instead

@@ -281,52 +281,28 @@ impl Rgbw {
         }
     }
 
-    /// Display color for swatches and the live bulb. Dimming a color scales all of
-    /// its channels, so the hue depends only on their ratios.
+    /// Display color for swatches and the live bulb. Approximate the warm part of
+    /// the wheel, and reduce that hue correction smoothly as the independent white
+    /// die takes over.
     pub fn picker_preview(self) -> (u8, u8, u8) {
-        let Self { r, g, b, w } = self;
-        let tint = r.max(g).max(b);
-        if tint == 0 || w == 0 {
-            return self.warm_preview();
-        }
-        let full_scale = |max: u16| {
-            let scale = |c: u8| ((u16::from(c) * 255 + max / 2) / max) as u8;
-            let (r, g, b) = Self::new(scale(r), scale(g), scale(b), scale(w)).warm_preview();
-            [f32::from(r), f32::from(g), f32::from(b)]
+        let tint = if self.r <= self.b || self.g <= self.b {
+            self
+        } else {
+            let Hsv { h, s, v } = self.bulb_hsv();
+            let white = u16::from(self.w);
+            let mix = (white * 255 / (white + u16::from(v))) as u8;
+            Self::from_hsv(h, s, v).lerp(self, mix)
         };
-        // Leave room for white on top of the strongest channel, so nothing clips.
-        let drive = u16::from(tint) + u16::from(w);
-        let exact = full_scale(drive);
-        let top = exact[0].max(exact[1]).max(exact[2]);
-        let level = (top * f32::from(drive) / 255.0).min(255.0);
-        // The warm pastels get their pale look from strong red clipping against
-        // white. Ease that out as white catches up with red, or as green nears the
-        // ratio of a warm white, so white temperatures keep their tint.
-        let clipped = full_scale(u16::from(tint.max(w)));
-        let red = f32::from(r).max(1.0);
-        let pale = ((red - f32::from(b.max(w))) / red / 0.2).clamp(0.0, 1.0)
-            * ((0.38 - f32::from(g) / red) / 0.12).clamp(0.0, 1.0);
-        let mix = |i: usize| {
-            let exact = exact[i] / top;
-            ((exact + (clipped[i] / 255.0 - exact) * pale) * level + 0.5) as u8
-        };
-        (mix(0), mix(1), mix(2))
-    }
-
-    /// Approximate the warm part of the wheel for display. Reduce the hue
-    /// correction smoothly as the independent white die takes over.
-    fn warm_preview(self) -> (u8, u8, u8) {
-        if self.r <= self.b || self.g <= self.b {
-            return self.to_srgb_preview();
-        }
-        let Hsv { h, s, v } = self.bulb_hsv();
-        let tint = Self {
-            w: self.w,
-            ..Self::from_hsv(h, s, v)
-        };
-        let white = u16::from(self.w);
-        let mix = (white * 255 / (white + u16::from(v))) as u8;
-        tint.lerp(self, mix).to_srgb_preview()
+        let w = u16::from(self.w);
+        let r = u16::from(tint.r) + w;
+        let g = u16::from(tint.g) + w * 226 / 255;
+        let b = u16::from(tint.b) + w * 180 / 255;
+        // Fit mixes that are brighter than the display. Red and green clip a little
+        // past full, which keeps the warm pastels pale. Blue never clips, or every
+        // cool white would look the same.
+        let full = r.max(g).min(280).max(b).max(255);
+        let fit = |c: u16| (u32::from(c) * 255 / u32::from(full)).min(255) as u8;
+        (fit(r), fit(g), fit(b))
     }
 
     /// Blend RGB + warm-white W (~3000 K `(255, 226, 180)`) into an sRGB triplet for display previews.
@@ -437,21 +413,26 @@ mod tests {
     }
 
     #[test]
-    fn preview_keeps_its_hue_while_dimming() {
-        let hue = |c: Rgbw| {
-            let (r, g, b) = c.picker_preview();
-            let peak = f32::from(r.max(g).max(b));
-            [r, g, b].map(|c| f32::from(c) / peak)
-        };
-        let whites = [1800, 2200, 2800, 3200, 4500, 6500].map(Rgbw::from_kelvin);
-        for color in PALETTE_SWATCHES.into_iter().chain(whites) {
-            let (full, dim) = (hue(color), hue(color.scale(80)));
-            for (a, b) in full.into_iter().zip(dim) {
-                assert!((a - b).abs() < 0.06, "{color:?}: {full:?} {dim:?}");
+    fn preview_follows_each_slider_and_keeps_white_tints() {
+        // Adding white or green to a warm color must never turn it redder.
+        let check = |steps: &mut dyn Iterator<Item = Rgbw>| {
+            let mut last = (0, 0);
+            for color in steps {
+                let (_, g, b) = color.picker_preview();
+                // Allow for rounding.
+                assert!(g >= last.0 && b >= last.1, "{color:?}: {last:?}");
+                last = (g.saturating_sub(2), b.saturating_sub(2));
             }
+        };
+        for c in [0, 18, 65, 98] {
+            check(&mut (0..=255).map(|w| Rgbw::new(255, c, 0, w)));
         }
-        // A pastel is pale. Cool white still has a tint.
-        assert!(hue(PALETTE_SWATCHES[13])[1] > 0.7);
-        assert!(hue(Rgbw::from_kelvin(6500))[0] < 0.8);
+        for w in [0, 98, 164, 255] {
+            check(&mut (0..=98).map(|g| Rgbw::new(255, g, 0, w)));
+        }
+        let (r, _, b) = Rgbw::from_kelvin(6500).picker_preview();
+        assert!(r < 200 && b == 255);
+        let (_, g, _) = Rgbw::from_kelvin(2200).picker_preview();
+        assert!(g < 210);
     }
 }

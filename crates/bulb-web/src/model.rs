@@ -225,6 +225,44 @@ impl BulbDevice {
         }
     }
 
+    /// The colors in `frame` before brightness, fades and the current limit. Those
+    /// can leave too few PWM steps in a dim pixel to tell its color.
+    pub fn undimmed(&self, frame: &[Rgbw; LED_COUNT], anim_ms: f64) -> [Rgbw; LED_COUNT] {
+        let (state, time_ms, identify) = match &self.backend {
+            BulbBackend::LocalSim(sim) => (sim.state, sim.uptime_ms, sim.identify_remaining_ms > 0),
+            BulbBackend::Remote {
+                state,
+                identify_until_ms,
+                ..
+            } => (
+                *state,
+                anim_ms.max(0.0) as u64,
+                anim_ms < *identify_until_ms,
+            ),
+        };
+        let steady = matches!(
+            state.mode,
+            LightMode::Solid { .. }
+                | LightMode::Custom {
+                    custom: CustomPattern::Paint3x3 {
+                        motion: PaintMotion::Static,
+                        ..
+                    }
+                }
+        );
+        // A streamed animation runs on the bulb's clock, so only its own frame fits.
+        if !steady && *frame != self.render_preview(anim_ms) {
+            return *frame;
+        }
+        let full = BulbState {
+            power: true,
+            brightness: 255,
+            power_limit_ma: u16::MAX,
+            ..state
+        };
+        PatternEngine::render_frame(&full, time_ms, identify, 255)
+    }
+
     /// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
     /// newest edit until the bulb confirms it. Follow a mode this app didn't send,
     /// or any mode once an echo is long overdue because its write was lost.

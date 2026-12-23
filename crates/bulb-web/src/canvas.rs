@@ -26,13 +26,17 @@ struct Light {
 }
 
 impl Light {
-    /// Undo the PWM gamma already applied by `PatternEngine`. Read the hue at full
-    /// scale, where a very dim pixel still has the precision for it.
-    fn from_pixel(pixel: Rgbw) -> Self {
-        let Rgbw { r, g, b, w } = pixel;
-        let peak = u16::from(r.max(g).max(b).max(w).max(1));
-        let full = |c: u8| (u16::from(c) * 255 / peak) as u8;
-        let hue = Rgbw::new(full(r), full(g), full(b), full(w)).picker_preview();
+    /// Take the brightness from the PWM pixel and undo its gamma. Take the hue from
+    /// the same pixel before dimming. Without one, during a flash, use the pixel.
+    fn from_pixel(pixel: Rgbw, undimmed: Rgbw) -> Self {
+        let Rgbw { r, g, b, w } = if undimmed == Rgbw::BLACK {
+            pixel
+        } else {
+            undimmed
+        };
+        // Scale a dark color up as far as it fits, or rounding would tint it.
+        let gain = (255 / (u16::from(r.max(g).max(b)) + u16::from(w)).max(1)).max(1) as u8;
+        let hue = Rgbw::new(r * gain, g * gain, b * gain, w * gain).picker_preview();
         let (r, g, b) = pixel.picker_preview();
         let level = f64::from(r.max(g).max(b)) / 255.0;
         Self::new(
@@ -86,10 +90,12 @@ fn css(rgb: [f64; 3], alpha: f64) -> String {
     format!("rgba({r},{g},{b},{alpha:.3})")
 }
 
-/// Draw a frosted C9 bulb, or the nine LEDs in physical board order.
+/// Draw a frosted C9 bulb, or the nine LEDs in physical board order. `undimmed`
+/// holds the colors of `frame` before brightness and fades.
 pub fn render_bulb_canvas(
     canvas: &HtmlCanvasElement,
     frame: &[Rgbw; LED_COUNT],
+    undimmed: &[Rgbw; LED_COUNT],
     board: bool,
     dpr: f64,
 ) {
@@ -113,7 +119,7 @@ pub fn render_bulb_canvas(
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     ctx.clear_rect(0.0, 0.0, w, h);
     let _ = ctx.set_transform(unit, 0.0, 0.0, unit, w / 2.0, h / 2.0);
-    let lights = frame.map(Light::from_pixel);
+    let lights = array::from_fn(|i| Light::from_pixel(frame[i], undimmed[i]));
     if board {
         draw_board(&ctx, &lights);
     } else {
@@ -419,19 +425,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dim_light_keeps_its_hue_and_brightness_apart() {
-        // Half-bright red leaves the pattern engine as about 54/255 PWM.
-        let red = Light::from_pixel(Rgbw::rgb(54, 0, 0));
-        assert_eq!(red.hue, [1.0, 0.0, 0.0]);
-        assert!((red.level - 0.49).abs() < 0.05);
-        assert!(Light::from_pixel(Rgbw::new(0, 0, 0, 1)).level > 0.0);
-        assert_eq!(Light::from_pixel(Rgbw::BLACK).level, 0.0);
+    fn dimming_changes_brightness_but_not_hue() {
+        // Peach at 28% brightness leaves only a few PWM steps.
+        let peach = Rgbw::new(255, 18, 0, 164);
+        let (full, dim) = (
+            Light::from_pixel(peach, peach),
+            Light::from_pixel(Rgbw::new(7, 0, 0, 5), peach),
+        );
+        assert_eq!(full.hue, dim.hue);
+        assert!(full.level == 1.0 && dim.level < 0.3);
+        assert_eq!(Light::from_pixel(Rgbw::BLACK, peach).level, 0.0);
+
+        let white = |w| Light::from_pixel(Rgbw::new(0, 0, 0, w), Rgbw::new(0, 0, 0, w));
+        assert_eq!(white(1).hue, white(255).hue);
     }
 
     #[test]
     fn red_and_green_leds_mix_to_bright_yellow() {
-        let mut lights = [Light::from_pixel(Rgbw::rgb(255, 0, 0)); LED_COUNT];
-        lights[..4].fill(Light::from_pixel(Rgbw::rgb(0, 255, 0)));
+        let light = |r, g| Light::from_pixel(Rgbw::rgb(r, g, 0), Rgbw::rgb(r, g, 0));
+        let mut lights = [light(255, 0); LED_COUNT];
+        lights[..4].fill(light(0, 255));
         let Light { hue, level } = Light::mix(&lights, |_| 1.0);
         assert!(hue[0] > 0.9 && hue[1] > 0.85 && hue[2] == 0.0, "{hue:?}");
         assert!(level > 0.7, "{level}");

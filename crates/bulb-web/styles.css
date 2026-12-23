@@ -63,7 +63,7 @@ header, .row, .sheet-head, .readout, footer, .switcher {
   align-items: center;
   gap: 12px;
 }
-header { position: relative; z-index: 2; }
+header { position: relative; z-index: 1; }
 #btn-device {
   text-align: left;
   align-items: flex-start;
@@ -123,6 +123,7 @@ header { position: relative; z-index: 2; }
 [aria-pressed=false] .preview-caption svg:last-child,
 [aria-pressed=true] .preview-caption svg:first-of-type { display: none; }
 .controls { min-width: 0; }
+.panel { display: contents; }
 .segments, .choices, .whites, .palette, .patterns, .slots {
   display: grid;
   grid-auto-flow: column;
@@ -447,38 +448,30 @@ input[type=url] { width: 100%; }
     --gutter: 24px;
     --lamp: clamp(152px, 100svh - 616px, 268px);
     --top: 24px;
-    --head: 54px;
-    --pinned: calc(env(safe-area-inset-top) + var(--top) + var(--head));
     max-width: 480px;
+    height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     display: flex;
     flex-direction: column;
-    padding-block: var(--top) 16px;
+    padding-block: var(--top) 0;
   }
-  /* The header and bulb hold still while the controls scroll beneath them, so
-     the light stays in sight while its colors, steps or LEDs are edited. */
-  header, .preview { position: sticky; }
-  header { top: calc(env(safe-area-inset-top) + var(--top)); height: var(--head); gap: 10px; }
+  header { gap: 10px; }
   .device-title { font-size: 26px; }
   .circle { width: 44px; height: 44px; }
-  /* The shadow extends the background up behind the header and status bar. */
-  .preview {
-    top: var(--pinned);
-    z-index: 1;
-    margin: 0 calc(var(--gutter) * -1) 14px;
-    padding: 14px var(--gutter) 0;
-    background: var(--bg);
-    box-shadow: 0 calc(-1 * var(--pinned)) var(--bg);
-  }
-  .preview::after {
-    content: "";
-    position: absolute;
-    inset: 100% 0 auto;
-    height: 14px;
-    background: linear-gradient(var(--bg), transparent);
-    pointer-events: none;
-  }
+  .preview { margin-top: 14px; }
   .preview-caption { min-height: 30px; font-size: 13px; }
-  .controls :is(button, input) { scroll-margin-top: calc(var(--pinned) + var(--lamp) + 60px); }
+  /* Only the controls scroll. The bulb holds still and stays in sight while its
+     colors, steps or LEDs are edited. */
+  .panel {
+    display: block;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 14px;
+    margin-inline: calc(var(--gutter) * -1);
+    padding: 14px var(--gutter) 16px;
+    mask-image: linear-gradient(transparent, #000 14px);
+  }
   .segments { margin: 12px 0 24px; }
   .whites { margin-bottom: 20px; }
   .whites .swatch { width: 40px; height: 40px; }
@@ -493,11 +486,12 @@ input[type=url] { width: 100%; }
   }
 }
 @media (max-width: 370px), (max-height: 730px) and (max-width: 760px) {
-  main { --gutter: 16px; --lamp: clamp(126px, 100svh - 546px, 174px); --top: 12px; padding-bottom: 12px; }
+  main { --gutter: 16px; --lamp: clamp(126px, 100svh - 546px, 174px); --top: 12px; }
   .whites .swatch, .swatch { width: 32px; height: 32px; }
   .whites { margin: 0 -6px 12px; }
   .segments { margin: 6px 0 18px; }
-  .preview { padding-top: 8px; margin-bottom: 10px; }
+  .preview { margin-top: 8px; }
+  .panel { padding-bottom: 12px; }
   .range { margin-top: 5px; }
   .patterns button, .whites button, .choices button, .segments button { font-size: 12px; }
   dialog { padding-inline: 16px; }
@@ -507,9 +501,8 @@ input[type=url] { width: 100%; }
   .switcher { gap: 12px; }
 }
 @media (max-width: 760px) and (max-height: 520px) {
-  header, .preview { position: relative; top: 0; }
-  .preview { box-shadow: none; }
-  .controls :is(button, input) { scroll-margin-top: 0; }
+  main { height: auto; }
+  .panel { overflow: visible; mask-image: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, ::before { transition: none !important; }
