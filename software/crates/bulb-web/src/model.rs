@@ -115,8 +115,8 @@ pub enum BulbBackend {
         telemetry: DeviceTelemetry,
         presets: [PresetSlot; PRESET_COUNT],
         identify_until_ms: f64,
-        /// Last confirmed mode, then edits awaiting an echo.
-        unconfirmed: Vec<LightMode>,
+        /// Last confirmed mode and brightness, then edits awaiting an echo.
+        unconfirmed: Vec<(LightMode, u8)>,
         edited_ms: f64,
         remote_frame: Option<[Rgbw; LED_COUNT]>,
         remote_frame_ms: f64,
@@ -267,8 +267,8 @@ impl BulbDevice {
     }
 
     /// Echoes arrive in order and can lag behind a drag or quick taps. Keep the
-    /// newest edit until the bulb confirms it. Follow a mode this app didn't send,
-    /// or any mode once an echo is long overdue because its write was lost.
+    /// newest edit until the bulb confirms it. Follow a change this app didn't send,
+    /// or any state once an echo is long overdue because its write was lost.
     fn receive_state(&mut self, next: BulbState, now_ms: f64) {
         let BulbBackend::Remote {
             state,
@@ -279,7 +279,8 @@ impl BulbDevice {
         else {
             return;
         };
-        let sent = unconfirmed.iter().position(|mode| *mode == next.mode);
+        let look = (next.mode, next.brightness);
+        let sent = unconfirmed.iter().position(|edit| *edit == look);
         match sent.filter(|_| now_ms - *edited_ms < 2000.0) {
             Some(i) => {
                 unconfirmed.drain(..i);
@@ -305,7 +306,7 @@ impl BulbDevice {
             ..
         } = &mut self.backend
         {
-            let previous = state.mode;
+            let previous = (state.mode, state.brightness);
             let mut bulb = VirtualBulb::default();
             bulb.state = *state;
             bulb.presets = *presets;
@@ -327,7 +328,6 @@ impl BulbDevice {
             if bulb.identify_remaining_ms > 0 {
                 *identify_until_ms = now_ms + bulb.identify_remaining_ms as f64;
             }
-            // A recall can change brightness while keeping the mode.
             let recalled = match cmd {
                 Command::RecallPreset { slot } => presets.get(slot as usize).map(|p| p.occupied),
                 _ => None,
@@ -336,11 +336,12 @@ impl BulbDevice {
                 // Only the bulb knows what this slot holds.
                 unconfirmed.truncate(1);
             }
-            if recalled == Some(true) || state.mode != previous {
+            let look = (state.mode, state.brightness);
+            if look != previous {
                 if unconfirmed.is_empty() {
                     unconfirmed.push(previous);
                 }
-                unconfirmed.push(state.mode);
+                unconfirmed.push(look);
                 *edited_ms = now_ms;
             }
         }
@@ -1693,6 +1694,17 @@ mod tests {
         for echo in [first, second] {
             notify(&mut m, &echo, 1.0);
             assert_eq!(m.active_state(), recalled);
+        }
+
+        // Dragging the brightness works the same way.
+        let echoes = [200, 30].map(|brightness| {
+            m.dispatch_command(Command::SetBrightness { brightness }, 0.0)
+                .unwrap();
+            snapshot(&m)
+        });
+        for echo in echoes {
+            notify(&mut m, &echo, 1.0);
+            assert_eq!(m.active_state().brightness, 30);
         }
 
         // A lost write can't hide the bulb's real state for long. The first state
