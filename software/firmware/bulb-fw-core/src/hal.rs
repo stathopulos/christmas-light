@@ -6,6 +6,7 @@
 use crate::crash::CrashRecord;
 use crate::gauge::{GaugeCheckpoint, GAUGE_CHECKPOINT_BYTES};
 use crate::storage::crc32;
+use crate::update::UpdateHal;
 
 /// Hardware revision identifier reported in `DeviceTelemetry::hw_rev`.
 pub const HW_REV_A: u8 = 1;
@@ -316,6 +317,11 @@ pub trait BoardHal {
 
     /// Request immediate software chip reset (used by tests / factory reset).
     fn request_reboot(&mut self) {}
+
+    /// Firmware update support, on boards that have two app slots.
+    fn update_hal(&mut self) -> Option<&mut dyn UpdateHal> {
+        None
+    }
 }
 
 #[cfg(test)]

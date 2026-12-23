@@ -6,6 +6,7 @@
 //! - Canonical bulb state, presets, sleep & schedule configuration (`state`)
 //! - Deterministic integer 3×3 pattern renderer (`pattern`)
 //! - Compact binary BLE GATT wire protocol (`protocol`)
+//! - Signed firmware update messages (`update`)
 //! - Complete virtual firmware state machine (`sim`)
 //! - Shared text command parser & executor for tight human/AI dev loops (`text_cmd`, `alloc`)
 
@@ -22,6 +23,7 @@ pub mod sim;
 pub mod state;
 #[cfg(feature = "alloc")]
 pub mod text_cmd;
+pub mod update;
 
 pub use color::{gamma8, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 pub use hardware::{

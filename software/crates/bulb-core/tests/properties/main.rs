@@ -4,3 +4,4 @@ mod protocol;
 mod render;
 mod sim;
 mod text;
+mod update;
