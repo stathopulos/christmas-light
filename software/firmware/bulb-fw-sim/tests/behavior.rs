@@ -340,6 +340,39 @@ fn dragging_a_slider_saves_once() {
     assert_eq!(board.app.state().brightness, 100);
 }
 
+/// Each try can erase a flash sector, which wears it out and holds up the lights.
+#[test]
+fn a_failing_save_is_not_retried_at_every_frame() {
+    for asleep in [false, true] {
+        let mut board = VirtualBoard::new();
+        board.app.hal_mut().next_light_sleep_wake = WakeEvent::BleOrConsole;
+        board.advance(SAVE_DEBOUNCE_MS + 100, 20);
+        send(&mut board, &[Command::SetBrightness { brightness: 90 }]);
+        if asleep {
+            send(&mut board, &[Command::SleepNow { fade_out_secs: 0 }]);
+        }
+        let before = board.app.hal().flash_ref().write_ops();
+        for _ in 0..500 {
+            let bad_cell = FlashFault::BitFlipAfterWrite {
+                byte_offset: 40,
+                bit_mask: 1,
+            };
+            board.app.hal_mut().flash().inject_fault(bad_cell);
+            board.advance(20, 20);
+        }
+        let tries = board.app.hal().flash_ref().write_ops() - before;
+        assert!(
+            (4..=6).contains(&tries),
+            "{tries} in 10 s, asleep: {asleep}"
+        );
+
+        board.app.hal_mut().flash().clear_fault();
+        board.advance(SAVE_DEBOUNCE_MS + 100, 20);
+        let board = board.reboot(ResetReason::PowerOn);
+        assert_eq!(board.app.state().brightness, 90, "asleep: {asleep}");
+    }
+}
+
 #[test]
 fn nothing_powers_the_leds_of_a_bulb_that_shows_no_light() {
     for cmd in [
