@@ -68,8 +68,8 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 
 ## Production images
 
-Use [Nix](builds.md#quick-start) on **x86-64 Linux** for releases. From the
-`software/` directory, run the following on a local machine, VPS or CI runner.
+Build releases with [Nix](builds.md#quick-start) from the `software/` directory.
+Apple silicon Macs, ARM Linux and x86-64 Linux all produce the same bytes.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
@@ -79,43 +79,64 @@ nix build -L --no-update-lock-file .#firmware
 The `result` link points to an immutable directory. It contains `firmware.elf`
 with debug information, `app.bin` for the factory partition at `0x10000`,
 `merged.bin` for a full 4 MiB flash, `partitions.csv` and `SHA256SUMS`.
-For another host, download the [CI artifact](builds.md#download-builds) or
-copy the contents of this directory. Flashing and local development can run
-on a different machine from the release build.
+You can also download the [CI artifact](builds.md#download-builds), which CI
+tested on an emulated chip.
 
 ### Reproduce a CI build
 
-Check out the commit recorded in the download's `BUILDINFO`. For pull
-requests, GitHub builds a temporary merge commit. If that commit is no
-longer available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'`
-matches the recorded tree. Leave the [flake lock](../flake.lock) and
-Cargo lockfiles unchanged. Use sandboxed Nix on x86-64 Linux with the
-standard `/nix/store` and `/build` paths. Run these commands in the checkout's `software/` directory.
+CI publishes its x86-64 Linux build. Checking it on another kind of computer, such
+as a Mac, also catches faults that one computer would repeat in every build.
+
+1. Check out the commit in the `source` line of the download's `BUILDINFO`. For
+   pull requests, GitHub builds a temporary merge commit. If it is no longer
+   available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'` matches
+   the `tree` line. Don't change the lockfiles.
+2. Build the firmware in the checkout's `software/` directory and print its hash.
+   The last line of `BUILDINFO` must be the same.
+
+   ```sh
+   nix build -L --no-update-lock-file .#firmware
+   nix hash path "$(readlink -f result)"
+   ```
+
+3. Compare the downloaded files with yours. Only `BUILDINFO` and `test-reports`
+   may be listed, because they are not part of the build.
+
+   ```sh
+   diff -r result /path/to/extracted-artifact
+   ```
+
+To check the [web installer](https://stathopulos.github.io/christmas-light/flash/),
+compare the image it offers with your own build of `main`. No output from `cmp`
+means they match.
 
 ```sh
-nix build -L --no-update-lock-file .#firmware
-nix build -L --no-link --rebuild .#firmware
-nix path-info --derivation .#firmware
-nix hash path "$(readlink -f result)"
+nix build -L --no-update-lock-file .#flasher --out-link result-flasher
+curl -fsS https://stathopulos.github.io/christmas-light/flash/firmware.bin | cmp - result-flasher/firmware.bin
 ```
 
-The first command can use the Nix cache. [`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html)
-executes the whole [device build](../nix/firmware.nix) again and compares
-the output tree, including file contents and executable bits. Every run starts
-with locked, vendored crate sources and a fresh Cargo target directory. The
-fixed sandbox path also stabilizes Cargo's identifiers for `bulb-core` and
-`bulb-fw-core`, which live outside the device workspace. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml)
-fixes the application descriptor timestamp at the Unix epoch.
+### How builds stay identical
 
-Compare the last two lines with `BUILDINFO`. To check the download on Linux,
-set `artifact` to the extracted directory. Use your local build's file list
-so a missing entry in the download cannot hide a mismatched file.
+[Firmware CI](../../.github/workflows/firmware.yml) builds the image on x86-64
+Linux, ARM Linux and an Apple silicon Mac, and fails if any file differs. It also
+builds twice on x86-64 Linux with
+[`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html).
+Run `nix build -L --no-link --rebuild .#firmware` to do that yourself.
 
-```sh
-artifact=/path/to/extracted-artifact
-(cd "$artifact" && sha256sum --check -) < result/SHA256SUMS &&
-  cmp result/SHA256SUMS "$artifact/SHA256SUMS"
-```
+Every build starts with locked, vendored crate sources and an empty Cargo target
+directory. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml) sets
+the timestamp in the application descriptor to the Unix epoch. The
+[Nix build](../nix/firmware.nix) replaces what would identify the computer:
+
+- **Cargo's hashes** contain the host platform and the build directory. They end up
+  in symbol names and decide the order of code in the image. A small `rustc`
+  wrapper replaces both.
+- **Source paths** in panic messages and debug info start with `/src` for this
+  `software/` directory, `/cargo` for crates and `/rust` for the standard library.
+- **The linker's version** in the ELF names the Rust release. By default it also
+  says where the linker was built, which differs between Rust for Linux and macOS.
+
+A plain `cargo build` does none of this, so its images differ between computers.
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible
 output. A checksum alone cannot identify the source revision. The build
@@ -185,7 +206,7 @@ at address zero replaces the whole flash, including saved settings.
 For a local development image, run `nix develop .#firmware`, then
 `cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
 This builds, flashes and opens the serial monitor using the local toolchain.
-Only the sandboxed x86-64 Linux release path has a byte comparison.
+Only the Nix build gives [identical bytes](#how-builds-stay-identical) everywhere.
 
 On the USB Serial/JTAG console (`IO18`/`IO19`), you can run `bulb_core::text_cmd` commands (`status`, `color warm`, `pattern fire`, `frame`, `sleep ...`) plus these firmware commands:
 
