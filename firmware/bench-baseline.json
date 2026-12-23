@@ -16,17 +16,17 @@
   },
   "console/pattern": {
     "heap_bytes": 440,
-    "instructions": 26482,
+    "instructions": 26479,
     "stack_bytes": 2168
   },
   "console/state_json": {
     "heap_bytes": 0,
-    "instructions": 10268,
+    "instructions": 10302,
     "stack_bytes": 1976
   },
   "console/status": {
     "heap_bytes": 384,
-    "instructions": 14472,
+    "instructions": 14495,
     "stack_bytes": 1948
   },
   "frame/aurora": {
@@ -85,7 +85,7 @@
     "stack_bytes": 504
   },
   "image": {
-    "flash_bytes": 496832,
+    "flash_bytes": 492128,
     "ram_bytes": 103688
   },
   "save": {
