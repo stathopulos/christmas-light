@@ -1,5 +1,7 @@
 # Benchmarks
 
+Commands and code paths in this guide are relative to the `software/` directory.
+
 | What | How it is measured | Checked in CI |
 | --- | --- | --- |
 | Firmware instructions, stack and heap | Emulated ESP32-C3, same result every run | Yes |

@@ -1,5 +1,7 @@
 # Software builds and tests
 
+Commands and code paths in this guide are relative to the `software/` directory.
+
 ## Quick start
 
 [Install Nix](https://nix.dev/install-nix) on Linux (x86-64 or ARM64) or

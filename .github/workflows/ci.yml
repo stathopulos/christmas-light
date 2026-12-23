@@ -8,6 +8,7 @@ on:
       - 'software/firmware/**'
       - 'software/docs/**'
       - 'software/img/**'
+      - 'docs/**'
       - 'img/**'
       - 'pcb/**'
       - '*.md'
@@ -75,6 +76,7 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           cache-bin: false
+          # rust-cache can't see the toolchain pin from the root, so the key hashes it.
           # Both jobs build the same Rust targets. Only one needs to save them.
           key: ios-xcode-26.6-${{ hashFiles('software/rust-toolchain.toml') }}
           workspaces: software

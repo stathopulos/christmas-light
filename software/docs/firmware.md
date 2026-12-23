@@ -1,5 +1,7 @@
 # ESP32-C3 Firmware and Test Setup
 
+Commands and code paths in this guide are relative to the `software/` directory.
+
 The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A `ESP32-C3-MINI-1-N4` controller board, a board simulator, and a CLI test tool. It uses its own Cargo workspace so RISC-V settings (`riscv32imc-unknown-none-elf`) stay separate from host, WebAssembly, and iOS builds.
 
 ## Crates
