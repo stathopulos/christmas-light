@@ -281,9 +281,41 @@ impl Rgbw {
         }
     }
 
+    /// Display color for swatches and the live bulb. Dimming a color scales all of
+    /// its channels, so the hue depends only on their ratios.
+    pub fn picker_preview(self) -> (u8, u8, u8) {
+        let Self { r, g, b, w } = self;
+        let tint = r.max(g).max(b);
+        if tint == 0 || w == 0 {
+            return self.warm_preview();
+        }
+        let full_scale = |max: u16| {
+            let scale = |c: u8| ((u16::from(c) * 255 + max / 2) / max) as u8;
+            let (r, g, b) = Self::new(scale(r), scale(g), scale(b), scale(w)).warm_preview();
+            [f32::from(r), f32::from(g), f32::from(b)]
+        };
+        // Leave room for white on top of the strongest channel, so nothing clips.
+        let drive = u16::from(tint) + u16::from(w);
+        let exact = full_scale(drive);
+        let top = exact[0].max(exact[1]).max(exact[2]);
+        let level = (top * f32::from(drive) / 255.0).min(255.0);
+        // The warm pastels get their pale look from strong red clipping against
+        // white. Ease that out as white catches up with red, or as green nears the
+        // ratio of a warm white, so white temperatures keep their tint.
+        let clipped = full_scale(u16::from(tint.max(w)));
+        let red = f32::from(r).max(1.0);
+        let pale = ((red - f32::from(b.max(w))) / red / 0.2).clamp(0.0, 1.0)
+            * ((0.38 - f32::from(g) / red) / 0.12).clamp(0.0, 1.0);
+        let mix = |i: usize| {
+            let exact = exact[i] / top;
+            ((exact + (clipped[i] / 255.0 - exact) * pale) * level + 0.5) as u8
+        };
+        (mix(0), mix(1), mix(2))
+    }
+
     /// Approximate the warm part of the wheel for display. Reduce the hue
     /// correction smoothly as the independent white die takes over.
-    pub fn picker_preview(self) -> (u8, u8, u8) {
+    fn warm_preview(self) -> (u8, u8, u8) {
         if self.r <= self.b || self.g <= self.b {
             return self.to_srgb_preview();
         }
@@ -402,5 +434,24 @@ mod tests {
         assert!(PALETTE_SWATCHES[12..]
             .iter()
             .all(|c| c.w > 0 && c.bulb_hsv().v > 0));
+    }
+
+    #[test]
+    fn preview_keeps_its_hue_while_dimming() {
+        let hue = |c: Rgbw| {
+            let (r, g, b) = c.picker_preview();
+            let peak = f32::from(r.max(g).max(b));
+            [r, g, b].map(|c| f32::from(c) / peak)
+        };
+        let whites = [1800, 2200, 2800, 3200, 4500, 6500].map(Rgbw::from_kelvin);
+        for color in PALETTE_SWATCHES.into_iter().chain(whites) {
+            let (full, dim) = (hue(color), hue(color.scale(80)));
+            for (a, b) in full.into_iter().zip(dim) {
+                assert!((a - b).abs() < 0.06, "{color:?}: {full:?} {dim:?}");
+            }
+        }
+        // A pastel is pale. Cool white still has a tint.
+        assert!(hue(PALETTE_SWATCHES[13])[1] > 0.7);
+        assert!(hue(Rgbw::from_kelvin(6500))[0] < 0.8);
     }
 }

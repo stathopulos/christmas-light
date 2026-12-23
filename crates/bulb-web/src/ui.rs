@@ -1149,7 +1149,6 @@ impl AppController {
             canvas::render_bulb_canvas(
                 &self.canvas,
                 &frame,
-                &self.model.active_state(),
                 self.model.show_pcb_overlay,
                 self.window.device_pixel_ratio().clamp(1.0, 3.0),
             );

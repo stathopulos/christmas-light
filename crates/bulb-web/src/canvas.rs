@@ -2,8 +2,7 @@
 
 use std::array;
 
-use crate::model::{preview_rgb, white_temperature};
-use bulb_core::{gamma8, index_to_designator, index_to_xy, BulbState, LightMode, Rgbw, LED_COUNT};
+use bulb_core::{index_to_designator, index_to_xy, Rgbw, LED_COUNT};
 use web_sys::{CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement};
 
 /// Close to the sRGB transfer curve.
@@ -27,16 +26,19 @@ struct Light {
 }
 
 impl Light {
-    /// Undo the brightness already applied by `PatternEngine`, so that a dimmed
-    /// pixel converts to the same color as its swatch.
-    fn from_pixel(Rgbw { r, g, b, w }: Rgbw, brightness: u8, white: bool) -> Self {
-        // Identify flashes ignore the brightness setting.
-        let peak = r.max(g).max(b).max(w);
-        let scale = u16::from(gamma8(brightness).max(peak).max(1));
-        let full = |c: u8| ((u16::from(c) * 255 + scale / 2) / scale) as u8;
-        let rgb = preview_rgb(Rgbw::new(full(r), full(g), full(b), full(w)), white);
-        let peak = rgb.into_iter().fold(0.0, f64::max);
-        Self::new(rgb, (peak * f64::from(scale) / 255.0).powf(1.0 / GAMMA))
+    /// Undo the PWM gamma already applied by `PatternEngine`. Read the hue at full
+    /// scale, where a very dim pixel still has the precision for it.
+    fn from_pixel(pixel: Rgbw) -> Self {
+        let Rgbw { r, g, b, w } = pixel;
+        let peak = u16::from(r.max(g).max(b).max(w).max(1));
+        let full = |c: u8| (u16::from(c) * 255 / peak) as u8;
+        let hue = Rgbw::new(full(r), full(g), full(b), full(w)).picker_preview();
+        let (r, g, b) = pixel.picker_preview();
+        let level = f64::from(r.max(g).max(b)) / 255.0;
+        Self::new(
+            [hue.0, hue.1, hue.2].map(f64::from),
+            level.powf(1.0 / GAMMA),
+        )
     }
 
     fn new(rgb: [f64; 3], level: f64) -> Self {
@@ -88,7 +90,6 @@ fn css(rgb: [f64; 3], alpha: f64) -> String {
 pub fn render_bulb_canvas(
     canvas: &HtmlCanvasElement,
     frame: &[Rgbw; LED_COUNT],
-    state: &BulbState,
     board: bool,
     dpr: f64,
 ) {
@@ -112,9 +113,7 @@ pub fn render_bulb_canvas(
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     ctx.clear_rect(0.0, 0.0, w, h);
     let _ = ctx.set_transform(unit, 0.0, 0.0, unit, w / 2.0, h / 2.0);
-    let white =
-        matches!(state.mode, LightMode::Solid { color } if white_temperature(color).is_some());
-    let lights = frame.map(|pixel| Light::from_pixel(pixel, state.brightness, white));
+    let lights = frame.map(Light::from_pixel);
     if board {
         draw_board(&ctx, &lights);
     } else {
@@ -418,32 +417,21 @@ fn rounded_rect(ctx: &CanvasRenderingContext2d, x: f64, y: f64, w: f64, h: f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bulb_core::PALETTE_SWATCHES;
 
     #[test]
-    fn dimming_keeps_the_color_of_the_swatch() {
-        for brightness in [160, 255] {
-            for swatch in PALETTE_SWATCHES {
-                let pixel = swatch.scale(gamma8(brightness));
-                let light = Light::from_pixel(pixel, brightness, false);
-                let (r, g, b) = swatch.picker_preview();
-                let expected = Light::new([r, g, b].map(f64::from), 1.0).hue;
-                for (a, b) in light.hue.into_iter().zip(expected) {
-                    assert!((a - b).abs() < 0.05, "{swatch:?}: {light:?}");
-                }
-            }
-            let cool = Rgbw::from_kelvin(6500).scale(gamma8(brightness));
-            let light = Light::from_pixel(cool, brightness, true);
-            assert!(light.hue[0] < 0.8 && light.hue[2] == 1.0, "{light:?}");
-        }
-        assert_eq!(Light::from_pixel(Rgbw::BLACK, 0, false).level, 0.0);
+    fn dim_light_keeps_its_hue_and_brightness_apart() {
+        // Half-bright red leaves the pattern engine as about 54/255 PWM.
+        let red = Light::from_pixel(Rgbw::rgb(54, 0, 0));
+        assert_eq!(red.hue, [1.0, 0.0, 0.0]);
+        assert!((red.level - 0.49).abs() < 0.05);
+        assert!(Light::from_pixel(Rgbw::new(0, 0, 0, 1)).level > 0.0);
+        assert_eq!(Light::from_pixel(Rgbw::BLACK).level, 0.0);
     }
 
     #[test]
     fn red_and_green_leds_mix_to_bright_yellow() {
-        let light = |r, g| Light::from_pixel(Rgbw::rgb(r, g, 0), 255, false);
-        let mut lights = [light(255, 0); LED_COUNT];
-        lights[..4].fill(light(0, 255));
+        let mut lights = [Light::from_pixel(Rgbw::rgb(255, 0, 0)); LED_COUNT];
+        lights[..4].fill(Light::from_pixel(Rgbw::rgb(0, 255, 0)));
         let Light { hue, level } = Light::mix(&lights, |_| 1.0);
         assert!(hue[0] > 0.9 && hue[1] > 0.85 && hue[2] == 0.0, "{hue:?}");
         assert!(level > 0.7, "{level}");

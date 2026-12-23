@@ -43,8 +43,8 @@ public struct BulbRootView: View {
                 } else {
                     let hero = BulbHeroCanvas(viewModel: viewModel)
                         .frame(height: max(132, min(286, geo.size.height - (compact ? 514 : 540))))
-                    // Large text needs the whole screen, so there the bulb scrolls too.
-                    let pinned = !typeSize.isAccessibilitySize
+                    // Large text and short windows need the room, so there the bulb scrolls too.
+                    let pinned = !typeSize.isAccessibilitySize && geo.size.height >= 520
                     if pinned { hero.padding(.horizontal, inset) }
                     ScrollView {
                         VStack(spacing: compact ? 8 : 16) {

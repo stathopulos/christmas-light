@@ -37,7 +37,7 @@ struct BulbHeroCanvas: View {
 
     private var lamp: some View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: !viewModel.animatesPreview)) { _ in
-            let lights = viewModel.renderFrame().map { Light($0, brightness: viewModel.state.brightness, white: isWhite) }
+            let lights = viewModel.renderFrame().map { Light($0) }
             let board = viewModel.showLedInspector
             Canvas { context, size in
                 let scale = min(size.width / 300, size.height / 435)
@@ -57,11 +57,6 @@ struct BulbHeroCanvas: View {
         if viewModel.telemetry.isSleeping { return "Sleeping" }
         if !viewModel.state.power { return "Off" }
         return viewModel.state.mode.label(palette: viewModel.paletteSwatches)
-    }
-
-    private var isWhite: Bool {
-        if case let .solid(color) = viewModel.state.mode { return color.whiteTemperature != nil }
-        return false
     }
 
     // MARK: - Light
@@ -84,17 +79,15 @@ struct BulbHeroCanvas: View {
             self.level = level
         }
 
-        /// Undo the brightness already applied by the pattern engine, so that a dimmed
-        /// pixel converts to the same color as its swatch.
-        init(_ pixel: Rgbw, brightness: UInt8, white: Bool) {
-            // Identify flashes ignore the brightness setting.
-            let peak = Double(max(pixel.r, pixel.g, pixel.b, pixel.w))
-            // The engine's brightness table follows a 2.8 curve.
-            let scale = max(pow(Double(brightness) / 255, 2.8) * 255, peak, 1)
-            let full = { (c: UInt8) in UInt8((Double(c) * 255 / scale).rounded()) }
-            let color = Rgbw(r: full(pixel.r), g: full(pixel.g), b: full(pixel.b), w: full(pixel.w))
-            let rgb = color.previewRGB(white: white)
-            self.init(rgb: rgb, level: pow(rgb.max() * scale / 255, 1 / gamma))
+        /// Undo the PWM gamma already applied by the pattern engine. Read the hue at full
+        /// scale, where a very dim pixel still has the precision for it.
+        init(_ pixel: Rgbw) {
+            let peak = max(pixel.r, pixel.g, pixel.b, pixel.w, 1)
+            let full = { (c: UInt8) in UInt8(Int(c) * 255 / Int(peak)) }
+            let hue = BulbCoreBridge.pickerRGB(
+                Rgbw(r: full(pixel.r), g: full(pixel.g), b: full(pixel.b), w: full(pixel.w)))
+            let c = BulbCoreBridge.pickerRGB(pixel)
+            self.init(rgb: SIMD3(hue.r, hue.g, hue.b), level: pow(max(c.r, c.g, c.b), 1 / gamma))
         }
 
         /// Add up light the way the diffuser does. Averaging display values instead

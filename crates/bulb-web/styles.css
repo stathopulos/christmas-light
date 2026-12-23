@@ -228,7 +228,7 @@ input[type=range]::-moz-range-thumb {
 #sl-kelvin, #sl-hue, #sl-sat { --size: 14px; }
 #sl-kelvin { --track: linear-gradient(90deg,#ffa24c,#ffd195 24%,#fff5df 54%,#c8deff 82%,#9fc6ff); }
 #sl-hue { --track: linear-gradient(90deg,#ff453a,#ffea00,#34ed6c,#36eeff,#3851ff,#f42dff,#ff453a); }
-footer { border-top: 1px solid var(--line); padding-top: 12px; gap: 24px; }
+footer { border-top: 1px solid var(--line); padding-top: 12px; gap: 16px; }
 footer button { flex: 1; font-size: 15px; justify-content: start; }
 footer button svg:first-child { color: #cac9ce; }
 footer button svg:last-child { width: 16px; color: var(--muted); margin-left: auto; }
@@ -236,7 +236,7 @@ footer button + button { position: relative; }
 footer button + button::before {
   content: "";
   position: absolute;
-  left: -12px;
+  left: -8px;
   width: 1px;
   height: 20px;
   background: var(--line);
@@ -329,7 +329,7 @@ footer button + button::before {
 .choices { --inset: 3px; background: #ffffff0a; padding: 3px; margin: 10px 0; border-radius: 14px; }
 #timer .choices { --count: 6; }
 /* Match the LED view in the preview, with the tools lined up to its rows. */
-.paint-tools { --cell: 60px; margin-block: 14px 20px; display: flex; gap: 14px; }
+.paint-tools { --cell: clamp(48px, 17vw, 60px); margin-block: 14px 20px; display: flex; gap: 14px; }
 .paint-tools .stack { flex: 1; min-width: 0; }
 .stack, #paint-grid { display: grid; grid-auto-rows: var(--cell); gap: 8px; padding-block: 9px; }
 #eraser[aria-pressed=true] { box-shadow: inset 0 0 0 1.5px var(--text); }
@@ -446,32 +446,39 @@ input[type=url] { width: 100%; }
   main {
     --gutter: 24px;
     --lamp: clamp(152px, 100svh - 616px, 268px);
+    --top: 24px;
+    --head: 54px;
+    --pinned: calc(env(safe-area-inset-top) + var(--top) + var(--head));
     max-width: 480px;
     display: flex;
     flex-direction: column;
-    padding-block: 24px 16px;
+    padding-block: var(--top) 16px;
   }
-  header { gap: 10px; }
+  /* The header and bulb hold still while the controls scroll beneath them, so
+     the light stays in sight while its colors, steps or LEDs are edited. */
+  header, .preview { position: sticky; }
+  header { top: calc(env(safe-area-inset-top) + var(--top)); height: var(--head); gap: 10px; }
   .device-title { font-size: 26px; }
   .circle { width: 44px; height: 44px; }
-  /* Keep the bulb in sight while its colors, steps or LEDs are edited. */
+  /* The shadow extends the background up behind the header and status bar. */
   .preview {
-    position: sticky;
-    top: 0;
+    top: var(--pinned);
     z-index: 1;
-    margin: 14px 0;
+    margin: 0 calc(var(--gutter) * -1) 14px;
+    padding: 14px var(--gutter) 0;
     background: var(--bg);
-    box-shadow: 0 calc(-1 * env(safe-area-inset-top)) var(--bg);
+    box-shadow: 0 calc(-1 * var(--pinned)) var(--bg);
   }
   .preview::after {
     content: "";
     position: absolute;
-    inset: 100% calc(var(--gutter) * -1) auto;
+    inset: 100% 0 auto;
     height: 14px;
     background: linear-gradient(var(--bg), transparent);
     pointer-events: none;
   }
   .preview-caption { min-height: 30px; font-size: 13px; }
+  .controls :is(button, input) { scroll-margin-top: calc(var(--pinned) + var(--lamp) + 60px); }
   .segments { margin: 12px 0 24px; }
   .whites { margin-bottom: 20px; }
   .whites .swatch { width: 40px; height: 40px; }
@@ -486,11 +493,11 @@ input[type=url] { width: 100%; }
   }
 }
 @media (max-width: 370px), (max-height: 730px) and (max-width: 760px) {
-  main { --gutter: 16px; --lamp: clamp(126px, 100svh - 546px, 174px); padding-block: 12px; }
+  main { --gutter: 16px; --lamp: clamp(126px, 100svh - 546px, 174px); --top: 12px; padding-bottom: 12px; }
   .whites .swatch, .swatch { width: 32px; height: 32px; }
   .whites { margin: 0 -6px 12px; }
   .segments { margin: 6px 0 18px; }
-  .preview { margin: 4px 0 10px; }
+  .preview { padding-top: 8px; margin-bottom: 10px; }
   .range { margin-top: 5px; }
   .patterns button, .whites button, .choices button, .segments button { font-size: 12px; }
   dialog { padding-inline: 16px; }
@@ -500,7 +507,9 @@ input[type=url] { width: 100%; }
   .switcher { gap: 12px; }
 }
 @media (max-width: 760px) and (max-height: 520px) {
-  .preview { position: relative; }
+  header, .preview { position: relative; top: 0; }
+  .preview { box-shadow: none; }
+  .controls :is(button, input) { scroll-margin-top: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, ::before { transition: none !important; }

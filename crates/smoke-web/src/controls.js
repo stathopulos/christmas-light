@@ -12,7 +12,11 @@ window.addEventListener("TrunkApplicationStarted", () => {
   for (const tab of ["tab-patterns", "tab-custom", "tab-white"]) {
     click(tab);
     check(bulbTop() === top, `Bulb moved on ${tab}`);
+    // A shorter tab clamps the scroll position of a longer one.
+    scrollTo(0, 95);
+    check(bulbTop() === top, `Bulb scrolled away on ${tab}`);
   }
+  scrollTo(0, 0);
   click("tab-color");
   click("swatch-1");
   check(element("tab-color").getAttribute("aria-pressed") === "true", "White changed tabs");

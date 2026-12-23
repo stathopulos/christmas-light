@@ -77,7 +77,7 @@ struct PatternsTabView: View {
             endpoint = endpoint == key ? nil : key
         } label: {
             HStack {
-                Chip(color: viewModel.activePatternParams[keyPath: key].previewColor, shape: Circle())
+                Chip(color: viewModel.activePatternParams[keyPath: key], shape: Circle())
                     .frame(width: 20, height: 20)
                 Text(title).minimumScaleFactor(0.8)
             }

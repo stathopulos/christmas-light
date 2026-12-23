@@ -36,7 +36,7 @@ struct ColorEditor: View {
         VStack(spacing: 10) {
             if !whiteOnly {
                 HStack {
-                    Swatch(color: color.previewColor, selected: false, size: 22)
+                    Chip(color: color, shape: Circle()).frame(width: 22, height: 22)
                     Text(title)
                     Spacer()
                     Text(color.driveHex).font(.footnote.monospaced()).foregroundStyle(BulbTheme.muted)
@@ -138,7 +138,7 @@ struct ColorEditor: View {
                     update(BulbCoreBridge.kelvinToRgbw(white.kelvin), false)
                 } label: {
                     VStack(spacing: 10) {
-                        Swatch(color: white.tint, selected: selected, size: 40, plain: true)
+                        Circle().fill(white.tint).frame(width: 40, height: 40).selectionRing(selected)
                         Text(white.label).font(.footnote.weight(.medium))
                             .foregroundStyle(selected ? Color.white : BulbTheme.muted)
                             .minimumScaleFactor(0.8)

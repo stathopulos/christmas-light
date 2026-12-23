@@ -118,12 +118,13 @@ struct Options<Value: Hashable>: View {
 /// Softens a bright color slightly and gives it a fine edge, so that it settles
 /// against the dark surface around it.
 struct Chip<S: InsettableShape>: View {
-    let color: Color
+    let color: Rgbw
     let shape: S
 
     var body: some View {
-        shape.fill(color)
-            .overlay(shape.fill(Color(white: 0.78).opacity(0.14)))
+        let c = BulbCoreBridge.pickerRGB(color)
+        let veil = 0.11 * max(c.r, c.g, c.b)
+        shape.fill(Color(red: c.r * 0.86 + veil, green: c.g * 0.86 + veil, blue: c.b * 0.86 + veil))
             .overlay(shape.strokeBorder(.white.opacity(0.18)))
     }
 }
@@ -138,18 +139,9 @@ extension View {
     }
 }
 
-struct Swatch: View {
-    let color: Color
-    let selected: Bool
-    var size: CGFloat = 36
-    var plain = false
-
-    var body: some View {
-        Group {
-            if plain { Circle().fill(color) } else { Chip(color: color, shape: Circle()) }
-        }
-        .frame(width: size, height: size)
-        .overlay {
+extension View {
+    func selectionRing(_ selected: Bool) -> some View {
+        overlay {
             if selected { Circle().stroke(.white, lineWidth: 2).padding(-4) }
         }
     }
@@ -168,7 +160,9 @@ struct Palette: View {
                     BulbHaptics.tap()
                     choose(index, color)
                 } label: {
-                    Swatch(color: color.previewColor, selected: color == selected)
+                    Chip(color: color, shape: Circle())
+                        .frame(width: 36, height: 36)
+                        .selectionRing(color == selected)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())
                 }

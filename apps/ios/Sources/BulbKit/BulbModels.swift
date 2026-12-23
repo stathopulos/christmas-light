@@ -113,23 +113,10 @@ public struct Rgbw: Codable, Equatable, Hashable, Sendable {
         self == .black ? nil : Self.temperatures[Rgbw(r: r, g: g, b: b)]
     }
 
-    /// Display color of a mix, up to 1 per channel. Swatches and the live bulb share
-    /// it so they agree. Clipping suits the palette's strong mixes, but would turn
-    /// every cooler white temperature into the same plain white.
-    func previewRGB(white: Bool) -> SIMD3<Double> {
-        guard white else {
-            let c = BulbCoreBridge.pickerRGB(self)
-            return SIMD3(c.r, c.g, c.b)
-        }
-        let c = BulbCoreBridge.pickerRGB(Rgbw(r: r / 2, g: g / 2, b: b / 2, w: w / 2))
-        let rgb = SIMD3(c.r, c.g, c.b)
-        return rgb / max(rgb.max(), 127.0 / 255)
-    }
-
     /// SwiftUI preview color computed via Rust `bulb_picker_preview`.
     public var previewColor: Color {
-        let rgb = previewRGB(white: whiteTemperature != nil)
-        return Color(red: rgb.x, green: rgb.y, blue: rgb.z)
+        let rgb = BulbCoreBridge.pickerRGB(self)
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     /// Approximate brightness luminance (0.0...1.0) for ambient background tinting.
