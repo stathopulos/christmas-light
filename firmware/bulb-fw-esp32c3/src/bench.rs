@@ -17,13 +17,15 @@ use bulb_fw_core::storage::{MIN_STORAGE_BYTES, SAVE_DEBOUNCE_MS};
 use bulb_fw_core::{
     execute_console_line, BoardHal, FirmwareApp, FixedResponse, FlashError, HalError, NorFlash,
     ResetReason, SleepMode, WakeEvent, ADC_SAMPLE_INTERVAL_MS, CONSOLE_RESPONSE_BYTES,
-    LED_FRAME_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
+    LED_FRAME_INTERVAL_MS,
 };
 
 use crate::stack;
 
 /// Top of the main stack that is searched after each case. The run panics if a case goes deeper.
 const STACK_WINDOW: usize = 32 * 1024;
+/// Eight seconds, to find the most expensive moment of an animation.
+const CYCLE_FRAMES: u64 = 8_000 / LED_FRAME_INTERVAL_MS;
 
 /// The most expensive run of one case.
 #[derive(Default)]
@@ -45,10 +47,18 @@ impl Cost {
             let end = instructions_retired();
             let deepest = stack::deepest(window);
             let heap = esp_alloc::HEAP.stats().total_allocated - heap;
-            self.instructions = self.instructions.max(end.wrapping_sub(start));
-            self.stack_bytes = self.stack_bytes.max(sp - deepest);
-            self.heap_bytes = self.heap_bytes.max(heap);
+            self.include(&Cost {
+                instructions: end.wrapping_sub(start),
+                stack_bytes: sp - deepest,
+                heap_bytes: heap,
+            });
         });
+    }
+
+    fn include(&mut self, run: &Cost) {
+        self.instructions = self.instructions.max(run.instructions);
+        self.stack_bytes = self.stack_bytes.max(run.stack_bytes);
+        self.heap_bytes = self.heap_bytes.max(run.heap_bytes);
     }
 
     fn report(&self, out: &mut impl Write, name: &str) {
@@ -176,22 +186,33 @@ impl Bench {
 
     /// Plain LED frames of `cmd`, without the once-a-second work.
     fn frames(&mut self, cmd: Command) -> Cost {
-        const FRAMES: u64 = if ADC_SAMPLE_INTERVAL_MS < TELEMETRY_NOTIFY_INTERVAL_MS {
-            (ADC_SAMPLE_INTERVAL_MS - 1) / LED_FRAME_INTERVAL_MS
-        } else {
-            (TELEMETRY_NOTIFY_INTERVAL_MS - 1) / LED_FRAME_INTERVAL_MS
-        };
         let mut cost = Cost::default();
         self.app.apply_command(cmd, self.now_ms);
-        for _ in 0..4 {
-            self.settle();
-            for frame in 1..=FRAMES {
-                let now_ms = self.now_ms + frame * LED_FRAME_INTERVAL_MS;
-                cost.measure(&mut || {
-                    let outcome = self.app.step(now_ms);
-                    assert!(outcome.led_frame_sent && !outcome.telemetry_updated);
-                });
+        self.settle();
+        for _ in 0..CYCLE_FRAMES {
+            self.now_ms += LED_FRAME_INTERVAL_MS;
+            let mut frame = Cost::default();
+            let mut plain = false;
+            frame.measure(&mut || {
+                let outcome = self.app.step(self.now_ms);
+                assert!(outcome.led_frame_sent);
+                plain = !outcome.telemetry_updated;
+            });
+            if plain {
+                cost.include(&frame);
             }
+        }
+        assert!(cost.instructions > 0, "every frame did other work");
+        cost
+    }
+
+    /// A case whose cost depends on the current frame, so it runs after each one.
+    fn after_frames(&mut self, case: &mut dyn FnMut(&mut FirmwareApp<BenchBoard>, u64)) -> Cost {
+        let mut cost = Cost::default();
+        for _ in 0..CYCLE_FRAMES {
+            self.now_ms += LED_FRAME_INTERVAL_MS;
+            self.app.step(self.now_ms);
+            cost.measure(&mut || case(&mut self.app, self.now_ms));
         }
         cost
     }
@@ -270,14 +291,30 @@ pub fn run(out: &mut impl Write) {
     let mut packet = [0u8; MAX_PACKET_LEN];
     let len = encode_command(&Command::SetCustomPattern { custom }, &mut packet)
         .expect("a full sequence fits in a packet");
-    let mut cost = Cost::default();
-    cost.measure(&mut || {
-        let command = bench.app.handle_gatt_command(&packet[..len], bench.now_ms);
-        assert!(command.is_ok());
-    });
-    cost.report(out, "ble_command");
+    bench
+        .after_frames(&mut |app, now_ms| {
+            assert!(app.handle_gatt_command(&packet[..len], now_ms).is_ok());
+        })
+        .report(out, "ble_command");
+
+    for (name, line) in [
+        ("console/status", "status"),
+        ("console/pattern", "pattern fire speed=140"),
+        ("console/state_json", "diag state"),
+    ] {
+        let mut response = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
+        bench
+            .after_frames(&mut |app, now_ms| {
+                response.clear();
+                assert!(execute_console_line(app, line, now_ms, &mut response));
+            })
+            .report(out, name);
+    }
 
     // Eight saves fill both sectors, so this includes the sector change.
+    bench
+        .app
+        .apply_command(Command::SetCustomPattern { custom }, bench.now_ms);
     bench.app.erase_storage_all().expect("erase the settings");
     let mut cost = Cost::default();
     for _ in 0..8 {
@@ -286,24 +323,6 @@ pub fn run(out: &mut impl Write) {
         });
     }
     cost.report(out, "save");
-
-    for (name, line) in [
-        ("console/status", "status"),
-        ("console/pattern", "pattern fire speed=140"),
-        ("console/state_json", "diag state"),
-    ] {
-        let mut response = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
-        let mut cost = Cost::default();
-        cost.measure(&mut || {
-            assert!(execute_console_line(
-                &mut bench.app,
-                line,
-                bench.now_ms,
-                &mut response
-            ));
-        });
-        cost.report(out, name);
-    }
 
     // Boots from the full flash that the saves left behind.
     let flash = core::mem::replace(&mut bench.app.hal_mut().flash, BenchFlash(Vec::new()));
