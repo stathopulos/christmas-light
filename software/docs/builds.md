@@ -158,6 +158,28 @@ in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
 [Benchmarks](benchmarks.md) cover the firmware's instruction counts and memory,
 the size of the web app, and the speed of the CLI.
 
+### Known vulnerabilities
+
+The [Dependency advisories workflow](../../.github/workflows/advisories.yml)
+looks up every package in the Cargo and npm lockfiles in the
+[OSV database](https://osv.dev/). It runs each Monday and when a lockfile
+changes, and fails if a package has a known vulnerability or is unmaintained.
+To run the same check from `software/`:
+
+```sh
+nix run --inputs-from . nixpkgs#osv-scanner -- scan source --recursive --config osv-scanner.toml .
+```
+
+If you can't update or replace the package, add the advisory to
+[osv-scanner.toml](../osv-scanner.toml) with the reason it is acceptable.
+
+The web installer's npm packages are pinned in [nix/flasher](../nix/flasher/).
+After changing a version in `package.json`, run
+`npm install --package-lock-only` in that directory.
+
+GitHub pauses the schedule after 60 days without activity in the repository.
+Turn it back on with `gh workflow enable advisories.yml`.
+
 ### Property tests
 
 Each `properties` test checks a rule against random input, such as "every

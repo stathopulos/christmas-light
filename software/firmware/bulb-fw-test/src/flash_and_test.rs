@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serialport::{SerialPortInfo, SerialPortType};
 
 use crate::{ble_suite, elf_audit, usb_suite};
@@ -76,7 +76,7 @@ pub async fn run_flash_and_test(
     opts: &FlashAndTestOptions,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     fs::create_dir_all(&opts.report_dir)?;
-    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
 
     if let Some(firmware) = &opts.firmware {
         let elf = firmware.join("firmware.elf");
