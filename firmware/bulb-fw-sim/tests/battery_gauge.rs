@@ -132,6 +132,7 @@ fn led_load(second: usize, led_a: f64, swing: f64) -> f64 {
     0.035 + led_a * (1.0 + swing * (second as f64 * 0.7).sin())
 }
 
+#[derive(Clone)]
 struct Run {
     pack: Pack,
     gauge: FuelGauge,
@@ -300,6 +301,13 @@ fn a_checkpoint_keeps_the_level_but_not_for_another_pack() {
     run.advance(60, false, 0.3);
     assert!(run.gauge.percent().abs_diff(before) <= 2);
 
+    // Plugged in while the power is off.
+    let mut plugged = run.clone();
+    plugged.gauge = FuelGauge::restore(5000, &checkpoint).unwrap();
+    plugged.advance(5, true, 0.3);
+    assert!(plugged.gauge.percent().abs_diff(before) <= 3);
+    assert!(plugged.gauge.on_usb_power());
+
     // Saved on the charger, but unplugged before the restart.
     run.advance(HOUR_S / 2, true, 0.3);
     let charging = run.gauge.checkpoint();
@@ -320,7 +328,8 @@ fn a_checkpoint_keeps_the_level_but_not_for_another_pack() {
         run.gauge = FuelGauge::restore(5000, &checkpoint).unwrap();
         run.pack.soc = soc;
         run.pack.polarization = [0.0; 2];
-        run.advance(5, false, 0.3);
+        // A fuller pack looks like a charger at first.
+        run.advance(300, false, 0.3);
         let error = f64::from(run.gauge.percent()) - run.pack.level();
         assert!(error.abs() < 12.0, "off by {error:.0} points at {soc}");
         assert!(!run.gauge.on_usb_power());

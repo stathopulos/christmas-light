@@ -34,8 +34,9 @@ const N: usize = 5;
 type Vector = [f32; N];
 type Matrix = [[f32; N]; N];
 
-/// Plausible range of each state.
-const LIMITS: [(f32, f32); N] = [(0.0, 1.0), (-0.2, 0.2), (0.03, 0.5), (0.0, 2.2), (0.4, 2.5)];
+/// Plausible range of each state. Errors in the load model end up in the resistance, and from there
+/// in the charge current, so that one goes well beyond the charger's 2 A.
+const LIMITS: [(f32, f32); N] = [(0.0, 1.0), (-0.2, 0.2), (0.03, 0.5), (0.0, 3.0), (0.4, 2.5)];
 /// Value and standard deviation of each state for an unknown pack.
 const PRIOR: [(f32, f32); N] = [
     (0.5, 0.08),
@@ -351,8 +352,11 @@ impl FuelGauge {
             estimate.p[SOC][SOC] += RESTART_ERROR * RESTART_ERROR;
             estimate.loosen(POL);
         }
-        // The bulb may have been unplugged while it was off.
-        gauge.scores[BATTERY] = 0.0;
+        // The bulb may have been plugged in or unplugged while it was off.
+        gauge.scores = [0.0; 2];
+        if gauge.leader == BATTERY {
+            gauge.estimates[USB].forget(CHG);
+        }
         gauge.restored = true;
         gauge.misfits = MISFIT_SAMPLES - 1;
         Some(gauge)

@@ -88,13 +88,12 @@ impl VirtualBoard {
         let mut hal = VirtualPcbHal::new(flash);
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
-        hal.battery_ocv_uv = ocv_uv;
         hal.battery_capacity_mah = cap;
         hal.charge_current_ma = charge_ma;
         hal.battery_internal_mohm = mohm;
-        hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);
         hal.usb_vbus_present = usb_vbus;
         hal.usb_host_attached = usb_host;
+        hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);
         Self::boot_with_hal(hal, now)
     }
 
