@@ -17,7 +17,7 @@
 //! while Scan Response carries the full up-to-24-byte user-editable `BulbName` without truncation!
 
 use bulb_core::protocol::SERVICE_UUID_BYTES;
-use bulb_core::{BulbName, Command, MAX_NAME_LEN, MAX_PACKET_LEN};
+use bulb_core::{BulbName, Command, MAX_NAME_LEN, MAX_PACKET_LEN, TELEMETRY_LEN};
 
 /// Maximum length of a Bluetooth Legacy Advertising or Scan Response payload.
 pub const MAX_LEGACY_ADV_LEN: usize = 31;
@@ -144,7 +144,7 @@ pub fn parse_advertising_packets(adv: &[u8], scan_rsp: &[u8]) -> Option<DecodedA
 pub struct BleGattSnapshot {
     pub state_buf: [u8; MAX_PACKET_LEN],
     pub state_len: usize,
-    pub telemetry_buf: [u8; 23],
+    pub telemetry_buf: [u8; TELEMETRY_LEN],
     pub frame_buf: [u8; 36],
     pub state_dirty: bool,
     pub telemetry_dirty: bool,
@@ -166,7 +166,7 @@ impl BleGattSnapshot {
         Self {
             state_buf: [0; MAX_PACKET_LEN],
             state_len: 0,
-            telemetry_buf: [0; 23],
+            telemetry_buf: [0; TELEMETRY_LEN],
             frame_buf: [0; 36],
             state_dirty: true,
             telemetry_dirty: true,

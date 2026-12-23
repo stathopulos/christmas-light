@@ -73,9 +73,10 @@ const TAPER_V: f32 = CHARGE_V - 0.05;
 const TAPER_DRIFT_A: f32 = 0.02;
 /// Resting voltage once the charger stops at its termination current.
 const FULL_REST_V: f32 = CHARGE_V - 0.03;
+const TERMINATION_A: f32 = CHARGE_TERMINATION_MA as f32 / 1000.0;
 /// The charger never holds less than its termination current. After this many samples at half of
 /// it, charging has finished.
-const FINISHED_A: f32 = CHARGE_TERMINATION_MA as f32 / 2000.0;
+const FINISHED_A: f32 = TERMINATION_A / 2.0;
 const FINISHED_SAMPLES: u8 = 60;
 /// Range in which a finished charge may redefine "full", which absorbs meter and cell error.
 const FULL_SOC: (f32, f32) = (0.8, 0.96);
@@ -91,6 +92,10 @@ const MISFIT_SAMPLES: u8 = 10;
 const SWITCH_COST: f32 = 15.0;
 /// Added uncertainty of the charge after an unknown time without power.
 const RESTART_ERROR: f32 = 0.05;
+/// Voltage error of the charger and meter. This close to [`CHARGE_V`] the current already falls.
+const METER_ERROR_V: f32 = 0.015;
+/// Uncertainty of the charge current above which there is no time to full, in A and relative to it.
+const CHARGE_CURRENT_DOUBT: f32 = 0.35;
 /// Error left after the first correction that means the cells were swapped. Near empty the voltage
 /// curve is so steep that very different cells can still pass for the old ones.
 const RESTART_MISMATCH_V: f32 = 0.03;
@@ -535,6 +540,45 @@ impl FuelGauge {
         let left_ah = self.usable_charge(empty_mv).0 * self.capacity_ah / drain;
         // The cast saturates.
         (60.0 * left_ah / load_a.max(CONTROLLER_ACTIVE_MA as f32 / 1000.0)) as u16
+    }
+
+    /// Minutes until the charger stops, `0` once it has. `None` on battery, and while the charge
+    /// current is still uncertain.
+    pub fn full_in_mins(&self) -> Option<u16> {
+        const STEPS: u8 = 12;
+        if self.leader != USB {
+            return None;
+        }
+        if self.percent() == 100 {
+            return Some(0);
+        }
+        let Estimate { x, p } = &self.estimates[USB];
+        let [soc, pol, res, amps, drain] = *x;
+        // The charger stops rather than go below its termination current. It may just have, and the
+        // gauge needs a while to be sure.
+        let doubt = CHARGE_CURRENT_DOUBT.max(CHARGE_CURRENT_DOUBT * amps);
+        if amps < TERMINATION_A || p[CHG][CHG] > doubt * doubt {
+            return None;
+        }
+        // The current stays the same until the cells reach the charge voltage, then falls as they
+        // fill up. Both depend on how much the voltage still rises, not on its absolute value,
+        // which differs between cells by more than what is left at the end.
+        let start_v = open_circuit(soc).0;
+        let constant_v = (CHARGE_V - METER_ERROR_V - (start_v + pol + amps * res)).max(0.0);
+        let settled_res = res * (1.0 + POL_RATIO);
+        let taper_v = (amps - TERMINATION_A) * settled_res;
+        let step = (charge_at(start_v + constant_v + taper_v) - soc).max(0.0) / f32::from(STEPS);
+        let hours: f32 = (0..STEPS)
+            .map(|i| {
+                let risen_v = open_circuit(soc + step * (f32::from(i) + 0.5)).0 - start_v;
+                let fallen_a = (risen_v - constant_v).max(0.0) / settled_res;
+                step / (amps - fallen_a).max(TERMINATION_A)
+            })
+            .sum::<f32>()
+            * self.capacity_ah
+            / drain;
+        // Not full yet, whatever the rounding says. The cast saturates.
+        Some(((60.0 * hours) as u16).clamp(1, u16::MAX - 1))
     }
 
     /// Learned resistance of the pack and its wiring.

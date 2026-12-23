@@ -15,9 +15,11 @@ use web_sys::{
     KeyboardEvent, PointerEvent, Window,
 };
 
+use bulb_core::text_cmd::battery_time;
+
 use crate::model::{
-    format_countdown, format_hhmm, format_runtime, hex_to_bytes, parse_hhmm, pattern_label,
-    pct_from_u8, preset_preview_css, rgbw_hex, rgbw_to_css, white_temperature, ActiveTab, AppModel,
+    format_countdown, format_hhmm, hex_to_bytes, parse_hhmm, pattern_label, pct_from_u8,
+    preset_preview_css, rgbw_hex, rgbw_to_css, white_temperature, ActiveTab, AppModel,
     BuildSubMode, BulbBackend, ColorTarget, OutAction, PickerMode, TransportKind, WsStatus,
     ANIMATED_PATTERNS,
 };
@@ -358,8 +360,9 @@ impl AppController {
                         ),
                     );
                     self.text("draw", &format!("{} mA", tel.estimated_ma));
-                    let runtime = format_runtime(tel.estimated_runtime_mins, tel.is_sleeping);
-                    self.text("runtime", &runtime);
+                    let (label, time) = battery_time(&tel);
+                    self.text("battery-time-label", label);
+                    self.text("battery-time", &time);
                     self.range(
                         "power-cap",
                         state.power_limit_ma,

@@ -205,9 +205,13 @@ pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u
     if !power_on {
         return CONTROLLER_ACTIVE_MA;
     }
-    let led_5v_ma = estimate_led_current_ma(frame) as u32;
+    battery_current_ma(estimate_led_current_ma(frame))
+}
+
+/// Battery-side current draw in mA while the LEDs draw `led_ma` from the 5 V rail.
+pub fn battery_current_ma(led_ma: u16) -> u16 {
     // I_batt ≈ I_5v * (5.0 / 3.7) / 0.88 ≈ I_5v * 1.535
-    let batt_led_ma = (led_5v_ma * 154 + 50) / 100;
+    let batt_led_ma = (led_ma as u32 * 154 + 50) / 100;
     (CONTROLLER_ACTIVE_MA as u32 + batt_led_ma).min(u16::MAX as u32) as u16
 }
 

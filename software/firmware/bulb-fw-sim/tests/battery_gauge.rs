@@ -1,6 +1,6 @@
 //! The battery level must follow the charge, not the voltage, for packs the gauge knows little about.
 
-use bulb_core::{battery_mv_to_percent, Command, Rgbw};
+use bulb_core::{battery_mv_to_percent, BuiltinPattern, Command, Rgbw};
 use bulb_fw_core::{FuelGauge, GaugeSample, ResetReason, SAVE_DEBOUNCE_MS};
 use bulb_fw_sim::VirtualBoard;
 
@@ -278,6 +278,37 @@ fn waiting_on_the_charger_does_not_change_the_learned_capacity() {
 }
 
 #[test]
+fn time_to_full_is_close_once_the_pack_is_known() {
+    let mut errors = Vec::new();
+    for (i, pack) in packs().into_iter().enumerate().step_by(5) {
+        let mut run = Run::new(pack);
+        run.pack.soc = 0.85;
+        while run.pack.soc > 0.4 {
+            run.step(false, 0.3);
+        }
+        assert_eq!(run.gauge.full_in_mins(), None, "pack {i} is on battery");
+
+        let mut shown = Vec::new();
+        while !run.pack.finished {
+            run.advance(60, true, 0.3);
+            shown.push(run.gauge.full_in_mins());
+        }
+        let total = shown.len();
+        for minute in [0, total / 4, total / 2, total * 3 / 4] {
+            let left = (total - minute) as f64;
+            let mins = shown[minute].unwrap_or_else(|| panic!("pack {i}: unknown at {minute} min"));
+            errors.push((f64::from(mins) - left).abs() / left);
+        }
+        run.advance(HOUR_S / 2, true, 0.3);
+        assert_eq!(run.gauge.full_in_mins(), Some(0), "pack {i} is full");
+    }
+    errors.sort_by(f64::total_cmp);
+    let share = |part: usize| 100.0 * errors[errors.len() * part / 10];
+    assert!(share(5) < 25.0, "off by {:.0}% (median)", share(5));
+    assert!(share(9) < 70.0, "off by {:.0}% (9 of 10)", share(9));
+}
+
+#[test]
 fn a_smaller_pack_than_configured_is_noticed() {
     let mut pack = packs()[1];
     pack.soc = 0.85;
@@ -367,6 +398,7 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     let before = board.read_ble_telemetry().unwrap();
     assert!(!before.charging);
     assert!(before.estimated_runtime_mins > 60);
+    assert_eq!((before.charge_ma, before.full_in_mins), (None, None));
 
     // A wall charger: USB power without a computer.
     board.app.hal_mut().usb_vbus_present = true;
@@ -375,9 +407,13 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     assert!(plugged.charging);
     assert!(plugged.battery_mv > before.battery_mv + 100);
     assert!(plugged.battery_pct.abs_diff(before.battery_pct) <= 2);
+    assert!((1_200..=2_500).contains(&plugged.charge_ma.unwrap()));
+    let full_in = plugged.full_in_mins.unwrap();
+    assert!((60..=300).contains(&full_in), "{full_in} min");
 
     board.advance(3_600_000, 100);
     let charged = board.read_ble_telemetry().unwrap();
+    assert!(charged.full_in_mins.unwrap() < full_in - 20);
     assert!(charged.battery_pct > before.battery_pct + 15);
 
     board.app.hal_mut().usb_vbus_present = false;
@@ -386,6 +422,33 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     assert!(!unplugged.charging);
     assert!(unplugged.battery_mv + 50 < charged.battery_mv);
     assert!(unplugged.battery_pct.abs_diff(charged.battery_pct) <= 2);
+}
+
+/// It used to climb for more than a minute after switching off, and follow slow patterns.
+#[test]
+fn firmware_runtime_settles_at_once_and_stays() {
+    let mut board = lit_board(3_800);
+    let breathe = Command::SetBuiltinPattern {
+        pattern: BuiltinPattern::Breathe,
+        params: BuiltinPattern::Breathe.default_params(),
+    };
+    let mut last = board.app.telemetry().estimated_runtime_mins;
+    for (cmd, longer) in [
+        (Command::SetPower { on: false }, true),
+        (breathe, false),
+        (Command::SleepNow { fade_out_secs: 60 }, false),
+    ] {
+        board.send_ble_command(&cmd).unwrap();
+        board.advance(1_100, 16);
+        let first = board.read_ble_telemetry().unwrap().estimated_runtime_mins;
+        assert!(!longer || first > 2 * last, "{last} -> {first} min");
+        for _ in 0..50 {
+            board.advance(1_000, 16);
+            let now = board.read_ble_telemetry().unwrap().estimated_runtime_mins;
+            assert!(now.abs_diff(first) <= first / 20, "{first} -> {now} min");
+        }
+        last = first;
+    }
 }
 
 #[test]

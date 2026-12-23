@@ -542,6 +542,10 @@ pub struct DeviceTelemetry {
     pub fw_minor: u8,
     pub fw_patch: u8,
     pub hw_rev: u8,
+    /// Current into the battery while on USB power. `None` on battery, or if not reported.
+    pub charge_ma: Option<u16>,
+    /// Minutes until the battery is full, `0` once it is. `None` on battery, or if not known.
+    pub full_in_mins: Option<u16>,
 }
 
 impl Default for DeviceTelemetry {
@@ -561,6 +565,8 @@ impl Default for DeviceTelemetry {
             fw_minor: 1,
             fw_patch: 0,
             hw_rev: 1,
+            charge_ma: None,
+            full_in_mins: None,
         }
     }
 }
