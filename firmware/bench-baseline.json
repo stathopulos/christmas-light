@@ -90,8 +90,8 @@
   },
   "save": {
     "heap_bytes": 0,
-    "instructions": 76827,
-    "stack_bytes": 4144
+    "instructions": 76833,
+    "stack_bytes": 4160
   },
   "second/lit": {
     "heap_bytes": 0,

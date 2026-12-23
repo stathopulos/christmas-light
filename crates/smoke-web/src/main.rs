@@ -18,7 +18,7 @@ use tower_http::services::ServeDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
-/// Download limits in bytes, 6 to 7% above the sizes when they were set. Raise one when a feature
+/// Download limits in bytes, 5 to 7% above the sizes when they were set. Raise one when a feature
 /// is worth the download.
 const MAX_CONTROLLER_BYTES: u64 = 600_000;
 const MAX_INSTALLER_BYTES: u64 = 370_000;
