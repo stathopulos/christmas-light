@@ -1,9 +1,13 @@
 //! Deterministic `no_std` integer pattern engine for the 3×3 serpentine SK6812RGBW grid.
 //!
 //! Renders bit-for-bit identical frames on ESP32-C3 firmware, CLI, Web WASM, and iOS.
+//! The shell mixes all nine LEDs. Built-ins need changes in the combined light,
+//! even when the individual pixels show distinct colors or motion.
 
 use crate::color::{gamma8, Rgbw};
-use crate::hardware::{apply_power_limit, index_to_xy, CENTER_LED_INDEX, LED_COUNT, PERIMETER_CW};
+use crate::hardware::{
+    apply_power_limit, index_to_xy, CENTER_LED_INDEX, LED_COORDS, LED_COUNT, PERIMETER_CW,
+};
 use crate::state::{
     BuiltinPattern, BulbState, CustomPattern, LightMode, PaintMotion, PatternParams, TransitionMode,
 };
@@ -140,57 +144,21 @@ fn render_builtin(
     }
 }
 
-/// Rising 3×3 organic fireplace flame: hot embers on row 2 (bottom), amber mid row 1, dancing tips row 0.
+/// A shared gust travels from the embers to the tips, with faster flicker in each column.
 fn render_fire(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-    let ember = Rgbw::new(190, 22, 0, 0);
-    let mid = params.primary;
-    let tip = params.secondary;
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
-        // Upward scrolling noise: lower rows lead upper rows in phase so flames rise!
-        let rise_offset = (2 - y) as u64 * 95;
-        let coord1 = (((t + rise_offset) * 3) / 4) as u32;
-        let coord2 = ((t * 17) / 10) as u32;
-        let seed = 0xF1E0_0001u32
-            ^ (x as u32).wrapping_mul(0x9E37_79B1)
-            ^ (y as u32).wrapping_mul(0x85EB_CA6B);
-
-        let n_slow = smooth_noise8(coord1, seed);
-        let n_fast = smooth_noise8(coord2, seed ^ 0x55AA_33CC);
-        let turb = ((n_slow as u16 * 3 + n_fast as u16) / 4) as u8;
-
-        // Heat base by vertical row: bottom=hot steady embers, middle=bright flame, top=licking tips
-        let row_base: u16 = match y {
-            2 => 185,
-            1 => 145,
-            _ => 85,
-        };
-        let depth = params.intensity as u16;
-        let mod_range = (depth * 140) / 255;
-        let raw_heat = row_base
-            .saturating_add(((turb as u16) * mod_range) / 255)
-            .saturating_sub(mod_range / 2);
-        let heat = raw_heat.min(255) as u8;
-
-        let c = if heat < 128 {
-            ember.lerp(mid, heat.saturating_mul(2))
-        } else {
-            mid.lerp(tip, (heat - 128).saturating_mul(2))
-        };
-        // Slight dim on very cool top tips for dramatic licking effect
-        let dim = if y == 0 && heat < 110 {
-            110 + heat
-        } else {
-            255
-        };
-        frame[i] = c.scale(dim);
-        i += 1;
-    }
-    frame
+    LED_COORDS.map(|(x, y)| {
+        let rise = t + u64::from(y) * 65;
+        let gust = smooth_noise8((rise * 3 / 4) as u32, 0xF1E0_0001);
+        let flicker = smooth_noise8((rise * 2) as u32, 0x55AA_33CC ^ u32::from(x));
+        let noise = (u16::from(gust) * 3 + u16::from(flicker)) / 4;
+        let variation = (noise as i16 - 128) * i16::from(params.intensity) / 255;
+        let heat = (90 + i16::from(y) * 32 + variation).clamp(0, 255) as u8;
+        params
+            .primary
+            .lerp(params.secondary, heat)
+            .scale(110 + heat / 2)
+    })
 }
 
 /// Gentle warm candle flicker centered around LED5 with soft organic draft sway.
@@ -268,7 +236,8 @@ fn render_twinkle(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
 
         let sparkle = if roll <= threshold && cycle_pos < 460 {
             let p = ((cycle_pos * 255) / 460) as u8;
-            gamma8(tri8(p))
+            // Round off the peak so a star fades smoothly through the diffuser.
+            gamma8(sin8(p.wrapping_sub(64)))
         } else {
             0
         };
@@ -291,100 +260,57 @@ fn render_rainbow(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     while i < LED_COUNT {
         let (x, y) = index_to_xy(i).unwrap_or((1, 1));
         let h = (base_hue + (x as u16 + y as u16) * spread) % 360;
-        frame[i] = Rgbw::from_hsv(h, 245, 255);
+        // Keep the mixed light saturated near each primary, especially red.
+        frame[i] = Rgbw::from_hsv(h, 255, 255).with_gamma();
         i += 1;
     }
     frame
 }
 
-/// Slow northern-lights drift blending emerald, teal, violet, and cyan across columns and rows.
+/// Drift through blue between the two aurora colors so green and violet never mix to grey.
 fn render_aurora(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
-    let mid_accent = Rgbw::new(15, 165, 245, 18);
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
-        let p1 = ((t / 24) as u8)
-            .wrapping_add(x.wrapping_mul(52))
-            .wrapping_add(y.wrapping_mul(28));
-        let p2 = ((t / 39) as u8)
-            .wrapping_sub(x.wrapping_mul(34))
-            .wrapping_add(y.wrapping_mul(61));
-        let w1 = sin8(p1);
-        let w2 = sin8(p2);
-
-        let c = params
-            .primary
-            .lerp(params.secondary, w1)
-            .lerp(mid_accent, w2 / 2);
-        let shimmer = 140u8.saturating_add(((w2 as u16 * params.intensity as u16) / 510) as u8);
-        frame[i] = c.scale(shimmer);
-        i += 1;
-    }
-    frame
+    let blue = Rgbw::rgb(0, 48, 220);
+    let phase = (t / 36) as u8;
+    LED_COORDS.map(|(x, y)| {
+        let wave = sin8(phase.wrapping_add(x * 9 + y * 5));
+        let color = if wave < 128 {
+            params.primary.lerp(blue, wave * 2)
+        } else {
+            blue.lerp(params.secondary, (wave - 128) * 2)
+        };
+        let shimmer = sin8(((t / 19) as u8).wrapping_sub(x * 18 + y * 8));
+        let dim = u16::from(shimmer) * u16::from(params.intensity) / 510;
+        color.scale(255 - dim as u8)
+    })
 }
 
-/// Classic holiday shimmer alternating red, pine green, and warm gold across the 3×3 matrix.
+/// Hold one holiday color at a time, then sweep the next color diagonally across the grid.
 fn render_christmas(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
+    const STEP_MS: u64 = 2200;
+    const FADE_MS: u64 = 700;
     let t = scaled_time(time_ms, params.speed);
-    let gold = Rgbw::new(255, 175, 10, 90);
-    let step_ms = 1400u64;
-    let step = (t / step_ms) as usize;
-    let frac = (((t % step_ms) * 255) / step_ms) as u8;
-    // Smooth transition in the last 35% of each beat
-    let blend = if frac > 165 {
-        (((frac - 165) as u16 * 255) / 90).min(255) as u8
-    } else {
-        0
-    };
-
-    let palette = [params.primary, params.secondary, gold];
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
-        let slot = (x as usize + y as usize + step) % 3;
-        let next_slot = (slot + 1) % 3;
-        let c = palette[slot].lerp(palette[next_slot], blend);
-        let sparkle = 200u8.saturating_add(
-            ((sin8(((t / 12) as u8).wrapping_add((i as u8).wrapping_mul(37))) as u16 * 55) / 255)
-                as u8,
-        );
-        frame[i] = c.scale(sparkle);
-        i += 1;
-    }
-    frame
+    let palette = [params.primary, params.secondary, Rgbw::rgb(255, 72, 0)];
+    LED_COORDS.map(|(x, y)| {
+        let local = t + u64::from(x + y) * 85;
+        let step = ((local / STEP_MS) % palette.len() as u64) as usize;
+        let elapsed = (local % STEP_MS).saturating_sub(STEP_MS - FADE_MS);
+        let phase = (elapsed * 128 / FADE_MS) as u8;
+        let blend = 255 - sin8(64 + phase);
+        palette[step].lerp(palette[(step + 1) % palette.len()], blend)
+    })
 }
 
-/// Cool ice-blue bed with soft white snowflakes drifting downward from top row (y=0) to bottom (y=2).
+/// A soft front of snow falls down the rows, leaving clear blue between flurries.
 fn render_snowfall(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
-        // Each column falls at a slightly different speed & phase
-        let col_speed = 9u64 + (x as u64) * 3;
-        let col_phase = ((t / col_speed) as u8).wrapping_add(x.wrapping_mul(83));
-        // Peak shifts downward as y increases
-        let flake_phase = col_phase.wrapping_sub(y.wrapping_mul(78));
-        let flake_raw = sin8(flake_phase);
-        // Sharpen snowflake peak
-        let flake = if flake_raw > 140 {
-            let norm = (((flake_raw - 140) as u16 * 255) / 115).min(255) as u8;
-            ((norm as u16 * params.intensity as u16) / 255) as u8
-        } else {
-            0
-        };
-        let bg = params.primary.scale(155);
-        frame[i] = bg.lerp(params.secondary, flake);
-        i += 1;
-    }
-    frame
+    let sky = params.primary.scale(155);
+    LED_COORDS.map(|(x, y)| {
+        let phase = ((t / 12) as u8).wrapping_sub(y * 30 + x * 12);
+        let flake = sin8(phase).saturating_sub(128) * 2;
+        let amount = u16::from(flake) * u16::from(params.intensity) / 255;
+        sky.lerp(params.secondary, amount as u8)
+    })
 }
 
 fn render_custom(custom: &CustomPattern, time_ms: u64) -> [Rgbw; LED_COUNT] {
@@ -497,5 +423,93 @@ fn render_custom(custom: &CustomPattern, time_ms: u64) -> [Rgbw; LED_COUNT] {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The diffuser mixes light from all nine LEDs. Average each physical channel
+    // separately so moving the same colors around the board counts as no change.
+    fn mixed_frame(pattern: BuiltinPattern, time_ms: u64) -> Rgbw {
+        let state = BulbState {
+            brightness: 255,
+            mode: LightMode::Builtin {
+                pattern,
+                params: pattern.default_params(),
+            },
+            ..BulbState::default()
+        };
+        let frame = PatternEngine::render_frame(&state, time_ms, false, 255);
+        let mean = |channel: fn(&Rgbw) -> u8| {
+            let sum: u16 = frame.iter().map(channel).map(u16::from).sum();
+            (sum / LED_COUNT as u16) as u8
+        };
+        Rgbw::new(mean(|p| p.r), mean(|p| p.g), mean(|p| p.b), mean(|p| p.w))
+    }
+
+    #[test]
+    fn animations_survive_diffusion_without_abrupt_steps() {
+        for pattern in BuiltinPattern::ALL {
+            if pattern == BuiltinPattern::Solid {
+                continue;
+            }
+            let mut low = [255; 4];
+            let mut high = [0; 4];
+            let mut previous = mixed_frame(pattern, 0).to_grbw_wire();
+            for t in (0..12_000).step_by(16) {
+                let channels = mixed_frame(pattern, t).to_grbw_wire();
+                for i in 0..4 {
+                    low[i] = low[i].min(channels[i]);
+                    high[i] = high[i].max(channels[i]);
+                    assert!(
+                        channels[i].abs_diff(previous[i]) < 32,
+                        "{pattern:?} jumped at {t} ms"
+                    );
+                }
+                previous = channels;
+            }
+            // At least one channel should move by 1/8 of full scale over a cycle.
+            assert!(
+                (0..4).any(|i| high[i] - low[i] >= 32),
+                "{pattern:?} looks static"
+            );
+        }
+    }
+
+    #[test]
+    fn holiday_holds_both_selected_colors_across_the_whole_bulb() {
+        let params = PatternParams {
+            primary: Rgbw::rgb(24, 0, 170),
+            secondary: Rgbw::rgb(0, 160, 80),
+            ..BuiltinPattern::Christmas.default_params()
+        };
+        for color in [params.primary, params.secondary] {
+            let held_ms = (0..6_000)
+                .step_by(50)
+                .filter(|&t| render_christmas(&params, t) == [color; LED_COUNT])
+                .count()
+                * 50;
+            assert!(held_ms >= 750);
+        }
+    }
+
+    #[test]
+    fn aurora_reaches_both_hues() {
+        let mut aurora = (0..14_000)
+            .step_by(100)
+            .map(|t| mixed_frame(BuiltinPattern::Aurora, t));
+        assert!(aurora.clone().any(|p| p.g > 100 && p.r < 10 && p.b < 50));
+        assert!(aurora.any(|p| p.r > 100 && p.g < 10 && p.b > 50));
+    }
+
+    #[test]
+    fn snow_clears_between_flurries() {
+        let mut snow = (0..4_000)
+            .step_by(100)
+            .map(|t| mixed_frame(BuiltinPattern::Snowfall, t));
+        assert!(snow.clone().any(|p| p.w == 0 && p.b > p.g));
+        assert!(snow.any(|p| p.w > 80));
     }
 }
