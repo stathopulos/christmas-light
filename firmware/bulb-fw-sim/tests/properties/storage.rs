@@ -1,13 +1,19 @@
 //! Settings must survive losing power at any byte of any flash operation.
 
 use bulb_fw_core::{
-    FlashError, NorFlash, PersistedConfig, SleepRetention, StorageManager, MIN_STORAGE_BYTES,
-    RECORD_SIZE, SLEEP_RETENTION_BYTES,
+    FlashError, GaugeCheckpoint, NorFlash, PersistedConfig, SleepRetention, StorageManager,
+    GAUGE_CHECKPOINT_BYTES, MIN_STORAGE_BYTES, RECORD_SIZE, SLEEP_RETENTION_BYTES,
 };
 use bulb_fw_sim::{FlashFault, VirtualNorFlash};
 use bulb_testkit::strategies::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
+
+/// Storage must not care what the gauge saved.
+fn checkpoint() -> impl Strategy<Value = Option<GaugeCheckpoint>> {
+    let bytes = vec(any::<u8>(), GAUGE_CHECKPOINT_BYTES);
+    proptest::option::of(bytes.prop_map(|b| GaugeCheckpoint(b.try_into().unwrap())))
+}
 
 fn config() -> impl Strategy<Value = PersistedConfig> {
     (
@@ -16,14 +22,18 @@ fn config() -> impl Strategy<Value = PersistedConfig> {
         any::<u32>(),
         850..=1150u16,
         any::<bool>(),
+        checkpoint(),
     )
         .prop_map(
-            |(state, presets, boot_count, adc_gain_permille, clean_shutdown)| PersistedConfig {
-                state,
-                presets,
-                boot_count,
-                adc_gain_permille,
-                clean_shutdown,
+            |(state, presets, boot_count, adc_gain_permille, clean_shutdown, battery)| {
+                PersistedConfig {
+                    state,
+                    presets,
+                    boot_count,
+                    adc_gain_permille,
+                    clean_shutdown,
+                    battery,
+                }
             },
         )
 }
@@ -117,7 +127,7 @@ proptest! {
     #[test]
     fn retained_sleep_state_is_exact_or_absent(
         flags in any::<[bool; 3]>(), minute in 0..1440u16, ms in 0..60_000u16, duration in any::<u32>(),
-        byte in 0..SLEEP_RETENTION_BYTES, bit in 0..8u8,
+        battery in checkpoint(), byte in 0..SLEEP_RETENTION_BYTES, bit in 0..8u8,
     ) {
         let retained = SleepRetention {
             is_sleeping: flags[0],
@@ -126,6 +136,7 @@ proptest! {
             local_minute_of_day: minute,
             sub_minute_ms: ms,
             sleep_duration_ms: duration,
+            battery,
         };
         let mut raw = retained.encode();
         prop_assert_eq!(SleepRetention::decode(&raw), Some(retained));

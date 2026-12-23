@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use bulb_core::protocol::SERVICE_UUID_BYTES;
-use bulb_core::{battery_mv_to_percent, encode_command, SleepConfig, MAX_PACKET_LEN};
+use bulb_core::{encode_command, SleepConfig, MAX_PACKET_LEN};
 use bulb_fw_core::button::{BUTTON_DEBOUNCE_MS, MEDIUM_HOLD_MS};
 use bulb_fw_core::*;
 use bulb_testkit::strategies::*;
@@ -153,7 +153,6 @@ proptest! {
             let mv = ((u32::from(adc) * 2 * u32::from(gain) + 500) / 1000) as u16;
             (min, max) = (min.min(mv), max.max(mv));
             prop_assert!((min..=max).contains(&r.battery_mv), "{} outside {min}..={max}", r.battery_mv);
-            prop_assert_eq!(r.battery_pct, battery_mv_to_percent(r.battery_mv));
             if r.battery_mv <= low {
                 below += 1;
             }

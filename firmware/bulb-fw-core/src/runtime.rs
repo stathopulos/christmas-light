@@ -20,6 +20,7 @@ use crate::ble::{
     ADV_FLAGS_LE_ONLY,
 };
 use crate::button::{ButtonEvent, ButtonStateMachine};
+use crate::gauge::FuelGauge;
 use crate::hal::{
     BoardHal, FlashError, ResetReason, SleepMode, SleepRetention, WakeEvent, FW_VERSION_MAJOR,
     FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
@@ -105,6 +106,10 @@ enum BleWakeWindow {
     Until(u64),
 }
 
+/// Change of the battery level that is worth a flash write. A full cycle costs about 20 of the
+/// 800,000 writes the two sectors last for.
+const BATTERY_SAVE_STEP_PCT: u8 = 10;
+
 /// Main firmware controller driving the Rev A ESP32-C3 Christmas Bulb.
 pub struct FirmwareApp<H: BoardHal> {
     hal: H,
@@ -134,6 +139,10 @@ pub struct FirmwareApp<H: BoardHal> {
     clock_sub_minute_ms: u16,
     reboot_requested: bool,
     force_frame_tx: bool,
+    /// Battery level in the last flash record.
+    saved_battery_pct: u8,
+    /// The time until the next step was spent in hardware light sleep.
+    light_slept: bool,
 }
 
 impl<H: BoardHal> FirmwareApp<H> {
@@ -161,21 +170,37 @@ impl<H: BoardHal> FirmwareApp<H> {
         let mut bulb = VirtualBulb::default();
         let reset_reason = hal.reset_reason();
 
-        let (boot_count, adc_gain_permille, clean_prev_shutdown) = if let Some(cfg) = persisted {
-            bulb.state = cfg.state;
-            bulb.presets = cfg.presets;
-            (
-                cfg.boot_count.saturating_add(1),
-                cfg.adc_gain_permille,
-                cfg.clean_shutdown,
-            )
-        } else {
-            (1, 1000, true)
-        };
+        let (boot_count, adc_gain_permille, clean_prev_shutdown, saved_gauge) =
+            if let Some(cfg) = persisted {
+                bulb.state = cfg.state;
+                bulb.presets = cfg.presets;
+                (
+                    cfg.boot_count.saturating_add(1),
+                    cfg.adc_gain_permille,
+                    cfg.clean_shutdown,
+                    cfg.battery,
+                )
+            } else {
+                (1, 1000, true, None)
+            };
 
         // Sample IO4 ADC BEFORE evaluating schedule or BLE wake windows so a dead cell waking
         // from low-battery deep sleep never energizes BOOST_EN or runs BLE.
         let mut battery = BatteryMonitor::new(adc_gain_permille);
+        let capacity_mah = bulb.state.battery_capacity_mah;
+        battery.reset_gauge(capacity_mah);
+        let retained = if reset_reason == ResetReason::DeepSleepWakeTimer {
+            hal.load_sleep_retention()
+        } else {
+            None
+        };
+        if let Some(ret) = retained.filter(|ret| ret.battery.is_some()) {
+            if let Some(gauge) = &ret.battery {
+                battery.restore_gauge(capacity_mah, gauge, Some(ret.sleep_duration_ms));
+            }
+        } else if let Some(gauge) = &saved_gauge {
+            battery.restore_gauge(capacity_mah, gauge, None);
+        }
         let mut adc_errors = 0u32;
         let adc_sample = hal.read_vbatt_adc_mv();
         let usb = hal.is_usb_connected();
@@ -198,7 +223,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         let mut clock_sub_minute_ms = 0u16;
 
         if reset_reason == ResetReason::DeepSleepWakeTimer {
-            if let Some(ret) = hal.load_sleep_retention() {
+            if let Some(ret) = retained {
                 let low_mv = bulb.state.sleep.low_battery_mv;
                 let still_low_batt = ret.low_battery_cutoff
                     && low_mv > 0
@@ -267,6 +292,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             storage.mark_dirty(now_ms);
         }
 
+        let saved_battery_pct = battery.reading(usb).battery_pct;
         let mut app = Self {
             hal,
             bulb,
@@ -295,6 +321,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             clock_sub_minute_ms,
             reboot_requested: false,
             force_frame_tx: true,
+            saved_battery_pct,
+            light_slept: false,
         };
         app.refresh_gatt_state();
         app.refresh_gatt_telemetry();
@@ -369,6 +397,10 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn set_adc_gain_permille(&mut self, gain_permille: u16, now_ms: u64) {
         self.battery.set_gain_permille(gain_permille);
         self.storage.mark_dirty(now_ms);
+    }
+
+    pub fn fuel_gauge(&self) -> &FuelGauge {
+        self.battery.gauge()
     }
 
     pub fn battery_reading(&self) -> BatteryReading {
@@ -459,6 +491,11 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// Return canonical live [`DeviceTelemetry`] with firmware version & Rev A hardware revision.
     pub fn telemetry(&self) -> DeviceTelemetry {
         let mut t = self.bulb.telemetry();
+        let battery = self.battery_reading();
+        t.battery_pct = battery.battery_pct;
+        if !t.is_sleeping {
+            t.estimated_runtime_mins = battery.runtime_mins;
+        }
         t.fw_major = FW_VERSION_MAJOR;
         t.fw_minor = FW_VERSION_MINOR;
         t.fw_patch = FW_VERSION_PATCH;
@@ -537,6 +574,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         let prev_name = self.bulb.state.name;
         let prev_low_mv = self.bulb.state.sleep.low_battery_mv;
         let prev_ble_wake_secs = self.bulb.state.sleep.ble_wake_interval_secs;
+        let prev_capacity_mah = self.bulb.state.battery_capacity_mah;
         let persists = !matches!(
             cmd,
             Command::RequestState | Command::Identify | Command::SyncClock { .. }
@@ -574,6 +612,10 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
 
         self.bulb.apply_command(cmd);
+        if self.bulb.state.battery_capacity_mah != prev_capacity_mah {
+            self.battery
+                .set_capacity_mah(self.bulb.state.battery_capacity_mah);
+        }
 
         if self.battery_reading().low_battery_cutoff && !self.bulb.is_sleeping {
             self.bulb
@@ -611,6 +653,13 @@ impl<H: BoardHal> FirmwareApp<H> {
                 );
                 self.bulb.set_battery_mv(reading.battery_mv);
                 self.bulb.set_charging(reading.charging_detected);
+                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT {
+                    self.saved_battery_pct = reading.battery_pct;
+                    // A save that is already pending includes the gauge. Don't postpone it.
+                    if !self.storage.stats().dirty {
+                        self.storage.mark_dirty(now_ms);
+                    }
+                }
                 self.refresh_gatt_telemetry();
                 reading
             }
@@ -667,6 +716,9 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.bulb.state.power = true;
         self.test_led_override = None;
         self.battery.set_gain_permille(1000);
+        self.battery
+            .reset_gauge(self.bulb.state.battery_capacity_mah);
+        self.sample_adc_now(now_ms);
         self.battery.clear_low_cutoff();
         self.apply_command(Command::Identify, now_ms);
         self.gatt.adv_name_dirty = true;
@@ -708,6 +760,16 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         let delta_ms = now_ms.saturating_sub(self.last_tick_ms);
         self.last_tick_ms = now_ms;
+
+        // Account for the charge used since the last step, before anything changes the load.
+        if core::mem::take(&mut self.light_slept) {
+            self.battery.record_sleep(delta_ms);
+        } else {
+            let lit = self.hal.boost_enabled();
+            let led_ma = estimate_led_current_ma(&self.last_rendered_frame);
+            self.battery
+                .record_load(if lit { led_ma } else { 0 }, delta_ms);
+        }
 
         // 1. Sample and debounce SW1 (IO9)
         let raw_btn = self.hal.is_button_pressed();
@@ -915,12 +977,14 @@ impl<H: BoardHal> FirmwareApp<H> {
                         local_minute_of_day: self.bulb.local_minute_of_day,
                         sub_minute_ms: self.clock_sub_minute_ms,
                         sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
+                        battery: Some(self.battery.gauge().checkpoint()),
                     };
                     self.hal.save_sleep_retention(Some(retention));
                 }
                 let wake = self.hal.enter_sleep(mode);
                 outcome.sleep_entered = Some(mode);
                 outcome.wake_event = Some(wake);
+                self.light_slept = matches!(wake, WakeEvent::Button | WakeEvent::Timer);
                 match wake {
                     WakeEvent::Button if self.bulb.state.sleep.wake_on_button => {
                         self.sleep_entered_at_ms = None;
@@ -1127,6 +1191,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             boot_count: self.boot_count,
             adc_gain_permille: self.battery.gain_permille(),
             clean_shutdown,
+            battery: Some(self.battery.gauge().checkpoint()),
         }
     }
 

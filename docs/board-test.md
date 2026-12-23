@@ -111,6 +111,8 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    - Disconnect the bench supply and USB-C.
    - Connect a partly discharged Li-ion cell (`~3.7 V`) to `J1`/`J2`. Plug in USB-C (`5 V`) and release `TP5` (`/CH_EN`) so `R7` pulls it LOW.
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
+   - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps.
+   - After a full charge, check that the level is 100% and that the cell measures about `4.1 V`. `VSET` is open, so `4.2 V` is not expected.
 5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
    ```bash
    nix run .#fw-test -- flash-and-test --skip-flash --interactive --ble
@@ -146,5 +148,5 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
 
 1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. When `wake_on_button = true`, the firmware requests Light Sleep (currently running active-idle standby with paused BLE advertising while `UsbSerialJtag` and `BleConnector` hold wake locks). For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
-2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware estimates charging from USB host presence and rising battery voltage. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
+2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware [infers charging](firmware.md#battery-level) from USB host presence and how the battery voltage responds to the load. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
 3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.

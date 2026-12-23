@@ -5,10 +5,13 @@
 //! - `IO7` (`/LED_OUT_3V3`) -> `U2` (`SN74LV1T34`) -> 9× `SKC6812RGBW-WS` electrical waveform decoder
 //! - `IO4` (`/VBATT_ADC`) -> `R16` (1 MΩ) / `R15` (1 MΩ) + `C15` (100 nF) + 12-bit ESP32-C3 ADC model
 //! - `IO9` (`SW1`) -> mechanical tactile switch with optional contact bounce injection
-//! - `U1` (`BQ25302`) + `Q1`/`D1` power path + `U6` (`XB7608AJ` 2.4 V hard cutoff)
+//! - `U1` (`BQ25302` CC/CV charge to 4.1 V) + `Q1`/`D1` power path + `U6` (`XB7608AJ` 2.4 V hard cutoff)
 //! - Internal 4 MiB SPI NOR flash (`bulb_cfg` partition via [`VirtualNorFlash`])
 
-use bulb_core::{estimate_led_current_ma, estimate_total_current_ma, Rgbw, LED_COUNT};
+use bulb_core::{
+    estimate_led_current_ma, estimate_total_current_ma, Rgbw, CHARGE_CURRENT_MA,
+    CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
+};
 use bulb_fw_core::{
     decode_and_verify_spi_waveform, BoardHal, DecodedWaveform, HalError, ResetReason, SleepMode,
     SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
@@ -16,6 +19,28 @@ use bulb_fw_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::nor_flash::VirtualNorFlash;
+
+/// Open-circuit voltage (mV) at every 5% of charge for one NMC cell (Mohtat 2020). The fuel gauge
+/// assumes a different curve, as it would for real cells.
+const CELL_OCV_MV: [u32; 21] = [
+    3167, 3462, 3511, 3540, 3585, 3620, 3639, 3654, 3671, 3691, 3716, 3745, 3797, 3840, 3880, 3923,
+    3971, 4022, 4077, 4136, 4200,
+];
+/// Slow polarization of the cell: time constant (s) and share of the resistive drop.
+const POLARIZATION_TAU_S: f64 = 1200.0;
+const POLARIZATION_RATIO: f64 = 0.5;
+/// Voltage below the regulation voltage at which `BQ25302` starts a new charge.
+const RECHARGE_BELOW_MV: f64 = 160.0;
+
+/// Microvolts the open-circuit voltage would move over a full charge at its slope at `ocv_uv`.
+fn ocv_slope_uv(ocv_uv: u32) -> u128 {
+    let above = CELL_OCV_MV
+        .iter()
+        .position(|&mv| mv * 1000 > ocv_uv)
+        .unwrap_or(CELL_OCV_MV.len() - 1)
+        .max(1);
+    u128::from(CELL_OCV_MV[above] - CELL_OCV_MV[above - 1]) * 1000 * 20
+}
 
 /// Hardware rule violation caught by the virtual PCB monitor (must be empty in nominal runs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +112,13 @@ pub struct VirtualPcbHal {
     /// Fractional microvolt accumulator so small 60 FPS ticks do not truncate to 0 uV.
     battery_ocv_uv_rem: u64,
     last_usb_vbus_present: bool,
+    /// Slow voltage offset left by recent charging or discharging, in mV.
+    polarization_mv: f64,
+    charge_finished: bool,
+    /// Hardware sleep lasts until the next step.
+    asleep: bool,
+    /// Current the USB supply lets the charger use, in mA.
+    pub charge_current_ma: u16,
     /// Battery pack capacity in mAh for charge and discharge calculation.
     pub battery_capacity_mah: u16,
     /// Cell + wire internal resistance in milliohms (sag under load).
@@ -141,6 +173,10 @@ impl VirtualPcbHal {
             battery_ocv_uv: 4_050_000,
             battery_ocv_uv_rem: 0,
             last_usb_vbus_present: false,
+            polarization_mv: 0.0,
+            charge_finished: false,
+            asleep: false,
+            charge_current_ma: CHARGE_CURRENT_MA,
             battery_capacity_mah: 5_000,
             battery_internal_mohm: 120,
             adc_offset_mv: 0,
@@ -191,19 +227,41 @@ impl VirtualPcbHal {
     pub fn set_battery_ocv_mv(&mut self, mv: u16) {
         self.battery_ocv_uv = (mv.clamp(2_000, 4_250) as u32) * 1_000;
         self.battery_ocv_uv_rem = 0;
+        self.polarization_mv = 0.0;
         self.c15_voltage_mv = (self.battery_terminal_mv() as f64) / 2.0;
     }
 
-    /// Instantaneous battery terminal voltage under load (`V_ocv - I_batt * R_int`).
-    pub fn battery_terminal_mv(&self) -> u16 {
-        let ocv_mv = (self.battery_ocv_uv / 1000) as i32;
-        if self.usb_vbus_present {
-            // Q1 power-path disconnects load from battery; BQ25302 raises terminal slightly while charging
-            return (ocv_mv + 35).clamp(2_000, 4_210) as u16;
+    /// Battery voltage without the drop across its resistance.
+    fn battery_rest_mv(&self) -> f64 {
+        f64::from(self.battery_ocv_uv) / 1000.0 + self.polarization_mv
+    }
+
+    /// `BQ25302` output: constant current until the battery reaches the regulation voltage, then
+    /// whatever holds it there until the current falls to the termination level.
+    fn charger_current_ma(&self) -> f64 {
+        if self.charge_finished {
+            return 0.0;
         }
-        let load_ma = self.total_battery_current_ma() as i32;
-        let sag_mv = (load_ma * self.battery_internal_mohm as i32) / 1000;
-        (ocv_mv - sag_mv).clamp(2_000, 4_250) as u16
+        let headroom_mv = f64::from(CHARGE_VOLTAGE_MV) - self.battery_rest_mv();
+        (headroom_mv * 1000.0 / f64::from(self.battery_internal_mohm.max(1)))
+            .clamp(0.0, f64::from(self.charge_current_ma))
+    }
+
+    /// Current leaving the battery (mA). Q1 disconnects the load from it on USB power.
+    fn battery_current_ma(&self) -> f64 {
+        if self.usb_vbus_present {
+            -self.charger_current_ma()
+        } else {
+            f64::from(self.total_battery_current_ma())
+        }
+    }
+
+    /// Instantaneous battery terminal voltage (`V_ocv + V_polarization - I_batt * R_int`).
+    pub fn battery_terminal_mv(&self) -> u16 {
+        let drop_mv = self.battery_current_ma() * f64::from(self.battery_internal_mohm) / 1000.0;
+        (self.battery_rest_mv() - drop_mv)
+            .round()
+            .clamp(2_000.0, 4_250.0) as u16
     }
 
     /// Instantaneous 5 V boost rail output voltage (mV), modeling TPS61023 soft-start ramp.
@@ -225,7 +283,7 @@ impl VirtualPcbHal {
     /// Instantaneous battery-side current draw (mA) based on physical latched LEDs & boost state.
     pub fn total_battery_current_ma(&self) -> u16 {
         if !self.boost_en {
-            return 35; // ESP32-C3 active BLE
+            return CONTROLLER_ACTIVE_MA;
         }
         let leds = self.physical_leds();
         estimate_total_current_ma(&leds, true)
@@ -244,30 +302,36 @@ impl VirtualPcbHal {
             self.last_usb_vbus_present = self.usb_vbus_present;
         }
 
+        if !self.usb_vbus_present
+            || self.battery_rest_mv() < f64::from(CHARGE_VOLTAGE_MV) - RECHARGE_BELOW_MV
+        {
+            self.charge_finished = false;
+        } else if self.charger_current_ma() < f64::from(CHARGE_TERMINATION_MA) {
+            self.charge_finished = true;
+        }
+
         // Integrate battery OCV with remainder accumulation so 60 FPS ticks do not truncate to 0 uV.
         let cap = self.battery_capacity_mah.max(500) as u128;
-        let den = cap * 3_600_000;
-        if self.usb_vbus_present {
-            // BQ25302 2 A max charge (tapered near 4.2 V)
-            let ocv_mv = self.battery_ocv_uv / 1000;
-            let chg_ma: u128 = if ocv_mv > 4_100 { 600 } else { 1_800 };
-            let num = chg_ma * (delta_ms as u128) * 1_200_000 + (self.battery_ocv_uv_rem as u128);
-            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
-            self.battery_ocv_uv_rem = (num % den) as u64;
-            self.battery_ocv_uv = self.battery_ocv_uv.saturating_add(delta_uv).min(4_200_000);
-            if self.battery_ocv_uv == 4_200_000 {
-                self.battery_ocv_uv_rem = 0;
-            }
+        let den = cap * 3_600_000 * 1000;
+        let asleep = std::mem::take(&mut self.asleep) && !self.usb_vbus_present;
+        let current_ua = if asleep {
+            f64::from(CONTROLLER_SLEEP_UA)
         } else {
-            let draw_ma = self.total_battery_current_ma() as u128;
-            let num = draw_ma * (delta_ms as u128) * 1_200_000 + (self.battery_ocv_uv_rem as u128);
-            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
-            self.battery_ocv_uv_rem = (num % den) as u64;
-            self.battery_ocv_uv = self.battery_ocv_uv.saturating_sub(delta_uv).max(2_200_000);
-            if self.battery_ocv_uv == 2_200_000 {
-                self.battery_ocv_uv_rem = 0;
-            }
-        }
+            self.battery_current_ma() * 1000.0
+        };
+        let num = current_ua.abs() as u128 * (delta_ms as u128) * ocv_slope_uv(self.battery_ocv_uv)
+            + self.battery_ocv_uv_rem as u128;
+        let delta_uv = (num / den).min(u32::MAX as u128) as u32;
+        self.battery_ocv_uv_rem = (num % den) as u64;
+        self.battery_ocv_uv = if current_ua < 0.0 {
+            self.battery_ocv_uv.saturating_add(delta_uv).min(4_200_000)
+        } else {
+            self.battery_ocv_uv.saturating_sub(delta_uv).max(2_200_000)
+        };
+        let settled_mv = -current_ua / 1000.0 * f64::from(self.battery_internal_mohm) / 1000.0
+            * POLARIZATION_RATIO;
+        self.polarization_mv += (settled_mv - self.polarization_mv)
+            * (1.0 - (-(delta_ms as f64) / 1000.0 / POLARIZATION_TAU_S).exp());
 
         // Update C15 (100 nF) + R15||R16 (500 kΩ) RC low-pass filter (tau = 50 ms)
         let target_adc_mv = (self.battery_terminal_mv() as f64) / 2.0;
@@ -444,6 +508,7 @@ impl BoardHal for VirtualPcbHal {
             SleepMode::Light { .. } => self.next_light_sleep_wake,
             SleepMode::Deep { .. } => WakeEvent::DeepSleepEntered,
         };
+        self.asleep = wake != WakeEvent::BleOrConsole;
         if self.sleep_log.len() >= 64 {
             self.sleep_log.remove(0);
         }

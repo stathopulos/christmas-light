@@ -6,7 +6,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 
 | Path | Target | Purpose |
 | --- | --- | --- |
-| `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
+| `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
 | `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
 | `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
@@ -31,13 +31,26 @@ These tools run automated firmware, simulator, QEMU, and basic board checks. The
 - Rev A divides `+BATT` with `R16` (1 MΩ), `R15` (1 MΩ), and `C15` (100 nF) to GND (`R_th = 500 kΩ`, `τ = 50 ms`).
 - The firmware uses `Attenuation::_11dB` with eFuse calibration (`AdcCalCurve`) and falls back to an uncalibrated formula if calibration fails.
 - It samples at **1 Hz** (`20 τ`) so the ADC capacitor does not droop `C15`.
-- Samples go through a **median-5 + EMA** filter with a **5-sample low-battery debounce** and `120 mV` hysteresis.
+- For the voltage readout and low-battery cutoff, samples go through a **median-5 + EMA** filter with a **5-sample low-battery debounce** and `120 mV` hysteresis. The [fuel gauge](#battery-level) uses every raw sample.
 - You can save a per-board trim (`hw adc cal <850..1150>`) in NOR flash.
+
+#### Battery level
+
+Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops when the bulb is unplugged or the LEDs turn on, and needs many minutes to settle. The [fuel gauge](../firmware/bulb-fw-core/src/gauge.rs) is a small Kalman filter that predicts these effects once a second and corrects its estimate with what is left over.
+
+- **What it tracks:** charge, slow voltage settling, resistance of the pack and wiring, charge current, and how fast the pack really empties. The last one covers both a wrong capacity setting and errors in the LED current model.
+- **Pack setup:** any 1S lithium-ion pack works. Setting the rated capacity (`batterycap <mAh>`) gives it a better start, and it learns the rest within a few hours of use. Cell type is not a setting because the common 3.7 V chemistries are close enough. `VSET` is open on Rev A, so the charger is wrong for LiFePO4 cells.
+- **USB power:** Rev A cannot read the charger. The gauge compares "on battery" with "on USB power" and reports whichever explains the voltage better. An attached computer settles the question. Unplugging a bulb with dark or steady LEDs can go unnoticed, especially near full, so it may show as charging for a few hours or until a pattern runs. A full bulb that stays plugged in with dark or steady LEDs can also show as on battery.
+- **0% and 100%:** 0% is the low-battery cutoff (`sleep lowbatt`). 100% is where the charger stops, about 4.1 V.
+- **Memory:** the estimate survives deep sleep in RTC RAM. Flash gets a copy with every settings save and whenever the level has moved 10 points. After a power loss the first sample decides whether the copy still fits. If not, the gauge reads the level from the voltage, as swapped cells need. A higher voltage can also mean a charger, so it weighs both. Fuller cells can pass for charging for a few minutes, or longer if the copy was saved on the charger and the LEDs are dark or steady. New cells that start out on a charger can show as on battery, with too high a level, until they are nearly full.
+- **Accuracy:** cells differ by up to 90 mV at the same charge, which can shift the level by 5 to 10 points or more in the lower half. Calibrate with `hw adc cal` first. An uncorrected 1% voltage error is worth about 5 points.
+
+`hw batt` prints the level and what the gauge has learned.
 
 ### 4. Dual-Sector NOR Flash Storage (`bulb_cfg`)
 - `partitions.csv` sets aside a 64 KiB `bulb_cfg` partition at `0x3F0000` in the 4 MiB flash. This leaves 3.875 MiB for the `factory` app.
 - `StorageManager` writes 1024-byte CRC32 records across two 4 KiB sectors (4 slots per sector). It erases the other sector only before wrapping, so a power loss during write or erase keeps the previous valid record.
-- Deep-sleep metadata (sleep state, low-battery latch, wall clock, and sub-minute ms) lives in CRC32-checked RTC-FAST RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so 30 s wake cycles do not wear flash.
+- Deep-sleep metadata (sleep state, low-battery latch, wall clock, sub-minute ms, and fuel gauge) lives in CRC32-checked RTC-FAST RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so 30 s wake cycles do not wear flash.
 - Saves are delayed by 2 seconds (`SAVE_DEBOUNCE_MS`) so slider drags do not wear flash.
 
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
@@ -173,6 +186,7 @@ hw info                                  Firmware/HW rev, boot count, reset reas
 hw pins                                  Current IO4/IO6/IO7/IO9 pin and rail snapshot
 hw boost <on|off|auto>                   Manual TPS61023 5 V boost override
 hw adc [cal <850..1150>]                 Read IO4 VBATT_ADC or set calibration trim
+hw batt                                  Battery level, runtime and learned pack values
 hw led <off|red|green|blue|white|walk|resume|raw idx r g b [w]>
 hw button                                Current SW1 (IO9) state and press count
 hw flash <info|save|verify|erase|factory-reset>

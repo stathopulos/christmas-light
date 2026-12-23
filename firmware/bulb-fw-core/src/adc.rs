@@ -1,4 +1,4 @@
-//! Battery voltage monitoring, RC-safe ADC filtering, charging heuristic, and low-battery hysteresis.
+//! Battery voltage monitoring, RC-safe ADC filtering, and low-battery hysteresis.
 //!
 //! ## Rev A Hardware Circuit (`pcb/controller/controller.kicad_sch`)
 //! - `R16` (1 MΩ) from `+BATT` to `/VBATT_ADC` (`IO4` / `ADC1_CH4`)
@@ -8,14 +8,14 @@
 //! Sampling at `1 Hz` (`ADC_SAMPLE_INTERVAL_MS = 1000`) gives `20 τ` between samples so
 //! `C15` fully recharges and SAR ADC input capacitance causes negligible droop.
 //!
-//! ## Charging Detection Note (Rev A)
-//! On Rev A, `BQ25302` (`U1`) `STAT` drives LED `D3` only and is not connected to an ESP32-C3
-//! GPIO, nor is `VBUS`. Therefore the firmware combines:
-//! 1. Optional USB Serial/JTAG host connection hint (`usb_connected`), and
-//! 2. Sustained positive battery voltage slope (`+25 mV` over >= 15 s) while active,
-//!    while conservatively avoiding false positives from LED turn-off rebound.
+//! The filtered voltage only drives the low-battery cutoff and the voltage readout. Charge level,
+//! runtime and USB power detection come from the [`FuelGauge`], which sees every raw sample.
 
-use bulb_core::{adc_mv_to_battery_mv, battery_mv_to_percent};
+use bulb_core::{
+    adc_mv_to_battery_mv, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH,
+};
+
+use crate::gauge::{FuelGauge, GaugeCheckpoint, GaugeSample};
 
 /// Minimum interval between ADC1_CH4 samples in ms (`20x` the 50 ms RC time constant of R15||R16 + C15).
 pub const ADC_SAMPLE_INTERVAL_MS: u64 = 1_000;
@@ -31,6 +31,16 @@ pub const LOW_BATT_HYSTERESIS_MV: u16 = 120;
 pub const BATT_PLAUSIBLE_MIN_MV: u16 = 2_400;
 pub const BATT_PLAUSIBLE_MAX_MV: u16 = 4_350;
 
+/// Battery-side efficiency of the `TPS61023` boost converter that feeds the LEDs.
+const BOOST_EFFICIENCY: f32 = 0.88;
+const LED_RAIL_V: f32 = 5.0;
+const ACTIVE_A: f32 = CONTROLLER_ACTIVE_MA as f32 / 1000.0;
+const SLEEP_A: f32 = CONTROLLER_SLEEP_UA as f32 / 1_000_000.0;
+/// Time constant (ms) of `C15`, which averages the load seen by one ADC sample.
+const ADC_FILTER_MS: f32 = 50.0;
+/// Averaging time (s) of the load behind the runtime estimate, longer than one pattern cycle.
+const RUNTIME_LOAD_TAU_S: f32 = 10.0;
+
 /// Filtered battery telemetry snapshot produced by [`BatteryMonitor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryReading {
@@ -38,9 +48,11 @@ pub struct BatteryReading {
     pub last_adc_mv: u16,
     /// Filtered battery pack voltage after 2:1 divider + trim (mV).
     pub battery_mv: u16,
-    /// Estimated Li-ion state of charge (0..=100%).
+    /// Charge left before the low-battery cutoff (0..=100%), from the [`FuelGauge`].
     pub battery_pct: u8,
-    /// Best-effort charging indicator (USB host or positive voltage rise trend).
+    /// Minutes of battery power left at the recent average load.
+    pub runtime_mins: u16,
+    /// USB powers the bulb: a host is attached, or the voltage shows that a charger is.
     pub charging_detected: bool,
     /// True once `battery_mv <= low_battery_mv` for `LOW_BATT_DEBOUNCE_SAMPLES` consecutive samples.
     pub low_battery_cutoff: bool,
@@ -50,7 +62,7 @@ pub struct BatteryReading {
     pub sample_count: u32,
 }
 
-/// Stateful median-5 + EMA battery ADC monitor.
+/// Stateful median-5 + EMA battery ADC monitor and fuel gauge.
 #[derive(Debug, Clone)]
 pub struct BatteryMonitor {
     /// Ring buffer of the last 5 converted battery mV readings for spike rejection.
@@ -65,12 +77,15 @@ pub struct BatteryMonitor {
     /// Consecutive samples at or below the configured low-battery cutoff threshold.
     low_streak: u8,
     low_cutoff_latched: bool,
-    /// Charging trend tracker: baseline voltage sampled every 15s + peak decay clearing.
-    trend_ref_mv: u16,
-    trend_ref_ms: u64,
-    trend_peak_mv: u16,
-    trend_last_rise_ms: u64,
-    trend_charging: bool,
+    gauge: FuelGauge,
+    /// Charge drawn (A ms) and time passed (ms) since the last sample.
+    drawn_a_ms: f32,
+    elapsed_ms: f32,
+    /// Load as filtered by `C15`, for the next sample.
+    load_a: f32,
+    /// Slow average load for the runtime estimate.
+    average_load_a: f32,
+    runtime_mins: u16,
     last_sample_ms: Option<u64>,
     last_sample_ok: bool,
     sample_count: u32,
@@ -84,28 +99,22 @@ impl Default for BatteryMonitor {
 
 impl BatteryMonitor {
     /// Create a new monitor with optional calibration gain trim (`1000` = 1.000x).
-    pub const fn new(gain_permille: u16) -> Self {
-        let clamped = if gain_permille < 850 {
-            850
-        } else if gain_permille > 1150 {
-            1150
-        } else {
-            gain_permille
-        };
+    pub fn new(gain_permille: u16) -> Self {
         Self {
             window: [4050; 5],
             window_len: 0,
             window_pos: 0,
             ema_fp4: 4050 << 4,
             last_adc_mv: 2025,
-            gain_permille: clamped,
+            gain_permille: gain_permille.clamp(850, 1150),
             low_streak: 0,
             low_cutoff_latched: false,
-            trend_ref_mv: 4050,
-            trend_ref_ms: 0,
-            trend_peak_mv: 4050,
-            trend_last_rise_ms: 0,
-            trend_charging: false,
+            gauge: FuelGauge::new(DEFAULT_BATTERY_CAPACITY_MAH),
+            drawn_a_ms: 0.0,
+            elapsed_ms: 0.0,
+            load_a: ACTIVE_A,
+            average_load_a: ACTIVE_A,
+            runtime_mins: 0,
             last_sample_ms: None,
             last_sample_ok: false,
             sample_count: 0,
@@ -117,7 +126,63 @@ impl BatteryMonitor {
     }
 
     pub fn set_gain_permille(&mut self, gain_permille: u16) {
-        self.gain_permille = gain_permille.clamp(850, 1150);
+        let gain_permille = gain_permille.clamp(850, 1150);
+        if gain_permille != self.gain_permille {
+            self.gain_permille = gain_permille;
+            self.gauge.recalibrate();
+        }
+    }
+
+    pub const fn gauge(&self) -> &FuelGauge {
+        &self.gauge
+    }
+
+    /// Start with an unknown pack of this rated capacity.
+    pub fn reset_gauge(&mut self, capacity_mah: u16) {
+        self.gauge = FuelGauge::new(capacity_mah);
+    }
+
+    /// Change the rated capacity of the current pack.
+    pub fn set_capacity_mah(&mut self, capacity_mah: u16) {
+        self.gauge.set_capacity(capacity_mah);
+    }
+
+    /// Continue after a reset from what the gauge knew before it. `slept_ms` is the length of a
+    /// timed deep sleep, or `None` if the power may have been off.
+    pub fn restore_gauge(
+        &mut self,
+        capacity_mah: u16,
+        checkpoint: &GaugeCheckpoint,
+        slept_ms: Option<u32>,
+    ) {
+        let restored = match slept_ms {
+            Some(_) => FuelGauge::resume(capacity_mah, checkpoint),
+            None => FuelGauge::restore(capacity_mah, checkpoint),
+        };
+        if let Some(gauge) = restored {
+            self.gauge = gauge;
+            self.record_sleep(u64::from(slept_ms.unwrap_or(0)));
+        }
+    }
+
+    /// Account for `ms` of running with the LEDs drawing `led_ma` from the 5 V rail.
+    pub fn record_load(&mut self, led_ma: u16, ms: u64) {
+        // The boost converter draws constant power, so its current rises as the battery empties.
+        let battery_v = (self.ema_fp4 as f32 / 16_000.0).max(2.5);
+        let led_a = f32::from(led_ma) / 1000.0 * LED_RAIL_V / (BOOST_EFFICIENCY * battery_v);
+        self.record_current(ACTIVE_A + led_a, ms);
+    }
+
+    /// Account for `ms` of hardware sleep.
+    pub fn record_sleep(&mut self, ms: u64) {
+        self.record_current(SLEEP_A, ms);
+    }
+
+    fn record_current(&mut self, amps: f32, ms: u64) {
+        let ms = ms as f32;
+        self.drawn_a_ms += amps * ms;
+        self.elapsed_ms += ms;
+        self.load_a += (amps - self.load_a) * ms / (ms + ADC_FILTER_MS);
     }
 
     /// Returns `true` when enough time has elapsed (`>= ADC_SAMPLE_INTERVAL_MS`) to sample `IO4`
@@ -155,10 +220,6 @@ impl BatteryMonitor {
         let median = median_of(&self.window[..self.window_len]);
         if self.sample_count == 1 {
             self.ema_fp4 = (median as u32) << 4;
-            self.trend_ref_mv = median;
-            self.trend_ref_ms = now_ms;
-            self.trend_peak_mv = median;
-            self.trend_last_rise_ms = now_ms;
         } else {
             // alpha = 1/4 => fast enough to track real sag/charge, smooth against LSB jitter
             let target = (median as u32) << 4;
@@ -167,37 +228,15 @@ impl BatteryMonitor {
 
         let filtered_mv = ((self.ema_fp4 + 8) >> 4) as u16;
 
-        // Charging trend detection over 15-second windows, with peak-drop and flat-timeout clearing
-        // so load-sag rebound or slow real-world discharge (~0.7 mV / 15 s) never latches forever.
-        if self.trend_charging {
-            if filtered_mv >= self.trend_peak_mv.saturating_add(5) {
-                self.trend_peak_mv = filtered_mv;
-                self.trend_last_rise_ms = now_ms;
-            } else if filtered_mv.saturating_add(15) <= self.trend_peak_mv
-                || (filtered_mv < 4_150
-                    && now_ms.saturating_sub(self.trend_last_rise_ms) >= 120_000)
-            {
-                self.trend_charging = false;
-            }
-        }
-        if now_ms.saturating_sub(self.trend_ref_ms) >= 15_000 {
-            if !self.trend_charging && filtered_mv >= self.trend_ref_mv.saturating_add(25) {
-                self.trend_charging = true;
-                self.trend_peak_mv = filtered_mv;
-                self.trend_last_rise_ms = now_ms;
-            }
-            self.trend_ref_mv = filtered_mv;
-            self.trend_ref_ms = now_ms;
-        }
+        self.update_gauge(trimmed_mv, low_battery_mv, usb_connected);
 
         // Low-battery debounce + hysteresis.
-        // Never allow heuristic `trend_charging` to suppress low-battery cell protection; only
-        // live USB host attachment suppresses cutoff (and disables when `low_battery_mv == 0`).
+        // Never allow inferred USB power to suppress low-battery cell protection; only live USB
+        // host attachment suppresses cutoff (and disables when `low_battery_mv == 0`).
         if low_battery_mv == 0 || usb_connected {
             self.low_streak = 0;
             self.low_cutoff_latched = false;
         } else if filtered_mv <= low_battery_mv {
-            self.trend_charging = false;
             self.low_streak = self.low_streak.saturating_add(1);
             if self.low_streak >= LOW_BATT_DEBOUNCE_SAMPLES {
                 self.low_cutoff_latched = true;
@@ -213,14 +252,37 @@ impl BatteryMonitor {
         self.reading(usb_connected)
     }
 
+    fn update_gauge(&mut self, battery_mv: u16, low_battery_mv: u16, usb_host: bool) {
+        let elapsed_s = self.elapsed_ms / 1000.0;
+        let mean_load_a = if self.elapsed_ms > 0.0 {
+            self.drawn_a_ms / self.elapsed_ms
+        } else {
+            self.load_a
+        };
+        self.average_load_a +=
+            (mean_load_a - self.average_load_a) * elapsed_s / (elapsed_s + RUNTIME_LOAD_TAU_S);
+        self.drawn_a_ms = 0.0;
+        self.elapsed_ms = 0.0;
+        let sample = GaugeSample {
+            volts: f32::from(battery_mv) / 1000.0,
+            load_a: self.load_a,
+            mean_load_a,
+            elapsed_s,
+            usb_host,
+        };
+        self.gauge.update(&sample, low_battery_mv);
+        self.runtime_mins = self.gauge.runtime_mins(low_battery_mv, self.average_load_a);
+    }
+
     /// Return the latest reading without taking a new sample.
     pub fn reading(&self, usb_connected: bool) -> BatteryReading {
         let battery_mv = ((self.ema_fp4 + 8) >> 4) as u16;
         BatteryReading {
             last_adc_mv: self.last_adc_mv,
             battery_mv,
-            battery_pct: battery_mv_to_percent(battery_mv),
-            charging_detected: usb_connected || self.trend_charging,
+            battery_pct: self.gauge.percent(),
+            runtime_mins: self.runtime_mins,
+            charging_detected: usb_connected || self.gauge.on_usb_power(),
             low_battery_cutoff: self.low_cutoff_latched,
             last_sample_ok: self.last_sample_ok,
             sample_count: self.sample_count,
@@ -315,40 +377,18 @@ mod tests {
     }
 
     #[test]
-    fn voltage_rebound_then_slow_discharge_clears_trend_and_triggers_cutoff() {
+    fn slow_discharge_after_a_load_rebound_still_triggers_cutoff() {
         let mut mon = BatteryMonitor::default();
-        // Start under load at 3.24 V (ADC = 1620 mV)
-        for s in 0..5u64 {
-            mon.push_sample(1620, s * 1000, 3200, false);
+        // Start under load at 3.24 V, then rebound by 40 mV when the load drops.
+        for s in 0..25u64 {
+            mon.push_sample(if s < 5 { 1620 } else { 1640 }, s * 1000, 3200, false);
         }
-        // Load-sag rebound (+40 mV -> 3.28 V) trips trend_charging heuristic
-        for s in 5..25u64 {
-            mon.push_sample(1640, s * 1000, 3200, false);
-        }
-        assert!(mon.reading(false).charging_detected);
-
-        // Realistic slow discharge (~1 mV per 15 s = ~0.24 V/h) down past 3.20 V cutoff
-        let mut cleared_trend = false;
-        let mut tripped_cutoff = false;
-        for step in 0..1500u64 {
-            let now_ms = (25 + step) * 1000;
+        // About 0.24 V per hour, down past the 3.20 V cutoff.
+        let cut = (0..1500u64).any(|step| {
             let batt_mv = 3280u16.saturating_sub((step / 15) as u16);
-            let r = mon.push_sample(batt_mv / 2, now_ms, 3200, false);
-            if !r.charging_detected {
-                cleared_trend = true;
-            }
-            if r.low_battery_cutoff {
-                tripped_cutoff = true;
-                break;
-            }
-        }
-        assert!(
-            cleared_trend,
-            "trend_charging never cleared on slow discharge"
-        );
-        assert!(
-            tripped_cutoff,
-            "low_battery_cutoff stayed suppressed after load-sag rebound"
-        );
+            mon.push_sample(batt_mv / 2, (25 + step) * 1000, 3200, false)
+                .low_battery_cutoff
+        });
+        assert!(cut, "cutoff stayed suppressed after the rebound");
     }
 }

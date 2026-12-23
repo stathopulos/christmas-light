@@ -22,6 +22,13 @@ pub const DEFAULT_BATTERY_CAPACITY_MAH: u16 = 5000;
 /// Default soft low-battery sleep threshold in mV (well above XB7608AJ 2.4 V hard cutoff).
 pub const DEFAULT_LOW_BATTERY_MV: u16 = 3200;
 
+/// `BQ25302` regulation voltage in mV. `VSET` is left open on Rev A, which selects 4.10 V.
+pub const CHARGE_VOLTAGE_MV: u16 = 4100;
+/// `BQ25302` fast-charge current in mA (`40000 / R4`, `R4` = 20 kΩ).
+pub const CHARGE_CURRENT_MA: u16 = 2000;
+/// Charging stops once the current falls to this level (10% of the fast-charge current).
+pub const CHARGE_TERMINATION_MA: u16 = 200;
+
 /// Controller base current draw (ESP32-C3 active BLE + boost quiescent) in mA.
 pub const CONTROLLER_ACTIVE_MA: u16 = 35;
 /// Deep-sleep quiescent current in uA (ME6210A33M3G 1.6 uA + ESP32-C3 deep sleep ~45 uA, BOOST_EN low).
@@ -132,7 +139,8 @@ pub const fn adc_mv_to_battery_mv(adc_mv: u16) -> u16 {
 
 /// Convert a single-cell Li-ion battery voltage (mV) to an estimated state-of-charge (0..=100%).
 ///
-/// Piecewise linear discharge curve for typical 18650/21700 Li-ion cells under light load.
+/// Piecewise linear discharge curve for typical 18650/21700 Li-ion cells under light load. Only the
+/// app simulators use it. The firmware has a fuel gauge, because a real voltage moves with the load.
 pub const fn battery_mv_to_percent(mv: u16) -> u8 {
     const POINTS: [(u16, u8); 11] = [
         (3000, 0),
