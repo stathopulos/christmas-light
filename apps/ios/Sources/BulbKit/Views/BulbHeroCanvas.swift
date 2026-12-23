@@ -82,9 +82,8 @@ struct BulbHeroCanvas: View {
         }
 
         /// Take the brightness from the PWM pixel and undo its gamma. Take the hue from
-        /// the same pixel before dimming. Without one, during a flash, use the pixel.
-        init(_ pixel: Rgbw, undimmed: Rgbw) {
-            let c = undimmed == .black ? pixel : undimmed
+        /// the same pixel before dimming.
+        init(_ pixel: Rgbw, undimmed c: Rgbw) {
             // Scale a dark color up as far as it fits, or rounding would tint it.
             let gain = UInt8(max(1, 255 / max(1, Int(max(c.r, c.g, c.b)) + Int(c.w))))
             let hue = BulbCoreBridge.pickerRGB(Rgbw(r: c.r * gain, g: c.g * gain, b: c.b * gain, w: c.w * gain))
@@ -159,13 +158,16 @@ struct BulbHeroCanvas: View {
         let glow = Light(mixing: lights)
         let level = glow.level
         let lit = level > 0
+        // Let the light fade more slowly than the shell, so a dim bulb still looks lit
+        // from inside rather than painted.
+        let shine = pow(level, 0.6)
         let hue = Self.color(glow.hue)
         let shade = { (at: Double, alpha: Double) in Gradient.Stop(color: .black.opacity(alpha), location: at) }
 
         // Light on the air and the ground, then the shadow under the base.
         if lit {
-            radial(ctx, y: -14, radius: min(186, reach), color: hue, alpha: 0.52 * level)
-            radial(ctx, y: 124, radius: 150, aspect: 0.17, color: hue, alpha: 0.30 * level)
+            radial(ctx, y: -14, radius: min(186, reach), color: hue, alpha: 0.52 * shine)
+            radial(ctx, y: 124, radius: 150, aspect: 0.17, color: hue, alpha: 0.30 * shine)
         }
         radial(ctx, y: 123, radius: 66, aspect: 0.13, color: .black, alpha: 0.85)
 
@@ -177,7 +179,7 @@ struct BulbHeroCanvas: View {
         }
         if lit {
             let core = Self.color(Self.mix(glow.hue, .one, 0.66))
-            radial(clipped, y: 0, radius: 84, aspect: 1.6, color: core, alpha: 0.92 * level)
+            radial(clipped, y: 0, radius: 84, aspect: 1.6, color: core, alpha: 0.92 * shine)
         }
         // The shell turns away from the viewer at both sides and above the socket.
         let depth = lit ? 0.55 : 1

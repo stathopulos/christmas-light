@@ -228,6 +228,9 @@ impl BulbDevice {
     /// The colors in `frame` before brightness, fades and the current limit. Those
     /// can leave too few PWM steps in a dim pixel to tell its color.
     pub fn undimmed(&self, frame: &[Rgbw; LED_COUNT], anim_ms: f64) -> [Rgbw; LED_COUNT] {
+        if *frame == [Rgbw::BLACK; LED_COUNT] {
+            return *frame;
+        }
         let (state, time_ms, identify) = match &self.backend {
             BulbBackend::LocalSim(sim) => (sim.state, sim.uptime_ms, sim.identify_remaining_ms > 0),
             BulbBackend::Remote {

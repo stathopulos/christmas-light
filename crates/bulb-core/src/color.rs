@@ -414,21 +414,21 @@ mod tests {
 
     #[test]
     fn preview_follows_each_slider_and_keeps_white_tints() {
-        // Adding white or green to a warm color must never turn it redder.
-        let check = |steps: &mut dyn Iterator<Item = Rgbw>| {
-            let mut last = (0, 0);
+        // Adding white or green to a warm color must not turn it redder. A little
+        // white eases yellows out of their hue correction, which dips them slightly.
+        let check = |dip: u8, steps: &mut dyn Iterator<Item = Rgbw>| {
+            let mut top = (0, 0);
             for color in steps {
                 let (_, g, b) = color.picker_preview();
-                // Allow for rounding.
-                assert!(g >= last.0 && b >= last.1, "{color:?}: {last:?}");
-                last = (g.saturating_sub(2), b.saturating_sub(2));
+                top = (g.max(top.0), b.max(top.1));
+                assert!(top.0 - g <= dip && top.1 - b <= 1, "{color:?}: {top:?}");
             }
         };
-        for c in [0, 18, 65, 98] {
-            check(&mut (0..=255).map(|w| Rgbw::new(255, c, 0, w)));
+        for (g, dip) in [(0, 0), (18, 1), (65, 12), (98, 12)] {
+            check(dip, &mut (0..=255).map(|w| Rgbw::new(255, g, 0, w)));
         }
         for w in [0, 98, 164, 255] {
-            check(&mut (0..=98).map(|g| Rgbw::new(255, g, 0, w)));
+            check(1, &mut (0..=98).map(|g| Rgbw::new(255, g, 0, w)));
         }
         let (r, _, b) = Rgbw::from_kelvin(6500).picker_preview();
         assert!(r < 200 && b == 255);

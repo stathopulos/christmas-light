@@ -575,7 +575,6 @@ public final class BulbViewModel: ObservableObject {
         sequenceStops.reduce(0.0) { $0 + Double(max(1, $1.durationDs)) } / 10 / sequenceRate
     }
 
-    /// Base beat on the preview clock, before Ripple and Sparkle offset individual LEDs.
     /// The colors in `renderFrame` before brightness, fades and the current limit.
     /// Those can leave too few PWM steps in a dim pixel to tell its color.
     func undimmedFrame(at date: Date) -> [Rgbw] {
@@ -590,6 +589,7 @@ public final class BulbViewModel: ObservableObject {
         )) ?? Array(repeating: .black, count: BulbHardware.ledCount)
     }
 
+    /// Base beat on the preview clock, before Ripple and Sparkle offset individual LEDs.
     func previewStep(at date: Date) -> Int? {
         guard !sequenceStops.isEmpty else { return nil }
         var position = max(0, date.timeIntervalSince(clockStart)).truncatingRemainder(dividingBy: loopSeconds) * sequenceRate * 10

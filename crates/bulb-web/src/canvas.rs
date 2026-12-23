@@ -27,13 +27,14 @@ struct Light {
 
 impl Light {
     /// Take the brightness from the PWM pixel and undo its gamma. Take the hue from
-    /// the same pixel before dimming. Without one, during a flash, use the pixel.
+    /// the same pixel before dimming. Dimming never raises a channel, so if one is
+    /// higher the bulb is showing something else, such as an identify flash.
     fn from_pixel(pixel: Rgbw, undimmed: Rgbw) -> Self {
-        let Rgbw { r, g, b, w } = if undimmed == Rgbw::BLACK {
-            pixel
-        } else {
-            undimmed
-        };
+        let dimmed = pixel.r <= undimmed.r
+            && pixel.g <= undimmed.g
+            && pixel.b <= undimmed.b
+            && pixel.w <= undimmed.w;
+        let Rgbw { r, g, b, w } = if dimmed { undimmed } else { pixel };
         // Scale a dark color up as far as it fits, or rounding would tint it.
         let gain = (255 / (u16::from(r.max(g).max(b)) + u16::from(w)).max(1)).max(1) as u8;
         let hue = Rgbw::new(r * gain, g * gain, b * gain, w * gain).picker_preview();
@@ -132,11 +133,14 @@ fn draw_bulb(ctx: &CanvasRenderingContext2d, lights: &[Light; LED_COUNT], reach:
     let glow = Light::mix(lights, |_| 1.0);
     let Light { hue, level } = glow;
     let lit = level > 0.0;
+    // Let the light fade more slowly than the shell, so a dim bulb still looks lit
+    // from inside rather than painted.
+    let shine = level.powf(0.6);
 
     // Light on the air and the ground, then the shadow under the base.
     if lit {
-        radial(ctx, (0.0, -14.0), reach.min(186.0), 1.0, hue, 0.52 * level);
-        radial(ctx, (0.0, 124.0), 150.0, 0.17, hue, 0.30 * level);
+        radial(ctx, (0.0, -14.0), reach.min(186.0), 1.0, hue, 0.52 * shine);
+        radial(ctx, (0.0, 124.0), 150.0, 0.17, hue, 0.30 * shine);
     }
     radial(ctx, (0.0, 123.0), 66.0, 0.13, BLACK, 0.85);
 
@@ -155,7 +159,7 @@ fn draw_bulb(ctx: &CanvasRenderingContext2d, lights: &[Light; LED_COUNT], reach:
             84.0,
             1.6,
             lerp(hue, WHITE, 0.66),
-            0.92 * level,
+            0.92 * shine,
         );
     }
     // The shell turns away from the viewer at both sides and above the socket.
@@ -435,6 +439,10 @@ mod tests {
         assert_eq!(full.hue, dim.hue);
         assert!(full.level == 1.0 && dim.level < 0.3);
         assert_eq!(Light::from_pixel(Rgbw::BLACK, peach).level, 0.0);
+
+        // A bulb set to red still flashes white when it identifies itself.
+        let flash = Rgbw::new(125, 139, 178, 178);
+        assert!(Light::from_pixel(flash, Rgbw::rgb(255, 0, 0)).hue[1] > 0.9);
 
         let white = |w| Light::from_pixel(Rgbw::new(0, 0, 0, w), Rgbw::new(0, 0, 0, w));
         assert_eq!(white(1).hue, white(255).hue);
