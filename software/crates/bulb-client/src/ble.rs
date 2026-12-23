@@ -341,7 +341,8 @@ impl BtleplugTransport {
     fn update_char(&self) -> Result<&Characteristic, BulbError> {
         self.update_char.as_ref().ok_or_else(|| {
             BulbError::Ble(
-                "this bulb's firmware is too old for Bluetooth updates. Install it over USB once"
+                "this bulb's firmware is too old for Bluetooth updates. Install it over USB once. If \
+                 you just did, turn Bluetooth on this computer off and on, so that it looks again"
                     .into(),
             )
         })
