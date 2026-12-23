@@ -2,6 +2,8 @@ import SwiftUI
 
 struct BuilderTabView: View {
     @ObservedObject var viewModel: BulbViewModel
+    // Hold the range during a drag so a long step doesn't run away from the thumb.
+    @State private var lengthLimit: UInt16 = 100
 
     var body: some View {
         VStack(spacing: 16) {
@@ -23,13 +25,15 @@ struct BuilderTabView: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
                 Spacer(minLength: 0)
-                if !playing {
-                    Button("Play") {
-                        if viewModel.builderSubmode == .sequence { viewModel.applyCustomSequence() }
-                        else { viewModel.applyCustomPaint() }
-                    }
-                    .buttonStyle(ControlButtonStyle())
+                Button {
+                    if playing { viewModel.togglePower() }
+                    else if viewModel.builderSubmode == .sequence { viewModel.applyCustomSequence() }
+                    else { viewModel.applyCustomPaint() }
+                } label: {
+                    Label(playing ? "Stop" : "Play", systemImage: playing ? "stop.fill" : "play.fill")
+                        .foregroundStyle(playing ? BulbTheme.accent : .white)
                 }
+                .buttonStyle(ControlButtonStyle())
             }
             if viewModel.builderSubmode == .sequence { sequence } else { paint }
         }
@@ -48,59 +52,94 @@ struct BuilderTabView: View {
         let index = viewModel.selectedStopIndex
         if viewModel.sequenceStops.indices.contains(index) {
             let stop = viewModel.sequenceStops[index]
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 6)], alignment: .leading) {
-                ForEach(viewModel.sequenceStops.indices, id: \.self) { i in
-                    Button {
-                        viewModel.selectedStopIndex = i
-                    } label: {
-                        Swatch(color: viewModel.sequenceStops[i].color.previewColor, selected: index == i)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Step \(i + 1)")
-                    .accessibilityAddTraits(index == i ? .isSelected : [])
-                }
-                if viewModel.sequenceStops.count < BulbHardware.maxCustomStops {
-                    Button {
-                        viewModel.addSequenceStop()
-                    } label: {
-                        Image(systemName: "plus")
-                            .frame(width: 44, height: 44)
-                            .overlay(Circle().strokeBorder(BulbTheme.muted, style: StrokeStyle(dash: [4])))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Add step")
-                }
-            }
             HStack {
-                ColorWell(title: "Step color", color: stop.color) { viewModel.updateSelectedStopColor($0) }
-                    .frame(maxWidth: 156)
+                Text("\(viewModel.sequenceStops.count) \(viewModel.sequenceStops.count == 1 ? "step" : "steps") · \(viewModel.loopSeconds, specifier: "%.1f") s loop")
+                    .foregroundStyle(BulbTheme.muted)
                 Spacer()
-                if viewModel.sequenceStops.count > 1 {
-                    Button("Remove step") { viewModel.removeSequenceStop(at: index) }
-                        .font(.subheadline)
-                        .foregroundStyle(BulbTheme.accent)
-                        .buttonStyle(.plain)
-                        .frame(minHeight: 44)
+                Button { viewModel.addSequenceStop() } label: {
+                    Label("Add step", systemImage: "plus").frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(BulbTheme.accent)
+                .disabled(full)
+            }
+            .font(.subheadline)
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !playing)) { context in
+                let head = playing ? viewModel.previewStep(at: context.date) : nil
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                    ForEach(viewModel.sequenceStops.indices, id: \.self) { i in
+                        pad(i, current: head == i)
+                    }
                 }
             }
-            Palette(colors: viewModel.paletteSwatches, selected: stop.color) { _, color in
-                viewModel.updateSelectedStopColor(color)
+            HStack(spacing: 6) {
+                Button { viewModel.moveSequenceStop(by: -1) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Move step left").disabled(index == 0)
+                Button { viewModel.moveSequenceStop(by: 1) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("Move step right").disabled(index + 1 == viewModel.sequenceStops.count)
+                Button("Duplicate") { viewModel.duplicateSequenceStop() }.disabled(full)
+                Button("Remove") { viewModel.removeSequenceStop(at: index) }.disabled(viewModel.sequenceStops.count == 1)
             }
-            BulbSlider("Step duration", value: Double(stop.durationDs), in: 1...100,
+            .buttonStyle(ControlButtonStyle())
+            .minimumScaleFactor(0.75)
+            BulbSlider("Step duration", value: Double(stop.durationDs), in: 1...Double(max(lengthLimit, stop.durationDs)),
                        readout: String(format: "%.1f s", Double(stop.durationDs) / 10)) {
                 viewModel.updateSelectedStopDuration(ds: UInt16($0))
             }
+            .onChange(of: index, initial: true) { lengthLimit = max(100, stop.durationDs) }
+            .onChange(of: stop.durationDs) { lengthLimit = max(lengthLimit, stop.durationDs) }
+            HStack(spacing: 20) {
+                Button("Rest") { viewModel.updateSelectedStopColor(.black) }
+                Button("Match all lengths") { viewModel.matchStepLengths() }
+                    .disabled(viewModel.sequenceStops.count < 2)
+                Spacer()
+            }
+            .font(.subheadline)
+            .buttonStyle(.plain)
+            .foregroundStyle(BulbTheme.accent)
+            .frame(minHeight: 44)
+            ColorEditor(title: "Step \(index + 1) color", color: stop.color, palette: viewModel.paletteSwatches) {
+                viewModel.updateSelectedStopColor($0, debounced: $1)
+            }
+            Divider()
             Options(values: TransitionMode.allCases, selection: viewModel.sequenceTransition, title: \.shortLabel) {
                 viewModel.sequenceTransition = $0
                 viewModel.applyCustomSequence()
             }
-            BulbSlider("Sequence speed", level: viewModel.sequenceSpeed) {
-                viewModel.sequenceSpeed = $0
+            BulbSlider("Sequence speed", value: Double(viewModel.sequenceSpeed), in: 0...255,
+                       readout: String(format: "%.2f×", viewModel.sequenceRate)) {
+                viewModel.sequenceSpeed = UInt8($0)
                 viewModel.applyCustomSequence(debounced: true)
             }
         }
+    }
+
+    private var full: Bool { viewModel.sequenceStops.count >= BulbHardware.maxCustomStops }
+
+    private func pad(_ index: Int, current: Bool) -> some View {
+        let stop = viewModel.sequenceStops[index]
+        let selected = index == viewModel.selectedStopIndex
+        let duration = String(format: "%.1f s", Double(stop.durationDs) / 10)
+        return Button {
+            viewModel.selectedStopIndex = index
+            BulbHaptics.tap()
+        } label: {
+            VStack(spacing: 4) {
+                RoundedRectangle(cornerRadius: 5).fill(stop.color.previewColor).frame(height: 16)
+                Text("\(index + 1)").font(.subheadline.bold())
+                Text(duration).font(.caption).foregroundStyle(BulbTheme.muted)
+                Capsule().fill(current ? BulbTheme.accent : Color.clear).frame(width: 24, height: 3)
+            }
+            .padding(8)
+            .background(BulbTheme.raised, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                if selected { RoundedRectangle(cornerRadius: 10).strokeBorder(.white, lineWidth: 2) }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Step \(index + 1)")
+        .accessibilityValue("\(LightMode.solid(color: stop.color).label(palette: viewModel.paletteSwatches)), \(duration)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -126,7 +165,6 @@ struct BuilderTabView: View {
             }
             .frame(width: 156)
             VStack(spacing: 6) {
-                ColorWell(title: "Brush", color: viewModel.selectedBrush) { viewModel.selectedBrush = $0 }
                 Button { viewModel.selectedBrush = .black } label: { Text("Eraser").frame(maxWidth: .infinity) }
                     .buttonStyle(ControlButtonStyle(selected: viewModel.selectedBrush == .black))
                 Button { viewModel.fillAllPaint() } label: { Text("Fill all").frame(maxWidth: .infinity) }
@@ -136,7 +174,7 @@ struct BuilderTabView: View {
             .buttonStyle(ControlButtonStyle())
         }
 
-        Palette(colors: viewModel.paletteSwatches, selected: viewModel.selectedBrush) { _, color in
+        ColorEditor(title: "Brush", color: viewModel.selectedBrush, palette: viewModel.paletteSwatches) { color, _ in
             viewModel.selectedBrush = color
         }
         Options(values: PaintMotion.allCases, selection: viewModel.paintMotion, title: \.shortLabel) {

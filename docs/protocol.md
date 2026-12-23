@@ -78,9 +78,9 @@ Implemented in `bulb_core::text_cmd` and exposed identically in the CLI (`bulb`)
 ```text
 status | frame | on | off | toggle | wake | identify
 brightness <0-100%|0-255>
-color <#rrggbb|#rrggbbww|r g b [w]|warm|cool|2700k|red|green|gold|ice|...>
+color <#rrggbb|#rrggbbww|r g b [w]|hsv <0-359> <0-255> <0-255> [0-255]|kelvin <1800-6500>|<name>>
 patterns | pattern <name> [speed=N] [intensity=N] [primary=C] [secondary=C]
-custom sequence <snap|fade|ripple|sparkle> <ms> <c1> <c2> ...
+custom sequence <snap|fade|ripple|sparkle> <ms> <c1[@ms]> [c2[@ms]..8] [speed=N]
 custom paint <static|breathe|shimmer|rotate> [speed=N] <all:C|x,y:C|idx:C ...>
 sleep timer <mins> [fade=secs] | sleep off | sleep now [fade=secs]
 sleep schedule <HH:MM> <HH:MM> | sleep schedule off | sleep lowbatt <mV>
@@ -88,4 +88,19 @@ preset <save|load> <1-8> | presets
 name <label> | powerlimit <mA> | batterycap <mAh> | clock <HH:MM>
 ble <command>
 sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>
+```
+
+### Color and sequence arguments
+
+See the [controller guide](controls.md) for the matching web and iPhone controls.
+
+- `color hsv H S V [W]` uses the bulb’s warm hue curve. Hue runs from 0 to 359 degrees. Saturation, value and white run from 0 to 255.
+- `color r g b [w]` and `color #rrggbb[ww]` set literal channel values. Omitting white sets it to zero.
+- Any named swatch works for solid colors, pattern endpoints, sequence steps and paint. The palette includes `candlelight`, `white`, `frost`, `red`, `orange`, `gold`, `green`, `mint`, `ice`, `indigo`, `magenta`, `pink`, `blush`, `peach`, `butter`, `seafoam`, `sky` and `lavender`.
+- Each sequence step inherits the default duration unless it has an override such as `red@400`. Omit the default when every step has an override. Durations accept 1 to 600000 milliseconds, rounded to the nearest 100 ms with a minimum of 100 ms. Speed 116 gives 1× playback and is the default for new sequences.
+
+```text
+pattern breathe primary=peach secondary=sky
+custom sequence fade 1200 red@400 blush lavender@2500 speed=160
+custom paint static all:seafoam 1,1:butter
 ```

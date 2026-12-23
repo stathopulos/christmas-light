@@ -1,5 +1,5 @@
 //! Validate a built bundle and load it in a real browser.
-use axum::Router;
+use axum::{response::Html, routing::get, Router};
 use std::{env, error::Error, fs, path::PathBuf, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 use tower_http::services::ServeDir;
@@ -20,7 +20,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/", listener.local_addr()?);
-    let app = Router::new().fallback_service(ServeDir::new(dist));
+    let mut page = fs::read_to_string(dist.join("index.html"))?;
+    // Register before Trunk's deferred module runs. Leave the release bundle untouched.
+    page.push_str(concat!(
+        "<script>",
+        include_str!("controls.js"),
+        "</script>"
+    ));
+    let app = Router::new()
+        .route("/", get(move || async move { Html(page) }))
+        .fallback_service(ServeDir::new(dist));
     tokio::spawn(async move { axum::serve(listener, app).await });
 
     let profile = tempfile::tempdir()?;
@@ -30,16 +39,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .arg(format!("--user-data-dir={}", profile.path().display()))
         .args([
             "--headless",
+            "--enable-logging=stderr",
             "--virtual-time-budget=5000",
             "--dump-dom",
             &url,
         ]);
     let output = timeout(Duration::from_secs(60), cmd.output()).await??;
+    let dom = String::from_utf8_lossy(&output.stdout);
     if !output.status.success()
-        || !String::from_utf8_lossy(&output.stdout).contains(r#"<canvas id="bulb-canvas""#)
+        || !dom.contains(r#"<canvas id="bulb-canvas""#)
+        || !dom.contains(r#"data-smoke="passed""#)
     {
         return Err(format!(
-            "Chrome failed to mount the bulb canvas ({})\n{}",
+            "Chrome failed to exercise the bulb controls ({})\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         )

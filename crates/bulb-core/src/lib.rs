@@ -23,7 +23,7 @@ pub mod state;
 #[cfg(feature = "alloc")]
 pub mod text_cmd;
 
-pub use color::{gamma8, Hsv, Rgbw, PALETTE_SWATCHES};
+pub use color::{gamma8, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 pub use hardware::{
     adc_mv_to_battery_mv, apply_power_limit, battery_mv_to_percent, estimate_led_current_ma,
     estimate_runtime_mins, estimate_total_current_ma, index_to_designator, index_to_xy,

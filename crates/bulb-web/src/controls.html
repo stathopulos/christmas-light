@@ -26,19 +26,6 @@
       <button id="tab-custom">Custom</button>
     </nav>
 
-    <section id="pane-white">
-      <div class="whites">{whites}</div>
-      {temperature}
-      {white_level}
-    </section>
-
-    <section id="pane-color">
-      <div class="palette" id="swatches">{colors}</div>
-      {hue}
-      {saturation}
-      {mix}
-    </section>
-
     <section id="pane-patterns">
       <div class="patterns">{patterns}</div>
       <div id="pattern-options">
@@ -46,8 +33,8 @@
         {intensity}
         <div class="row">
           <div id="pattern-colors" class="row">
-            <label class="color-well">Primary<input id="pat-c1-in" type="color"></label>
-            <label class="color-well">Accent<input id="pat-c2-in" type="color"></label>
+            <button class="soft" id="primary"><span></span>Primary</button>
+            <button class="soft" id="accent"><span></span>Accent</button>
           </div>
           <button id="reset-pattern" class="text-button">Reset</button>
         </div>
@@ -63,32 +50,74 @@
         <button class="soft" id="apply-custom">Play</button>
       </div>
       <div id="sequence">
-        <div class="stops">{stops}<button class="circle" id="add-stop" aria-label="Add step">{plus}</button></div>
-        <div class="row">
-          <label class="color-well">Step color<input id="seq-color-in" type="color"></label>
-          <button class="text-button" id="remove-stop">Remove step</button>
+        <div class="row track-info"><span id="loop-time"></span><button class="text-button" id="add-stop">{plus}Add step</button></div>
+        <div class="stops">{stops}</div>
+        <div class="step-actions">
+          <button id="step-left" aria-label="Move step left" title="Move step left">{right}</button>
+          <button id="step-right" aria-label="Move step right" title="Move step right">{right}</button>
+          <button id="duplicate-stop">Duplicate</button>
+          <button id="remove-stop">Remove</button>
         </div>
-        <div class="palette" id="step-palette">{step_palette}</div>
         {duration}
-        <div class="choices">{transitions}</div>
-        {sequence_speed}
+        <div class="timing">
+          <button id="rest-step">Rest</button>
+          <button id="match-duration">Match all lengths</button>
+        </div>
       </div>
       <div id="paint">
         <div class="paint-tools">
           <div id="paint-grid">{cells}</div>
           <div class="stack">
-            <label class="color-well">Brush<input id="brush-custom-in" type="color"></label>
             <button class="soft" id="eraser">Eraser</button>
             <button class="soft" id="fill">Fill all</button>
             <button class="soft" id="clear">Clear</button>
           </div>
         </div>
-        <div class="palette" id="brushes">{brushes}</div>
+      </div>
+    </section>
+
+    <section id="picker" aria-label="Color editor">
+      <div class="row" id="target-row">
+        <span id="target-color"></span><span id="target-name"></span>
+        <span id="target-hex"></span>
+      </div>
+      <div class="switcher" id="picker-modes" role="group" aria-label="Color input">{picker_modes}</div>
+      <div id="input-palette">
+        <div class="palette" id="swatches">{colors}</div>
+        <p>Pastels</p>
+        <div class="palette" id="pastels">{pastels}</div>
+      </div>
+      <div id="input-white">
+        <div class="whites">{whites}</div>
+        {temperature}
+      </div>
+      <div id="input-hsv">
+        {hue}
+        {saturation}
+        {value}
+      </div>
+      <div id="input-rgbw">
+        <form id="hex-form" class="row">
+          <label for="hex-color">Hex</label>
+          <input id="hex-color" type="text" placeholder="#RRGGBBWW" required spellcheck="false" autocomplete="off" pattern="#?[0-9a-fA-F]{{6}}([0-9a-fA-F]{{2}})?" title="Enter RRGGBB or RRGGBBWW">
+          <button class="soft">Apply</button>
+        </form>
+        {red}
+        {green}
+        {blue}
+      </div>
+      {mix}
+    </section>
+    <section id="playback" aria-label="Playback">
+      <div id="sequence-playback">
+        <div class="choices">{transitions}</div>
+        {sequence_speed}
+      </div>
+      <div id="paint-playback">
         <div class="choices">{motions}</div>
         {paint_speed}
       </div>
     </section>
-
     <footer>
       <button id="btn-presets" aria-haspopup="dialog">{star}<span>Presets</span>{right}</button>
       <button id="btn-timer" aria-haspopup="dialog">{moon}<span id="timer-label">Timer</span>{right}</button>
