@@ -14,6 +14,7 @@ pub mod adc;
 pub mod ble;
 pub mod button;
 pub mod console;
+pub mod gauge;
 pub mod hal;
 pub mod power;
 pub mod runtime;
@@ -28,6 +29,7 @@ pub use ble::{
 };
 pub use button::{ButtonEvent, ButtonStateMachine};
 pub use console::{execute_console_line, FixedResponse, LineBuffer};
+pub use gauge::{FuelGauge, GaugeCheckpoint, GaugeSample, GAUGE_CHECKPOINT_BYTES};
 pub use hal::{
     BoardHal, FlashError, HalError, NorFlash, ResetReason, SleepMode, SleepRetention,
     UsbSofTracker, WakeEvent, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,

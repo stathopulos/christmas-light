@@ -3,6 +3,7 @@
 //! Implemented by both the real ESP32-C3-MINI-1-N4 driver layer (`bulb-fw-esp32c3`)
 //! and the simulated Rev A board (`bulb-fw-sim`).
 
+use crate::gauge::{GaugeCheckpoint, GAUGE_CHECKPOINT_BYTES};
 use crate::storage::crc32;
 
 /// Hardware revision identifier reported in `DeviceTelemetry::hw_rev`.
@@ -131,38 +132,46 @@ pub struct SleepRetention {
     pub sub_minute_ms: u16,
     /// Armed deep-sleep RTC timer duration in ms (0 if none).
     pub sleep_duration_ms: u32,
+    /// Fuel gauge state when entering deep sleep.
+    pub battery: Option<GaugeCheckpoint>,
 }
 
 /// Magic bytes tagging a valid RTC-retained [`SleepRetention`] slot.
 const RETENTION_MAGIC: [u8; 4] = *b"BLBR";
-/// Encoded byte length of [`SleepRetention`] (`magic[4] + payload[12] + crc32[4]`).
-pub const SLEEP_RETENTION_BYTES: usize = 20;
+/// Offset of the fuel gauge state in an encoded [`SleepRetention`].
+const RETENTION_BATTERY: usize = 16;
+const RETENTION_CRC: usize = RETENTION_BATTERY + GAUGE_CHECKPOINT_BYTES;
+/// Encoded byte length of [`SleepRetention`] (`magic[4] + payload[12] + gauge + crc32[4]`).
+pub const SLEEP_RETENTION_BYTES: usize = RETENTION_CRC + 4;
 
 impl SleepRetention {
-    /// Encode into 20 bytes with magic header and IEEE 802.3 CRC32.
+    /// Encode into RTC RAM bytes with magic header and IEEE 802.3 CRC32.
     pub fn encode(&self) -> [u8; SLEEP_RETENTION_BYTES] {
         let mut buf = [0u8; SLEEP_RETENTION_BYTES];
         buf[0..4].copy_from_slice(&RETENTION_MAGIC);
         buf[4] = u8::from(self.is_sleeping)
             | (u8::from(self.low_battery_cutoff) << 1)
-            | (u8::from(self.clock_synced) << 2);
+            | (u8::from(self.clock_synced) << 2)
+            | (u8::from(self.battery.is_some()) << 3);
         buf[5] = 0;
         buf[6..8].copy_from_slice(&(self.local_minute_of_day % 1440).to_le_bytes());
         buf[8..10].copy_from_slice(&(self.sub_minute_ms % 60_000).to_le_bytes());
         buf[10..12].copy_from_slice(&[0, 0]);
         buf[12..16].copy_from_slice(&self.sleep_duration_ms.to_le_bytes());
-        let sum = crc32(&buf[..16]);
-        buf[16..20].copy_from_slice(&sum.to_le_bytes());
+        if let Some(battery) = &self.battery {
+            buf[RETENTION_BATTERY..RETENTION_CRC].copy_from_slice(&battery.0);
+        }
+        let sum = crc32(&buf[..RETENTION_CRC]);
+        buf[RETENTION_CRC..].copy_from_slice(&sum.to_le_bytes());
         buf
     }
 
-    /// Decode and verify CRC32 from 20 RTC RAM bytes.
+    /// Decode and verify CRC32 from RTC RAM bytes.
     pub fn decode(raw: &[u8; SLEEP_RETENTION_BYTES]) -> Option<Self> {
         if raw[0..4] != RETENTION_MAGIC {
             return None;
         }
-        let expected = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-        if crc32(&raw[..16]) != expected {
+        if crc32(&raw[..RETENTION_CRC]).to_le_bytes() != raw[RETENTION_CRC..] {
             return None;
         }
         let flags = raw[4];
@@ -173,6 +182,11 @@ impl SleepRetention {
             local_minute_of_day: u16::from_le_bytes([raw[6], raw[7]]) % 1440,
             sub_minute_ms: u16::from_le_bytes([raw[8], raw[9]]) % 60_000,
             sleep_duration_ms: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+            battery: raw[RETENTION_BATTERY..RETENTION_CRC]
+                .try_into()
+                .ok()
+                .filter(|_| (flags & 0x08) != 0)
+                .map(GaugeCheckpoint),
         })
     }
 }

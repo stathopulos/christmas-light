@@ -197,6 +197,10 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
     let _ = writeln!(out, "  hw adc [cal <permille>]         - Read IO4 VBATT_ADC or set calibration trim (850..1150)");
     let _ = writeln!(
         out,
+        "  hw batt                         - Fuel gauge: level, runtime and what it learned about the pack"
+    );
+    let _ = writeln!(
+        out,
         "  hw led <off|red|green|blue|white|walk|serpentine|resume|raw idx r g b w>"
     );
     let _ = writeln!(
@@ -350,6 +354,21 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             reading.low_battery_cutoff,
             app.adc_gain_permille(),
             reading.sample_count
+        );
+        true
+    } else if sub.eq_ignore_ascii_case("batt") {
+        let reading = app.battery_reading();
+        let gauge = app.fuel_gauge();
+        let _ = writeln!(
+            out,
+            "OK pct={} runtime_min={} usb_power={} charge_ma={} pack_mohm={} capacity_mah={} rated_mah={}",
+            reading.battery_pct,
+            reading.runtime_mins,
+            reading.charging_detected,
+            gauge.charge_current_ma(),
+            gauge.resistance_mohm(),
+            gauge.learned_capacity_mah(),
+            app.state().battery_capacity_mah
         );
         true
     } else if sub.eq_ignore_ascii_case("led") {

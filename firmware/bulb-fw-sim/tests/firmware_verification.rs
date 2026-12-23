@@ -799,8 +799,8 @@ fn virtual_pcb_accumulates_fractional_discharge_and_catches_boost_disable_violat
         "battery_ocv_uv truncated to 0 uV per 16 ms frame"
     );
 
-    // Taper charge above 4.10 V at 16 ms frames must also accumulate cleanly.
-    hal.set_battery_ocv_mv(4_150);
+    // Taper charge near 4.10 V at 16 ms frames must also accumulate cleanly.
+    hal.set_battery_ocv_mv(4_060);
     hal.usb_vbus_present = true;
     let taper_start = hal.battery_ocv_uv;
     for _ in 0..600 {

@@ -17,6 +17,7 @@ use bulb_core::{
     MAX_PACKET_LEN, PRESET_COUNT,
 };
 
+use crate::gauge::{GaugeCheckpoint, GAUGE_CHECKPOINT_BYTES};
 use crate::hal::{FlashError, NorFlash};
 
 /// Record magic bytes `"BLB1"`.
@@ -25,7 +26,7 @@ pub const RECORD_MAGIC: [u8; 4] = *b"BLB1";
 pub const SCHEMA_VERSION: u16 = 1;
 /// Fixed slot size in bytes (divides 4096 evenly: 4 slots per sector, 8 slots across A/B sectors).
 /// Sized at 1024 B so worst-case `BulbState` + 8 occupied 8-stop custom-sequence presets (~540 B)
-/// always fit with generous margin.
+/// and the fuel gauge always fit with generous margin.
 pub const RECORD_SIZE: usize = 1024;
 /// Number of record slots per 4 KiB NOR flash sector.
 pub const SLOTS_PER_SECTOR: usize = 4096 / RECORD_SIZE;
@@ -44,6 +45,8 @@ pub struct PersistedConfig {
     pub adc_gain_permille: u16,
     /// True if the previous shutdown was an intentional sleep/reboot (false implies crash/power-loss).
     pub clean_shutdown: bool,
+    /// What the fuel gauge knows about the pack. `None` in records from older firmware.
+    pub battery: Option<GaugeCheckpoint>,
 }
 
 impl Default for PersistedConfig {
@@ -54,6 +57,7 @@ impl Default for PersistedConfig {
             boot_count: 0,
             adc_gain_permille: 1000,
             clean_shutdown: true,
+            battery: None,
         }
     }
 }
@@ -325,7 +329,7 @@ pub const fn crc32(data: &[u8]) -> u32 {
 // [16..18]    adc_gain_permille (u16 LE)
 // [18]        flags (bit0=clean_shutdown)
 // [19]        reserved (0)
-// [20..20+N]  payload = [state_len:u8][encoded BulbState][8 * encoded PresetSlot]
+// [20..20+N]  payload = [state_len:u8][encoded BulbState][8 * encoded PresetSlot][gauge, optional]
 // [1020..1024] crc32 over bytes [0..1020] (written last!)
 const HEADER_LEN: usize = 20;
 const CRC_OFFSET: usize = RECORD_SIZE - 4;
@@ -355,6 +359,15 @@ fn encode_record(
     // Encode all 8 PresetSlots compactly
     for slot in &cfg.presets {
         pos = encode_preset_slot(slot, &mut payload, pos)?;
+    }
+
+    if let Some(battery) = &cfg.battery {
+        let end = pos + GAUGE_CHECKPOINT_BYTES;
+        payload
+            .get_mut(pos..end)
+            .ok_or(FlashError::OutOfBounds)?
+            .copy_from_slice(&battery.0);
+        pos = end;
     }
 
     // Populate header
@@ -413,6 +426,7 @@ fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
         *slot = decoded;
         pos = next_pos;
     }
+    let battery = payload[pos..].try_into().ok().map(GaugeCheckpoint);
 
     Some((
         sequence,
@@ -422,6 +436,7 @@ fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
             boot_count,
             adc_gain_permille,
             clean_shutdown,
+            battery,
         },
     ))
 }
@@ -722,6 +737,7 @@ mod tests {
             mode: max_custom,
             brightness: 250,
         }; PRESET_COUNT];
+        cfg.battery = Some(GaugeCheckpoint([0xA5; GAUGE_CHECKPOINT_BYTES]));
 
         mgr.save(&mut flash, &cfg).unwrap();
         let mut reloader = StorageManager::new();

@@ -15,7 +15,7 @@ This document defines the hardware contract derived from `pcb/controller` (Rev A
 | `EN` | `SW2` | Hardware reset |
 | `IO18 / IO19` | `D- / D+` | Native USB-C Serial/JTAG |
 
-- **Charger (`U1`)**: Standalone `BQ25302` 2 A 1S Li-ion charger with status LED `D3`.
+- **Charger (`U1`)**: Standalone `BQ25302` 2 A 1S Li-ion charger with status LED `D3`. Its open `VSET` pin selects a 4.10 V charge limit.
 - **Protection (`U6`)**: `XB7608AJ` (hard cutoff ~2.4 V; firmware enforces configurable soft cutoff, default 3.20 V).
 - **LDO (`U4`)**: `ME6210A33M3G` (1.6 µA quiescent) powering the ESP32-C3 at 3.3 V.
 

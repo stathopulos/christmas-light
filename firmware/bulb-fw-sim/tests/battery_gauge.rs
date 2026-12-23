@@ -1,0 +1,408 @@
+//! The battery level must follow the charge, not the voltage, for packs the gauge knows little about.
+
+use bulb_core::{battery_mv_to_percent, Command, Rgbw};
+use bulb_fw_core::{FuelGauge, GaugeSample, ResetReason, SAVE_DEBOUNCE_MS};
+use bulb_fw_sim::VirtualBoard;
+
+const HOUR_S: usize = 3600;
+const CUTOFF_MV: u16 = 3200;
+
+/// Open-circuit voltages of published cells at every 5% of charge. The gauge uses their mean.
+const CHEN_2020: [f64; 21] = [
+    2.698, 3.109, 3.296, 3.434, 3.485, 3.529, 3.581, 3.629, 3.667, 3.705, 3.751, 3.798, 3.841,
+    3.890, 3.948, 3.994, 4.042, 4.081, 4.097, 4.124, 4.200,
+];
+const ECKER_2015: [f64; 21] = [
+    2.861, 3.294, 3.459, 3.528, 3.587, 3.657, 3.709, 3.743, 3.770, 3.781, 3.787, 3.798, 3.815,
+    3.842, 3.882, 3.940, 3.987, 4.030, 4.079, 4.135, 4.200,
+];
+const KIM_2011: [f64; 21] = [
+    3.068, 3.194, 3.247, 3.310, 3.372, 3.433, 3.492, 3.547, 3.598, 3.643, 3.685, 3.725, 3.768,
+    3.816, 3.874, 3.930, 3.980, 4.030, 4.080, 4.135, 4.200,
+];
+const MOHTAT_2020: [f64; 21] = [
+    3.167, 3.462, 3.511, 3.540, 3.585, 3.620, 3.639, 3.654, 3.671, 3.691, 3.716, 3.745, 3.797,
+    3.840, 3.880, 3.923, 3.971, 4.022, 4.077, 4.136, 4.200,
+];
+
+/// A pack on the Rev A charger. Nothing here is shared with the gauge's own model.
+#[derive(Clone, Copy)]
+struct Pack {
+    ocv: &'static [f64; 21],
+    capacity_ah: f64,
+    ohm: f64,
+    /// Current the USB supply can provide.
+    supply_a: f64,
+    /// Real load relative to the modeled one, and meter reading relative to the real voltage.
+    load_scale: f64,
+    meter_scale: f64,
+    soc: f64,
+    /// Voltage left behind by recent current, after about 25 s and 25 min.
+    polarization: [f64; 2],
+    plugged: bool,
+    finished: bool,
+    noise: u32,
+}
+
+impl Pack {
+    fn voltage_at(&self, soc: f64) -> f64 {
+        let position = soc.clamp(0.0, 1.0) * 20.0;
+        let i = (position as usize).min(19);
+        self.ocv[i] + (self.ocv[i + 1] - self.ocv[i]) * (position - i as f64)
+    }
+
+    fn charge_at(&self, volts: f64) -> f64 {
+        let i = self.ocv[1..20].iter().take_while(|&&v| v < volts).count();
+        let part = (volts - self.ocv[i]) / (self.ocv[i + 1] - self.ocv[i]);
+        ((i as f64 + part) / 20.0).clamp(0.0, 1.0)
+    }
+
+    /// Run for one second and return the measured voltage.
+    fn step(&mut self, load_a: f64) -> f64 {
+        let rest = self.voltage_at(self.soc) + self.polarization[0] + self.polarization[1];
+        let amps = if !self.plugged {
+            self.finished = false;
+            load_a * self.load_scale
+        } else {
+            let amps = ((4.1 - rest) / self.ohm).clamp(0.0, self.supply_a);
+            self.finished = (self.finished && rest > 3.94) || amps < 0.2;
+            if self.finished {
+                0.0
+            } else {
+                -amps
+            }
+        };
+        self.soc = (self.soc - amps / 3600.0 / self.capacity_ah).clamp(0.0, 1.0);
+        for (volts, (share, tau_s)) in self
+            .polarization
+            .iter_mut()
+            .zip([(0.2, 25.0), (0.35, 1500.0)])
+        {
+            *volts += (-amps * self.ohm * share - *volts) / tau_s;
+        }
+        self.noise = self
+            .noise
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        let noise = f64::from(self.noise >> 16) / 32768.0 - 1.0;
+        let rest = self.voltage_at(self.soc) + self.polarization[0] + self.polarization[1];
+        (rest - amps * self.ohm) * self.meter_scale + 0.006 * noise
+    }
+
+    /// Real charge left before the cutoff, relative to a full charge on this board (percent).
+    fn level(&self) -> f64 {
+        let empty = self.charge_at(f64::from(CUTOFF_MV) / 1000.0);
+        let full = self.charge_at(4.1 - 0.2 * 1.55 * self.ohm);
+        (100.0 * (self.soc - empty) / (full - empty)).clamp(0.0, 100.0)
+    }
+}
+
+/// Packs that differ from the gauge's assumptions in every way it cannot know.
+fn packs() -> Vec<Pack> {
+    let mut packs = Vec::new();
+    for (i, ocv) in [&CHEN_2020, &ECKER_2015, &KIM_2011, &MOHTAT_2020]
+        .into_iter()
+        .enumerate()
+    {
+        for (capacity_ah, ohm) in [(2.6, 0.13), (5.0, 0.07)] {
+            for (supply_a, load_scale, meter_scale) in
+                [(0.5, 1.2, 1.005), (1.2, 1.0, 1.0), (2.0, 0.8, 0.995)]
+            {
+                packs.push(Pack {
+                    ocv,
+                    capacity_ah,
+                    ohm,
+                    supply_a,
+                    load_scale,
+                    meter_scale,
+                    soc: 0.7,
+                    polarization: [0.0; 2],
+                    plugged: false,
+                    finished: false,
+                    noise: 1 + i as u32,
+                });
+            }
+        }
+    }
+    packs
+}
+
+/// Load of an animated pattern: the controller plus LEDs that average `led_a`.
+fn pattern_load(second: usize, led_a: f64) -> f64 {
+    0.035 + led_a * (1.0 + 0.4 * (second as f64 * 0.7).sin())
+}
+
+struct Run {
+    pack: Pack,
+    gauge: FuelGauge,
+    second: usize,
+}
+
+impl Run {
+    /// A gauge that believes every pack holds 5 Ah.
+    fn new(pack: Pack) -> Self {
+        Self {
+            pack,
+            gauge: FuelGauge::new(5000),
+            second: 0,
+        }
+    }
+
+    fn step(&mut self, plugged: bool, led_a: f64) -> f64 {
+        let load_a = pattern_load(self.second, led_a);
+        self.pack.plugged = plugged;
+        let volts = self.pack.step(load_a);
+        self.gauge.update(
+            &GaugeSample {
+                volts: volts as f32,
+                load_a: load_a as f32,
+                mean_load_a: load_a as f32,
+                elapsed_s: 1.0,
+                usb_host: false,
+            },
+            CUTOFF_MV,
+        );
+        self.second += 1;
+        volts
+    }
+
+    fn advance(&mut self, seconds: usize, plugged: bool, led_a: f64) {
+        for _ in 0..seconds {
+            self.step(plugged, led_a);
+        }
+    }
+
+    /// Largest change of the reading beyond the real change of charge, and the same for a plain
+    /// voltage lookup, during the ten minutes after a change of supply.
+    fn jump(&mut self, plugged: bool, led_a: f64) -> (f64, f64) {
+        let level = self.pack.level();
+        let shown = f64::from(self.gauge.percent());
+        let mut lookup = None;
+        let mut jump = (0.0f64, 0.0f64);
+        // The first sample still shows the old supply to the voltage lookup.
+        let mut volts = self.step(!plugged, led_a);
+        for _ in 0..600 {
+            let by_voltage = f64::from(battery_mv_to_percent((volts * 1000.0) as u16));
+            let start = *lookup.get_or_insert(by_voltage);
+            let real = self.pack.level() - level;
+            jump.0 = jump
+                .0
+                .max((f64::from(self.gauge.percent()) - shown - real).abs());
+            jump.1 = jump.1.max((by_voltage - start - real).abs());
+            volts = self.step(plugged, led_a);
+        }
+        assert_eq!(self.gauge.on_usb_power(), plugged, "missed the supply");
+        jump
+    }
+}
+
+#[test]
+fn plugging_in_or_out_does_not_move_the_level() {
+    let (mut gauge, mut lookup) = (Vec::new(), Vec::new());
+    for pack in packs() {
+        let mut run = Run::new(pack);
+        run.advance(HOUR_S / 2, false, 0.3);
+        for (plugged, seconds) in [(true, HOUR_S), (false, HOUR_S / 2), (true, HOUR_S / 4)] {
+            let jump = run.jump(plugged, 0.3);
+            gauge.push(jump.0);
+            lookup.push(jump.1);
+            run.advance(seconds, plugged, 0.3);
+        }
+    }
+    let mean = |jumps: &[f64]| jumps.iter().sum::<f64>() / jumps.len() as f64;
+    let worst = gauge.iter().copied().fold(0.0, f64::max);
+    assert!(worst <= 6.0, "level jumped by {worst:.1} points");
+    assert!(mean(&gauge) <= 2.0, "mean jump {:.1} points", mean(&gauge));
+    // Guards the test itself: these packs do upset a meter that only reads the voltage.
+    assert!(mean(&lookup) > 10.0, "mean {:.1}", mean(&lookup));
+}
+
+#[test]
+fn level_tracks_the_charge_and_only_moves_with_the_current() {
+    for (i, pack) in packs().into_iter().enumerate() {
+        let mut run = Run::new(pack);
+        run.advance(HOUR_S / 2, false, 0.3);
+        for (plugged, led_a, hours) in [(false, 0.3, 1), (true, 0.3, 2), (false, 0.2, 2)] {
+            let mut turn = run.gauge.percent();
+            for _ in 0..hours * HOUR_S {
+                run.step(plugged, led_a);
+                let shown = run.gauge.percent();
+                let error = (f64::from(shown) - run.pack.level()).abs();
+                assert!(error < 20.0, "pack {i} is {error:.0} points off");
+                turn = if plugged {
+                    turn.max(shown)
+                } else {
+                    turn.min(shown)
+                };
+                assert!(shown.abs_diff(turn) <= 4, "pack {i} moved backwards");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finished_charge_reads_full_and_stays_on_usb_power() {
+    for (i, pack) in packs().into_iter().enumerate().step_by(5) {
+        let mut run = Run::new(pack);
+        run.advance(HOUR_S / 2, false, 0.3);
+        while !run.pack.finished {
+            run.step(true, 0.3);
+        }
+        // The LEDs now run from the charger, so the level must not fall.
+        run.advance(4 * HOUR_S, true, 0.3);
+        let shown = run.gauge.percent();
+        assert!(shown >= 99, "pack {i} fell to {shown}%");
+        assert!(run.gauge.on_usb_power(), "pack {i}");
+        assert!(run.gauge.charge_current_ma() < 150, "pack {i}");
+    }
+}
+
+#[test]
+fn a_smaller_pack_than_configured_is_noticed() {
+    let mut pack = packs()[1];
+    pack.soc = 0.85;
+    let mut run = Run::new(pack);
+    run.advance(4 * HOUR_S, false, 0.35);
+    let learned = run.gauge.learned_capacity_mah();
+    assert!(
+        (2100..3300).contains(&learned),
+        "2600 mAh read as {learned}"
+    );
+}
+
+#[test]
+fn a_checkpoint_keeps_the_level_but_not_for_another_pack() {
+    let mut run = Run::new(packs()[4]);
+    run.advance(HOUR_S, false, 0.3);
+    let before = run.gauge.percent();
+    let checkpoint = run.gauge.checkpoint();
+
+    run.gauge = FuelGauge::restore(5000, &checkpoint).unwrap();
+    run.advance(60, false, 0.3);
+    assert!(run.gauge.percent().abs_diff(before) <= 2);
+
+    // Swap in a nearly empty pack while the power is off.
+    run.gauge = FuelGauge::restore(5000, &checkpoint).unwrap();
+    run.pack.soc = 0.15;
+    run.advance(5, false, 0.3);
+    let error = f64::from(run.gauge.percent()) - run.pack.level();
+    assert!(error.abs() < 12.0, "off by {error:.0} points");
+}
+
+/// The bulb lit in warm white on a pack at `mv`, after a few minutes on battery.
+fn lit_board(mv: u16) -> VirtualBoard {
+    let mut board = VirtualBoard::new();
+    board.app.hal_mut().set_battery_ocv_mv(mv);
+    let mut board = board.reboot(ResetReason::PowerOn);
+    board
+        .send_ble_command(&Command::SetSolidColor {
+            color: Rgbw::WARM_WHITE,
+        })
+        .unwrap();
+    board.advance(300_000, 100);
+    board
+}
+
+#[test]
+fn firmware_reports_a_steady_level_around_a_charge() {
+    let mut board = lit_board(3_800);
+    let before = board.read_ble_telemetry().unwrap();
+    assert!(!before.charging);
+    assert!(before.estimated_runtime_mins > 60);
+
+    // A wall charger: USB power without a computer.
+    board.app.hal_mut().usb_vbus_present = true;
+    board.advance(15_000, 100);
+    let plugged = board.read_ble_telemetry().unwrap();
+    assert!(plugged.charging);
+    assert!(plugged.battery_mv > before.battery_mv + 100);
+    assert!(plugged.battery_pct.abs_diff(before.battery_pct) <= 2);
+
+    board.advance(3_600_000, 100);
+    let charged = board.read_ble_telemetry().unwrap();
+    assert!(charged.battery_pct > before.battery_pct + 15);
+
+    board.app.hal_mut().usb_vbus_present = false;
+    board.advance(15_000, 100);
+    let unplugged = board.read_ble_telemetry().unwrap();
+    assert!(!unplugged.charging);
+    assert!(unplugged.battery_mv + 50 < charged.battery_mv);
+    assert!(unplugged.battery_pct.abs_diff(charged.battery_pct) <= 2);
+}
+
+#[test]
+fn firmware_knows_a_sleeping_computer_still_supplies_power() {
+    let mut board = lit_board(3_800);
+    let level = board.app.telemetry().battery_pct;
+    let set_usb = |board: &mut VirtualBoard, vbus, host| {
+        board.app.hal_mut().usb_vbus_present = vbus;
+        board.app.hal_mut().usb_host_attached = host;
+        board.advance(15_000, 100);
+        let telemetry = board.app.telemetry();
+        assert!(telemetry.battery_pct.abs_diff(level) <= 3);
+        telemetry.charging
+    };
+    assert!(set_usb(&mut board, true, true));
+    assert!(
+        set_usb(&mut board, true, false),
+        "host asleep, still charging"
+    );
+    assert!(!set_usb(&mut board, false, false), "unplugged");
+}
+
+#[test]
+fn firmware_remembers_the_pack_across_resets() {
+    let mut board = lit_board(3_800);
+    board.app.hal_mut().battery_capacity_mah = 2_500;
+    board.advance(2 * 3_600_000, 100);
+    let level = board.app.telemetry().battery_pct;
+    let learned = board.app.fuel_gauge().learned_capacity_mah();
+    assert!(learned < 3_800, "2500 mAh pack read as {learned}");
+
+    for reason in [ResetReason::Software, ResetReason::PowerOn] {
+        board.app.flush_storage_now(true).unwrap();
+        board = board.reboot(reason);
+        board.advance(5_000, 100);
+        let now = board.app.telemetry().battery_pct;
+        assert!(now.abs_diff(level) <= 3, "{level}% became {now}%");
+        assert!(board.app.fuel_gauge().learned_capacity_mah() < 3_800);
+    }
+
+    let (ok, line) = board.console_cmd("hw batt");
+    assert!(ok && line.contains("rated_mah=5000"), "{line}");
+}
+
+#[test]
+fn a_level_change_does_not_postpone_saving_settings() {
+    let mut board = VirtualBoard::new();
+    board.advance(SAVE_DEBOUNCE_MS + 100, 50);
+    // A higher cutoff also lowers the level by far more than the step that is worth saving.
+    let mut sleep = board.app.state().sleep;
+    sleep.low_battery_mv = 3_950;
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep })
+        .unwrap();
+    board.advance(SAVE_DEBOUNCE_MS + 100, 50);
+    let board = board.reboot(ResetReason::PowerOn);
+    assert_eq!(board.app.state().sleep, sleep);
+}
+
+#[test]
+fn firmware_keeps_the_level_through_timed_deep_sleep() {
+    let mut board = lit_board(3_800);
+    let mut sleep = board.app.state().sleep;
+    sleep.wake_on_button = false;
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep })
+        .unwrap();
+    let level = board.app.telemetry().battery_pct;
+    board
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
+        .unwrap();
+    for _ in 0..20 {
+        board.advance(8_000, 100);
+        assert!(board.app.hal().rtc_retention.unwrap().battery.is_some());
+        board = board.reboot(ResetReason::DeepSleepWakeTimer);
+    }
+    assert!(board.app.telemetry().battery_pct.abs_diff(level) <= 2);
+}
