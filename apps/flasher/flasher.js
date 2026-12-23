@@ -51,7 +51,10 @@ async function install({ version, files }) {
       filters: [{ usbVendorId: 0x303a, usbProductId: 0x1001 }],
     });
   } catch (err) {
-    if (err.name === "NotFoundError") return; // The user closed the port list.
+    if (err.name === "NotFoundError") { // The list was closed, or site settings block it.
+      status("No bulb selected. If no list appeared, allow serial ports in this site's browser settings.");
+      return;
+    }
     terminal.writeLine(err);
     status("The page around this installer is blocking USB access.", "failed");
     $("open").hidden = false;
@@ -72,7 +75,7 @@ async function install({ version, files }) {
     const loader = new ESPLoader({ transport, terminal, baudrate: 115200 });
     await loader.detectChip();
     if (loader.chip.CHIP_NAME !== "ESP32-C3") {
-      failure = `This is an ${loader.chip.CHIP_NAME}, not a bulb controller.`;
+      failure = `This is an ${loader.chip.CHIP_NAME}, not a bulb controller. Replug it to restart it.`;
       throw new Error(failure);
     }
     await loader.runStub();
