@@ -177,6 +177,18 @@ impl Client {
         self.radio.tune_link(self.address);
     }
 
+    pub fn go_deaf(&self) {
+        self.radio.go_deaf(self.address);
+    }
+
+    pub fn intrude(&self) {
+        self.radio.intrude(self.address);
+    }
+
+    pub fn set_packets_per_event(&self, packets: usize) {
+        self.radio.set_packets_per_event(self.address, packets);
+    }
+
     pub fn vanish(&self) {
         self.radio.vanish(self.address);
     }
@@ -205,12 +217,10 @@ impl Client {
         Ok(None)
     }
 
-    /// Send bytes that need not be a proper packet, split at `cut`.
-    pub fn send_noise(&self, packet: &[u8], cut: usize) {
-        let (first, rest) = packet.split_at(cut);
-        let parts = [first, rest];
-        let parts = parts[..1 + usize::from(!rest.is_empty())].iter().copied();
-        self.radio.send_in_parts(self.address, parts);
+    /// Send bytes that need not be a proper packet.
+    pub fn send_in_parts(&self, parts: &[&[u8]]) {
+        self.radio
+            .send_in_parts(self.address, parts.iter().copied());
     }
 
     pub async fn request(&self, message: &[u8]) -> Result<Vec<u8>, AttError> {

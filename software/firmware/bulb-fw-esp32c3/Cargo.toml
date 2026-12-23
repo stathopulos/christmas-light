@@ -23,7 +23,7 @@ bulb-fw-core = { path = "../bulb-fw-core", default-features = false, features = 
 
 critical-section = "1.2"
 embassy-executor = "0.10"
-embassy-sync = "0.8"
+embassy-sync = "0.9"
 embassy-time = "0.5.2"
 esp-alloc = { version = "0.12.0", features = ["esp32c3", "internal-heap-stats"] }
 esp-backtrace = { version = "0.21.0", features = ["esp32c3", "panic-handler", "println"] }

@@ -17,7 +17,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 async-trait = "0.1"
-bt-hci = "0.9"
+bt-hci-transport = "0.1"
 bulb-fw-core = { path = "../bulb-fw-core", features = ["ble"] }
 bulb-testkit = { path = "../../crates/bulb-testkit" }
 critical-section = { version = "1.2", features = ["std"] }

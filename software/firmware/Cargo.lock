@@ -206,16 +206,27 @@ dependencies = [
 
 [[package]]
 name = "bt-hci"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f3c66fd0a41a3b3a5906847b1bf5516048ce083e24fa9341a0fa31d3b4cd73d"
+checksum = "0048816dbf43511d51f46514fada281890aa0190ada5170cf7bbb66259b611e7"
 dependencies = [
+ "bt-hci-transport",
  "btuuid",
- "embassy-sync",
+ "embassy-sync 0.8.0",
  "embedded-io",
  "embedded-io-async",
  "futures-intrusive",
  "heapless",
+]
+
+[[package]]
+name = "bt-hci-transport"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ffb9819c69cf88877f5eebc8c5ade0ab50f2bf9475bbb3eb714d66c55b0cb64"
+dependencies = [
+ "embedded-io",
+ "embedded-io-async",
 ]
 
 [[package]]
@@ -283,10 +294,10 @@ dependencies = [
 name = "bulb-fw-core"
 version = "0.1.0"
 dependencies = [
- "bt-hci",
+ "bt-hci-transport",
  "bulb-core",
  "embassy-futures",
- "embassy-sync",
+ "embassy-sync 0.9.0",
  "embassy-time",
  "embedded-io",
  "heapless",
@@ -301,7 +312,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "bt-hci",
+ "bt-hci-transport",
  "bulb-client",
  "bulb-core",
  "bulb-fw-core",
@@ -674,6 +685,20 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "heapless",
+]
+
+[[package]]
+name = "embassy-sync"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23c06913a13bb2873162c05f7177f2f59c4835808a829c7c7315588463ae1c53"
+dependencies = [
+ "critical-section",
+ "embedded-io-async",
+ "futures-core",
+ "futures-sink",
+ "heapless",
+ "mutex-traits",
 ]
 
 [[package]]
@@ -1246,6 +1271,12 @@ dependencies = [
  "wasi",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "mutex-traits"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3929f2b5633d29cf7b6624992e5f3c1e9334f1193423e12d17be4faf678cde3f"
 
 [[package]]
 name = "nb"
@@ -1890,13 +1921,12 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trouble-host"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb9fe2be24000037431b036ba244cdb1d26f40e1719548553fb43c3fc62d496b"
+version = "0.8.0"
+source = "git+https://github.com/embassy-rs/trouble?rev=a146dcfcf4bc89d8e61f1720cebb9ff77ec016f3#a146dcfcf4bc89d8e61f1720cebb9ff77ec016f3"
 dependencies = [
  "bt-hci",
  "embassy-futures",
- "embassy-sync",
+ "embassy-sync 0.9.0",
  "embassy-time",
  "embedded-io",
  "futures",
@@ -1908,9 +1938,8 @@ dependencies = [
 
 [[package]]
 name = "trouble-host-macros"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2562dc74f79ad12f7bf088da55c936d5eb1d022f2caac9849175326307a5eec1"
+version = "0.6.0"
+source = "git+https://github.com/embassy-rs/trouble?rev=a146dcfcf4bc89d8e61f1720cebb9ff77ec016f3#a146dcfcf4bc89d8e61f1720cebb9ff77ec016f3"
 dependencies = [
  "convert_case",
  "darling",

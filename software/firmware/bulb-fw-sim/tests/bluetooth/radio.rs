@@ -6,20 +6,20 @@
 //! in the bulb's stack can't cancel out.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 
-use bt_hci::transport::{self, Transport, WithIndicator};
-use bt_hci::{ControllerToHostPacket, FromHciBytes, HostToControllerPacket, WriteHci};
+use bt_hci_transport::{PacketKind, PacketToController, PacketToHost, ReadHciError, Transport};
 use embassy_time::{Duration, Instant, Timer};
-use embedded_io::{ErrorKind, ErrorType};
+use embedded_io::ErrorType;
 
 pub type Address = [u8; 6];
 
 /// Time between two exchanges of a connected client and the bulb, as phones choose it.
 pub const CONNECTION_INTERVAL: Duration = Duration::from_millis(30);
-/// Data packets each side can send in one exchange.
+/// Data packets each side can usually send in one exchange.
 const PACKETS_PER_EVENT: usize = 6;
 /// How long the bulb waits for a client that went silent.
 pub const SUPERVISION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -33,7 +33,6 @@ const ACL_BUFFER_LEN: usize = 251;
 /// Largest link-layer payload until both sides agree on more.
 pub const DEFAULT_DATA_LEN: usize = 27;
 
-const COMMAND: u8 = 1;
 const ACL_DATA: u8 = 2;
 const EVENT: u8 = 4;
 
@@ -70,8 +69,11 @@ struct Link {
     handle: u16,
     client: Address,
     data_len: usize,
+    packets_per_event: usize,
     /// Set when the client is out of range.
     silent_since: Option<Instant>,
+    /// The client sends but never confirms what it receives.
+    deaf: bool,
     /// Set when one side ended the connection. Takes effect at the next exchange.
     ending: Option<u8>,
     to_client: VecDeque<Vec<u8>>,
@@ -89,6 +91,8 @@ struct State {
     advertising_requests: VecDeque<bool>,
     last_moment_client: Option<Address>,
     to_host: VecDeque<Vec<u8>>,
+    /// The bulb is only woken for its own packets, because extra wakes could hide a missing one.
+    host: Option<Waker>,
     wakers: Vec<Waker>,
 }
 
@@ -218,6 +222,25 @@ impl Radio {
         }
     }
 
+    /// Keep the link up without ever confirming what the bulb sends.
+    pub fn go_deaf(&self, client: Address) {
+        if let Some(link) = self.state().link_mut(client) {
+            link.deaf = true;
+        }
+    }
+
+    pub fn set_packets_per_event(&self, client: Address, packets: usize) {
+        if let Some(link) = self.state().link_mut(client) {
+            link.packets_per_event = packets;
+        }
+    }
+
+    /// Connect although the bulb is not advertising. The controller of the device can hold more
+    /// links than its host asked for.
+    pub fn intrude(&self, client: Address) {
+        self.state().connect(client);
+    }
+
     /// Agree on longer packets, a new interval and a faster PHY, as phones do after connecting.
     pub fn tune_link(&self, client: Address) {
         let mut state = self.state();
@@ -251,6 +274,9 @@ impl State {
 
     fn wake(&mut self) {
         self.wakers.drain(..).for_each(Waker::wake);
+        if !self.to_host.is_empty() {
+            self.host.take().into_iter().for_each(Waker::wake);
+        }
     }
 
     fn event(&mut self, code: u8, params: &[u8]) {
@@ -271,7 +297,9 @@ impl State {
             handle,
             client,
             data_len: DEFAULT_DATA_LEN,
+            packets_per_event: PACKETS_PER_EVENT,
             silent_since: None,
+            deaf: false,
             ending: None,
             to_client: VecDeque::new(),
             to_bulb: VecDeque::new(),
@@ -323,10 +351,11 @@ impl State {
             .iter_mut()
             .filter(|link| link.silent_since.is_none())
         {
-            events.extend((0..PACKETS_PER_EVENT).map_while(|_| link.to_bulb.pop_front()));
+            let packets = 0..link.packets_per_event;
+            events.extend(packets.map_while(|_| link.to_bulb.pop_front()));
 
             let mut completed = 0;
-            let mut air = PACKETS_PER_EVENT;
+            let mut air = if link.deaf { 0 } else { link.packets_per_event };
             while let Some(packet) = link.to_client.front() {
                 let cost = packet.len().div_ceil(link.data_len);
                 if cost > air {
@@ -445,29 +474,33 @@ impl State {
 pub struct Controller(pub Arc<Radio>);
 
 impl ErrorType for Controller {
-    type Error = transport::Error<ErrorKind>;
+    type Error = ReadHciError<Infallible>;
 }
 
 impl Transport for Controller {
-    async fn read<'a>(&self, rx: &'a mut [u8]) -> Result<ControllerToHostPacket<'a>, Self::Error> {
-        let packet = self.0.when(|state| state.to_host.pop_front()).await;
-        rx[..packet.len()].copy_from_slice(&packet);
-        Ok(ControllerToHostPacket::from_hci_bytes_complete(
-            &rx[..packet.len()],
-        )?)
+    async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
+        let packet = poll_fn(|cx| {
+            let mut state = self.0.state();
+            let packet = state.to_host.pop_front();
+            state.host = packet.is_none().then(|| cx.waker().clone());
+            packet.map_or(Poll::Pending, Poll::Ready)
+        })
+        .await;
+        let mut bytes = &packet[..];
+        let kind = PacketKind::read(&mut bytes).expect("the type of the packet");
+        Ok(P::read_hci(kind, &mut bytes, rx).expect("a packet for the bulb"))
     }
 
-    async fn write<T: HostToControllerPacket>(&self, packet: &T) -> Result<(), Self::Error> {
-        let packet = WithIndicator::new(packet);
+    async fn write<P: PacketToController>(&self, packet: &P) -> Result<(), Self::Error> {
         let mut bytes = vec![0; packet.size()];
         packet
             .write_hci(&mut bytes[..])
             .expect("the buffer has the size of the packet");
-        let head = u16::from_le_bytes([bytes[1], bytes[2]]);
-        match bytes[0] {
-            COMMAND => self.0.state().command(head, &bytes[4..]),
-            ACL_DATA => self.0.state().data(head & 0x0FFF, &bytes[5..]),
-            kind => panic!("the bulb sent an HCI packet of type {kind}"),
+        let head = u16::from_le_bytes([bytes[0], bytes[1]]);
+        match P::KIND {
+            PacketKind::Cmd => self.0.state().command(head, &bytes[3..]),
+            PacketKind::AclData => self.0.state().data(head & 0x0FFF, &bytes[4..]),
+            kind => panic!("the bulb sent an HCI packet of type {kind:?}"),
         }
         Ok(())
     }

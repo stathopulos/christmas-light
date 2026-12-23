@@ -10,10 +10,6 @@ use bulb_core::*;
 use bulb_fw_core::parse_advertising_packets;
 use client::*;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
-use proptest::collection::vec;
-use proptest::prelude::{any, prop_oneof, Just, Strategy};
-use proptest::strategy::ValueTree;
-use proptest::test_runner::TestRunner;
 use sim::simulate;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -574,41 +570,65 @@ fn no_message_can_crash_the_bulb() {
     });
 }
 
+/// A request to end a channel that the bulb never opened.
 #[test]
-fn no_noise_can_crash_the_bulb() {
-    // Lengths and channels are often right, because the rest is ignored early.
-    let channel = prop_oneof![
-        6 => Just(4u16),
-        2 => 5..=6u16,
-        1 => 0x40..0x44u16,
-        1 => any::<u16>(),
-    ];
-    let packet = (channel, any::<u8>(), vec(any::<u8>(), 0..60), 0..64usize).prop_map(
-        |(channel, length_error, body, cut)| {
-            let error = if length_error < 230 { 0 } else { length_error };
-            let mut packet = (body.len() as u16 ^ u16::from(error))
-                .to_le_bytes()
-                .to_vec();
-            packet.extend(channel.to_le_bytes());
-            packet.extend(body);
-            let cut = cut.min(packet.len());
-            (packet, cut)
-        },
-    );
+fn a_signalling_packet_cannot_crash_the_bulb() {
     simulate(|sim| async move {
-        let mut runner = TestRunner::deterministic();
-        let stranger = sim.client(1);
-        for _ in 0..20_000 {
-            // The bulb may end the connection over a broken packet.
-            if !stranger.is_connected() {
-                stranger.connect().await;
-            }
-            let (packet, cut) = packet.new_tree(&mut runner).unwrap().current();
-            stranger.send_noise(&packet, cut);
-            Timer::after(Duration::from_millis(5)).await;
+        let packet = [8, 0, 5, 0, 6, 1, 4, 0, 0, 0, 0, 0];
+        for cut in 0..=packet.len() {
+            let stranger = sim.client(1);
+            stranger.connect().await;
+            let (first, rest) = packet.split_at(cut);
+            stranger.send_in_parts(&[first, rest]);
+            Timer::after(SOON).await;
+            stranger.disconnect();
+            Timer::after(SOON).await;
         }
-        stranger.disconnect();
-        let phone = sim.client(2);
-        phone.connect_and_subscribe().await;
+        sim.client(2).connect_and_subscribe().await;
+    });
+}
+
+/// The smallest MTU that the protocol allows is 23.
+#[test]
+fn a_tiny_mtu_cannot_crash_the_bulb() {
+    simulate(|sim| async move {
+        let stranger = sim.client(1);
+        // As a request, and as the answer to a request that the bulb never made.
+        for opcode in [2, 3] {
+            for mtu in 0..23 {
+                stranger.connect().await;
+                let bulb = stranger.find_bulb().await;
+                stranger.send(&[opcode, mtu, 0]);
+                let settings = bulb.state.settings.unwrap().to_le_bytes();
+                for handle in [settings, bulb.state.handle.to_le_bytes()] {
+                    stranger.send(&[&[0x0A], &handle[..]].concat());
+                }
+                Timer::after(SOON).await;
+                stranger.disconnect();
+                Timer::after(SOON).await;
+            }
+        }
+        sim.client(2).connect_and_subscribe().await;
+    });
+}
+
+#[test]
+fn a_client_that_takes_no_answers_does_not_hang_the_bulb() {
+    simulate(|sim| async move {
+        let stranger = sim.client(1);
+        let bulb = stranger.connect_and_subscribe().await;
+        stranger.go_deaf();
+        Timer::after(SECOND * 2).await;
+        for _ in 0..30 {
+            let [lo, hi] = bulb.state.handle.to_le_bytes();
+            stranger.send(&[0x0A, lo, hi]);
+        }
+        Timer::after(SECOND).await;
+        // The server is stuck with an answer that can't leave, and does not look at this yet.
+        stranger.tune_link();
+        Timer::after(SECOND).await;
+        stranger.vanish();
+        Timer::after(radio::SUPERVISION_TIMEOUT).await;
+        sim.client(2).connect_and_subscribe().await;
     });
 }

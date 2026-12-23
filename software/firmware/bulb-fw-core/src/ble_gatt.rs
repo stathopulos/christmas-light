@@ -11,7 +11,9 @@
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
 
-use bt_hci::{transport::Transport, FromHciBytesError};
+use core::convert::Infallible;
+
+use bt_hci_transport::{ReadHciError, Transport};
 use bulb_core::protocol::{
     CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
@@ -27,7 +29,6 @@ use heapless::Vec;
 use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 
-use crate::att_check::CheckedTransport;
 use crate::{
     build_adv_data, build_scan_response, uuid_be_to_le, BoardHal, FirmwareApp, StepOutcome,
 };
@@ -40,8 +41,8 @@ pub type AdvertisingSignal = Signal<CriticalSectionRawMutex, ()>;
 
 /// Maximum simultaneous BLE connections (1 control app at a time keeps SRAM lean).
 const CONNECTIONS_MAX: usize = 1;
-/// L2CAP channels (ATT + signaling).
-const L2CAP_CHANNELS_MAX: usize = 2;
+/// L2CAP channels, besides the fixed ones that every connection has.
+const L2CAP_CHANNELS_MAX: usize = 0;
 /// Time for the controller to stop advertising and report a last connection.
 const ADVERTISING_STOP_TIME: Duration = Duration::from_millis(20);
 /// How often to start advertising again. The controller stops on its own when a client connects, and
@@ -100,12 +101,11 @@ pub async fn run_ble_peripheral<T, H>(
 ) -> !
 where
     T: Transport,
-    T::Error: From<FromHciBytesError>,
+    T::Error: From<ReadHciError<Infallible>>,
     H: BoardHal,
 {
-    let controller: ExternalController<_, 20> =
-        ExternalController::new(CheckedTransport(connector));
-    let mut resources: HostResources<_, DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
+    let controller: ExternalController<_, 20> = ExternalController::new(connector);
+    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     let address = Address::random(bd_addr_bytes);
     let stack = trouble_host::new(controller, &mut resources)
@@ -271,12 +271,6 @@ async fn sync_server_attributes<H: BoardHal>(
     let _ = server.set(device_name_char, &name_vec);
 }
 
-/// Whether the client asked for no response. Then it must not get one, not even an error. BlueZ
-/// ends the connection when a response comes that it is not waiting for.
-fn without_response<P: PacketPool>(data: &GattData<'_, P>) -> bool {
-    matches!(data.incoming(), AttClient::Command(_))
-}
-
 /// Whether this asks for a further part of a value that is too long for one response.
 fn continues_long_read<P: PacketPool>(data: &GattData<'_, P>) -> bool {
     matches!(
@@ -334,8 +328,6 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                     reply.send().await;
                                 }
                                 notify_at = Instant::now();
-                            } else if without_response(write_ev.payload()) {
-                                let _ = write_ev.into_payload();
                             } else if let Ok(reply) =
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
@@ -344,9 +336,6 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         } else if let Ok(reply) = write_ev.accept() {
                             reply.send().await;
                         }
-                    }
-                    GattEvent::NotAllowed(event) if without_response(event.payload()) => {
-                        let _ = event.into_payload();
                     }
                     other => {
                         // Android reads the device name by its type, which ends up here.
