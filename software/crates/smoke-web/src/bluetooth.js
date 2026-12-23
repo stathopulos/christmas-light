@@ -1,0 +1,347 @@
+// Injected into the temporary smoke-test page only. Replaces Chrome's Bluetooth with a fake that
+// passes each read and write to a simulated bulb in smoke-web. The bulb answers in Rust, so
+// nothing here knows the protocol. GATT holds the UUIDs from bulb-core.
+(() => {
+  const error = (name, message) => new DOMException(message, name);
+  const gone = () => error("NetworkError", "GATT Server is disconnected.");
+
+  let link = null; // The bulb accepts one connection at a time.
+  let writes = 0;
+  let reports = 0;
+  // One-time events right before an operation. They can fail it, delay it or cut the connection.
+  const before = new Map();
+  const step = async name => {
+    const event = before.get(name);
+    before.delete(name);
+    return event?.();
+  };
+  const fail = (name, err) => before.set(name, () => { throw err; });
+  const hold = name => {
+    let release;
+    const released = new Promise(resolve => release = resolve);
+    before.set(name, () => released);
+    return release;
+  };
+
+  // Chrome can reject operations that overlap, and rejects the current one when the bulb is lost.
+  const operation = async (on, name, run) => {
+    if (!on || link !== on) throw gone();
+    if (on.busy) throw error("NetworkError", "GATT operation already in progress.");
+    on.busy = true;
+    try {
+      return await Promise.race([on.lost, (async () => {
+        await step(name);
+        if (link === on) return run();
+      })()]);
+    } finally {
+      on.busy = false;
+    }
+  };
+
+  const characteristic = (on, name) => {
+    const it = new EventTarget();
+    const update = async () => {
+      const response = await fetch(`/gatt/${name}`);
+      if (link !== on) return;
+      it.value = new DataView(await response.arrayBuffer());
+      it.dispatchEvent(new Event("characteristicvaluechanged"));
+      return it.value;
+    };
+    const write = async bytes => {
+      const { ok } = await fetch(`/gatt/${name}`, { method: "POST", body: bytes });
+      if (!ok) throw error("NotSupportedError", "GATT operation failed for unknown reason.");
+      writes++;
+      report();
+    };
+    return Object.assign(it, {
+      properties: { write: name === "command", writeWithoutResponse: name === "command" },
+      update,
+      readValue: () => operation(on, `read ${name}`, update),
+      startNotifications: () => operation(on, `subscribe ${name}`, () => {
+        on.subscribed.add(it);
+        return it;
+      }),
+      writeValueWithResponse: bytes => operation(on, "write", () => write(bytes)),
+      // Chrome on a Mac resolves this before sending, so nobody learns of a failure.
+      async writeValueWithoutResponse(bytes) {
+        if (link !== on) throw gone();
+        const ready = step("write");
+        on.sent = on.sent.then(() => ready).then(() => link === on && write(bytes)).catch(() => {});
+      },
+    });
+  };
+
+  // Like the firmware, notify after every command and whenever the bulb changes by itself.
+  const report = () => {
+    const on = link;
+    if (!on) return;
+    on.reporting++;
+    on.reported = on.reported.then(async () => {
+      for (const it of on.subscribed) await it.update();
+      on.reporting--;
+      reports++;
+    });
+    return on.reported;
+  };
+
+  const drop = () => {
+    const { lose } = link;
+    link = null;
+    lose(gone());
+    device.dispatchEvent(new Event("gattserverdisconnected"));
+  };
+
+  const device = Object.assign(new EventTarget(), {
+    id: "bulb-1",
+    name: "Mantel",
+    gatt: {
+      get connected() {
+        return !!link;
+      },
+      async connect() {
+        await step("connect");
+        if (link) return device.gatt;
+        const on = { subscribed: new Set(), found: {}, reporting: 0, sent: Promise.resolve(), reported: Promise.resolve() };
+        on.lost = new Promise((_, reject) => on.lose = reject);
+        on.lost.catch(() => {});
+        link = on;
+        return device.gatt;
+      },
+      disconnect: () => link && drop(),
+      async getPrimaryService(service) {
+        const on = link;
+        return operation(on, "find service", () => {
+          if (service !== GATT.service) throw error("NotFoundError", "No Services found in device.");
+          return {
+            getCharacteristic(uuid) {
+              const name = Object.keys(GATT).find(key => GATT[key] === uuid);
+              return operation(on, `find ${name}`, () => on.found[name] ??= characteristic(on, name));
+            },
+          };
+        });
+      },
+    },
+  });
+  Object.defineProperty(navigator, "bluetooth", {
+    value: {
+      async requestDevice({ filters }) {
+        await step("choose");
+        if (filters[0].services[0] !== GATT.service) throw new Error("The chooser would hide the bulb");
+        return device;
+      },
+    },
+  });
+
+  const element = id => document.getElementById(id);
+  const click = id => element(id).click();
+  const check = (value, message) => {
+    if (!value) throw new Error(message);
+  };
+  const toasts = [];
+  const app = () => ({
+    name: element("active-dev-name").textContent,
+    via: element("transport").textContent,
+    battery: element("battery").textContent,
+    on: element("btn-power").getAttribute("aria-pressed") === "true",
+    brightness: Number(element("sl-bri").value),
+    mode: element("mode-name").textContent,
+  });
+  const until = async (condition, message) => {
+    const deadline = performance.now() + 10_000;
+    while (!await condition()) {
+      check(performance.now() < deadline, `${message}. The app shows ${JSON.stringify(app())} and said ${JSON.stringify(toasts)}`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  // Every message since the last call, so an unexpected one fails too.
+  const said = async (...expected) => {
+    await until(() => toasts.length >= expected.length, `Expected the app to say ${JSON.stringify(expected)}`);
+    const got = toasts.splice(0);
+    check(JSON.stringify(got) === JSON.stringify(expected), `The app said ${JSON.stringify(got)}, not ${JSON.stringify(expected)}`);
+  };
+
+  // The bulb's own console, for its real state and for changes made without the app.
+  const bulb = async (line = "status") => (await fetch("/console", { method: "POST", body: line })).json();
+  const changeBulb = async line => {
+    await bulb(line);
+    await report();
+  };
+  // Wait for writes and notifications to land. A late one could hide a mistake in the next step.
+  const showsBulb = mode => until(async () => {
+    if (!link || link.busy || link.reporting) return false;
+    const { state, telemetry } = await bulb();
+    const real = {
+      name: state.name,
+      via: "Bluetooth",
+      battery: `${telemetry.battery_pct}%`,
+      on: state.power,
+      brightness: state.brightness,
+      mode,
+    };
+    return JSON.stringify(app()) === JSON.stringify(real);
+  }, `The app should show ${mode}, like the bulb`);
+  const connect = () => {
+    click("btn-device");
+    click("btn-ble");
+  };
+  const connected = async mode => {
+    connect();
+    await showsBulb(mode);
+    await said("Connected to Mantel");
+  };
+  const disconnect = () => {
+    click("btn-device");
+    document.querySelector("[data-disconnect]").click();
+  };
+  const slide = value => {
+    const slider = element("sl-bri");
+    slider.value = value;
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const tests = {
+    async "connect and follow the bulb"() {
+      for (const line of ["color indigo", "brightness 40", "sim battery 3700"]) await bulb(line);
+      fail("choose", error("NotFoundError", "User cancelled the requestDevice() chooser."));
+      connect();
+      await connected("Indigo");
+      await until(async () => (await bulb()).telemetry.clock_synced, "The bulb's clock should be set");
+      await changeBulb("sim button");
+      await showsBulb("Off");
+      await changeBulb("pattern fire");
+      await showsBulb("Fire");
+    },
+
+    async "change the light"() {
+      click("btn-power");
+      await until(async () => !(await bulb()).state.power, "The bulb should turn off");
+      await showsBulb("Off");
+      click("tab-color");
+      click("swatch-3");
+      await until(async () => (await bulb()).state.mode.color?.r === 255, "The bulb should turn red");
+      await showsBulb("Red");
+    },
+
+    async "drag a slider faster than the bulb can follow"() {
+      const [sent, reported] = [writes, reports];
+      const first = hold("write");
+      for (let value = 200; value >= 60; value -= 10) slide(value);
+      const second = hold("write");
+      first();
+      await until(() => reports > reported, "The bulb should report the first step");
+      check((await bulb()).state.brightness === 200, "The first step should go out right away");
+      check(app().brightness === 60, `The slider jumped back to ${app().brightness}`);
+      slide(50);
+      // Steps can be skipped, but not across another change.
+      click("swatch-6");
+      click("btn-power");
+      click("swatch-9");
+      slide(40);
+      slide(30);
+      second();
+      await until(() => writes >= sent + 7, "The rest should follow");
+      await showsBulb("Indigo");
+      const { state } = await bulb();
+      check(state.power && state.brightness === 30, "The last changes should win");
+      check(writes === sent + 7, "Steps the bulb has no time for should be skipped");
+    },
+
+    async "lose a change"() {
+      fail("write", error("NetworkError", "GATT operation failed for unknown reason."));
+      click("btn-power");
+      await said("GATT operation failed for unknown reason.");
+      await showsBulb("Indigo");
+      click("btn-power");
+      await until(async () => !(await bulb()).state.power, "The next change should still work");
+      await showsBulb("Off");
+      click("btn-power");
+      await showsBulb("Indigo");
+    },
+
+    async "drop out with changes waiting, then come back"() {
+      const sent = writes;
+      hold("write");
+      slide(250);
+      click("swatch-3");
+      click("btn-power");
+      drop();
+      await said("Bluetooth disconnected");
+      check(app().via === "Simulator", "The app should let go of the bulb");
+      await connected("Indigo");
+      await until(() => writes === sent + 1, "Only the clock should be sent");
+    },
+
+    async "disconnect during a change"() {
+      hold("write");
+      click("btn-power");
+      disconnect();
+      await until(() => app().via === "Simulator", "The app should let go of the bulb");
+      check(!link, "The bulb is still connected");
+      await said("Bluetooth disconnected");
+    },
+
+    async "pick the same bulb again"() {
+      const found = hold("find service");
+      connect();
+      await until(() => link, "The first pick should connect");
+      before.set("choose", () => { setTimeout(found); });
+      connect();
+      await showsBulb("Indigo");
+      await said("Connected to Mantel");
+      // It can be busy, and another bulb can be on screen.
+      const written = hold("write");
+      click("btn-power");
+      click("btn-device");
+      document.querySelector("[data-device='local-1']").click();
+      check(app().via === "Simulator", "Another bulb should be on screen");
+      connect();
+      await said("Connected to Mantel");
+      written();
+      await showsBulb("Off");
+      click("btn-power");
+      await showsBulb("Indigo");
+      disconnect();
+      await said("Bluetooth disconnected");
+    },
+
+    async "fail to connect, then succeed"() {
+      const missing = error("NotFoundError", "No Characteristics matching UUID found in Service.");
+      fail("find command", missing);
+      connect();
+      await said(missing.message);
+      check(!link, "A bulb without a characteristic is still connected");
+      before.set("read telemetry", drop);
+      connect();
+      await said("Bluetooth disconnected");
+      check(app().via === "Simulator", "The app shows a bulb that dropped out");
+      // Someone presses the button after the app has read the state.
+      before.set("read telemetry", () => changeBulb("sim button"));
+      await connected("Off");
+      click("btn-power");
+      await showsBulb("Indigo");
+      disconnect();
+      await said("Bluetooth disconnected");
+      // The app can miss its first look at the bulb and still catch up.
+      fail("read state", error("NetworkError", "GATT operation failed for unknown reason."));
+      await connected("Indigo");
+    },
+  };
+
+  window.addEventListener("TrunkApplicationStarted", async () => {
+    let result = "passed";
+    let current;
+    try {
+      new MutationObserver(records => {
+        for (const { addedNodes } of records) for (const node of addedNodes) toasts.push(node.textContent);
+      }).observe(element("toast"), { childList: true });
+      for (const [name, run] of Object.entries(tests)) {
+        current = name;
+        await run();
+        await said();
+      }
+    } catch (err) {
+      result = `${current}: ${err.message}`;
+    }
+    fetch("/result", { method: "POST", body: result });
+  });
+})();
