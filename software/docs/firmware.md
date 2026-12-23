@@ -8,7 +8,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 
 | Path | Target | Purpose |
 | --- | --- | --- |
-| `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
+| `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, Bluetooth server, and serial console commands. |
 | `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
 | `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
@@ -57,6 +57,8 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.
+- [The server](../firmware/bulb-fw-core/src/ble_gatt.rs) works with any HCI controller, so the [Bluetooth tests](#bluetooth-tests) run the same code as the bulb.
+- Serves one client at a time and is not visible to others until that one leaves.
 - Legacy advertising sends AD flags (`0x06`) and the 128-bit `SERVICE_UUID` (21 B <= 31 B).
 - The scan response sends the UTF-8 `BulbName` (<= 26 B) and updates after `SetName`.
 - Before sleep with a connected BLE client, `FirmwareApp` waits `250 ms` (`BLE_SLEEP_FLUSH_GRACE_MS`) so the ATT write reply and `is_sleeping = true` notification finish sending.
@@ -160,6 +162,27 @@ In a second terminal in `software/`, control the simulator.
 nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
 curl -s http://127.0.0.1:9754/api/hardware
 ```
+
+### Bluetooth tests
+
+[These tests](../firmware/bulb-fw-sim/tests/bluetooth/main.rs) run the device's
+Bluetooth server on the simulated board. The server talks HCI to a small virtual
+controller, and the clients on the other end share no code with it. The clock is
+simulated too, so the whole suite takes about a second and gives the same result on
+every run. It is part of the first command above. To run it alone, use
+`cargo test -p bulb-fw-sim --test bluetooth` in `firmware/`.
+
+A virtual link can't show
+
+- the ESP32-C3's own Bluetooth controller and its driver, or how they share the
+  processor with the LEDs and flash
+- radio timing, range and interference, or power use
+- how a given phone or computer behaves, such as what it caches and which
+  connection settings it picks
+- the device's startup and main loop. The tests have a short loop of their own.
+
+Check those on [a board](board-test.md#step-6-ble-tests-and-33-v-supply-droop-check)
+and with the apps.
 
 ## Flashing and Serial Console
 

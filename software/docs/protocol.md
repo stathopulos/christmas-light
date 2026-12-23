@@ -50,6 +50,11 @@ Power safety: default 5 V LED rail cap is `450 mA` (`< 0.5 A` matching 26–28 A
 | Telemetry | `c1050004-b01b-4c48-9a54-786d61730001` | Read, Notify | 23-byte `DeviceTelemetry` |
 | Frame (debug) | `c1050005-b01b-4c48-9a54-786d61730001` | Read, Notify | 36-byte `[r,g,b,w] × 9` |
 
+Clients should raise the ATT MTU, as phones, computers and browsers do by
+themselves. With the default of 23 bytes, a notification carries only the first 20
+bytes of a value, and the client has to read the rest. Commands over 20 bytes
+can't be sent, because the bulb doesn't support queued writes.
+
 ### Command Opcodes
 
 | Opcode | Name | Body |
