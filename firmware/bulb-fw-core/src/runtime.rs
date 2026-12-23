@@ -663,8 +663,8 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn factory_reset(&mut self, now_ms: u64) -> Result<u32, FlashError> {
         self.bulb.state = BulbState::default();
         self.bulb.presets = bulb_core::default_presets();
-        self.bulb.is_sleeping = false;
-        self.bulb.state.power = true;
+        // Also cancels any running sleep timer or fade, using the default sleep config above.
+        self.bulb.apply_command(Command::Wake);
         self.test_led_override = None;
         self.battery.set_gain_permille(1000);
         self.battery.clear_low_cutoff();
