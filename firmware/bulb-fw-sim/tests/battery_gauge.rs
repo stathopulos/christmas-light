@@ -334,6 +334,17 @@ fn a_checkpoint_keeps_the_level_but_not_for_another_pack() {
         assert!(error.abs() < 12.0, "off by {error:.0} points at {soc}");
         assert!(!run.gauge.on_usb_power());
     }
+
+    // Near empty, the voltage of a half full pack is within the error of the old one.
+    let mut run = Run::new(packs()[4]);
+    run.swing = 0.0;
+    run.pack.soc = 0.08;
+    run.advance(HOUR_S / 2, false, 0.2);
+    run.gauge = FuelGauge::restore(5000, &run.gauge.checkpoint()).unwrap();
+    run.pack.soc = 0.6;
+    run.advance(600, false, 0.3);
+    let error = f64::from(run.gauge.percent()) - run.pack.level();
+    assert!(error.abs() < 12.0, "off by {error:.0} points");
 }
 
 /// The bulb lit in warm white on a pack at `mv`, after a few minutes on battery.

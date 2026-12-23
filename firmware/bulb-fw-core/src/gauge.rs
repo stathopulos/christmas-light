@@ -91,6 +91,9 @@ const MISFIT_SAMPLES: u8 = 10;
 const SWITCH_COST: f32 = 15.0;
 /// Added uncertainty of the charge after an unknown time without power.
 const RESTART_ERROR: f32 = 0.05;
+/// Error left after the first correction that means the cells were swapped. Near empty the voltage
+/// curve is so steep that very different cells can still pass for the old ones.
+const RESTART_MISMATCH_V: f32 = 0.03;
 
 const BATTERY: usize = 0;
 const USB: usize = 1;
@@ -213,16 +216,20 @@ impl Estimate {
         self.clamp();
     }
 
+    /// Difference between the sample and the voltage this estimate expects.
+    fn error(&self, supply: usize, sample: &GaugeSample) -> f32 {
+        let drop = self.current(supply, sample.load_a) * self.x[RES];
+        sample.volts - (open_circuit(self.x[SOC]).0 + self.x[POL] - drop)
+    }
+
     /// Correct the estimate with the sample. Returns its log-likelihood and whether it fits.
     fn correct(&mut self, supply: usize, sample: &GaugeSample, full_soc: f32) -> (f32, bool) {
         let amps = self.current(supply, sample.load_a);
-        let (ocv, slope) = open_circuit(self.x[SOC]);
-        let expected = ocv + self.x[POL] - amps * self.x[RES];
-        let mut gradient = [slope, 1.0, -amps, 0.0, 0.0];
+        let mut gradient = [open_circuit(self.x[SOC]).1, 1.0, -amps, 0.0, 0.0];
         if supply == USB {
             gradient[CHG] = self.x[RES];
         }
-        let error = sample.volts - expected;
+        let error = self.error(supply, sample);
         let (change, variance) = self.sensitivity(&gradient, SAMPLE_NOISE_V * SAMPLE_NOISE_V);
         let misfit = error * error / variance;
         let fits = misfit <= MISFIT;
@@ -428,7 +435,10 @@ impl FuelGauge {
                     best = new;
                 }
             }
-            if restored && supply == BATTERY && !best.2 {
+            if restored
+                && supply == BATTERY
+                && (!best.2 || best.0.error(BATTERY, sample).abs() > RESTART_MISMATCH_V)
+            {
                 // Other cells explain the voltage as well as a charger does. Let both compete.
                 best = (best.0, 0.0, true);
                 best.0.read_from_voltage(BATTERY, sample);
