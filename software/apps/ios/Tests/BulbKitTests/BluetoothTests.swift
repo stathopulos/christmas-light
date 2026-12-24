@@ -295,6 +295,40 @@ final class BluetoothTests: XCTestCase {
         }
     }
 
+    func testPickTheSameBulbAgainWhileConnecting() async throws {
+        try await find()
+        for hangUp in FakeBluetooth.HangUp.allCases {
+            radio.hangUp = hangUp
+            for step in ["connect", "find service", "find characteristics"] {
+                _ = mantel.hold(step)
+                pick(mantel)
+                try await until("Mantel should be busy") { mantel.before.isEmpty }
+                pick(mantel)
+                // An answer from the first connection can still arrive.
+                radio.later(after: .milliseconds(1)) { [self] in radio.delegate?.didDiscoverServices(mantel, error: nil) }
+                try await shows(mantel)
+                vm.disconnectBLEDevice()
+                try await connected(to: mantel)
+                vm.disconnectBLEDevice()
+                try await isFree(mantel)
+            }
+            // It connects at the same moment.
+            mantel.before["connect"] = { [self] proceed in
+                proceed(nil)
+                pick(mantel)
+            }
+            pick(mantel)
+            try await until("Mantel should connect") { mantel.before.isEmpty }
+            try await shows(mantel)
+
+            // The connection still works normally after that.
+            mantel.drop()
+            try await until("The app should let go") { !vm.readyForCommands }
+            try await showsNothing(of: mantel)
+            vm.selectSimDevice("sim-1")
+        }
+    }
+
     func testCancelAConnection() async throws {
         try await find()
         for step in ["connect", "find service", "find characteristics"] {
