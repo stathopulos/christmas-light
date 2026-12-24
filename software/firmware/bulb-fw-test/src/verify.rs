@@ -55,7 +55,7 @@ pub async fn run_verify(
         return Ok(false);
     }
 
-    let report = qemu_suite::run_qemu_tests(&qemu, qemu_image, Some(&merged))?;
+    let report = qemu_suite::run_qemu_tests(&qemu, qemu_image, Some(firmware))?;
     if !record(reports, "qemu-test", report)? {
         return Ok(false);
     }

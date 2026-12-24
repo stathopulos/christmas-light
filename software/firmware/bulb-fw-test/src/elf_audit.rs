@@ -32,7 +32,7 @@ fn rustc_host_triple() -> Option<String> {
         .find_map(|line| line.strip_prefix("host:").map(|s| s.trim().to_string()))
 }
 
-fn find_llvm_size() -> Result<String, String> {
+pub fn find_llvm_size() -> Result<String, String> {
     if let Ok(path) = std::env::var("LLVM_SIZE") {
         return Ok(path);
     }
