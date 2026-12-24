@@ -4,7 +4,7 @@ import XCTest
 
 /// The app shows a change before the bulb confirms it, so it has to know what the bulb will do.
 /// Random taps go through the view model to a Rust bulb. What the app showed right after them is
-/// compared with the bulb once it has handled them.
+/// compared with the bulb once it has handled them, and must stay on screen until then.
 ///
 /// A failure prints its seed. Set `BULB_TEST_SEED` to that number to repeat it, or `BULB_TEST_CASES`
 /// to try more of them.
@@ -80,7 +80,11 @@ final class ViewModelPropertyTests: XCTestCase {
                 XCTAssertEqual(preset, actual.presets[slot], "preset \(slot) \(log)")
             }
             guard !remote || actual.fadeTotalMs == 0 || actual.fadeUntilMs == ownFade else { return }
-            XCTAssertEqual(shown.telemetry.sleepRemainingSecs, actual.telemetry.sleepRemainingSecs, "countdown \(log)")
+            let countdown = actual.telemetry.sleepRemainingSecs
+            XCTAssertEqual(shown.telemetry.sleepRemainingSecs, countdown, "countdown \(log)")
+            // A sleep timer that ends together with the app's fade looks the same to it.
+            if remote, countdown > 0, actual.fadeTotalMs == 0, let ownFade,
+               abs(Int(ownFade) - Int(clock.ms) - Int(countdown) * 1000) <= 3000 { return }
             XCTAssertEqual(shown.frame, bulb.renderFrame(timeMs: clock.ms), "preview \(log)")
         }
 
@@ -108,7 +112,7 @@ final class ViewModelPropertyTests: XCTestCase {
                     // The simulator's empty slots are disabled. Only a remote bulb knows what its slots hold.
                     guard remote, index == 0 else { continue }
                     guessed = false
-                case .save where !guessed, .identify where !guessed, .sleepNow where !guessed:
+                case .identify where !guessed, .sleepNow where !guessed:
                     continue // What these do depends on that answer, and the bulb won't report it.
                 default: break
                 }
@@ -117,6 +121,10 @@ final class ViewModelPropertyTests: XCTestCase {
                 if case .sleepNow = tap { fades = true }
             }
             let shown = Shown(vm)
+            let expected = vm.shown.withoutReadings
+            var seen: [BulbSnapshot] = []
+            let watch = vm.$shown.dropFirst().sink { seen.append($0.withoutReadings) }
+            defer { watch.cancel() }
             // The bulb's answer must not switch the tab the user has moved on to.
             let tab = g.pick(BulbTab.allCases)
             vm.selectedTab = tab
@@ -133,6 +141,11 @@ final class ViewModelPropertyTests: XCTestCase {
 
             if guessed {
                 try compare(shown, "right after")
+                // Answers to earlier taps must not undo later ones on the way.
+                let fade = try bulb.snapshot(nowMs: clock.ms).fadeUntilMs
+                if !remote || fade == 0 || fade == ownFade, let flicker = seen.first(where: { $0 != expected }) {
+                    XCTAssertEqual(flicker, expected, "flicker after \(history.joined(separator: ", "))")
+                }
                 XCTAssertEqual(vm.selectedTab, tab, "tab after \(history.joined(separator: ", "))")
             } else {
                 await pass(1000) // A bulb reports its telemetry once a second.
@@ -169,6 +182,18 @@ private struct Shown {
         telemetry = vm.telemetry
         presets = vm.presets
         frame = vm.renderFrame(at: vm.now())
+    }
+}
+
+private extension BulbSnapshot {
+    /// Battery readings change on their own.
+    var withoutReadings: BulbSnapshot {
+        var copy = self
+        copy.telemetry = DeviceTelemetry(
+            sleepRemainingSecs: telemetry.sleepRemainingSecs, isSleeping: telemetry.isSleeping,
+            clockSynced: telemetry.clockSynced, localMinuteOfDay: telemetry.localMinuteOfDay
+        )
+        return copy
     }
 }
 
@@ -259,7 +284,7 @@ private extension Generator {
     mutating func consoleLine(remote: Bool) -> String {
         var lines = [
             "sim button", "on", "off", "wake", "color red", "brightness 0", "brightness 40%", "pattern fire",
-            "sleep now fade=0", "sleep now fade=20", "sleep timer 30m", "sleep off", "preset load 1",
+            "sleep now fade=0", "sleep now fade=20", "sleep timer 30m", "sleep timer 1m", "sleep off", "preset load 1",
         ]
         // A remote bulb doesn't report these, so the app can't know about them.
         if !remote { lines += ["identify", "preset save 2"] }

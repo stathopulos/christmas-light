@@ -47,6 +47,22 @@ fn output(room: usize, f: impl FnOnce(*mut u8, usize) -> i32) -> (i32, Vec<u8>) 
     (code, buf[..written].to_vec())
 }
 
+/// A command can't change the battery readings in `snapshot`, so take those from `before` it.
+fn with_readings(mut snapshot: Value, before: &Value) -> Value {
+    let changes = [
+        "sleep_remaining_secs",
+        "is_sleeping",
+        "clock_synced",
+        "local_minute_of_day",
+    ];
+    for (key, value) in snapshot["telemetry"].as_object_mut().unwrap() {
+        if !changes.contains(&key.as_str()) {
+            *value = before["telemetry"][key].clone();
+        }
+    }
+    snapshot
+}
+
 struct Sim(*mut BulbSim);
 
 impl Sim {
@@ -139,21 +155,8 @@ proptest! {
                         bulb_snapshot_apply_json(before_json.as_ptr(), now_ms, packet.as_ptr(), len)
                     });
                     prop_assert_eq!(unsafe { bulb_sim_write_gatt(sim.0, packet.as_ptr(), len) }, 0);
-                    let mut after =
-                        take::<Value>(unsafe { bulb_sim_snapshot_json(sim.0, now_ms) }).unwrap();
-                    // The rest of the telemetry is battery readings, which only the bulb takes.
-                    let changes = [
-                        "sleep_remaining_secs",
-                        "is_sleeping",
-                        "clock_synced",
-                        "local_minute_of_day",
-                    ];
-                    for (key, value) in after["telemetry"].as_object_mut().unwrap() {
-                        if !changes.contains(&key.as_str()) {
-                            *value = before["telemetry"][key].clone();
-                        }
-                    }
-                    prop_assert_eq!(shown, Some(after), "after {:?}", cmd);
+                    let after = take(unsafe { bulb_sim_snapshot_json(sim.0, now_ms) }).unwrap();
+                    prop_assert_eq!(shown, Some(with_readings(after, &before)), "after {:?}", cmd);
                 }
                 Op::Tick(ms) => unsafe { bulb_sim_tick(sim.0, ms) },
                 Op::Button => unsafe { bulb_sim_press_button(sim.0) },
@@ -161,6 +164,32 @@ proptest! {
                 Op::Charging(on) => unsafe { bulb_sim_set_charging(sim.0, on) },
             }
         }
+    }
+
+    /// A fade ends before the bulb reports that it's asleep.
+    #[test]
+    fn a_snapshot_knows_when_its_fade_has_ended(
+        fade_out_secs in 1..=600u16, late_ms in 0..5_000u64, cmd in command(),
+    ) {
+        let sim = Sim::new();
+        let write = |cmd: &Command| {
+            let mut packet = [0u8; MAX_PACKET_LEN];
+            let len = encode_command(cmd, &mut packet).unwrap();
+            assert_eq!(unsafe { bulb_sim_write_gatt(sim.0, packet.as_ptr(), len) }, 0);
+            packet[..len].to_vec()
+        };
+        write(&Command::SleepNow { fade_out_secs });
+        let before = take::<Value>(unsafe { bulb_sim_snapshot_json(sim.0, 0) }).unwrap();
+        let now_ms = u64::from(fade_out_secs) * 1000 + late_ms;
+        unsafe { bulb_sim_tick(sim.0, now_ms) };
+
+        let packet = write(&cmd);
+        let before_json = json(&before);
+        let shown = take::<Value>(unsafe {
+            bulb_snapshot_apply_json(before_json.as_ptr(), now_ms, packet.as_ptr(), packet.len())
+        });
+        let after = take(unsafe { bulb_sim_snapshot_json(sim.0, now_ms) }).unwrap();
+        prop_assert_eq!(shown, Some(with_readings(after, &before)));
     }
 
     #[test]

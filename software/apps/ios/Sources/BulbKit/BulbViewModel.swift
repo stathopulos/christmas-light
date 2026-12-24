@@ -65,7 +65,7 @@ public final class BulbViewModel: ObservableObject {
     // MARK: Published State
 
     /// What the app shows: `sent` plus the edits that are still waiting to go out.
-    @Published private var shown: BulbSnapshot
+    @Published private(set) var shown: BulbSnapshot
     /// The bulb once it has handled every command sent so far. Its reports land here.
     private var sent: BulbSnapshot
     public var state: BulbState { shown.state }
@@ -112,21 +112,15 @@ public final class BulbViewModel: ObservableObject {
     var now: () -> Date = { Date() }
     private var connectionTask: Task<Void, Never>?
     private(set) var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
-    /// The last confirmed look, then edits awaiting an echo.
-    private var unconfirmed: [Look] = []
-    /// What tells one echo from another.
-    private struct Look: Equatable {
-        let mode: LightMode
-        let brightness: UInt8
-
-        init(_ state: BulbState) {
-            mode = state.mode
-            brightness = state.brightness
-        }
-    }
+    /// The last confirmed state, then what each command since should make of it.
+    private var unconfirmed: [BulbState] = []
     private var lastEdit = Date.distantPast
     /// When a command last changed what the app expects of the bulb.
     private var lastPrediction = Date.distantPast
+    /// Commands that haven't reached the transport yet.
+    private var sending = 0
+    /// The bulb was told to recall a preset that this app hasn't seen.
+    private var awaitsUnknownPreset = false
     private var lastStateRequest = Date.distantPast
     var debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
 
@@ -150,7 +144,7 @@ public final class BulbViewModel: ObservableObject {
             self.paintLeds = leds
         }
         self.simDevices = sim.devices
-        self.unconfirmed = [Look(initial.state)]
+        self.unconfirmed = [initial.state]
 
         wireTransportCallbacks()
     }
@@ -208,27 +202,24 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func applyIncomingTelemetry(_ next: DeviceTelemetry) {
+        // The bulb reports its telemetry every second, so nothing is lost by skipping an old one.
+        if awaitsAnswer { return }
         // The bulb only reports changes. Ask again when an edit's echo never came.
         // Each request also returns telemetry, so space them out.
         let now = now()
-        if unconfirmed.count > 1, now.timeIntervalSince(lastEdit) >= 2, now.timeIntervalSince(lastStateRequest) >= 0.5 {
+        if !isConfirmed, now.timeIntervalSince(lastStateRequest) >= 0.5 {
             lastStateRequest = now
             sendCommand(.requestState)
         }
-        // A report from before the last command can still arrive just after it.
-        let current = now.timeIntervalSince(lastPrediction) > 0.4
         if activeTransportKind == .simulator, let live = try? simTransport.bulb()?.snapshot(nowMs: nowMs) {
             sent.presets = live.presets
             sent.fadeUntilMs = live.fadeTotalMs == sent.fadeTotalMs ? steady(sent.fadeUntilMs, live.fadeUntilMs) : live.fadeUntilMs
             sent.fadeTotalMs = live.fadeTotalMs
             sent.identifyUntilMs = steady(sent.identifyUntilMs, live.identifyUntilMs)
-        } else if current, fadeWasInterrupted(next) {
+        } else if !fadeContinues(next) {
             sent.clearFade()
         }
-        if current, next.isSleeping {
-            sent.clearFade()
-            sent.identifyUntilMs = 0
-        }
+        if next.isSleeping { sent.identifyUntilMs = 0 }
         sent.telemetry = next
         showPendingEdits()
     }
@@ -239,24 +230,42 @@ public final class BulbViewModel: ObservableObject {
         return max(shownEnd, liveEnd) - min(shownEnd, liveEnd) < 400 ? shown : live
     }
 
-    /// Whether something other than this app stopped the fade it started. The bulb doesn't report
-    /// fades, but once woken it counts down its whole sleep timer, or nothing.
-    private func fadeWasInterrupted(_ next: DeviceTelemetry) -> Bool {
-        let countdown = UInt64(next.sleepRemainingSecs) * 1000
-        let timer = UInt64(sent.state.sleep.timerMins) * 60_000
-        return countdown == 0 || (countdown > sent.fadeTotalMs && countdown <= timer) || nowMs > sent.fadeUntilMs + 2000
+    /// Whether the bulb is in the last state this app expects. Quick edits can end where they
+    /// started, and their reports can be joined into one. An old report can also look like that,
+    /// so the steps in between stay in the list to recognize theirs.
+    private var isConfirmed: Bool { unconfirmed.first == unconfirmed.last }
+
+    /// Whether a report can still be from before the last command. State reports can be matched to
+    /// the command they answer, but telemetry can't.
+    private var awaitsAnswer: Bool {
+        let now = now()
+        return sending > 0
+            || (!isConfirmed && now.timeIntervalSince(lastEdit) < 2)
+            || (activeTransportKind != .simulator && now.timeIntervalSince(lastPrediction) < 0.4)
+    }
+
+    /// Whether the bulb can still be in the fade this app started. It doesn't report fades, but its
+    /// countdown has to end with this one. A sleep timer set since then counts on top of it.
+    private func fadeContinues(_ next: DeviceTelemetry) -> Bool {
+        let left = Int(sent.fadeUntilMs) - Int(nowMs)
+        let countdown = Int(next.sleepRemainingSecs) * 1000
+        let timer = Int(sent.state.sleep.timerMins) * 60_000
+        // Allow for the time the command took, and for whole seconds.
+        let ends = { (expected: Int) in abs(countdown - expected) <= 2000 }
+        return countdown > 0 && (ends(left) || (countdown > timer && ends(left + timer)))
     }
 
     private func applyIncomingState(_ next: BulbState) {
         // Echoes arrive in order and can lag behind quick edits. Keep the newest
-        // until the bulb confirms it. Follow a look this app didn't send, or any
-        // look once an echo is long overdue because its write was lost.
-        if now().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: Look(next)) {
+        // until the bulb confirms it. Follow a state this app didn't expect, or any
+        // state once an echo is long overdue because its write was lost.
+        if now().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: next) {
             unconfirmed.removeFirst(index)
-            if unconfirmed.count > 1 { return }
+            if !isConfirmed { return }
         } else {
-            unconfirmed = [Look(next)]
+            unconfirmed = [next]
         }
+        awaitsUnknownPreset = false
         let previous = state.mode
         sent.state = next
         showPendingEdits()
@@ -412,25 +421,30 @@ public final class BulbViewModel: ObservableObject {
         await dispatchGatt(writes, kind: activeTransportKind, id: activeDeviceId)
     }
 
-    /// Expect these commands to take effect, and the bulb to echo each new look.
+    /// Expect these commands to take effect, and the bulb to echo each new state. `dispatchGatt`
+    /// has to follow.
     private func markSent(_ writes: [BulbCommand]) {
+        sending += 1
         for command in writes {
             let previous = sent
             sent = apply(command, to: sent)
             if sent != previous { lastPrediction = now() }
-            if case let .recallPreset(slot) = command,
-               !(sent.presets.indices.contains(Int(slot)) && sent.presets[Int(slot)].occupied) {
-                // Only the bulb knows what this slot holds.
-                unconfirmed = Array(unconfirmed.prefix(1))
+            switch command {
+            case let .recallPreset(slot) where sent.presets.indices.contains(Int(slot)):
+                awaitsUnknownPreset = !sent.presets[Int(slot)].occupied
+            case let .savePreset(slot) where awaitsUnknownPreset && sent.presets.indices.contains(Int(slot)):
+                sent.presets[Int(slot)] = PresetSlot() // It saves what the app hasn't seen yet.
+            default: break
             }
-            if Look(sent.state) != Look(previous.state) {
-                unconfirmed.append(Look(sent.state))
+            if sent.state != previous.state {
+                unconfirmed.append(sent.state)
                 lastEdit = now()
             }
         }
     }
 
     private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String) async {
+        defer { sending -= 1 }
         do {
             for command in writes {
                 guard activeTransportKind == kind, activeDeviceId == id,
@@ -697,14 +711,14 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func selectSimDevice(_ id: String) {
-        guard simTransport.bulb(for: id) != nil else { return }
+        guard let bulb = simTransport.bulb(for: id) else { return }
         cancelConnection()
         cancelPendingWrites()
         consoleHistory.removeAll()
         activeTransportKind = .simulator
         activeDeviceId = id
         unconfirmed = []
-        sent = BulbSnapshot()
+        sent = (try? bulb.snapshot(nowMs: nowMs)) ?? BulbSnapshot()
         do {
             try simTransport.connect(deviceId: id)
             openActiveMode()
@@ -746,7 +760,9 @@ public final class BulbViewModel: ObservableObject {
             sent.telemetry = wsTransport.cachedTelemetry(for: id) ?? DeviceTelemetry()
         }
         showPendingEdits()
-        unconfirmed = [Look(state)]
+        unconfirmed = [state]
+        lastPrediction = .distantPast
+        awaitsUnknownPreset = false
         openActiveMode()
         lastError = nil
     }
