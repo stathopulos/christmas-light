@@ -83,6 +83,8 @@ pub struct StorageManager {
     dirty_since_ms: Option<u64>,
     /// When the last save failed, if none has succeeded since.
     failed_at_ms: Option<u64>,
+    /// Whether the single last-chance retry before non-emergency deep sleep was already spent.
+    final_retry_tried: bool,
 }
 
 impl Default for StorageManager {
@@ -107,6 +109,7 @@ impl StorageManager {
             },
             dirty_since_ms: None,
             failed_at_ms: None,
+            final_retry_tried: false,
         }
     }
 
@@ -126,6 +129,7 @@ impl StorageManager {
         }
         self.stats.dirty = true;
         self.dirty_since_ms = Some(now_ms);
+        self.final_retry_tried = false;
     }
 
     /// Returns `true` when deferred write debounce has elapsed and flash should be committed.
@@ -147,6 +151,20 @@ impl StorageManager {
             && self
                 .failed_at_ms
                 .is_none_or(|ts| now_ms.saturating_sub(ts) >= SAVE_DEBOUNCE_MS)
+    }
+
+    /// Returns `true` when there is a dirty change backed off from an earlier tick that has not
+    /// yet used its single last-chance retry before non-emergency deep sleep.
+    pub fn has_final_deep_sleep_retry(&self, now_ms: u64) -> bool {
+        self.stats.scan_ok
+            && self.stats.dirty
+            && !self.final_retry_tried
+            && self.failed_at_ms.is_some_and(|ts| now_ms > ts)
+    }
+
+    /// Spend the single last-chance retry before non-emergency deep sleep.
+    pub fn note_final_deep_sleep_retry_used(&mut self) {
+        self.final_retry_tried = true;
     }
 
     /// Record that a deferred save failed, so that it isn't tried again right away.
@@ -198,6 +216,8 @@ impl StorageManager {
         self.stats.corrupt_records_found = corrupt_count;
         self.stats.dirty = false;
         self.dirty_since_ms = None;
+        self.failed_at_ms = None;
+        self.final_retry_tried = false;
 
         if let Some((seq, sector, slot, cfg)) = best {
             self.stats.sequence = seq;
@@ -287,6 +307,7 @@ impl StorageManager {
         self.stats.dirty = false;
         self.dirty_since_ms = None;
         self.failed_at_ms = None;
+        self.final_retry_tried = false;
         Ok(next_seq)
     }
 
@@ -304,6 +325,8 @@ impl StorageManager {
         self.stats.dirty = false;
         self.stats.scan_ok = true;
         self.dirty_since_ms = None;
+        self.failed_at_ms = None;
+        self.final_retry_tried = false;
         Ok(())
     }
 }
