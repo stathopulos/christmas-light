@@ -110,7 +110,8 @@ where
 {
     if std::env::var_os(CHILD).is_none() {
         // The scenario is a closure in the test: "bluetooth::the_test::{{closure}}".
-        let test = std::any::type_name::<S>().split("::").nth(1).unwrap();
+        let (_, test) = std::any::type_name::<S>().split_once("::").unwrap();
+        let test = test.trim_end_matches("::{{closure}}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture"])
             .env(CHILD, "1")

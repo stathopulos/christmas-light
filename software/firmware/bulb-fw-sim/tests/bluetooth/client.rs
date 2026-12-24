@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use bulb_client::update::UpdateTransport;
 use bulb_client::{BulbDeviceInfo, BulbError, BulbTransport, TransportKind};
+use bulb_core::update::CHAR_UPDATE_UUID;
 use bulb_core::{
     encode_command, Command, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID,
     CHAR_TELEMETRY_UUID, MAX_PACKET_LEN, SERVICE_UUID,
@@ -72,6 +74,7 @@ pub struct Bulb {
     pub state: Characteristic,
     pub telemetry: Characteristic,
     pub frame: Characteristic,
+    pub update: Characteristic,
 }
 
 pub struct Client {
@@ -383,6 +386,7 @@ impl Client {
             state: find(CHAR_STATE_UUID),
             telemetry: find(CHAR_TELEMETRY_UUID),
             frame: find(CHAR_FRAME_UUID),
+            update: find(CHAR_UPDATE_UUID),
         }
     }
 
@@ -502,5 +506,17 @@ impl BulbTransport for ClientTransport {
 
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
         self.read(&self.bulb.frame).await
+    }
+}
+
+#[async_trait]
+impl UpdateTransport for ClientTransport {
+    async fn write_update(&self, message: &[u8]) -> Result<(), BulbError> {
+        let written = self.client.write(&self.bulb.update, message).await;
+        written.map_err(|err| BulbError::Ble(format!("{err:?}")))
+    }
+
+    async fn read_update(&self) -> Result<Vec<u8>, BulbError> {
+        self.read(&self.bulb.update).await
     }
 }

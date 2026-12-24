@@ -2,6 +2,7 @@
 //! it.
 
 mod client;
+mod firmware_update;
 mod radio;
 mod sim;
 
