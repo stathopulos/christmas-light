@@ -7,7 +7,16 @@ on:
       - 'pcb/**.kicad_pcb'
       - 'software/crates/bulb-core/src/hardware.rs'
       - 'software/firmware/bulb-fw-pcb/**'
+      - 'software/firmware/Cargo.toml'
+      - 'software/firmware/Cargo.lock'
+      - 'software/firmware/.cargo/**'
+      - 'software/.cargo/**'
+      - 'software/Cargo.toml'
+      - 'software/rust-toolchain.toml'
+      - 'software/flake.*'
+      - 'software/nix/default.nix'
       - 'software/nix/firmware.nix'
+      - '.github/actions/setup-nix/**'
       - '.github/workflows/pcb.yml'
   pull_request:
     branches: [main]

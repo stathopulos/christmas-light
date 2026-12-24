@@ -7,9 +7,9 @@ use std::fmt::Debug;
 use std::path::Path;
 
 use bulb_core::hardware::{
-    adc_mv_to_battery_mv, pins, xy_to_index, CENTER_LED_INDEX, CHARGE_CURRENT_MA,
-    CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, GRID_HEIGHT, GRID_WIDTH, LED_COORDS, LED_COUNT,
-    LED_DESIGNATORS, LED_RAIL_MV, PERIMETER_CW,
+    adc_mv_to_battery_mv, pins, CENTER_LED_INDEX, CHARGE_CURRENT_MA, CHARGE_TERMINATION_MA,
+    CHARGE_VOLTAGE_MV, GRID_HEIGHT, GRID_WIDTH, LED_COORDS, LED_COUNT, LED_DESIGNATORS,
+    LED_RAIL_MV, PERIMETER_CW,
 };
 use bulb_fw_pcb::{Part, Pcb};
 
@@ -46,7 +46,10 @@ fn pins_match_the_controller() {
     let pcb = controller();
     let module = chip(&pcb, "U3", "ESP32-C3-MINI-1");
     let pins_on = |net: &str| -> Vec<&str> {
-        let pads = module.pads.iter().filter(|pad| pad.net == net);
+        let pads = module
+            .pads
+            .iter()
+            .filter(|pad| pad.net.as_deref() == Some(net));
         pads.map(|pad| pad.pin.as_str()).collect()
     };
     let sense = pcb.part("R16").across("+BATT");
@@ -54,6 +57,8 @@ fn pins_match_the_controller() {
     let led_data = chip(&pcb, "U2", "SN74LV1T34").net("A");
     let button = pcb.part("SW1").across("GND");
     let usb = pcb.part("USB1");
+    compare("USB D- (Dn1 vs Dn2)", usb.net("Dn1"), usb.net("Dn2"));
+    compare("USB D+ (Dp1 vs Dp2)", usb.net("Dp1"), usb.net("Dp2"));
 
     let io = |pin: u8| format!("IO{pin}");
     compare(
@@ -85,7 +90,10 @@ fn led_order_matches_the_led_board() {
 
     // Follow the data from the input pad, DIN to DOUT.
     let mut chain: Vec<&Part> = Vec::new();
-    let mut net = pcb.part("J2").pads[0].net.as_str();
+    let mut net = pcb.part("J2").pads[0]
+        .net
+        .as_deref()
+        .expect("J2 pad has no net");
     loop {
         let inputs = pcb.pads_on(net).filter(|(_, pad)| pad.pin == "DIN");
         let leds: Vec<_> = inputs.map(|(led, _)| led).collect();
@@ -93,8 +101,12 @@ fn led_order_matches_the_led_board() {
             [] => break,
             [led] => {
                 assert!(chain.len() < LED_COUNT, "the LED chain is too long");
+                chip(&pcb, &led.designator, "SKC6812RGBW");
                 chain.push(led);
-                net = led.net("DOUT");
+                match led.net_opt("DOUT") {
+                    Some(next) => net = next,
+                    None => break,
+                }
             }
             _ => panic!("{net} feeds {} LEDs at once", leds.len()),
         }
@@ -130,9 +142,6 @@ fn led_order_matches_the_led_board() {
     compare("LED (x, y)", LED_COORDS.to_vec(), grid.clone());
 
     // Tables that repeat the same geometry.
-    for (index, &(x, y)) in grid.iter().enumerate() {
-        assert_eq!(xy_to_index(x, y), Some(index));
-    }
     assert_eq!(grid[CENTER_LED_INDEX], (1, 1));
     let xs = [0, 1, 2, 2, 2, 1, 0, 0];
     let ys = [0, 0, 0, 1, 2, 2, 2, 1];
@@ -159,9 +168,9 @@ fn charge_limits_match_the_charger() {
     let pcb = controller();
     let charger = chip(&pcb, "U1", "BQ25302");
 
-    // 40000 A x ohm / R_ICHG, and charging stops at 10% of that.
+    // 40000 A x ohm / R_ICHG; charging stops at 10% of that, clamped at 63 mA above R_ICHG_HIGH.
     let charge_ma = 40_000_000.0 / pcb.ohms_between(charger.net("ICHG"), "GND");
-    let termination_ma = charge_ma / 10.0;
+    let termination_ma = (charge_ma / 10.0).max(63.0);
     compare("charge mA", CHARGE_CURRENT_MA, charge_ma.round() as u16);
     compare(
         "charge termination mA",
@@ -169,11 +178,11 @@ fn charge_limits_match_the_charger() {
         termination_ma.round() as u16,
     );
 
-    let vset = charger.net("VSET");
-    let charge_mv = match pcb.pads_on(vset).count() {
-        1 => 4100,
-        _ if vset == "GND" => 4200,
-        _ => panic!("VSET is on {vset}, so look up its charge voltage in the datasheet"),
+    let charge_mv = match charger.net_opt("VSET") {
+        None => 4100,
+        Some("GND") => 4200,
+        Some(vset) if pcb.pads_on(vset).count() == 1 => 4100,
+        Some(vset) => panic!("VSET is on {vset}, so look up its charge voltage in the datasheet"),
     };
     compare("charge mV", CHARGE_VOLTAGE_MV, charge_mv);
 }

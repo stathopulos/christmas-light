@@ -75,7 +75,8 @@ fn parse(text: &str) -> Node {
 pub struct Pad {
     /// Pin name from the schematic symbol, such as `IO4` or `DIN`.
     pub pin: String,
-    pub net: String,
+    /// Assigned KiCad net name, or `None` if the pad has no net.
+    pub net: Option<String>,
 }
 
 pub struct Part {
@@ -111,23 +112,36 @@ impl Part {
         }
     }
 
-    /// The net on the pin called `pin`.
-    pub fn net(&self, pin: &str) -> &str {
+    /// The net on the pin called `pin`, or `None` if it is unassigned.
+    pub fn net_opt(&self, pin: &str) -> Option<&str> {
         let mut nets: Vec<_> = self.pads.iter().filter(|pad| pad.pin == pin).collect();
         nets.dedup_by(|a, b| a.net == b.net);
         match nets[..] {
-            [pad] => &pad.net,
+            [pad] => pad.net.as_deref(),
             _ => panic!("{} has {} nets on {pin}", self.designator, nets.len()),
         }
     }
 
-    /// The net on the other end of a part with two pads.
+    /// The assigned net on the pin called `pin`.
+    pub fn net(&self, pin: &str) -> &str {
+        self.net_opt(pin)
+            .unwrap_or_else(|| panic!("{} pin {pin} has no net", self.designator))
+    }
+
+    /// The assigned net on the other end of a part with two pads.
     pub fn across(&self, net: &str) -> &str {
-        match &self.pads[..] {
-            [a, b] if a.net == net => &b.net,
-            [a, b] if b.net == net => &a.net,
+        assert!(!net.is_empty(), "empty net in {}::across", self.designator);
+        let other = match &self.pads[..] {
+            [a, b] if a.net.as_deref() == Some(net) => b.net.as_deref(),
+            [a, b] if b.net.as_deref() == Some(net) => a.net.as_deref(),
             _ => panic!("{} is not a two-pad part on {net}", self.designator),
-        }
+        };
+        other.unwrap_or_else(|| {
+            panic!(
+                "{} has an unassigned pad across from {net}",
+                self.designator
+            )
+        })
     }
 
     fn ohms(&self) -> f64 {
@@ -149,9 +163,10 @@ fn pad(node: &Node) -> Pad {
     let pin = node.value("pinfunction");
     // KiCad 10 writes `IO4_18` for pin `IO4` on pad 18.
     let name = pin.strip_suffix(&format!("_{number}")).unwrap_or(&pin);
+    let net = node.value("net");
     Pad {
         pin: name.into(),
-        net: node.value("net"),
+        net: (!net.is_empty()).then_some(net),
     }
 }
 
@@ -185,13 +200,14 @@ impl Pcb {
         }
     }
 
-    /// Every pad on `net`, with its part.
+    /// Every pad on assigned `net`, with its part.
     pub fn pads_on<'a>(&'a self, net: &'a str) -> impl Iterator<Item = (&'a Part, &'a Pad)> {
+        assert!(!net.is_empty(), "empty net in Pcb::pads_on");
         let pads = |part: &'a Part| part.pads.iter().map(move |pad| (part, pad));
         self.parts
             .iter()
             .flat_map(pads)
-            .filter(move |(_, pad)| pad.net == net)
+            .filter(move |(_, pad)| pad.net.as_deref() == Some(net))
     }
 
     /// Resistance of all resistors directly between two nets, in parallel. Infinite without one.
@@ -202,5 +218,39 @@ impl Pcb {
             .map(|(part, _)| part.ohms().recip())
             .sum();
         siemens.recip()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_pcb(text: &str) -> Pcb {
+        let file = parse(text);
+        let board = file.lists("kicad_pcb").next().expect("not a KiCad board");
+        Pcb {
+            parts: board.lists("footprint").map(Part::new).collect(),
+        }
+    }
+
+    #[test]
+    fn unassigned_pads_are_none_and_do_not_match() {
+        let pcb = parse_pcb(
+            r#"(kicad_pcb
+                (footprint "LED" (at 0 0) (layer "F.Cu")
+                    (property "Reference" "D1")
+                    (pad "1" smd (pinfunction "DOUT"))
+                    (pad "2" smd (pinfunction "DIN") (net "")))
+                (footprint "R" (at 1 0) (layer "F.Cu")
+                    (property "Reference" "R1") (property "Value" "10k")
+                    (pad "1" smd (net "A"))
+                    (pad "2" smd)))"#,
+        );
+        assert_eq!(pcb.part("D1").net_opt("DOUT"), None);
+        assert_eq!(pcb.part("D1").net_opt("DIN"), None);
+        let across = std::panic::catch_unwind(|| pcb.part("R1").across("A"));
+        assert!(across.is_err());
+        let empty = std::panic::catch_unwind(|| pcb.pads_on("").count());
+        assert!(empty.is_err());
     }
 }
