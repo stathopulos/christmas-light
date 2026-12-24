@@ -411,7 +411,7 @@ impl Default for CustomPattern {
 
 /// Active illumination mode of the bulb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
 pub enum LightMode {
     Solid {
@@ -424,6 +424,47 @@ pub enum LightMode {
     Custom {
         custom: CustomPattern,
     },
+    /// A mode, pattern, transition or motion from a newer version. No [`Command`] can hold it, so
+    /// an app can show that it's there but never send it.
+    ///
+    /// [`Command`]: crate::protocol::Command
+    Unknown,
+}
+
+/// JSON that isn't a mode this version knows is a newer one, as in the binary protocol.
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for LightMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Known {
+            Solid {
+                color: Rgbw,
+            },
+            Builtin {
+                pattern: BuiltinPattern,
+                params: PatternParams,
+            },
+            Custom {
+                custom: CustomPattern,
+            },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Any {
+            Known(Known),
+            Newer {
+                #[serde(rename = "kind")]
+                _kind: serde::de::IgnoredAny,
+            },
+        }
+        Ok(match Any::deserialize(deserializer)? {
+            Any::Known(Known::Solid { color }) => Self::Solid { color },
+            Any::Known(Known::Builtin { pattern, params }) => Self::Builtin { pattern, params },
+            Any::Known(Known::Custom { custom }) => Self::Custom { custom },
+            Any::Newer { .. } => Self::Unknown,
+        })
+    }
 }
 
 impl Default for LightMode {

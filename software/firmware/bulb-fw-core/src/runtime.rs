@@ -732,7 +732,14 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// Erase both NOR flash persistence sectors.
     pub fn erase_storage_all(&mut self) -> Result<(), FlashError> {
         match self.storage.erase_all(self.hal.flash()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                for slot in &mut self.bulb.presets {
+                    if slot.mode == bulb_core::LightMode::Unknown {
+                        *slot = bulb_core::PresetSlot::default();
+                    }
+                }
+                Ok(())
+            }
             Err(err) => {
                 self.flash_errors = self.flash_errors.saturating_add(1);
                 Err(err)

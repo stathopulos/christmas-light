@@ -55,6 +55,7 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 - `StorageManager` writes 1024-byte CRC32 records across two 4 KiB sectors (4 slots per sector). It erases the other sector only before wrapping, so a power loss during write or erase keeps the previous valid record.
 - Deep-sleep metadata (sleep state, low-battery latch, wall clock, sub-minute ms, and fuel gauge) lives in CRC32-checked RTC-FAST RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so 30 s wake cycles do not wear flash.
 - Saves are delayed by 2 seconds (`SAVE_DEBOUNCE_MS`) so slider drags do not wear flash.
+- Going back to older firmware keeps the settings, even if newer firmware saved a [light mode that the older one can't play](protocol.md#new-patterns-and-light-modes). If the bulb was playing it, it turns warm white. If it is in a preset, the preset acts as an empty one, but its bytes stay in flash. It works again after an update, unless you save over it.
 
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.

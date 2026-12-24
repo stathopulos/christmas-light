@@ -61,7 +61,12 @@ async fn watch_loop(
     loop {
         let state = controller.read_state().await?;
         let telemetry = controller.read_telemetry().await?;
-        let frame = controller.read_frame_or_render(&state, &telemetry).await?;
+        let frame = if state.mode == bulb_core::LightMode::Unknown {
+            let fade = if telemetry.is_sleeping { 0 } else { 255 };
+            bulb_core::PatternEngine::render_frame(&state, 0, false, fade)
+        } else {
+            controller.read_frame_or_render(&state, &telemetry).await?
+        };
 
         let rendered = render_dashboard(
             &state,

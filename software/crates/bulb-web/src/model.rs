@@ -195,14 +195,16 @@ impl BulbDevice {
     }
 
     pub fn render_frame(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
-        // If the remote device streamed a fresh frame within 250ms, display it directly.
+        // If the remote device streamed a fresh frame within 250ms, display it directly,
+        // except for unknown modes where the preview stays consistently neutral gray.
         if let BulbBackend::Remote {
+            state,
             remote_frame: Some(frame),
             remote_frame_ms,
             ..
         } = &self.backend
         {
-            if (anim_ms - *remote_frame_ms).abs() < 250.0 {
+            if state.mode != LightMode::Unknown && (anim_ms - *remote_frame_ms).abs() < 250.0 {
                 return *frame;
             }
         }
@@ -686,7 +688,7 @@ impl AppModel {
         self.active_tab = match self.active_state().mode {
             LightMode::Solid { color } if white_temperature(color).is_some() => ActiveTab::White,
             LightMode::Solid { .. } => ActiveTab::Color,
-            LightMode::Builtin { .. } => ActiveTab::Patterns,
+            LightMode::Builtin { .. } | LightMode::Unknown => ActiveTab::Patterns,
             LightMode::Custom { custom } => {
                 self.build_sub_mode = match custom {
                     CustomPattern::Sequence { .. } => BuildSubMode::Sequence,
@@ -726,7 +728,7 @@ impl AppModel {
                     self.paint_speed = speed;
                 }
             },
-            LightMode::Builtin { .. } => {}
+            LightMode::Builtin { .. } | LightMode::Unknown => {}
         }
     }
 
@@ -1331,6 +1333,7 @@ pub fn preset_preview_css(slot: &PresetSlot) -> String {
                 rgbw_to_css(leds[8])
             ),
         },
+        LightMode::Unknown => "#808080".to_string(),
     }
 }
 

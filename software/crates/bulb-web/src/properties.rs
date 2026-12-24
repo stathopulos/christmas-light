@@ -2,7 +2,8 @@
 
 use bulb_client::{WsDeviceSnapshot, WsServerMessage};
 use bulb_core::text_cmd::{bytes_to_hex, execute_text_on_sim};
-use bulb_core::{Command, Rgbw, VirtualBulb, MAX_PACKET_LEN};
+use bulb_core::{BuiltinPattern, BulbState, Command, Rgbw, VirtualBulb, MAX_PACKET_LEN};
+use bulb_testkit::newer::{newer_mode, other_command, NewerBulb};
 use bulb_testkit::sim::{bulb, tick_ms};
 use bulb_testkit::strategies::unchecked_command;
 use bulb_testkit::text::line;
@@ -11,6 +12,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 
 use crate::model::*;
+use crate::ui::mode_label;
 
 /// The app connected over Bluetooth to a bulb that only exchanges GATT bytes with it.
 struct Link {
@@ -169,6 +171,92 @@ proptest! {
         prop_assume!(color != Rgbw::BLACK);
         let shown = Rgbw::from_kelvin(white_temperature(color).expect("a slider color is a white"));
         prop_assert_eq!((shown.r, shown.g, shown.b), (color.r, color.g, color.b));
+    }
+}
+
+/// What the app shows for a bulb that plays something newer than the app.
+fn check_newer(app: &AppModel, bulb: &NewerBulb) -> Result<(), TestCaseError> {
+    let shown = app.active_state();
+    prop_assert_eq!(mode_label(shown.mode), "Newer pattern");
+    let mode = bulb.bulb.state.mode;
+    prop_assert_eq!(BulbState { mode, ..shown }, bulb.bulb.state);
+    // No color, step or pattern setting is offered for it.
+    prop_assert_eq!(
+        app.picker_target()
+            .filter(|_| app.active_tab == ActiveTab::Patterns),
+        None
+    );
+    prop_assert!(!app.playing_custom());
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(bulb_testkit::config())]
+
+    #[test]
+    fn a_newer_mode_stays_until_another_is_chosen(
+        bulb in bulb(), mode in newer_mode(), commands in vec(other_command(), 0..6), over_hub in any::<bool>(),
+    ) {
+        let mut bulb = NewerBulb::new(bulb, mode);
+        let mut app = AppModel::new(true);
+        let transport = if over_hub {
+            app.on_ws_status(WsStatus::Connected);
+            // The hub sends JSON first, for all of its bulbs, and packets from then on.
+            let mut state = serde_json::to_value(bulb.bulb.state).unwrap();
+            state["mode"] = serde_json::from_str(&bulb.mode.as_ref().unwrap().json).unwrap();
+            let telemetry = bulb.bulb.telemetry();
+            let listing = serde_json::json!({
+                "type": "devices",
+                "devices": [
+                    { "id": "b1", "name": "Newer", "state": state, "telemetry": telemetry },
+                    { "id": "b2", "name": "Other", "state": BulbState::default(), "telemetry": telemetry },
+                ],
+            });
+            prop_assert_eq!(app.on_ws_devices_json(&listing.to_string(), 0.0), Ok(2));
+            check_newer(&app, &bulb)?;
+            TransportKind::Ws
+        } else {
+            app.on_ble_connected("b1", "Newer");
+            TransportKind::Ble
+        };
+        let notify = |app: &mut AppModel, bulb: &NewerBulb| {
+            let known = app.on_gatt_notify(transport, "b1", "state", &bulb.read_state(), 0.0);
+            assert_eq!(known, Ok(true));
+        };
+        notify(&mut app, &bulb);
+        check_newer(&app, &bulb)?;
+        prop_assert_eq!(app.active_tab, ActiveTab::Patterns);
+
+        // The packet has the bytes of the mode and the listing doesn't. That isn't a change.
+        app.active_tab = ActiveTab::Color;
+        notify(&mut app, &bulb);
+        prop_assert_eq!(app.active_tab, ActiveTab::Color);
+
+        for command in commands {
+            let packet = match app.dispatch_command(command, 0.0).unwrap().1 {
+                Some(OutAction::BleGattWrite { bytes, .. }) => bytes,
+                Some(OutAction::WsGattWrite { hex, .. }) => hex_to_bytes(&hex).unwrap(),
+                out => panic!("nothing sent: {out:?}"),
+            };
+            prop_assert_eq!(bulb_core::decode_command(&packet), Ok(command));
+            prop_assert_eq!(mode_label(app.active_state().mode), "Newer pattern", "after {:?}", command);
+            if let Command::SavePreset { slot } = command {
+                let slot = app.active_device().presets()[slot as usize];
+                prop_assert!(slot.occupied);
+                prop_assert_eq!(mode_label(slot.mode), "Newer pattern");
+            }
+            bulb.write(&packet).unwrap();
+            notify(&mut app, &bulb);
+            check_newer(&app, &bulb)?;
+        }
+
+        let pattern = BuiltinPattern::Fire;
+        let params = app.active_pattern_params(pattern);
+        prop_assert_eq!(params, pattern.default_params());
+        app.dispatch_command(Command::SetBuiltinPattern { pattern, params }, 0.0).unwrap();
+        // An echo from before the choice must not undo it.
+        notify(&mut app, &bulb);
+        prop_assert_eq!(mode_label(app.active_state().mode), "Fire");
     }
 }
 

@@ -10,6 +10,8 @@ The hue control compensates for the strong green die in warm mixes. At full satu
 
 Choose **Primary** or **Accent** to edit a pattern color. **Reset** restores that pattern’s defaults. Holiday holds red and green across all nine LEDs. Increasing **Fade sharpness** shortens the dip between them. The new Holiday timing needs [updated firmware](firmware.md#production-images). Previously saved presets retain their stored colors.
 
+**Newer pattern** means that the bulb plays something this version of the app doesn't know. Brightness, power, the timer and presets still work, and the pattern stays until you choose another one. Update the app to see and adjust it.
+
 ## Build a loop
 
 1. Open **Custom → Sequence** and tap a numbered step. Its outline marks the step you’re editing. The small bar follows playback in the app preview. The physical bulb runs on its own clock.
