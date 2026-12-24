@@ -122,19 +122,6 @@ impl Rgbw {
         Self { r, g, b, w: 0 }
     }
 
-    /// Convert RGB into RGBW by moving the common neutral component into the efficient W channel.
-    #[inline]
-    pub const fn from_rgb_auto_white(r: u8, g: u8, b: u8) -> Self {
-        let min_rg = if r < g { r } else { g };
-        let w = if min_rg < b { min_rg } else { b };
-        Self {
-            r: r - w,
-            g: g - w,
-            b: b - w,
-            w,
-        }
-    }
-
     /// Approximate blackbody color temperature (`1800 K` candlelight to `6500 K` frosty daylight)
     /// utilizing the SK6812RGBW warm-white die.
     pub const fn from_kelvin(kelvin: u16) -> Self {

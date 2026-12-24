@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use bulb_client::controller::{execute_text_on_sim_ext, parse_client_text_command};
 use bulb_client::*;
 use bulb_core::text_cmd::{execute_text_on_sim, parse_text_command, TextResult};
-use bulb_core::{decode_state, decode_telemetry, ProtocolError, VirtualBulb, MAX_PACKET_LEN};
+use bulb_core::{
+    decode_state, decode_telemetry, BuiltinPattern, Command, LightMode, ProtocolError, VirtualBulb,
+    MAX_PACKET_LEN,
+};
 use bulb_testkit::sim::{apply, bulb, ops, Op};
 use bulb_testkit::strategies::unchecked_command;
 use bulb_testkit::text::line;
@@ -162,6 +165,53 @@ proptest! {
         let once = normalize_ws_url(&url);
         prop_assert!(once.starts_with("ws://") || once.starts_with("wss://"));
         prop_assert_eq!(normalize_ws_url(&once), once);
+    }
+}
+
+/// The bulb's daily schedule runs on the time the app or CLI sends.
+#[test]
+fn the_bulb_gets_the_local_time() {
+    let before = jiff::Timestamp::now().as_second().max(0) as u64;
+    let Command::SyncClock {
+        local_minute_of_day,
+        unix_secs,
+    } = BulbController::local_clock_command()
+    else {
+        panic!("not a clock command");
+    };
+    let after = jiff::Timestamp::now().as_second().max(0) as u64;
+    assert!(
+        (before..=after).contains(&unix_secs),
+        "unix_secs {unix_secs} outside {before}..={after}"
+    );
+    let local = jiff::Timestamp::from_second(unix_secs as i64)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system());
+    let expected = local.hour() as u16 * 60 + local.minute() as u16;
+    assert_eq!(local_minute_of_day, expected);
+}
+
+#[test]
+fn each_shortcut_reaches_the_bulb() {
+    let shared = Arc::new(Mutex::new(VirtualBulb::default()));
+    let ctrl = BulbController::from_transport(Box::new(GattOnly(shared.clone())));
+    let bulb = || shared.lock().unwrap().clone();
+    let pattern = BuiltinPattern::Aurora;
+    let params = pattern.default_params();
+    block_on(ctrl.set_builtin_pattern(pattern, params)).unwrap();
+    assert_eq!(bulb().state.mode, LightMode::Builtin { pattern, params });
+    block_on(ctrl.identify()).unwrap();
+    assert!(bulb().identify_remaining_ms > 0);
+    block_on(ctrl.sleep_now(0)).unwrap();
+    assert!(bulb().is_sleeping);
+    block_on(ctrl.wake()).unwrap();
+    assert!(bulb().state.power);
+    // Previewing a toggle shows the packet that would switch it off, without sending it.
+    let preview = block_on(ctrl.exec_text("ble toggle")).unwrap();
+    assert_eq!(preview.gatt_hex.as_deref(), Some("010100"));
+    for on in [false, true] {
+        block_on(ctrl.exec_text("toggle")).unwrap();
+        assert_eq!(bulb().state.power, on);
     }
 }
 

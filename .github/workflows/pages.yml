@@ -48,7 +48,7 @@ jobs:
             'software/nix/flasher.nix', 'software/nix/flasher/package-lock.json') }}
       - name: Check the WASM target and build the site
         run: |
-          nix build -L --no-link .#checks.x86_64-linux.web .#smoke-web .#esp-qemu .#verify-firmware
+          nix build -L --no-link .#checks.x86_64-linux.web .#checks.x86_64-linux.firmware .#smoke-web .#esp-qemu .#verify-firmware
           nix build -L .#site
           cp -R --no-preserve=mode result/. "$RUNNER_TEMP/web"
       - name: Audit and boot the firmware that the installer offers

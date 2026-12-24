@@ -27,3 +27,12 @@ tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 uuid = { version = "1", features = ["serde"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# cargo-mutants rebuilds and tests hundreds of times. See docs/builds.md#mutation-tests.
+[profile.mutants]
+inherits = "dev"
+debug = false
+incremental = false
+
+[profile.mutants.package.bulb-core]
+opt-level = 1

@@ -25,3 +25,16 @@ futures-util = "0.3"
 jiff = "1"
 serialport = "4"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+# cargo-mutants rebuilds and tests hundreds of times. The simulated batteries are slow without
+# optimization. See docs/builds.md#mutation-tests.
+[profile.mutants]
+inherits = "dev"
+debug = false
+incremental = false
+
+[profile.mutants.package.bulb-core]
+opt-level = 1
+
+[profile.mutants.package.bulb-fw-core]
+opt-level = 1

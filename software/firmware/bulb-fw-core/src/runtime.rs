@@ -715,6 +715,15 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
     }
 
+    /// Save settings from the main loop. Returns `true` on success. A failed save is tried again later.
+    fn save_deferred(&mut self, clean_shutdown: bool, now_ms: u64) -> bool {
+        let saved = self.flush_storage_now(clean_shutdown).is_ok();
+        if !saved {
+            self.storage.note_failed_save(now_ms);
+        }
+        saved
+    }
+
     /// Verify flash persistence roundtrip by saving and reloading the latest record.
     pub fn verify_storage_roundtrip(&mut self) -> Result<u32, FlashError> {
         let expected = self.build_persisted_config(true);
@@ -940,8 +949,8 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
 
         // 7. Debounced NOR flash persistence commit
-        if self.storage.should_flush(now_ms) && self.flush_storage_now(false).is_ok() {
-            outcome.flash_committed = true;
+        if self.storage.should_flush(now_ms) {
+            outcome.flash_committed = self.save_deferred(false, now_ms);
         }
 
         // 8. Enter hardware Light/Deep sleep once sleeping AND TPS61023 boost rail is fully off.
@@ -1010,10 +1019,22 @@ impl<H: BoardHal> FirmwareApp<H> {
                     .take()
                     .map(|(m, _)| m)
                     .unwrap_or(mode);
-                if self.storage.is_initialized()
-                    && self.storage.stats().dirty
-                    && self.flush_storage_now(true).is_ok()
-                {
+                let allow_final_retry = matches!(
+                    mode,
+                    SleepMode::Deep {
+                        low_battery_cutoff: false,
+                        ..
+                    }
+                );
+                let should_save = if self.storage.has_unsaved(now_ms) {
+                    true
+                } else if allow_final_retry && self.storage.has_final_deep_sleep_retry(now_ms) {
+                    self.storage.note_final_deep_sleep_retry_used();
+                    true
+                } else {
+                    false
+                };
+                if should_save && self.save_deferred(true, now_ms) {
                     outcome.flash_committed = true;
                 }
                 if let SleepMode::Deep {
