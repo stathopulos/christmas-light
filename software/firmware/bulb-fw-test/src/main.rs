@@ -6,6 +6,7 @@ mod build_id;
 mod elf_audit;
 mod flash_and_test;
 mod perf_check;
+mod production_boot;
 mod qemu_suite;
 mod report;
 mod usb_suite;
@@ -108,9 +109,9 @@ enum Commands {
         /// Path to the 4 MiB merged flash image built with the QEMU feature.
         #[arg(long)]
         merged_bin: PathBuf,
-        /// Optional path to the production `merged.bin` for ROM and partition boot verification.
+        /// Directory with the production `firmware.elf` and `merged.bin`, to also boot that image.
         #[arg(long)]
-        prod_merged_bin: Option<PathBuf>,
+        firmware: Option<PathBuf>,
         /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
@@ -246,13 +247,13 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::Qemu {
             merged_bin,
-            prod_merged_bin,
+            firmware,
             qemu_bin,
             json_report,
             md_report,
         } => {
             let bin = qemu_suite::find_esp_qemu(qemu_bin.as_deref())?;
-            let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, prod_merged_bin.as_deref())?;
+            let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, firmware.as_deref())?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)

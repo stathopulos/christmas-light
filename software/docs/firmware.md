@@ -180,7 +180,8 @@ The first command checks formatting, the `no_std` matrix, Clippy, unit tests
 and the simulator. The second writes JSON and Markdown to `test-reports/`. It
 checks that `app.bin` matches the merged image, audits the production ELF,
 tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
-Espressif QEMU loads the production image through ROM and the bootloader.
+Espressif QEMU boots the exact production image until its main loop has lit the
+LEDs for 240 frames, with [some gaps](#what-ci-never-runs-in-the-production-image).
 A separate `--no-default-features --features qemu` image exercises UART
 commands and flash persistence across reset, and runs the
 [benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
@@ -203,6 +204,44 @@ In a second terminal in `software/`, control the simulator.
 nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
 curl -s http://127.0.0.1:9754/api/hardware
 ```
+
+### What CI never runs in the production image
+
+QEMU has no working model of the LED output, battery ADC, USB console, pins or
+Bluetooth core. [production_boot.rs](../firmware/bulb-fw-test/src/production_boot.rs)
+attaches as a debugger and answers for their registers, so the image needs no
+test code. The check (`QEMU-01`) passes once the console says it is ready,
+Bluetooth starts advertising, 240 LED frames with valid timing are sent while the
+5 V supply is on, and the boot count is saved to flash. A panic, CPU exception,
+reset or hang before that fails it, and the report says where the firmware was.
+
+After upgrading `esp-hal`, `esp-radio` or another driver, the firmware may wait
+for a register that nothing answers. The report then names the last such register
+it read and the value it got. Find out from the driver or the ESP32-C3 manual what
+the chip would return, and add that to `Board` in `production_boot.rs`. Registers
+outside the blocks in `MODELLED` need their block added there first.
+
+These parts of the production image still never run in CI:
+
+- **Radio calibration.** Espressif's closed-source `register_chipv7_phy` is
+  skipped, because it tunes analog circuits that do not exist here.
+- **Bluetooth after advertising is scheduled.** The modelled core never raises
+  an interrupt, so nothing is sent or received. That leaves out connections,
+  reads, writes, notifications, and pausing or renaming the advertising.
+- **USB console input.** The ready message is sent, but no computer is attached
+  and no command arrives.
+- **Everything after the first four seconds, or that needs an event.** Changing
+  or reloading settings, the button, sleep and wake, low battery, reboot and
+  factory reset.
+- **The ADC without factory calibration**, which only a module with blank eFuses
+  would use.
+- **The stack guard.** QEMU lacks the debug hardware behind it, so a stack
+  overflow only fails the check if it breaks something else.
+
+The models also cannot tell whether a peripheral has its clock, interrupts and
+pin routing set up correctly, and none of the timing is real. The virtual board
+and the QEMU build test the shared logic behind most of this list. The hardware
+side needs a [board](board-test.md).
 
 ## Flashing and Serial Console
 

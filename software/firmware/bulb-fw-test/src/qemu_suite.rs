@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 
 use crate::build_id;
 use crate::perf_check;
+use crate::production_boot;
 use crate::report::{TestCaseResult, TestReport};
 
 /// Required SPI flash image size for `qemu-system-riscv32 -M esp32c3` (4 MiB).
@@ -135,7 +136,7 @@ pub fn prepare_4mb_flash_image(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to write temp QEMU flash {}: {e}", dst.display()))
 }
 
-struct TempFileGuard(PathBuf);
+pub struct TempFileGuard(pub PathBuf);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -301,37 +302,29 @@ impl QemuSession {
     }
 }
 
-/// Run the full automated ESP32-C3 QEMU emulation test suite.
+/// Run the full automated ESP32-C3 QEMU emulation test suite. `production` is the directory of the
+/// release image, which only the first case needs.
 pub fn run_qemu_tests(
     qemu_bin: &Path,
     qemu_merged_bin: &Path,
-    prod_merged_bin: Option<&Path>,
+    production: Option<&Path>,
 ) -> Result<TestReport, Box<dyn std::error::Error>> {
     let mut cases = Vec::new();
 
-    // QEMU-01: Verify the unmodified production hardware image boots through ROM + ESP-IDF
-    // 2nd-stage bootloader + `bulb_cfg` partition table + ELF app load.
-    if let Some(prod_bin) = prod_merged_bin {
+    // QEMU-01: Boot the unmodified production image until its main loop is running.
+    if let Some(firmware) = production {
         let t0 = Instant::now();
-        let res = (|| -> Result<String, String> {
-            let mut sess = QemuSession::spawn(qemu_bin, prod_bin, "prod", &[])?;
-            let log = sess.read_until(
-                "Loaded app from partition at offset 0x10000",
-                Duration::from_secs(8),
-            )?;
-            validate_bootloader_log(&log)?;
-            Ok("ESP-ROM + ESP-IDF 2nd-stage bootloader + bulb_cfg (0x3f0000) + production app loaded".to_string())
-        })();
+        let res = production_boot::run(qemu_bin, firmware);
         cases.push(TestCaseResult {
             id: "QEMU-01".into(),
-            name: "Production image ROM & partition boot".into(),
+            name: "Production image runs its main loop".into(),
             passed: res.is_ok(),
             duration_ms: t0.elapsed().as_millis() as u64,
             detail: match res {
                 Ok(d) => d,
                 Err(e) => e,
             },
-            metrics: Some(json!({ "image": prod_bin.display().to_string() })),
+            metrics: Some(json!({ "image": firmware.join("merged.bin").display().to_string() })),
         });
     }
 
