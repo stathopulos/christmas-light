@@ -38,6 +38,8 @@ jobs:
     name: ESP32-C3 reproducibility and emulation
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      build: ${{ steps.export.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-nix
@@ -81,12 +83,16 @@ jobs:
           path: ${{ runner.temp }}/verified-firmware/test-reports
           if-no-files-found: ignore
           retention-days: 14
-      - name: Export the verified files and record the source and derivation
+      - id: export
+        name: Export the verified files and record the source and derivation
         run: |
           out="$RUNNER_TEMP/verified-firmware"
           cp result/* "$out/"
           (cd "$out" && sha256sum --check SHA256SUMS)
+          build=$(sha256sum "$out/firmware.elf" | cut -d ' ' -f 1)
+          echo "build=$build" >> "$GITHUB_OUTPUT"
           {
+            echo "build $build"
             git log -1 --format='source %H%ntree %T'
             nix path-info --derivation "$(readlink -f result)"
             nix hash path "$(readlink -f result)"
@@ -98,3 +104,94 @@ jobs:
           path: ${{ runner.temp }}/verified-firmware
           if-no-files-found: error
           retention-days: 14
+
+  other-platforms:
+    name: Firmware built on ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: an Apple silicon Mac
+            artifact: macos-arm64
+            runner: macos-26
+          - platform: ARM Linux
+            artifact: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-nix
+        with:
+          cache: false
+      - run: nix build -L .#firmware
+      - name: Export the files and their hash
+        run: |
+          out="$RUNNER_TEMP/firmware"
+          mkdir "$out"
+          cp result/* "$out/"
+          nix hash path "$(readlink -f result)" | tee "$out/BUILDINFO"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: firmware-from-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/firmware
+          if-no-files-found: error
+          retention-days: 3
+
+  compare:
+    name: Same firmware on every platform
+    needs: [firmware, other-platforms]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Compare each build with the published one
+        run: |
+          hash=$(tail -n 1 bulb-fw-esp32c3/BUILDINFO)
+          status=0
+          for build in firmware-from-*; do
+            echo "$build $(cat "$build/BUILDINFO")"
+            if [[ "$(cat "$build/BUILDINFO")" != "$hash" ]]; then
+              echo "::error::$build differs from the published x86-64 Linux build"
+              diff -rq -x BUILDINFO -x test-reports bulb-fw-esp32c3 "$build" || true
+              status=1
+            fi
+          done
+          exit "$status"
+
+  # On its own, because this is the only job that may write to the repository.
+  list:
+    name: Add the build to the public list
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [firmware, compare]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Add its ID, commit and date to builds.txt on the builds branch
+        env:
+          BUILD: ${{ needs.firmware.outputs.build }}
+        run: |
+          line="$BUILD $(git show -s --format='%H %cs')"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for try in {1..5}; do
+            # The first build starts the list. If it exists but could not be read, Git refuses the push.
+            if git fetch --depth 1 origin builds; then
+              git switch --detach FETCH_HEAD
+            else
+              git switch --orphan "new-$try"
+            fi
+            if grep -s "^$BUILD " builds.txt; then exit; fi
+            echo "$line" >> builds.txt
+            git add builds.txt
+            git commit -m "Add build ${BUILD:0:12}"
+            if git push origin HEAD:refs/heads/builds; then exit; fi
+            sleep 5
+          done
+          exit 1

@@ -57,7 +57,7 @@ Run the `nix` commands from the `software/` directory. Do the steps in order. Th
    hw flash verify
    ```
 3. Check that:
-   - `hw info` reports the expected firmware version, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
+   - `hw info` reports the `build_id` that `sha256sum result/firmware.elf` prints, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
 4. Check that a [restart keeps the clock](firmware.md#clock-and-daily-schedule). The emulator has no RTC timer. `clock_ms` in `diag state` is the time in milliseconds since midnight.
    - It is `null` after connecting power. Send `clock 12:00` when a watch shows a full minute, then `reboot` ten times. It should be less than a second off the watch.
@@ -119,11 +119,11 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
    - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps.
    - After a full charge, check that the level is 100% and that the cell measures about `4.1 V`. `VSET` is open, so `4.2 V` is not expected.
-5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
+5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks. They stop if the board runs a different build than `result`. Keep other bulbs off, because the BLE checks use the one with the strongest signal:
    ```bash
-   nix run .#fw-test -- flash-and-test --skip-flash --interactive --ble
+   nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble
    ```
-   For USB only, run `nix run .#fw-test -- usb --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
+   For USB only, run `nix run .#fw-test -- usb --firmware result --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
 
 ## Step 6: BLE Tests and 3.3 V Supply Droop Check
 
@@ -134,6 +134,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --json-report test-reports/ble-revA.json \
      --md-report test-reports/ble-revA.md
    ```
+   Keep other bulbs off here too. Bluetooth does not report the build ID, so BLE reports have none. The USB report from Step 5 does.
 3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000, or about 20000 if a setting was just saved, and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
 4. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
 

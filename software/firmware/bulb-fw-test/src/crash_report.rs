@@ -154,6 +154,22 @@ pub fn decode(crash: &Crash, elf: &Path) -> Result<Vec<Frame>, String> {
     Ok(frames)
 }
 
+/// The crash in console output and the functions that led to it, on one line.
+pub fn one_line(console_output: &str, elf: &Path) -> Result<String, String> {
+    let crash = Crash::parse(console_output)?.ok_or("no crash in the record")?;
+    let functions: Vec<_> = decode(&crash, elf)?
+        .into_iter()
+        .map(|frame| frame.function)
+        .collect();
+    Ok(format!(
+        "{} after {:.1} s: {}, in {}",
+        crash.kind,
+        crash.uptime_ms as f64 / 1_000.0,
+        crash.text,
+        functions.join(" < ")
+    ))
+}
+
 /// Whether the processor was waiting for an interrupt.
 pub fn is_idle(frames: &[Frame]) -> bool {
     frames

@@ -23,6 +23,9 @@ pub struct TestCaseResult {
 pub struct TestReport {
     pub suite: String,
     pub target: String,
+    /// Build ID of the firmware that was tested, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
     pub timestamp_utc: String,
     pub passed: bool,
     pub total_cases: usize,
@@ -43,6 +46,7 @@ impl TestReport {
         Self {
             suite: suite.into(),
             target: target.into(),
+            build_id: None,
             timestamp_utc: Timestamp::now().to_string(),
             passed: failed_cases == 0,
             total_cases,
@@ -50,6 +54,10 @@ impl TestReport {
             failed_cases,
             cases,
         }
+    }
+
+    pub fn with_build_id(self, build_id: Option<String>) -> Self {
+        Self { build_id, ..self }
     }
 
     pub fn print_table(&self) {
@@ -60,6 +68,9 @@ impl TestReport {
             self.target,
             if self.passed { "PASS" } else { "FAIL" }
         );
+        if let Some(id) = &self.build_id {
+            println!("Firmware build ID: {id}");
+        }
         println!("{:<10} {:<6} {:<36} DETAIL", "ID", "STATUS", "TEST");
         println!("{}", "-".repeat(92));
         for c in &self.cases {
@@ -86,6 +97,9 @@ impl TestReport {
             self.passed_cases,
             self.total_cases
         ));
+        if let Some(id) = &self.build_id {
+            md.insert_str(md.len() - 1, &format!("- **Firmware build ID:** `{id}`\n"));
+        }
         md.push_str("| ID | Status | Test | Duration (ms) | Detail |\n");
         md.push_str("| --- | :---: | --- | ---: | --- |\n");
         for c in &self.cases {

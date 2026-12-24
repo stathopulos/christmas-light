@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::build_id;
 use crate::perf_check;
 use crate::report::{TestCaseResult, TestReport};
 
@@ -122,34 +123,43 @@ pub fn list_serial_ports() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Run live USB Serial/JTAG test checks against a physical Rev A board.
-pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<TestReport, String> {
+/// Run live USB Serial/JTAG test checks against a physical Rev A board. Stop after the first if
+/// the board does not run the `expected_build`.
+pub fn run_usb_tests(
+    port_path: &str,
+    baud: u32,
+    interactive: bool,
+    expected_build: Option<&str>,
+) -> Result<TestReport, String> {
     let mut console = SerialConsole::open(port_path, baud)?;
     let mut cases = Vec::new();
+    let suite = "USB Serial/JTAG Hardware Test";
 
-    // 1. Hardware info
+    // 1. Hardware info and firmware build
     let t0 = Instant::now();
-    match console.exec("hw info", 1_200) {
+    let info = console.exec("hw info", 1_200);
+    let build = info
+        .as_deref()
+        .ok()
+        .and_then(build_id::reported)
+        .map(str::to_string);
+    let identity = match info {
         Ok(resp) if resp.contains("OK fw=") && resp.contains("ESP32-C3-MINI-1-N4") => {
-            cases.push(TestCaseResult {
-                id: "USB-01".into(),
-                name: "USB Serial/JTAG identity & pinout".into(),
-                passed: true,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: resp.lines().next().unwrap_or("").trim().to_string(),
-                metrics: None,
-            });
+            build_id::check(build.as_deref(), expected_build)
+                .map(|()| resp.lines().next().unwrap_or("").trim().to_string())
         }
-        other => {
-            cases.push(TestCaseResult {
-                id: "USB-01".into(),
-                name: "USB Serial/JTAG identity & pinout".into(),
-                passed: false,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("unexpected response: {other:?}"),
-                metrics: None,
-            });
-        }
+        other => Err(format!("unexpected response: {other:?}")),
+    };
+    cases.push(TestCaseResult {
+        id: "USB-01".into(),
+        name: "USB Serial/JTAG identity & build".into(),
+        passed: identity.is_ok(),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        detail: identity.unwrap_or_else(|err| err),
+        metrics: None,
+    });
+    if expected_build.is_some() && build.as_deref() != expected_build {
+        return Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build));
     }
 
     // 2. Built-in firmware selfcheck
@@ -436,11 +446,7 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
     }
     cases.push(case);
 
-    Ok(TestReport::from_cases(
-        "USB Serial/JTAG Hardware Test",
-        port_path,
-        cases,
-    ))
+    Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build))
 }
 
 #[cfg(test)]

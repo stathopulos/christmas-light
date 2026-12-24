@@ -154,6 +154,7 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     // Offsets from partitions.csv.
     const NVS: usize = 0x9000;
     const APP: usize = 0x10000;
+    const BUILD_ID: usize = APP + 0xb0;
     const BOOT_SELECTION: std::ops::Range<usize> = 0x3d0000..0x3d2000;
     const FLASH_SIZE: usize = 4 << 20;
     const OLD: u8 = 0x5a;
@@ -193,12 +194,19 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     );
     let result = run_page(dist, &script, Router::new(), Duration::from_secs(180)).await;
     chip.kill().await?;
-    match result?.as_deref() {
-        Some("installed") => {}
-        other => return Err(format!("the installer failed: {}", other.unwrap_or_default()).into()),
-    }
+    let result = result?.unwrap_or_default();
+    let Some(shown) = result.strip_prefix("installed ") else {
+        return Err(format!("the installer failed: {result}").into());
+    };
 
     let image = fs::read(dist.join("firmware.bin"))?;
+    let build: String = image[BUILD_ID..BUILD_ID + 6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if !shown.starts_with(&format!("Build {build}.")) {
+        return Err(format!("the page offers build {build} but shows {shown:?}").into());
+    }
     let written = fs::read(&flash)?;
     if written[..NVS] != image[..NVS] || written[APP..image.len()] != image[APP..] {
         return Err("the flash does not match firmware.bin".into());

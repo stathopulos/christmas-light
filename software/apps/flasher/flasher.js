@@ -43,12 +43,14 @@ async function readImage(bytes) {
     if (!hash.every((byte, i) => byte === bytes.at(i - 32))) throw new Error("firmware.bin is damaged");
     // esp_app_desc_t follows the image and segment headers.
     const version = new TextDecoder().decode(bytes.subarray(app + 48, app + 80)).split("\0")[0];
+    // Start of the build ID, which `hw info` prints on the bulb.
+    const build = Array.from(bytes.subarray(app + 176, app + 182), (byte) => byte.toString(16).padStart(2, "0")).join("");
     const files = [
       { address: 0, data: bytes.slice(0, PARTITION_TABLE + FLASH_SECTOR) },
       { address: bootSelection.address, data: new Uint8Array(bootSelection.size).fill(0xff) },
       { address: app, data: bytes.slice(app) },
     ];
-    return { version, files };
+    return { version, build, files };
   }
   throw new Error("firmware.bin has no app partition");
 }
@@ -131,6 +133,8 @@ if (!navigator.serial) {
     if (!response.ok) throw new Error(`firmware.bin: HTTP ${response.status}`);
     const image = await readImage(new Uint8Array(await response.arrayBuffer()));
     button.textContent = `Install version ${image.version}`;
+    $("build").querySelector("code").textContent = image.build;
+    $("build").hidden = false;
     button.onclick = () => install(image);
     button.disabled = false;
   } catch (err) {
