@@ -194,14 +194,16 @@ impl BulbDevice {
     }
 
     pub fn render_frame(&self, anim_ms: f64) -> [Rgbw; LED_COUNT] {
-        // If the remote device streamed a fresh frame within 250ms, display it directly.
+        // If the remote device streamed a fresh frame within 250ms, display it directly,
+        // except for unknown modes where the preview stays consistently neutral gray.
         if let BulbBackend::Remote {
+            state,
             remote_frame: Some(frame),
             remote_frame_ms,
             ..
         } = &self.backend
         {
-            if (anim_ms - *remote_frame_ms).abs() < 250.0 {
+            if state.mode != LightMode::Unknown && (anim_ms - *remote_frame_ms).abs() < 250.0 {
                 return *frame;
             }
         }

@@ -30,7 +30,15 @@ fn the_app_understands_an_earlier_hub() {
                     }
                 }
                 Some("text_result") => {
+                    let key = format!("ws:{}", message["device_id"].as_str().unwrap());
+                    assert!(app.select_device(&key), "{name}: {key} isn't listed");
+                    app.console_lines.clear();
                     app.on_ws_text_result_json(&text, 0.0);
+                    assert_eq!(
+                        app.console_lines.join("\n"),
+                        message["result"]["message"].as_str().unwrap(),
+                        "{name}"
+                    );
                     check(&app, &name, &message["device_id"], &message["result"]);
                 }
                 Some("error") => {

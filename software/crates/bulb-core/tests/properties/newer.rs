@@ -91,3 +91,34 @@ proptest! {
         prop_assert!(serde_json::from_value::<Command>(command).is_err());
     }
 }
+
+#[test]
+fn malformed_sequence_and_oversize_modes_stay_rejected() {
+    let base = BulbState::default();
+    let zero_stops = NewerMode {
+        bytes: vec![2, 0, 0, 128, 0],
+        json: String::new(),
+    };
+    assert_eq!(
+        decode_state(&state_packet(&base, &zero_stops)),
+        Err(ProtocolError::InvalidValue)
+    );
+
+    let too_many_stops = NewerMode {
+        bytes: [&[2, 0, 0, 128, 9][..], &[0u8; 9 * 6]].concat(),
+        json: String::new(),
+    };
+    assert_eq!(
+        decode_state(&state_packet(&base, &too_many_stops)),
+        Err(ProtocolError::InvalidValue)
+    );
+
+    let too_long = NewerMode {
+        bytes: [&[99, 53][..], &[0u8; 53]].concat(),
+        json: String::new(),
+    };
+    assert_eq!(
+        decode_state(&state_packet(&base, &too_long)),
+        Err(ProtocolError::InvalidValue)
+    );
+}

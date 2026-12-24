@@ -1,8 +1,9 @@
 //! Installing this firmware over a later one, which saved light modes that this one can't play.
 
+use bulb_core::protocol::decode_mode;
 use bulb_core::{Command, LightMode, PresetSlot, Rgbw, PRESET_COUNT};
 use bulb_fw_core::storage::crc32;
-use bulb_fw_core::{PersistedConfig, ResetReason, StorageManager, RECORD_SIZE};
+use bulb_fw_core::{BoardHal, PersistedConfig, ResetReason, StorageManager, RECORD_SIZE};
 use bulb_fw_sim::{VirtualBoard, VirtualNorFlash, VirtualPcbHal};
 use bulb_testkit::newer::{newer_mode, NewerMode};
 use bulb_testkit::strategies::*;
@@ -53,9 +54,23 @@ fn boot(flash: VirtualNorFlash) -> VirtualBoard {
     VirtualBoard::boot_with_hal(VirtualPcbHal::new(flash), 0)
 }
 
-fn contains(flash: &[u8], mode: &NewerMode, brightness: u8) -> bool {
-    let preset = [&[1, brightness], &mode.bytes[..]].concat();
-    flash.windows(preset.len()).any(|w| w == preset)
+fn slot_bytes(record: &[u8]) -> Vec<&[u8]> {
+    let payload_len = usize::from(u16::from_le_bytes([record[6], record[7]]));
+    let payload = &record[20..20 + payload_len];
+    let mut pos = 1 + usize::from(payload[0]);
+    let mut slots = Vec::with_capacity(PRESET_COUNT);
+    for _ in 0..PRESET_COUNT {
+        let start = pos;
+        let occupied = payload[pos] != 0;
+        pos += 1;
+        if occupied {
+            pos += 1; // brightness
+            let (_, len) = decode_mode(&payload[pos..]).unwrap();
+            pos += len;
+        }
+        slots.push(&payload[start..pos]);
+    }
+    slots
 }
 
 proptest! {
@@ -76,7 +91,8 @@ proptest! {
         }
         for (i, mode) in saved.iter().enumerate() {
             if let Some(mode) = mode {
-                let slot = PresetSlot { occupied: true, mode: placeholder(i), brightness: 77 };
+                let brightness = 70 + i as u8;
+                let slot = PresetSlot { occupied: true, mode: placeholder(i), brightness };
                 config.presets[i] = slot;
                 newer.push((slot.mode, mode));
             }
@@ -115,10 +131,11 @@ proptest! {
                 board = board.reboot(ResetReason::PowerOn);
             }
             let flash = board.app.hal().flash_ref().raw_bytes();
+            let slots = slot_bytes(newest_record(flash));
             for (i, mode) in saved.iter().enumerate() {
                 if let Some(mode) = mode {
-                    let kept = contains(newest_record(flash), mode, 77);
-                    prop_assert_eq!(kept, i != replaced, "preset {}", i + 1);
+                    let want = [&[1, 70 + i as u8], &mode.bytes[..]].concat();
+                    prop_assert_eq!(slots[i] == want.as_slice(), i != replaced, "preset {}", i + 1);
                 }
             }
         }
@@ -127,9 +144,9 @@ proptest! {
         prop_assert_eq!(board.read_ble_state(), Ok(expected));
         prop_assert!(board.app.presets()[replaced].occupied);
 
-        // Erasing the flash ends that. There is nothing left to write back.
+        // Erasing the flash ends that and clears stale unknown markers, so verify still passes.
         prop_assert!(board.console_cmd("hw flash erase").0);
-        prop_assert!(board.console_cmd("hw flash save").0);
+        prop_assert!(board.console_cmd("hw flash verify").0);
         board = board.reboot(ResetReason::PowerOn);
         prop_assert_eq!(board.read_ble_state(), Ok(expected));
         for (i, slot) in board.app.presets().iter().enumerate() {
@@ -146,4 +163,28 @@ fn newest_record(flash: &[u8]) -> &[u8] {
     records
         .max_by_key(|r| u32::from_le_bytes([r[8], r[9], r[10], r[11]]))
         .unwrap()
+}
+
+#[test]
+fn corrupted_source_record_fails_save_instead_of_dropping_newer_preset() {
+    let mode = NewerMode {
+        bytes: vec![1, 9, 10, 20, 1, 2, 3, 4, 5, 6, 7, 8],
+        json: String::new(),
+    };
+    let mut config = PersistedConfig::default();
+    config.presets[0] = PresetSlot {
+        occupied: true,
+        mode: placeholder(0),
+        brightness: 70,
+    };
+    let mut board = boot(saved_by_newer(&config, &[(config.presets[0].mode, &mode)]));
+
+    // Flip a byte in the stored record's payload (pattern ID 9 -> 1) without updating its CRC.
+    let raw = board.app.hal_mut().flash().raw_bytes_mut();
+    let rec = &mut raw[2 * RECORD_SIZE..3 * RECORD_SIZE];
+    let pos = rec.windows(2).position(|w| w == [1, 9]).unwrap();
+    rec[pos + 1] = 1;
+
+    let (ok, _) = board.console_cmd("hw flash save");
+    assert!(!ok, "saving with a corrupted source record must fail");
 }

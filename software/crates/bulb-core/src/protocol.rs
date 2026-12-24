@@ -389,6 +389,8 @@ impl<'a> Reader<'a> {
     /// Step over a mode by the layout rules in `docs/protocol.md`, without knowing what it means.
     fn skip_mode(&mut self) -> Result<(), ProtocolError> {
         const RGBW: usize = 4;
+        const MAX_MODE_BYTES: usize = 54;
+        let start = self.pos;
         let rest = match self.take_u8()? {
             // Solid
             0 => RGBW,
@@ -398,7 +400,11 @@ impl<'a> Reader<'a> {
                 // Sequence: transition, speed, count, then a color and duration per stop
                 0 => {
                     self.take_slice(2)?;
-                    usize::from(self.take_u8()?) * (RGBW + 2)
+                    let count = usize::from(self.take_u8()?);
+                    if count == 0 || count > MAX_CUSTOM_STOPS {
+                        return Err(ProtocolError::InvalidValue);
+                    }
+                    count * (RGBW + 2)
                 }
                 // Paint: motion, speed and nine colors
                 1 => 2 + LED_COUNT * RGBW,
@@ -407,7 +413,11 @@ impl<'a> Reader<'a> {
             // Every kind added after these starts with the length of its body.
             _ => self.take_u8()?.into(),
         };
-        self.take_slice(rest).map(|_| ())
+        self.take_slice(rest)?;
+        if self.pos - start > MAX_MODE_BYTES {
+            return Err(ProtocolError::InvalidValue);
+        }
+        Ok(())
     }
 
     fn take_known_mode(&mut self) -> Result<LightMode, ProtocolError> {
