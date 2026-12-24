@@ -248,7 +248,7 @@ A separate `--no-default-features --features qemu` image exercises UART
 commands and flash persistence across reset, crashes on purpose to check the
 [crash records](#7-crash-records), and runs the [benchmarks](benchmarks.md). It also
 takes firmware updates over the serial console: good ones, damaged ones, ones that
-crash or hang, and 20 that lose power on the way.
+crash or hang, and nine that lose power on the way.
 The diagnostic build stubs peripherals that QEMU cannot emulate. Physical RF, power and LED behavior
 still need a [bench test](board-test.md).
 
@@ -259,6 +259,7 @@ nix develop .#firmware
 cd firmware
 cargo test --locked --workspace --all-features
 cargo fw virtual
+cargo fw update-test --every-cut  # Needs Espressif's QEMU. Cuts the power at 22 moments.
 cargo fw sim-server
 ```
 

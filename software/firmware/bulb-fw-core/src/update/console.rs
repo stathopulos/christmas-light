@@ -51,14 +51,15 @@ pub(crate) fn owner<'a, H: BoardHal, W: core::fmt::Write>(
 }
 
 /// `update <hex>` takes one message of the update characteristic. Both it and plain `update` answer
-/// with the status in hex, followed by the parts that a person may want to read.
+/// with the status in hex. Plain `update` adds the parts that a person may want to read.
 pub(crate) fn update<'a, H: BoardHal, W: core::fmt::Write>(
     app: &mut FirmwareApp<H>,
     mut args: impl Iterator<Item = &'a str>,
     now_ms: u64,
     out: &mut W,
 ) -> bool {
-    let result = match args.next() {
+    let message = args.next();
+    let result = match message {
         None => Ok(()),
         Some(hex) => {
             let mut raw = [0; MAX_UPDATE_LEN];
@@ -70,11 +71,14 @@ pub(crate) fn update<'a, H: BoardHal, W: core::fmt::Write>(
     let _ = write!(out, "{} update=", if result.is_ok() { "OK" } else { "ERR" });
     let status = app.update_status(MAX_CONSOLE_MESSAGE);
     write_hex(out, &status.encode());
-    let _ = writeln!(
-        out,
-        " slot={} phase={:?} last={:?} error={:?}",
-        status.slot, status.phase, status.outcome, status.error
-    );
+    if message.is_none() {
+        let _ = write!(
+            out,
+            " slot={} phase={:?} last={:?} error={:?}",
+            status.slot, status.phase, status.outcome, status.error
+        );
+    }
+    let _ = writeln!(out);
     result.is_ok()
 }
 

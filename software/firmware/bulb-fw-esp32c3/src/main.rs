@@ -129,7 +129,7 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(firmware_loop_task(app).expect("spawn firmware_loop_task"));
         // QEMU keeps to the baud rate, which decides how long the update tests take.
         let uart_cfg = UartConfig::default()
-            .with_baudrate(2_000_000)
+            .with_baudrate(5_000_000)
             .with_rx(RxConfig::default().with_fifo_full_threshold(1));
         let uart = Uart::new(peripherals.UART0, uart_cfg).expect("UART0 init");
         let (rx, tx) = uart.into_async().split();

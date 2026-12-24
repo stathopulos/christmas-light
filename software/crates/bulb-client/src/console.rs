@@ -59,9 +59,11 @@ impl<S: Read + Write + Send> Console<S> {
                 line.clear();
             }
         }
-        Err(BulbError::Transport(
-            "the bulb didn't answer over USB".into(),
-        ))
+        let word = command.split(' ').next().unwrap_or_default();
+        Err(BulbError::Transport(format!(
+            "the bulb didn't answer `{word}` over USB within {} s",
+            REPLY_TIMEOUT.as_secs()
+        )))
     }
 
     /// Public key of the bulb's owner in hex, or what the bulb says instead.

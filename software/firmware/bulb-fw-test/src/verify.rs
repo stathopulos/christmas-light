@@ -67,7 +67,7 @@ pub async fn run_verify(
     if !record(reports, "crash-test", report)? {
         return Ok(false);
     }
-    let report = update_suite::run(&qemu, qemu_image).await?;
+    let report = update_suite::run(&qemu, qemu_image, false).await?;
     if !record(reports, "update-test", report)? {
         return Ok(false);
     }

@@ -30,6 +30,8 @@ type Result<T = ()> = std::result::Result<T, String>;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The watchdog takes 10 seconds to notice.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(40);
+/// Sending an image takes about 5 seconds.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const FIRST_SLOT: usize = 0x10000;
 const BOOT_SELECT: usize = 0x3D0000;
 /// Offset of the build date in the image, which `fail_on_request` in the firmware reads.
@@ -50,36 +52,41 @@ enum Message {
     Confirm,
 }
 
-const CUTS: &[Cut] = {
-    use Message::*;
-    const fn us(us: u64) -> Duration {
-        Duration::from_micros(us)
-    }
-    &[
-        Cut(Begin, us(0)),
-        Cut(Begin, us(50_000)),
-        Cut(Data(0.0), us(200)),
-        Cut(Data(0.3), us(1_000)),
-        Cut(Data(0.6), us(2_000)),
-        Cut(Data(0.999), us(3_000)),
-        // The chip checks the image, writes its head, selects it, restarts half a second later
-        // and starts it from the bootloader.
-        Cut(Install, us(0)),
-        Cut(Install, us(20_000)),
-        Cut(Install, us(50_000)),
-        Cut(Install, us(80_000)),
-        Cut(Install, us(150_000)),
-        Cut(Install, us(200_000)),
-        Cut(Install, us(300_000)),
-        Cut(Install, us(500_000)),
-        Cut(Install, us(600_000)),
-        Cut(Install, us(800_000)),
-        Cut(Install, us(1_000_000)),
-        Cut(Install, us(1_500_000)),
-        Cut(Confirm, us(0)),
-        Cut(Confirm, us(20_000)),
-    ]
-};
+/// Cuts for CI, one for each step that could go wrong.
+const SOME_CUTS: &[Cut] = &[
+    Cut(Message::Begin, ms(50)),
+    Cut(Message::Data(0.6), ms(2)),
+    // The chip checks the image, writes its head, selects it, restarts half a second later and
+    // starts it from the bootloader.
+    Cut(Message::Install, ms(20)),
+    Cut(Message::Install, ms(80)),
+    Cut(Message::Install, ms(150)),
+    Cut(Message::Install, ms(500)),
+    Cut(Message::Install, ms(600)),
+    Cut(Message::Install, ms(800)),
+    Cut(Message::Confirm, ms(20)),
+];
+
+/// Moments in between, for `--every-cut`.
+const MORE_CUTS: &[Cut] = &[
+    Cut(Message::Begin, ms(0)),
+    Cut(Message::Data(0.0), ms(0)),
+    Cut(Message::Data(0.3), ms(1)),
+    Cut(Message::Data(0.999), ms(3)),
+    Cut(Message::Install, ms(0)),
+    Cut(Message::Install, ms(50)),
+    Cut(Message::Install, ms(110)),
+    Cut(Message::Install, ms(200)),
+    Cut(Message::Install, ms(300)),
+    Cut(Message::Install, ms(700)),
+    Cut(Message::Install, ms(1_000)),
+    Cut(Message::Install, ms(1_500)),
+    Cut(Message::Confirm, ms(0)),
+];
+
+const fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
 
 fn text(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -136,9 +143,8 @@ impl Bulb {
     }
 
     async fn send(&self, image: &FirmwareImage) -> Result {
-        send_signed(&self.console()?, image, &self.owner)
-            .await
-            .map_err(text)
+        let link = Link::new(self, Spoil::Nothing)?;
+        send_signed(&link, image, &self.owner).await.map_err(text)
     }
 
     /// Send an image, restart into it and confirm it.
@@ -171,7 +177,7 @@ impl Bulb {
 }
 
 async fn send_signed(
-    transport: &dyn UpdateTransport,
+    transport: &Link,
     image: &FirmwareImage,
     key: &SigningKey,
 ) -> std::result::Result<(), BulbError> {
@@ -186,27 +192,33 @@ fn expect_refusal(result: std::result::Result<(), BulbError>, reason: UpdateErro
     }
 }
 
-/// A console that spoils one message.
-struct Spoiled {
+/// Carries one update over the console, with a time limit. Can spoil one of its messages.
+struct Link {
     console: Console<TcpStream>,
     raw: TcpStream,
+    started: Instant,
     messages: AtomicUsize,
     how: Spoil,
 }
 
 enum Spoil {
+    Nothing,
     /// Flip a bit of the image on its way.
     Damage(usize),
     /// Send the message, and let nothing through after it.
     Last(usize),
 }
 
-impl Spoiled {
+impl Link {
+    /// The error once a message was the [`Spoil::Last`] one.
+    const POWER_FAILS: &str = "the power is about to fail";
+
     fn new(bulb: &Bulb, how: Spoil) -> Result<Self> {
         let chip = bulb.chip.as_ref().ok_or("the bulb is off")?;
         Ok(Self {
             console: chip.console()?,
             raw: chip.stream()?,
+            started: Instant::now(),
             messages: AtomicUsize::new(0),
             how,
         })
@@ -214,9 +226,15 @@ impl Spoiled {
 }
 
 #[async_trait]
-impl UpdateTransport for Spoiled {
+impl UpdateTransport for Link {
     async fn write_update(&self, message: &[u8]) -> std::result::Result<(), BulbError> {
         let number = self.messages.fetch_add(1, Ordering::Relaxed);
+        if self.started.elapsed() > TRANSFER_TIMEOUT {
+            return Err(BulbError::Transport(format!(
+                "sending the update took longer than {} s and got as far as message {number}",
+                TRANSFER_TIMEOUT.as_secs()
+            )));
+        }
         match self.how {
             Spoil::Damage(target) if number == target => {
                 let mut message = message.to_vec();
@@ -228,7 +246,7 @@ impl UpdateTransport for Spoiled {
                     let line = format!("update {}\n", encode_hex(message));
                     (&self.raw).write_all(line.as_bytes())?;
                 }
-                Err(BulbError::Transport("the power is about to fail".into()))
+                Err(BulbError::Transport(Self::POWER_FAILS.into()))
             }
             _ => self.console.write_update(message).await,
         }
@@ -237,7 +255,7 @@ impl UpdateTransport for Spoiled {
     async fn read_update(&self) -> std::result::Result<Vec<u8>, BulbError> {
         if matches!(self.how, Spoil::Last(target) if self.messages.load(Ordering::Relaxed) > target)
         {
-            return Err(BulbError::Transport("the power is about to fail".into()));
+            return Err(BulbError::Transport(Self::POWER_FAILS.into()));
         }
         self.console.read_update().await
     }
@@ -260,7 +278,7 @@ async fn cut_during_update(bulb: &mut Bulb, image: &FirmwareImage, cut: Cut) -> 
         Message::Install => 2 + data_messages,
         Message::Confirm => 0,
     };
-    let link = Spoiled::new(bulb, Spoil::Last(last))?;
+    let link = Link::new(bulb, Spoil::Last(last))?;
     let result = if message == Message::Confirm {
         let mut raw = [0; MAX_UPDATE_LEN];
         let len = UpdateRequest::Confirm.encode(&mut raw).ok_or("too long")?;
@@ -271,8 +289,8 @@ async fn cut_during_update(bulb: &mut Bulb, image: &FirmwareImage, cut: Cut) -> 
     std::thread::sleep(delay);
     bulb.chip = None;
     match result {
-        Err(BulbError::Transport(_)) => Ok(()),
-        other => Err(format!("{cut:?} came too late: {other:?}")),
+        Err(BulbError::Transport(reason)) if reason == Link::POWER_FAILS => Ok(()),
+        other => Err(format!("{cut:?} didn't happen: {other:?}")),
     }
 }
 
@@ -310,10 +328,16 @@ fn variant(app: &FirmwareImage, date: &str) -> Result<FirmwareImage> {
     FirmwareImage::parse(bytes).map_err(text)
 }
 
-pub async fn run(qemu: &Path, merged: &Path) -> Result<TestReport> {
+/// Run every case. Power cuts take longest, so CI only makes a selection of them.
+pub async fn run(qemu: &Path, merged: &Path, every_cut: bool) -> Result<TestReport> {
+    let mut cuts = SOME_CUTS.to_vec();
+    if every_cut {
+        cuts.extend(MORE_CUTS);
+    }
     let mut suite = Suite {
         cases: Vec::new(),
         app: split(merged)?.0,
+        cuts,
     };
     let start = Instant::now();
     match Bulb::new(qemu, merged) {
@@ -330,18 +354,24 @@ pub async fn run(qemu: &Path, merged: &Path) -> Result<TestReport> {
 struct Suite {
     cases: Vec<TestCaseResult>,
     app: FirmwareImage,
+    cuts: Vec<Cut>,
 }
 
 impl Suite {
     fn record(&mut self, name: &str, start: Instant, result: Result<String>) {
-        self.cases.push(TestCaseResult {
+        let case = TestCaseResult {
             id: format!("UPDATE-{:02}", self.cases.len() + 1),
             name: name.into(),
             passed: result.is_ok(),
             duration_ms: start.elapsed().as_millis() as u64,
             detail: result.unwrap_or_else(|err| err),
             metrics: None,
-        });
+        };
+        // The report comes at the end, which is too late to see where a slow run is.
+        let verdict = if case.passed { "passed" } else { "FAILED" };
+        let took = start.elapsed().as_secs_f32();
+        println!("{} {verdict} after {took:.1} s: {name}", case.id);
+        self.cases.push(case);
     }
 
     /// Each case starts from what the one before left in flash.
@@ -370,7 +400,7 @@ impl Suite {
 
     async fn claim(&self, bulb: &mut Bulb) -> Result<String> {
         expect_refusal(
-            send_signed(&bulb.console()?, &self.app, &bulb.owner).await,
+            send_signed(&Link::new(bulb, Spoil::Nothing)?, &self.app, &bulb.owner).await,
             UpdateError::Unclaimed,
         )?;
         let console = bulb.console()?;
@@ -402,10 +432,11 @@ impl Suite {
 
     async fn refusals(&self, bulb: &mut Bulb) -> Result<String> {
         let stranger = SigningKey::from_bytes(&[8; 32]);
-        let result = send_signed(&bulb.console()?, &self.app, &stranger).await;
+        let link = Link::new(bulb, Spoil::Nothing)?;
+        let result = send_signed(&link, &self.app, &stranger).await;
         expect_refusal(result, UpdateError::BadSignature)?;
 
-        let link = Spoiled::new(bulb, Spoil::Damage(500))?;
+        let link = Link::new(bulb, Spoil::Damage(500))?;
         let result = send_signed(&link, &variant(&self.app, "damaged")?, &bulb.owner).await;
         expect_refusal(result, UpdateError::Corrupt)?;
 
@@ -436,7 +467,7 @@ impl Suite {
 
     async fn power_cuts(&self, bulb: &mut Bulb) -> Result<String> {
         let (mut untouched, mut undone, mut kept) = (0, 0, 0);
-        for (round, &cut) in CUTS.iter().enumerate() {
+        for (round, &cut) in self.cuts.iter().enumerate() {
             let before = bulb.status().await?;
             let image = variant(&self.app, &format!("cut {round}"))?;
             cut_during_update(bulb, &image, cut).await?;
@@ -467,21 +498,22 @@ impl Suite {
             }
             bulb.check(slot, after.outcome).await.map_err(at)?;
         }
-        // Good for another update after all that.
-        let slot = bulb.status().await?.slot;
-        bulb.update(&variant(&self.app, "after cuts")?).await?;
-        bulb.check(1 - slot, UpdateOutcome::Kept).await?;
         Ok(format!(
             "{} cuts, and the bulb always started with its settings and owner: {untouched} before \
-             the switch, {undone} went back, {kept} confirmed. Another update then worked",
-            CUTS.len(),
+             the switch, {undone} went back, {kept} confirmed",
+            self.cuts.len(),
         ))
     }
 
     /// Write what `espflash` and the web installer write, and nothing else.
     async fn usb_install(&self, bulb: &mut Bulb, merged: &Path) -> Result<String> {
-        if bulb.status().await?.slot == 0 {
-            bulb.update(&variant(&self.app, "slot 1")?).await?;
+        // Get to the second slot. An update also has to work after all the power cuts.
+        loop {
+            let status = bulb.status().await?;
+            if (status.slot, status.outcome) == (1, UpdateOutcome::Kept) {
+                break;
+            }
+            bulb.update(&variant(&self.app, "after cuts")?).await?;
         }
         bulb.check(1, UpdateOutcome::Kept).await?;
         bulb.chip = None;

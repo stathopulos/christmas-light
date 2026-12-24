@@ -134,6 +134,9 @@ enum Commands {
         /// Espressif QEMU executable (also accepts ESP_QEMU_BIN or PATH).
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
+        /// Cut the power at more moments than `verify` does.
+        #[arg(long)]
+        every_cut: bool,
     },
 
     /// Run live USB Serial/JTAG tests against a physical Rev A board.
@@ -291,13 +294,14 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Commands::UpdateTest {
             qemu_image,
             qemu_bin,
+            every_cut,
         } => {
             let bin = qemu_suite::find_esp_qemu(qemu_bin.as_deref())?;
             let image = match qemu_image {
                 Some(image) => image,
                 None => bench_suite::build_qemu_image()?,
             };
-            let report = update_suite::run(&bin, &image).await?;
+            let report = update_suite::run(&bin, &image, every_cut).await?;
             report.print_table();
             Ok(report.passed)
         }

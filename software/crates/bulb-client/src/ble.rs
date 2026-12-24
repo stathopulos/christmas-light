@@ -22,6 +22,8 @@ use crate::update::UpdateTransport;
 
 const BLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const BLE_SETTLE_WINDOW: Duration = Duration::from_millis(400);
+/// Bluetooth itself gives up on a connection when a reply takes this long.
+const BLE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 type BleRank = (bool, u8, i16);
 type RankedBleCandidate = (Peripheral, BulbDeviceInfo, BleRank);
@@ -352,16 +354,20 @@ impl BtleplugTransport {
 #[async_trait]
 impl UpdateTransport for BtleplugTransport {
     async fn write_update(&self, message: &[u8]) -> Result<(), BulbError> {
-        self.peripheral
-            .write(self.update_char()?, message, WriteType::WithResponse)
+        let write = self
+            .peripheral
+            .write(self.update_char()?, message, WriteType::WithResponse);
+        tokio::time::timeout(BLE_REPLY_TIMEOUT, write)
             .await
+            .map_err(|_| BulbError::Ble("the bulb stopped answering during the update".into()))?
             .map_err(|e| BulbError::Ble(format!("GATT update write failed: {e}")))
     }
 
     async fn read_update(&self) -> Result<Vec<u8>, BulbError> {
-        self.peripheral
-            .read(self.update_char()?)
+        let read = self.peripheral.read(self.update_char()?);
+        tokio::time::timeout(BLE_REPLY_TIMEOUT, read)
             .await
+            .map_err(|_| BulbError::Ble("the bulb didn't report its update status".into()))?
             .map_err(|e| BulbError::Ble(format!("GATT update read failed: {e}")))
     }
 }

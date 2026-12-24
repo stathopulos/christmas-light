@@ -204,7 +204,9 @@ impl QemuSession {
         };
 
         let drive_arg = format!("file={},if=mtd,format=raw", flash.display());
-        let serial_arg = format!("tcp:127.0.0.1:{port},server=on,wait=on");
+        // QEMU sends a few bytes at a time. Without `nodelay`, Linux holds them back until it gets
+        // an acknowledgment, which adds 40 ms to every reply.
+        let serial_arg = format!("tcp:127.0.0.1:{port},server=on,wait=on,nodelay=on");
 
         let mut child = Command::new(qemu_bin)
             .args([
