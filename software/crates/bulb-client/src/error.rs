@@ -1,5 +1,6 @@
 //! Error types for `bulb-client`.
 
+use bulb_core::update::UpdateError;
 use bulb_core::ProtocolError;
 
 /// Unified error type returned by all transports and `BulbController`.
@@ -22,6 +23,9 @@ pub enum BulbError {
 
     #[error("WebSocket error: {0}")]
     WebSocket(String),
+
+    #[error("update refused: {0}")]
+    Update(UpdateError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

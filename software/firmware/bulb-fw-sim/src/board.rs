@@ -139,7 +139,10 @@ impl VirtualBoard {
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
         let flash = self.app.hal().flash_ref().clone();
+        let mut updates = self.app.hal().updates.clone();
+        updates.power_on();
         let mut hal = VirtualPcbHal::new(flash);
+        hal.updates = updates;
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
         hal.rtc_crash = rtc_crash;

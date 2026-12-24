@@ -312,7 +312,7 @@ pub fn reset_reason() -> Option<ResetReason> {
 
 /// Keep a bulb that crashes at every start from restarting nonstop. A press of `SW1` ends the wait.
 /// The scheduler must run, so that the processor can idle meanwhile.
-pub fn wait_after_repeated_crashes() {
+pub fn wait_after_repeated_crashes(wdt: &mut Wdt<TIMG1<'_>>) {
     let Some(record) = load().filter(|_| get(CRASHES_BEFORE) > 0) else {
         return;
     };
@@ -333,6 +333,7 @@ pub fn wait_after_repeated_crashes() {
         let end = clock_ms() + u64::from(secs) * 1_000;
         while clock_ms() < end && !press.poll(sw1.is_low()) {
             CurrentThreadHandle::get().delay(BUTTON_POLL);
+            wdt.feed();
         }
         set(STARTED_AT, clock_ms());
     }

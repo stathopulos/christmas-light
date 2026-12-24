@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use bulb_client::Console;
 use bulb_fw_core::crash::RESTART_NOTICE;
 use serde_json::{json, Value};
 
@@ -147,7 +148,7 @@ impl Drop for TempFileGuard {
 pub struct QemuSession {
     child: Child,
     stream: TcpStream,
-    flash: TempFileGuard,
+    flash: Option<TempFileGuard>,
 }
 
 impl Drop for QemuSession {
@@ -171,27 +172,27 @@ impl QemuSession {
         ));
         prepare_4mb_flash_image(merged_bin, &temp_flash)?;
         let flash = TempFileGuard(temp_flash);
-        let (child, stream) = Self::start(qemu_bin, &flash.0, extra_args)?;
-        Ok(Self {
-            child,
-            stream,
-            flash,
-        })
+        let mut session = Self::start(qemu_bin, &flash.0, extra_args)?;
+        session.flash = Some(flash);
+        Ok(session)
     }
 
     /// Cut the power and turn it on again. Only flash keeps its content.
     pub fn power_cycle(&mut self, qemu_bin: &Path) -> Result<(), String> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        (self.child, self.stream) = Self::start(qemu_bin, &self.flash.0, &[])?;
+        let flash = self
+            .flash
+            .take()
+            .ok_or("this session does not own its flash")?;
+        *self = Self::start(qemu_bin, &flash.0, &[])?;
+        self.flash = Some(flash);
         Ok(())
     }
 
-    fn start(
-        qemu_bin: &Path,
-        flash: &Path,
-        extra_args: &[&str],
-    ) -> Result<(Child, TcpStream), String> {
+    /// Power on a chip with this 4 MiB flash, which keeps what the chip writes. Dropping the
+    /// session cuts the power.
+    pub fn start(qemu_bin: &Path, flash: &Path, extra_args: &[&str]) -> Result<Self, String> {
         // Reserve an ephemeral loopback port for QEMU's UART0 TCP serial server.
         let port = {
             let listener = TcpListener::bind("127.0.0.1:0")
@@ -203,7 +204,9 @@ impl QemuSession {
         };
 
         let drive_arg = format!("file={},if=mtd,format=raw", flash.display());
-        let serial_arg = format!("tcp:127.0.0.1:{port},server=on,wait=on");
+        // QEMU sends a few bytes at a time. Without `nodelay`, Linux holds them back until it gets
+        // an acknowledgment, which adds 40 ms to every reply.
+        let serial_arg = format!("tcp:127.0.0.1:{port},server=on,wait=on,nodelay=on");
 
         let mut child = Command::new(qemu_bin)
             .args([
@@ -257,7 +260,20 @@ impl QemuSession {
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|e| format!("failed to set write timeout: {e}"))?;
 
-        Ok((child, stream))
+        Ok(Self {
+            child,
+            stream,
+            flash: None,
+        })
+    }
+
+    /// The same serial port as `bulb owner` and `bulb update` use it.
+    pub fn console(&self) -> Result<Console<TcpStream>, String> {
+        self.stream().map(Console::new)
+    }
+
+    pub fn stream(&self) -> Result<TcpStream, String> {
+        self.stream.try_clone().map_err(|e| e.to_string())
     }
 
     /// Read until a line contains `needle`. A crash of the firmware is an error.
@@ -335,6 +351,11 @@ impl QemuSession {
     /// Run a command that crashes the firmware, and read until it is ready again.
     pub fn crash(&mut self, cmd: &str, timeout: Duration) -> Result<String, String> {
         self.send(cmd)?;
+        self.wait_after_crash(timeout)
+    }
+
+    /// Read until firmware that starts after a crash is ready.
+    pub fn wait_after_crash(&mut self, timeout: Duration) -> Result<String, String> {
         self.read(&[BOOT_BANNER], None, timeout)
     }
 

@@ -48,7 +48,8 @@ Run the `nix` commands from the `software/` directory. Do the steps in order. Th
 1. From the `software/` directory, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
    ```bash
    nix develop .#firmware
-   espflash flash --chip esp32c3 --flash-size 4mb --partition-table result/partitions.csv result/firmware.elf
+   espflash flash --chip esp32c3 --flash-size 4mb --bootloader result/bootloader.bin \
+     --partition-table result/partitions.csv --erase-parts otadata result/firmware.elf
    ```
 2. Open the serial port (`/dev/cu.usbmodem*`) or run `espflash monitor`. Send:
    ```text
@@ -155,7 +156,7 @@ A sleeping bulb switches its radio and USB port off and on about 2,500 times a d
    - A short press of `SW1` lights it.
    - After plugging in a computer, the port appears within 35 s.
 4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
-5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset.
+5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
 
 ## Step 8: Crash Records
 
@@ -167,6 +168,42 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 4. Repeat with an endless loop and with a function that calls itself until the stack is full. The record should say `hang` after 10 seconds, and `exception` with `stack` in the message.
 5. Crash it three times in a row. The third restart should wait 10 seconds with `J3` below 0.2 V, and pressing and releasing `SW1` should end the wait without switching the light off.
 6. Press `SW2`, then remove all power. `hw crash` should still have the record. Then send `hw crash clear`.
+
+## Step 9: Updates over Bluetooth
+
+On one Rev A board, 3, 4, 6 and 7 worked, 4 also on battery, and so did 1 with `espflash`. Nobody has
+removed its power, used the web installer, watched the LEDs closely or tried 2, 8, 9 and 10. **Don't claim
+a bulb that is closed up before that has worked too**, because a mistake may only be fixable over USB.
+Use a board on the bench with its USB port in reach, and a throwaway key: add `--key test.key` to
+`claim`, `status` and `update` below.
+
+The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
+[Step 2](#step-2-flash-firmware-and-check-serial-console-no-battery-no-led-board).
+
+1. **Move from the old flash layout.** On a board that still has firmware from before updates, set a
+   name and a color, wait 5 seconds, then install the new firmware as in Step 2, and once more with
+   the web installer. Check that the name and color are still there and that the bulb starts by
+   itself after losing power.
+2. **Without an owner.** `bulb --transport ble update result` must fail with "nobody owns this bulb".
+   If it says that the firmware is too old, turn the computer's Bluetooth off and on. It may remember
+   the characteristics from before.
+3. **Claim.** `bulb owner claim`, then `bulb owner status`. Remove power, and check the status again.
+4. **Update.** With a pattern running, run `bulb --transport ble update result`. Note how long it
+   takes, and watch the LEDs for more than an occasional short stop. `update` on the console shows
+   the running slot. Do it twice, so that both slots have been used. Settings and owner must survive.
+5. **On battery.** Repeat it on battery at about 50%, and with a weak signal from another room.
+6. **Broken firmware.** Build firmware with `panic!()` as the first line of `main`, then one with
+   `loop {}` there instead, and one with `loop {}` right after `start_watchdog`. Send each with
+   `bulb update`. The previous firmware must come back by itself within about 20 seconds, and
+   `update` must show `last=RolledBack`. QEMU can't show the first `loop {}`, because only the chip
+   has the watchdog that the bootloader starts.
+7. **Not confirmed.** Stop `bulb update` with Ctrl-C when it says that the bulb restarts. After 5
+   minutes the bulb must restart into the previous firmware.
+8. **Power cuts.** Remove power at a few moments during the transfer, right after it, and in the first
+   10 seconds of the new firmware. The bulb must always start.
+9. **USB after Bluetooth.** After an update that left the bulb in slot 1, install over USB with the
+   web installer. `update` on the console must show `slot=0`.
+10. **Pass it on.** `bulb owner release`. The next update must be refused.
 
 ## Rev A Notes for Rev B
 

@@ -36,6 +36,7 @@ use crate::standby::{
     Standby, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS, RADIO_START_TIMEOUT_MS, WAKE_INTERVAL_MS,
 };
 use crate::storage::{PersistedConfig, StorageManager, StorageStats};
+use crate::update::{UpdateLink, Updater};
 
 /// Target LED refresh cadence (~60 FPS).
 pub const LED_FRAME_INTERVAL_MS: u64 = 16;
@@ -122,7 +123,7 @@ const BATTERY_SAVE_STEP_PCT: u8 = 10;
 
 /// Main firmware controller driving the Rev A ESP32-C3 Christmas Bulb.
 pub struct FirmwareApp<H: BoardHal> {
-    hal: H,
+    pub(crate) hal: H,
     bulb: VirtualBulb,
     battery: BatteryMonitor,
     button: ButtonStateMachine,
@@ -164,6 +165,7 @@ pub struct FirmwareApp<H: BoardHal> {
     saved_battery_pct: u8,
     /// The time until the next step was spent in light sleep.
     light_slept: bool,
+    pub(crate) update: Updater,
 }
 
 impl<H: BoardHal> FirmwareApp<H> {
@@ -325,6 +327,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
 
         let saved_battery_pct = battery.reading(usb).battery_pct;
+        let update = Updater::boot(hal.update_hal(), now_ms);
         let mut app = Self {
             hal,
             bulb,
@@ -361,6 +364,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             force_frame_tx: true,
             saved_battery_pct,
             light_slept: false,
+            update,
         };
         // Starting the radio can crash before the first step.
         app.note_clock(now_ms);
@@ -485,6 +489,9 @@ impl<H: BoardHal> FirmwareApp<H> {
     }
 
     pub fn set_ble_connection_state(&mut self, connected: bool, advertising: bool) {
+        if self.ble_stats.connected && !connected {
+            self.update.link_lost(UpdateLink::Bluetooth);
+        }
         self.ble_stats.connected = connected;
         self.ble_stats.advertising = advertising;
         self.radio_seen |= connected || advertising;
@@ -501,11 +508,14 @@ impl<H: BoardHal> FirmwareApp<H> {
         (self.light_sleeps, self.light_sleep_ms)
     }
 
-    /// True when the BLE peripheral should advertise. A sleeping bulb can be told not to.
+    /// True when the BLE peripheral should advertise. A sleeping bulb can be told not to,
+    /// but its owner still has to reach new firmware on trial.
     pub fn should_ble_advertise(&self) -> bool {
         self.drivers_wanted()
             && !self.battery_reading().low_battery_cutoff
-            && !(self.bulb.is_sleeping && self.bulb.state.sleep.ble_wake_interval_secs == 0)
+            && (!self.bulb.is_sleeping
+                || self.bulb.state.sleep.ble_wake_interval_secs > 0
+                || self.update.on_trial())
     }
 
     pub fn frames_transmitted(&self) -> u32 {
@@ -792,8 +802,10 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.gatt.adv_name_dirty = true;
         // If the erase fails, the next deferred save replaces the old settings instead.
         self.storage.mark_dirty(now_ms);
+        let released = self.release_owner();
         self.erase_storage_all()?;
-        self.flush_storage_now(true)
+        let seq = self.flush_storage_now(true)?;
+        released.map(|()| seq)
     }
 
     /// How long the bulb stays awake after it was last used, and how long it sleeps between two wake
@@ -857,6 +869,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// Execute one deterministic firmware loop iteration at monotonic timestamp `now_ms`.
     pub fn step(&mut self, now_ms: u64) -> StepOutcome {
         self.hal.feed_watchdog();
+        self.tick_update(now_ms);
         let mut outcome = StepOutcome::default();
 
         let delta_ms = now_ms.saturating_sub(self.last_tick_ms);
@@ -994,8 +1007,9 @@ impl<H: BoardHal> FirmwareApp<H> {
             outcome.telemetry_updated = true;
         }
 
-        // 7. Debounced NOR flash persistence commit
-        if self.storage.should_flush(now_ms) {
+        // 7. Debounced NOR flash persistence commit. Firmware on trial saves nothing, because the
+        //    version it may go back to might not understand what it saved.
+        if self.storage.should_flush(now_ms) && !self.update.on_trial() {
             outcome.flash_committed = self.save_deferred(false, now_ms);
         }
 
@@ -1010,6 +1024,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                 let in_use = !self.power.is_rail_off()
                     || raw_btn
                     || self.ble_stats.connected
+                    || self.update.keeps_awake()
                     || (self.hal.is_usb_connected() && now_ms >= self.ignore_usb_until_ms);
                 let (linger_ms, interval_ms) = self.standby_times();
                 self.standby
@@ -1027,7 +1042,10 @@ impl<H: BoardHal> FirmwareApp<H> {
             {
                 // The chip restarts from deep sleep. RTC RAM keeps the sleep and the clock without
                 // flash wear, and flash only needs settings that changed.
-                if self.storage.has_unsaved(now_ms) && self.save_deferred(true, now_ms) {
+                if self.storage.has_unsaved(now_ms)
+                    && !self.update.on_trial()
+                    && self.save_deferred(true, now_ms)
+                {
                     outcome.flash_committed = true;
                 }
                 let retention = SleepRetention {

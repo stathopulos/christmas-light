@@ -18,11 +18,12 @@ use bulb_core::{
 use bulb_fw_core::clock::{ClockNote, KeptClock};
 use bulb_fw_core::{
     decode_and_verify_spi_waveform, BoardHal, CrashRecord, DecodedWaveform, HalError, ResetReason,
-    SleepMode, SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
+    SleepMode, SleepRetention, UpdateHal, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::nor_flash::VirtualNorFlash;
+use crate::update_flash::VirtualUpdateFlash;
 
 /// Period of the 136 kHz slow clock in microseconds with 19 fractional bits, as the chip measures it.
 const SLOW_CLOCK_PERIOD: u32 = 3_855_058;
@@ -164,6 +165,8 @@ pub struct VirtualPcbHal {
     pub rtc_crash: Option<CrashRecord>,
     // Flash
     flash: VirtualNorFlash,
+    /// App slots, boot selection and owner.
+    pub updates: VirtualUpdateFlash,
     // Counters & violations
     pub watchdog_feeds: u32,
     pub reboot_count: u32,
@@ -221,6 +224,7 @@ impl VirtualPcbHal {
             rtc_retention: None,
             rtc_crash: None,
             flash,
+            updates: VirtualUpdateFlash::default(),
             watchdog_feeds: 0,
             reboot_count: 0,
             violations: Vec::new(),
@@ -641,6 +645,10 @@ impl BoardHal for VirtualPcbHal {
 
     fn request_reboot(&mut self) {
         self.reboot_count = self.reboot_count.saturating_add(1);
+    }
+
+    fn update_hal(&mut self) -> Option<&mut dyn UpdateHal> {
+        Some(&mut self.updates)
     }
 }
 

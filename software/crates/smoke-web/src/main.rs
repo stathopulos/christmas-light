@@ -154,7 +154,7 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     // Offsets from partitions.csv.
     const NVS: usize = 0x9000;
     const APP: usize = 0x10000;
-    const SETTINGS: usize = 0x3f0000;
+    const BOOT_SELECTION: std::ops::Range<usize> = 0x3d0000..0x3d2000;
     const FLASH_SIZE: usize = 4 << 20;
     const OLD: u8 = 0x5a;
 
@@ -203,7 +203,11 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     if written[..NVS] != image[..NVS] || written[APP..image.len()] != image[APP..] {
         return Err("the flash does not match firmware.bin".into());
     }
-    if [&written[NVS..APP], &written[SETTINGS..]]
+    if written[BOOT_SELECTION].iter().any(|&byte| byte != 0xff) {
+        return Err("the bulb would still start an earlier Bluetooth update".into());
+    }
+    // The settings and the owner come after the boot selection.
+    if [&written[NVS..APP], &written[BOOT_SELECTION.end..]]
         .concat()
         .iter()
         .any(|&byte| byte != OLD)

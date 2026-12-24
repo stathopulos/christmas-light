@@ -3,7 +3,7 @@
 //! Runs `llvm-size -A` on a compiled `riscv32imc-unknown-none-elf`
 //! binary and verifies:
 //! 1. `.flash.appdesc` ESP-IDF application descriptor exists (256 bytes)
-//! 2. Flash code + rodata fits comfortably in our 3.875 MiB `factory` partition (`0x3E0000`)
+//! 2. Flash code + rodata fits comfortably in a 1.875 MiB app slot (`0x1E0000`)
 //! 3. IRAM + static DRAM + reclaimed heap leaves >= 64 KiB free stack/headroom in 400 KiB SRAM
 
 use std::path::Path;
@@ -14,10 +14,10 @@ use serde_json::json;
 
 use crate::report::{TestCaseResult, TestReport};
 
-/// `factory` app partition size from `firmware/bulb-fw-esp32c3/partitions.csv` (3.875 MiB).
-const FACTORY_PARTITION_BYTES: u64 = 0x3E_0000;
+/// Size of an app slot in `firmware/bulb-fw-esp32c3/partitions.csv` (1.875 MiB).
+const APP_SLOT_BYTES: u64 = 0x1E_0000;
 /// Maximum allowed flash utilization (80% leaves generous room for future features).
-const MAX_FLASH_BYTES: u64 = (FACTORY_PARTITION_BYTES * 80) / 100;
+const MAX_FLASH_BYTES: u64 = (APP_SLOT_BYTES * 80) / 100;
 /// Minimum free stack/RAM headroom required for Embassy + BLE tasks.
 const MIN_STACK_HEADROOM_BYTES: u64 = 64 * 1024;
 
@@ -157,7 +157,7 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
     } = read_sections(elf_path)?;
 
     let flash_total = appdesc + text + rodata + rwtext + data;
-    let flash_pct = (flash_total as f64 / FACTORY_PARTITION_BYTES as f64) * 100.0;
+    let flash_pct = (flash_total as f64 / APP_SLOT_BYTES as f64) * 100.0;
     let dur = t0.elapsed().as_millis() as u64;
 
     let cases = vec![
@@ -171,11 +171,11 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
         },
         TestCaseResult {
             id: "ELF-02".into(),
-            name: "Flash partition budget (< 80% of 3.875 MiB)".into(),
+            name: "App slot budget (< 80% of 1.875 MiB)".into(),
             passed: flash_total > 0 && flash_total <= MAX_FLASH_BYTES,
             duration_ms: dur,
             detail: format!(
-                "{flash_total} B (.text={text} B, .rodata={rodata} B, .rwtext={rwtext} B, .data={data} B) = {flash_pct:.2}% of factory partition"
+                "{flash_total} B (.text={text} B, .rodata={rodata} B, .rwtext={rwtext} B, .data={data} B) = {flash_pct:.2}% of an app slot"
             ),
             metrics: Some(json!({
                 "flash_total_bytes": flash_total,

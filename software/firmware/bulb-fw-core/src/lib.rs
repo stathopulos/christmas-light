@@ -25,6 +25,7 @@ pub mod runtime;
 pub mod sk6812;
 pub mod standby;
 pub mod storage;
+pub mod update;
 
 pub use adc::{BatteryMonitor, BatteryReading, ADC_SAMPLE_INTERVAL_MS};
 pub use ble::{
@@ -62,3 +63,4 @@ pub use storage::{
     crc32, PersistedConfig, StorageManager, StorageStats, MIN_STORAGE_BYTES, RECORD_SIZE,
     SAVE_DEBOUNCE_MS, SLOTS_PER_SECTOR,
 };
+pub use update::{UpdateArea, UpdateHal, UpdateLink};

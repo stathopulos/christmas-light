@@ -1,7 +1,9 @@
 //! `bulb` — CLI, line-oriented REPL, ANSI terminal visualizer, and local Virtual Bulb Hub
 //! for the Rechargeable RGB Christmas Bulb.
 
+mod owner;
 mod sim_server;
+mod update;
 mod watch;
 
 use std::io::{self, IsTerminal, Write};
@@ -121,6 +123,27 @@ enum Commands {
         /// TCP port to listen on.
         #[arg(long, default_value_t = 9753)]
         port: u16,
+    },
+
+    /// Decide who can update a bulb over Bluetooth. Needs the bulb on a USB cable.
+    Owner {
+        #[command(subcommand)]
+        command: owner::OwnerCommand,
+        /// Serial port of the bulb, if more than one board is connected.
+        #[arg(long, global = true)]
+        port: Option<String>,
+    },
+
+    /// Install firmware on a bulb that you own, with `--transport ble` or over USB.
+    Update {
+        #[command(flatten)]
+        args: update::UpdateArgs,
+        /// Send the update over USB, to try it without Bluetooth.
+        #[arg(long)]
+        usb: bool,
+        /// Serial port of the bulb. Implies `--usb`.
+        #[arg(long)]
+        port: Option<String>,
     },
 
     // --- Convenient top-level text command aliases ---
@@ -285,6 +308,27 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             let _ = controller.disconnect().await;
             return res;
         }
+        Commands::Owner { command, port } => {
+            print_done(&owner::run(command, port.as_deref())?, cli.json);
+            return Ok(());
+        }
+        Commands::Update { args, usb, port } => {
+            let target = match cli.transport {
+                _ if *usb || port.is_some() => update::Target::Usb(port.clone()),
+                #[cfg(feature = "ble")]
+                TransportArg::Ble => update::Target::Bluetooth {
+                    device: cli.device.clone(),
+                    timeout: Duration::from_secs(cli.ble_timeout.unwrap_or(5)),
+                },
+                _ => {
+                    return Err(BulbError::Command(
+                        "only a real bulb takes updates. Add --transport ble or --usb".into(),
+                    ))
+                }
+            };
+            print_done(&update::run(args, target).await?, cli.json);
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -305,6 +349,14 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         println!("{}", result.message);
     }
     Ok(())
+}
+
+fn print_done(message: &str, json_mode: bool) {
+    if json_mode {
+        println!("{}", json!({ "ok": true, "message": message }));
+    } else {
+        println!("{message}");
+    }
 }
 
 async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbController, BulbError> {
@@ -397,6 +449,8 @@ fn command_to_text_line(cmd: &Commands) -> Option<String> {
         Commands::Devices { .. }
         | Commands::Repl
         | Commands::Watch { .. }
+        | Commands::Owner { .. }
+        | Commands::Update { .. }
         | Commands::SimServer { .. } => return None,
     })
 }

@@ -12,7 +12,7 @@ use bulb_core::hardware::pins;
 use bulb_fw_core::clock::{ClockNote, KeptClock};
 use bulb_fw_core::{
     corrected_slow_clock_period, BoardHal, CrashRecord, HalError, MemoryStats, ResetReason,
-    SleepMode, SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES,
+    SleepMode, SleepRetention, UpdateHal, WakeEvent, SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES,
     WAKE_INTERVAL_MS,
 };
 #[cfg(not(feature = "qemu"))]
@@ -71,6 +71,16 @@ enum VbattPin<'d> {
 #[cfg(not(feature = "qemu"))]
 type VbattIo<'d> = Io<'d, { pins::VBATT_ADC }>;
 
+/// Start the hardware watchdog on TIMG1 so field hangs auto-recover.
+///
+/// The bootloader leaves its own watchdog running and `esp_hal::init` stops it. Call this right
+/// after, so that new firmware which hangs while starting up still gets replaced by the old one.
+pub fn start_watchdog(timg1: TIMG1<'_>) -> Wdt<TIMG1<'_>> {
+    let mut wdt = TimerGroup::new(timg1).wdt;
+    crash::arm_watchdog(&mut wdt);
+    wdt
+}
+
 /// Physical Rev A ESP32-C3 hardware bundle implementing [`bulb_fw_core::BoardHal`].
 pub struct Esp32C3Board<'d> {
     boost_en: Output<'d>,
@@ -109,7 +119,7 @@ impl<'d> Esp32C3Board<'d> {
         flash_periph: FLASH<'d>,
         lpwr: LPWR<'d>,
         rtc_timer: RTC_TIMER<'d>,
-        timg1: TIMG1<'d>,
+        wdt: Wdt<TIMG1<'d>>,
     ) -> Self {
         let boot_reason = map_reset_reason();
 
@@ -156,11 +166,6 @@ impl<'d> Esp32C3Board<'d> {
         let low_power = LowPower::new(lpwr);
         let rtc = Rtc::new(rtc_timer);
 
-        // Hardware watchdog on TIMG1 so field hangs auto-recover
-        let timg1 = TimerGroup::new(timg1);
-        let mut wdt = timg1.wdt;
-        crash::arm_watchdog(&mut wdt);
-
         // Sample the raw SOF interrupt flag before clearing so an already-enumerated USB host
         // is detected immediately on boot.
         let mut usb_sof = UsbSofTracker::new();
@@ -193,7 +198,7 @@ impl<'d> Esp32C3Board<'d> {
         flash_periph: FLASH<'d>,
         lpwr: LPWR<'d>,
         rtc_timer: RTC_TIMER<'d>,
-        timg1: TIMG1<'d>,
+        wdt: Wdt<TIMG1<'d>>,
     ) -> Self {
         let boot_reason = map_reset_reason();
         let boost_en = Output::new(boost_en, Level::Low, OutputConfig::default());
@@ -201,10 +206,6 @@ impl<'d> Esp32C3Board<'d> {
         let flash = EspFlashStore::new(flash_periph);
         let low_power = LowPower::new(lpwr);
         let rtc = Rtc::new(rtc_timer);
-
-        let timg1 = TimerGroup::new(timg1);
-        let mut wdt = timg1.wdt;
-        crash::arm_watchdog(&mut wdt);
 
         Self {
             boost_en,
@@ -358,7 +359,8 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     }
 
     fn is_button_pressed(&self) -> bool {
-        self.button_sw1.is_low()
+        // QEMU reads the pin as low. After 8 seconds that would be a factory reset.
+        cfg!(not(feature = "qemu")) && self.button_sw1.is_low()
     }
 
     fn is_usb_connected(&self) -> bool {
@@ -515,6 +517,10 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
     fn request_reboot(&mut self) {
         self.boost_en.set_low();
         software_reset();
+    }
+
+    fn update_hal(&mut self) -> Option<&mut dyn UpdateHal> {
+        self.flash.updates.is_some().then_some(&mut self.flash)
     }
 }
 

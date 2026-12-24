@@ -16,6 +16,7 @@ use bulb_core::{estimate_led_current_ma, index_to_designator, index_to_xy, Rgbw,
 use crate::hal::{BoardHal, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A};
 use crate::power::BoostOverride;
 use crate::runtime::{FirmwareApp, TestLedMode};
+use crate::update;
 
 /// Fixed-capacity line buffer for incoming USB Serial/JTAG characters (no_std, zero alloc).
 pub struct LineBuffer<const N: usize = 256> {
@@ -160,6 +161,12 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
             }
         };
     }
+    if head.eq_ignore_ascii_case("owner") {
+        return update::console::owner(app, parts, out);
+    }
+    if head.eq_ignore_ascii_case("update") {
+        return update::console::update(app, parts, now_ms, out);
+    }
     if head.eq_ignore_ascii_case("fwhelp") {
         write_hw_help(out);
         return true;
@@ -226,6 +233,14 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
         "  diag selfcheck                   - Machine-readable JSON firmware/HW self-check"
     );
     let _ = writeln!(out, "  diag state                       - Machine-readable JSON state + telemetry + pin snapshot");
+    let _ = writeln!(
+        out,
+        "  owner [claim <key> [replace]|release] - Who may update this bulb over Bluetooth"
+    );
+    let _ = writeln!(
+        out,
+        "  update [hex]                    - Firmware update status, or one update message"
+    );
     let _ = writeln!(
         out,
         "  reboot                          - Flush flash cleanly and reset ESP32-C3"
