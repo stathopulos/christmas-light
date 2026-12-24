@@ -10,8 +10,8 @@
 
 use bulb_core::hardware::pins;
 use bulb_fw_core::{
-    BoardHal, HalError, MemoryStats, ResetReason, SleepMode, SleepRetention, WakeEvent,
-    SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES,
+    corrected_slow_clock_period, BoardHal, HalError, MemoryStats, ResetReason, SleepMode,
+    SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES, WAKE_INTERVAL_MS,
 };
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::{UsbSofTracker, SK6812_SPI_HZ};
@@ -22,9 +22,11 @@ use esp_hal::analog::adc::{
 use esp_hal::gpio::{Event, Input, InputConfig, Level, Output, OutputConfig, Pull};
 #[cfg(not(feature = "qemu"))]
 use esp_hal::peripherals::{ADC1, DMA_CH0, SPI2, USB_DEVICE};
-use esp_hal::peripherals::{FLASH, LPWR, TIMG1};
+use esp_hal::peripherals::{FLASH, LPWR, RTC_TIMER, TIMG1};
 use esp_hal::rtc_cntl::sleep::{LightSleep, LowPower, RtcSleepConfig};
-use esp_hal::rtc_cntl::{reset_reason, wakeup_cause, SocResetReason, WakeLock, WakeupSource};
+use esp_hal::rtc_cntl::{
+    reset_reason, wakeup_cause, Rtc, RwdtStage, SocResetReason, WakeLock, WakeupSource,
+};
 #[cfg(not(feature = "qemu"))]
 use esp_hal::spi::master::{Config as SpiConfig, Spi, SpiDma};
 #[cfg(not(feature = "qemu"))]
@@ -43,6 +45,8 @@ use crate::stack;
 
 /// Hardware watchdog timeout (seconds). Main loop feeds at ~60 Hz.
 const WDT_TIMEOUT_SECS: u64 = 10;
+/// Long enough to compare the slow clock with the crystal to 0.01%.
+const SLOW_CLOCK_MEASUREMENT: Duration = Duration::from_millis(100);
 /// Fallback deep-sleep RTC timer (24 h) so `LowPower::sleep_deep` always has a valid wakeup source.
 const DEEP_SLEEP_FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -74,6 +78,10 @@ pub struct Esp32C3Board<'d> {
     led_spi: SpiDma<'d, Blocking>,
     flash: EspFlashStore<'d>,
     low_power: LowPower<'d>,
+    /// Counts on the slow clock, also during light sleep.
+    rtc: Rtc<'d>,
+    /// Crystal and slow clock time at the last wake, until [`Self::correct_slow_clock`] used them.
+    woke_at: Option<(Instant, Duration)>,
     wdt: Wdt<TIMG1<'d>>,
     boot_reason: ResetReason,
     #[cfg(not(feature = "qemu"))]
@@ -94,6 +102,7 @@ impl<'d> Esp32C3Board<'d> {
         dma_ch0: DMA_CH0<'d>,
         flash_periph: FLASH<'d>,
         lpwr: LPWR<'d>,
+        rtc_timer: RTC_TIMER<'d>,
         timg1: TIMG1<'d>,
     ) -> Self {
         let boot_reason = map_reset_reason();
@@ -139,6 +148,7 @@ impl<'d> Esp32C3Board<'d> {
 
         // Low-power sleep controller
         let low_power = LowPower::new(lpwr);
+        let rtc = Rtc::new(rtc_timer);
 
         // Hardware watchdog on TIMG1 so field hangs auto-recover
         let timg1 = TimerGroup::new(timg1);
@@ -160,6 +170,8 @@ impl<'d> Esp32C3Board<'d> {
             led_spi,
             flash,
             low_power,
+            woke_at: None,
+            rtc,
             wdt,
             boot_reason,
             usb_sof,
@@ -175,6 +187,7 @@ impl<'d> Esp32C3Board<'d> {
         button_sw1: Io<'d, { pins::BUTTON_SW1 }>,
         flash_periph: FLASH<'d>,
         lpwr: LPWR<'d>,
+        rtc_timer: RTC_TIMER<'d>,
         timg1: TIMG1<'d>,
     ) -> Self {
         let boot_reason = map_reset_reason();
@@ -182,6 +195,7 @@ impl<'d> Esp32C3Board<'d> {
         let button_sw1 = Input::new(button_sw1, InputConfig::default().with_pull(Pull::Up));
         let flash = EspFlashStore::new(flash_periph);
         let low_power = LowPower::new(lpwr);
+        let rtc = Rtc::new(rtc_timer);
 
         let timg1 = TimerGroup::new(timg1);
         let mut wdt = timg1.wdt;
@@ -194,8 +208,31 @@ impl<'d> Esp32C3Board<'d> {
             button_sw1,
             flash,
             low_power,
+            woke_at: None,
+            rtc,
             wdt,
             boot_reason,
+        }
+    }
+
+    /// The slow clock times light sleep, and `esp-hal` compares it with the crystal only at boot. Do
+    /// that again right after each wake. Its speed changes as soon as the chip warms up.
+    fn correct_slow_clock(&mut self) {
+        let Some((instant, slow)) = self
+            .woke_at
+            .take_if(|(instant, _)| instant.elapsed() >= SLOW_CLOCK_MEASUREMENT)
+        else {
+            return;
+        };
+        // `esp-hal` keeps the period in this register, as the ROM and ESP-IDF do.
+        let period = LPWR::regs().store1();
+        if let Some(corrected) = corrected_slow_clock_period(
+            period.read().bits(),
+            instant.elapsed().as_micros(),
+            (self.rtc.time_since_power_up() - slow).as_micros(),
+        ) {
+            // SAFETY: The register only holds this number.
+            period.write(|w| unsafe { w.bits(corrected) });
         }
     }
 
@@ -325,6 +362,7 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
         #[cfg(not(feature = "qemu"))]
         self.poll_usb_sof();
         self.wdt.feed();
+        self.correct_slow_clock();
     }
 
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
@@ -333,32 +371,27 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
         self.boost_state = false;
 
         match mode {
-            SleepMode::Light {
-                wake_on_button,
-                wake_after_ms,
-            } => {
+            SleepMode::Light { wake_after_ms } => {
                 // `LowPower::sleep_light()` ignores `WakeLock` and would power down PLL/XTAL out
-                // from under active `esp-radio` BLE or USB Serial/JTAG. Stay in responsive Embassy
-                // idle whenever a hardware wake lock is held.
+                // from under active `esp-radio` BLE or USB Serial/JTAG. Their tasks stop them soon
+                // after the firmware asks, and the main loop tries again.
                 if WakeLock::is_active() {
                     return WakeEvent::BleOrConsole;
                 }
 
+                let duration =
+                    Duration::from_millis(wake_after_ms.unwrap_or(WAKE_INTERVAL_MS).max(50));
+                // The main watchdog stops in light sleep and could reset the chip on the way. The RTC
+                // watchdog pauses instead, and catches a hang while the chip wakes up.
                 self.wdt.disable();
-                if wake_on_button {
-                    // GPIO9 is a digital pad on ESP32-C3 (not an RTC pad); listening on LowLevel
-                    // arms the digital light-sleep wakeup path cleanly.
-                    self.button_sw1.listen(Event::LowLevel);
-                } else {
-                    self.button_sw1.unlisten();
-                }
-
-                if let Some(ms) = wake_after_ms {
-                    let deadline = Instant::now() + Duration::from_millis(ms.max(50));
-                    self.low_power.set_wakeup_deadline(deadline);
-                } else {
-                    self.low_power.clear_wakeup_deadline();
-                }
+                let rwdt = &mut self.rtc.rwdt;
+                rwdt.set_timeout(RwdtStage::Stage0, Duration::from_secs(WDT_TIMEOUT_SECS));
+                rwdt.enable();
+                // GPIO9 is a digital pad on ESP32-C3 (not an RTC pad); listening on LowLevel
+                // arms the digital light-sleep wakeup path cleanly.
+                self.button_sw1.listen(Event::LowLevel);
+                self.low_power
+                    .set_wakeup_deadline(Instant::now() + duration);
 
                 let sleep_result = self.low_power.sleep_light(RtcSleepConfig::default());
                 self.button_sw1.unlisten();
@@ -366,12 +399,14 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
 
                 self.wdt.enable();
                 self.wdt.feed();
+                self.rtc.rwdt.disable();
+                self.woke_at = Some((Instant::now(), self.rtc.time_since_power_up()));
 
                 if matches!(sleep_result, LightSleep::Refused) {
                     return WakeEvent::BleOrConsole;
                 }
 
-                if wake_on_button && (self.button_sw1.caused_wakeup() || self.button_sw1.is_low()) {
+                if self.button_sw1.caused_wakeup() || self.button_sw1.is_low() {
                     WakeEvent::Button
                 } else {
                     WakeEvent::Timer
@@ -437,6 +472,7 @@ fn map_reset_reason() -> ResetReason {
             | SocResetReason::Cpu0Mwdt0
             | SocResetReason::Cpu0Mwdt1
             | SocResetReason::Cpu0RtcWdt
+            | SocResetReason::SysRtcWdt
             | SocResetReason::SysSuperWdt,
         ) => ResetReason::Watchdog,
         Some(SocResetReason::SysBrownOut) => ResetReason::Brownout,

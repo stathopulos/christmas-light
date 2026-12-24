@@ -21,6 +21,16 @@ use serde_json::json;
 
 use crate::watch::WatchOptions;
 
+/// Longer than the 35 seconds between the times a bulb that is off or asleep can be found.
+#[cfg(feature = "ble")]
+const BLE_CONNECT_SECS: u64 = 40;
+/// An awake bulb is found sooner than this.
+#[cfg(feature = "ble")]
+const BLE_HINT_AFTER: Duration = Duration::from_secs(4);
+#[cfg(feature = "ble")]
+const BLE_HINT: &str = "A bulb that is off or asleep can take 35 seconds to show up. \
+                        Press its button to skip the wait.";
+
 /// Selectable transport backend for the `bulb` CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum TransportArg {
@@ -53,7 +63,8 @@ struct Cli {
     #[arg(long, global = true, default_value = "ws://127.0.0.1:9753/ws")]
     ws_url: String,
 
-    /// Seconds per BLE scan and connection setup (default 5, or 4 for devices).
+    /// Seconds per BLE scan and connection setup (default 40, or 4 for devices). Ends as soon as the
+    /// bulb is found, but one that is off or asleep only shows up for 5 seconds in every 35.
     #[cfg(feature = "ble")]
     #[arg(long, global = true)]
     ble_timeout: Option<u64>,
@@ -235,6 +246,10 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                 TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
             };
             print_devices(&devices, cli.json)?;
+            #[cfg(feature = "ble")]
+            if matches!(cli.transport, TransportArg::Ble) && devices.is_empty() && !cli.json {
+                println!("{BLE_HINT} To wait that long, add --timeout {BLE_CONNECT_SECS}.");
+            }
             return Ok(());
         }
         Commands::Repl => {
@@ -300,8 +315,15 @@ async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbControlle
         }
         #[cfg(feature = "ble")]
         TransportArg::Ble => {
-            let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(5));
-            let t = connect_ble(cli.device.as_deref(), timeout).await?;
+            let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(BLE_CONNECT_SECS));
+            let mut connecting = std::pin::pin!(connect_ble(cli.device.as_deref(), timeout));
+            let t = tokio::select! {
+                res = &mut connecting => res?,
+                () = tokio::time::sleep(BLE_HINT_AFTER), if !cli.json => {
+                    eprintln!("Still looking. {BLE_HINT}");
+                    connecting.await?
+                }
+            };
             Box::new(t)
         }
         TransportArg::Ws => {

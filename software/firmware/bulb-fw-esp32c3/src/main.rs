@@ -21,11 +21,13 @@ mod usb_console;
 #[cfg(not(feature = "qemu"))]
 use bulb_core::hardware::pins;
 #[cfg(not(feature = "qemu"))]
-use bulb_fw_core::ble_gatt::{run_ble_peripheral, signal_advertising, AdvertisingSignal};
-use bulb_fw_core::FirmwareApp;
+use bulb_fw_core::ble_gatt::{run_ble_peripheral, signal_advertising, AdvertisingSignal, Radio};
+use bulb_fw_core::{FirmwareApp, WakeEvent};
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+#[cfg(not(feature = "qemu"))]
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
@@ -34,8 +36,6 @@ use esp_hal::efuse::{interface_mac_address, InterfaceMacAddress};
 use esp_hal::timer::timg::TimerGroup;
 #[cfg(feature = "qemu")]
 use esp_hal::uart::{Config as UartConfig, RxConfig, Uart};
-#[cfg(not(feature = "qemu"))]
-use esp_hal::usb::usb_serial_jtag::{Config as UsbConfig, UsbSerialJtag};
 #[cfg(not(feature = "qemu"))]
 use esp_radio::ble::controller::BleConnector;
 use static_cell::StaticCell;
@@ -59,9 +59,14 @@ pub type SharedApp = Mutex<CriticalSectionRawMutex, FirmwareApp<Esp32C3Board<'st
 
 static SHARED_APP: StaticCell<SharedApp> = StaticCell::new();
 
-/// Wakes the BLE peripheral task when advertising should pause, resume, or refresh its local name.
+/// Wakes the BLE peripheral task when the radio should start or stop, or advertising should pause,
+/// resume, or refresh its local name.
 #[cfg(not(feature = "qemu"))]
 static BLE_ADV_CTRL: AdvertisingSignal = AdvertisingSignal::new();
+
+/// Wakes the USB console task when the console should start or stop.
+#[cfg(not(feature = "qemu"))]
+pub static CONSOLE_CTRL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
@@ -91,6 +96,7 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.DMA_CH0,
         peripherals.FLASH,
         peripherals.LPWR,
+        peripherals.RTC_TIMER,
         peripherals.TIMG1,
     );
     #[cfg(feature = "qemu")]
@@ -99,6 +105,7 @@ async fn main(spawner: Spawner) -> ! {
         peripherals.GPIO9,
         peripherals.FLASH,
         peripherals.LPWR,
+        peripherals.RTC_TIMER,
         peripherals.TIMG1,
     );
 
@@ -129,13 +136,10 @@ async fn main(spawner: Spawner) -> ! {
         // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for test
         let usb_dp: Io<'_, { pins::USB_DP }> = peripherals.GPIO19;
         let usb_dm: Io<'_, { pins::USB_DM }> = peripherals.GPIO18;
-        if let Ok(usb) =
-            UsbSerialJtag::new(peripherals.USB_DEVICE, usb_dp, usb_dm, UsbConfig::default())
+        if let Ok(token) =
+            usb_console::usb_console_task(peripherals.USB_DEVICE, usb_dp, usb_dm, app)
         {
-            let (rx, tx) = usb.into_async().split();
-            if let Ok(token) = usb_console::usb_console_task(rx, tx, app) {
-                spawner.spawn(token);
-            }
+            spawner.spawn(token);
         }
 
         // 7. Launch 60 Hz core firmware loop (patterns, SPI2-DMA SK6812, ADC, SW1, boost, flash, sleep)
@@ -150,36 +154,54 @@ async fn main(spawner: Spawner) -> ! {
         bd_addr[5] |= 0xC0; // Static random address requires top 2 MSB bits of OUI byte set
 
         // 9. Start ESP32-C3 BLE 5.0 controller + trouble-host GATT peripheral server
-        let connector =
-            BleConnector::new(peripherals.BT, Default::default()).expect("BLE controller init");
-        run_ble_peripheral(connector, app, &BLE_ADV_CTRL, bd_addr).await
+        run_ble_peripheral(EspRadio(peripherals.BT), app, &BLE_ADV_CTRL, bd_addr).await
+    }
+}
+
+#[cfg(not(feature = "qemu"))]
+struct EspRadio(esp_hal::peripherals::BT<'static>);
+
+#[cfg(not(feature = "qemu"))]
+impl Radio for EspRadio {
+    type Controller<'a> = BleConnector<'a>;
+
+    fn start(&mut self) -> BleConnector<'_> {
+        BleConnector::new(self.0.reborrow(), Default::default()).expect("BLE controller init")
     }
 }
 
 #[embassy_executor::task]
 async fn firmware_loop_task(app: &'static SharedApp) -> ! {
     #[cfg(not(feature = "qemu"))]
-    let mut last_should_adv = true;
+    let mut last_radio = (true, true);
     let mut due = Instant::now();
 
     loop {
         let now_ms = Instant::now().as_millis();
-        let interval_ms = {
+        let (interval_ms, slept) = {
             let mut guard = app.lock().await;
             let outcome = guard.step(now_ms);
             if outcome.led_frame_sent {
                 guard.record_frame_time(due.elapsed().as_micros());
             }
             #[cfg(not(feature = "qemu"))]
-            signal_advertising(
-                &guard,
-                &outcome,
-                now_ms,
-                &mut last_should_adv,
-                &BLE_ADV_CTRL,
+            {
+                if guard.drivers_wanted() != last_radio.0 {
+                    CONSOLE_CTRL.signal(());
+                }
+                signal_advertising(&guard, &outcome, &mut last_radio, &BLE_ADV_CTRL);
+            }
+            let slept = matches!(
+                outcome.wake_event,
+                Some(WakeEvent::Button | WakeEvent::Timer)
             );
-            guard.step_interval_ms()
+            (guard.step_interval_ms(), slept)
         };
+        if slept {
+            // The timer of the scheduler stood still during light sleep, and a new deadline only
+            // replaces an earlier one. This one is earlier than any, so everything overdue runs now.
+            Timer::at(Instant::MIN).await;
+        }
         due = Instant::now() + Duration::from_millis(interval_ms);
         Timer::at(due).await;
     }

@@ -13,9 +13,7 @@
 use bulb_core::hardware::{pins, MAX_POWER_LIMIT_MA};
 use bulb_core::{estimate_led_current_ma, index_to_designator, index_to_xy, Rgbw, LED_COUNT};
 
-use crate::hal::{
-    BoardHal, SleepMode, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
-};
+use crate::hal::{BoardHal, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A};
 use crate::power::BoostOverride;
 use crate::runtime::{FirmwareApp, TestLedMode};
 
@@ -602,14 +600,17 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
     let sub = parts.next().unwrap_or("status");
     if sub.eq_ignore_ascii_case("status") {
         let mode = app.planned_sleep_mode();
+        let (light_sleeps, light_sleep_ms) = app.light_sleep_stats();
         let _ = writeln!(
             out,
-            "OK is_sleeping={} planned={:?} wake_on_btn={} ble_wake_s={} low_batt_mv={}",
+            "OK is_sleeping={} planned={:?} wake_on_btn={} ble_wake_s={} low_batt_mv={} light_sleeps={} asleep_s={}",
             app.is_sleeping(),
             mode,
             app.state().sleep.wake_on_button,
             app.state().sleep.ble_wake_interval_secs,
-            app.state().sleep.low_battery_mv
+            app.state().sleep.low_battery_mv,
+            light_sleeps,
+            light_sleep_ms / 1000
         );
         true
     } else if sub.eq_ignore_ascii_case("light") {
@@ -617,29 +618,17 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
             .next()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5)
-            .clamp(1, 3600);
-        app.schedule_test_sleep(
-            SleepMode::Light {
-                wake_on_button: true,
-                wake_after_ms: Some(secs * 1000),
-            },
-            now_ms,
-        );
-        let _ = writeln!(out, "OK sleep_scheduled=light wake_s={secs}");
+            .clamp(1, 86_400);
+        app.test_light_sleep(secs * 1000, now_ms);
+        let _ = writeln!(out, "OK sleep_scheduled=light ignore_usb_s={secs}");
         true
     } else if sub.eq_ignore_ascii_case("deep") {
         let secs = parts
             .next()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5)
-            .clamp(1, 3600);
-        app.schedule_test_sleep(
-            SleepMode::Deep {
-                wake_after_ms: Some(secs * 1000),
-                low_battery_cutoff: false,
-            },
-            now_ms,
-        );
+            .clamp(1, 86_400);
+        app.test_deep_sleep(secs * 1000, now_ms);
         let _ = writeln!(out, "OK sleep_scheduled=deep wake_s={secs}");
         true
     } else {

@@ -3,34 +3,103 @@
 //! Because `RXD0`/`TXD0` are unconnected on the Rev A PCB, native USB Serial/JTAG is the
 //! sole wired flashing, and diagnostic interface. Plugging in USB-C immediately
 //! gives full access to `hw ...`, `diag ...`, and every shared `bulb_core::text_cmd` command.
+//!
+//! The driver prevents light sleep, so a sleeping bulb disconnects it and looks for a computer from
+//! time to time. See `bulb_fw_core::standby`.
 
+use bulb_core::hardware::pins;
 use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
+use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
-use esp_hal::usb::usb_serial_jtag::{UsbSerialJtagRx, UsbSerialJtagTx};
+use esp_hal::peripherals::{IO_MUX, USB_DEVICE};
+use esp_hal::usb::usb_serial_jtag::{Config, UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx};
 use esp_hal::Async;
 
-use crate::{SharedApp, BLE_ADV_CTRL};
+use crate::pads::Io;
+use crate::{SharedApp, BLE_ADV_CTRL, CONSOLE_CTRL};
 
-/// Async Embassy task serving line-oriented console I/O over native USB Serial/JTAG.
+/// Async Embassy task that runs the console over native USB Serial/JTAG whenever the firmware wants it.
 #[embassy_executor::task]
 pub async fn usb_console_task(
-    mut rx: UsbSerialJtagRx<'static, Async>,
-    mut tx: UsbSerialJtagTx<'static, Async>,
+    mut usb: USB_DEVICE<'static>,
+    mut dp: Io<'static, { pins::USB_DP }>,
+    mut dm: Io<'static, { pins::USB_DM }>,
     app: &'static SharedApp,
-) -> ! {
+) {
+    let mut first = true;
+    loop {
+        let Ok(driver) = UsbSerialJtag::new(
+            usb.reborrow(),
+            dp.reborrow(),
+            dm.reborrow(),
+            Config::default(),
+        ) else {
+            return;
+        };
+        let (mut rx, mut tx) = driver.into_async().split();
+        if core::mem::take(&mut first) {
+            // Send an initial non-blocking boot banner if a host terminal is already listening.
+            let _ = write_with_timeout(
+                &mut tx,
+                b"\r\n[christmas-bulb] ESP32-C3 Rev A ready (type 'fwhelp' or 'diag selfcheck')\r\n",
+            )
+            .await;
+        }
+        serve(&mut rx, &mut tx, app).await;
+        disconnect();
+        // Dropping both halves releases their wake locks.
+        drop((rx, tx));
+
+        while !wanted(app).await {
+            CONSOLE_CTRL.wait().await;
+        }
+    }
+}
+
+async fn wanted(app: &'static SharedApp) -> bool {
+    let guard = app.lock().await;
+    CONSOLE_CTRL.reset();
+    guard.drivers_wanted()
+}
+
+/// Make the bulb look unplugged. A computer that is plugged in during a sleep would otherwise find a
+/// device that doesn't answer. It looks at the pull-ups, which both the controller and the pads have.
+fn disconnect() {
+    let conf0 = USB_DEVICE::regs().conf0();
+    conf0.modify(|_, w| {
+        w.pad_pull_override().set_bit();
+        w.dp_pullup().clear_bit();
+        w.dm_pullup().clear_bit()
+    });
+    for pad in [pins::USB_DM, pins::USB_DP] {
+        IO_MUX::regs()
+            .gpio(pad.into())
+            .modify(|_, w| w.fun_wpu().clear_bit());
+    }
+    conf0.modify(|_, w| w.usb_pad_enable().clear_bit());
+}
+
+/// Serve line-oriented console I/O until the firmware no longer wants the console.
+async fn serve(
+    rx: &mut UsbSerialJtagRx<'_, Async>,
+    tx: &mut UsbSerialJtagTx<'_, Async>,
+    app: &'static SharedApp,
+) {
     let mut line_buf = LineBuffer::<256>::new();
     let mut resp = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
     let mut read_chunk = [0u8; 64];
 
-    // Send an initial non-blocking boot banner if a host terminal is already listening.
-    let _ = write_with_timeout(
-        &mut tx,
-        b"\r\n[christmas-bulb] ESP32-C3 Rev A ready (type 'fwhelp' or 'diag selfcheck')\r\n",
-    )
-    .await;
-
     loop {
-        match rx.read_async(&mut read_chunk).await {
+        let read = match select(rx.read_async(&mut read_chunk), CONSOLE_CTRL.wait()).await {
+            Either::First(read) => read,
+            Either::Second(()) => {
+                if wanted(app).await {
+                    continue;
+                }
+                return;
+            }
+        };
+        match read {
             Ok(0) => {
                 Timer::after(Duration::from_millis(20)).await;
             }
@@ -41,9 +110,9 @@ pub async fn usb_console_task(
                         let now_ms = Instant::now().as_millis();
                         let should_reboot = {
                             let mut guard = app.lock().await;
-                            let prev_adv = guard.should_ble_advertise(now_ms);
+                            let prev_adv = guard.should_ble_advertise();
                             execute_console_line(&mut guard, line, now_ms, &mut resp);
-                            let now_adv = guard.should_ble_advertise(now_ms);
+                            let now_adv = guard.should_ble_advertise();
                             if now_adv != prev_adv
                                 || (now_adv
                                     && !guard.ble_stats().connected
@@ -53,7 +122,7 @@ pub async fn usb_console_task(
                             }
                             guard.reboot_requested()
                         };
-                        let _ = write_with_timeout(&mut tx, resp.as_str().as_bytes()).await;
+                        let _ = write_with_timeout(tx, resp.as_str().as_bytes()).await;
                         if should_reboot {
                             // Give host USB CDC a moment to read "OK rebooting" before resetting.
                             Timer::after(Duration::from_millis(50)).await;
@@ -71,10 +140,7 @@ pub async fn usb_console_task(
 }
 
 /// Write and flush bytes to USB Serial/JTAG with a bounded timeout so unplugged USB never stalls.
-async fn write_with_timeout(
-    tx: &mut UsbSerialJtagTx<'static, Async>,
-    data: &[u8],
-) -> Result<(), ()> {
+async fn write_with_timeout(tx: &mut UsbSerialJtagTx<'_, Async>, data: &[u8]) -> Result<(), ()> {
     if data.is_empty() {
         return Ok(());
     }

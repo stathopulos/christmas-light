@@ -20,7 +20,6 @@ use bulb_core::protocol::{
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
 };
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
-use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -98,45 +97,44 @@ impl<T: Transport> Transport for OneByOne<T> {
     }
 }
 
-/// Signal the BLE peripheral task if this firmware step changed what it should advertise.
-/// `was_allowed` is the caller's record of the last answer and starts out `true`.
+/// Signal the BLE peripheral task if this firmware step changed what the radio should do. `last` is
+/// the caller's record of whether it should run and advertise. It starts out as `(true, true)`.
 pub fn signal_advertising<H: BoardHal>(
     app: &FirmwareApp<H>,
     outcome: &StepOutcome,
-    now_ms: u64,
-    was_allowed: &mut bool,
+    last: &mut (bool, bool),
     adv_ctrl: &AdvertisingSignal,
 ) {
-    let should_adv = app.should_ble_advertise(now_ms);
+    let should_adv = app.should_ble_advertise();
     let connected = app.ble_stats().connected;
-    if should_adv != *was_allowed || (should_adv && !connected && outcome.adv_name_changed) {
-        *was_allowed = should_adv;
+    let radio = (app.drivers_wanted(), should_adv);
+    if radio != *last || (should_adv && !connected && outcome.adv_name_changed) {
+        *last = radio;
         adv_ctrl.signal(());
     }
 }
 
-/// Run the BLE HCI runner + GATT peripheral advertising/connection loop indefinitely.
-pub async fn run_ble_peripheral<T, H>(
-    connector: T,
+/// A Bluetooth controller that can be switched on and off.
+pub trait Radio {
+    type Controller<'a>: Transport<Error: From<ReadHciError<Infallible>>>
+    where
+        Self: 'a;
+
+    /// Switch the controller on. Dropping what this returns switches it off again.
+    fn start(&mut self) -> Self::Controller<'_>;
+}
+
+/// Run the GATT server, and the radio whenever the firmware wants it.
+pub async fn run_ble_peripheral<R: Radio, H: BoardHal>(
+    mut radio: R,
     app: &SharedApp<H>,
     adv_ctrl: &AdvertisingSignal,
     bd_addr_bytes: [u8; 6],
-) -> !
-where
-    T: Transport,
-    T::Error: From<ReadHciError<Infallible>>,
-    H: BoardHal,
-{
-    let controller: ExternalController<_, 20> = ExternalController::new(OneByOne(connector));
-    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
-        HostResources::new();
+) -> ! {
     let address = Address::random(bd_addr_bytes);
-    let stack = trouble_host::new(controller, &mut resources)
-        .set_random_address(address)
-        .build();
-    let mut runner = stack.runner();
-    let mut peripheral = stack.peripheral();
 
+    // The server outlives the radio. `#[gatt_server]` keeps its values in statics that can only be
+    // claimed once, so building it a second time would panic.
     let mut name_store = [0u8; MAX_NAME_LEN];
     let initial_name = {
         let guard = app.lock().await;
@@ -168,6 +166,51 @@ where
     // Seed initial characteristic values from booted FirmwareApp
     sync_server_attributes(&server, &device_name_char, app).await;
 
+    loop {
+        let wanted = {
+            let guard = app.lock().await;
+            adv_ctrl.reset();
+            guard.drivers_wanted()
+        };
+        if !wanted {
+            adv_ctrl.wait().await;
+            continue;
+        }
+        // Dropping the controller on return switches the radio off and releases its wake lock.
+        run_radio(
+            radio.start(),
+            &server,
+            &device_name_char,
+            app,
+            adv_ctrl,
+            address,
+        )
+        .await;
+    }
+}
+
+/// Run the BLE HCI runner + advertising/connection loop until the firmware no longer wants the radio.
+async fn run_radio<T, H>(
+    connector: T,
+    server: &BulbGattServer<'_>,
+    device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
+    app: &SharedApp<H>,
+    adv_ctrl: &AdvertisingSignal,
+    address: Address,
+) where
+    T: Transport,
+    T::Error: From<ReadHciError<Infallible>>,
+    H: BoardHal,
+{
+    let controller: ExternalController<_, 20> = ExternalController::new(OneByOne(connector));
+    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
+        HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources)
+        .set_random_address(address)
+        .build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
+
     let runner_fut = async {
         loop {
             if let Err(err) = runner.run().await {
@@ -184,12 +227,13 @@ where
             let adv_prep = {
                 let mut guard = app.lock().await;
                 adv_ctrl.reset();
-                let now_ms = Instant::now().as_millis();
-                if !guard.should_ble_advertise(now_ms) {
-                    guard.set_ble_connection_state(false, false);
+                guard.set_ble_connection_state(false, false);
+                if !guard.drivers_wanted() {
+                    break;
+                }
+                if !guard.should_ble_advertise() {
                     None
                 } else {
-                    guard.set_ble_connection_state(false, true);
                     guard.acknowledge_adv_name_updated();
                     let name = guard.state().name;
                     let (scan_buf, scan_len) = build_scan_response(&name);
@@ -205,7 +249,7 @@ where
                 continue;
             };
 
-            let _ = server.set(&device_name_char, &name_vec);
+            let _ = server.set(device_name_char, &name_vec);
 
             let adv = Advertisement::ConnectableScannableUndirected {
                 adv_data: &adv_data,
@@ -223,6 +267,9 @@ where
                     continue;
                 }
             };
+
+            // Only report success, because the firmware restarts the chip if the radio stays silent.
+            app.lock().await.set_ble_connection_state(false, true);
 
             // Race connection accept against sleep-pause or live rename signals.
             // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
@@ -244,7 +291,7 @@ where
                 }
             };
 
-            let gatt_conn = match conn.with_attribute_server(&server) {
+            let gatt_conn = match conn.with_attribute_server(server) {
                 Ok(gc) => gc,
                 Err(err) => {
                     log::warn!("BLE GATT attach error: {:?}", err);
@@ -256,10 +303,10 @@ where
                 let mut guard = app.lock().await;
                 guard.set_ble_connection_state(true, false);
             }
-            sync_server_attributes(&server, &device_name_char, app).await;
+            sync_server_attributes(server, device_name_char, app).await;
 
             select(
-                handle_connection(&server, &device_name_char, &gatt_conn, app),
+                handle_connection(server, device_name_char, &gatt_conn, app),
                 refuse_others(&mut peripheral),
             )
             .await;
@@ -269,10 +316,11 @@ where
                 guard.set_ble_connection_state(false, false);
             }
         }
+        // Give the controller time to stop advertising before it is switched off.
+        Timer::after(Duration::from_millis(50)).await;
     };
 
-    join(runner_fut, peripheral_fut).await;
-    unreachable!()
+    select(runner_fut, peripheral_fut).await;
 }
 
 /// Turn away every client that connects while another one is being served.

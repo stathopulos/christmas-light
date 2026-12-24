@@ -23,6 +23,8 @@ use sim::simulate;
 const SECOND: Duration = Duration::from_secs(1);
 /// Long enough for a change to reach a client. The server looks for changes every 120 ms.
 const SOON: Duration = Duration::from_millis(250);
+/// A sleeping bulb has stopped its radio this long after its last client left.
+const STOPS: Duration = Duration::from_secs(6);
 
 fn name(text: &str) -> Command {
     Command::SetName {
@@ -478,7 +480,7 @@ fn advertising_follows_sleep() {
         let telemetry = decode_telemetry(telemetry.last().unwrap()).unwrap();
         assert!(telemetry.is_sleeping);
         phone.disconnect();
-        Timer::after(SOON).await;
+        Timer::after(STOPS).await;
 
         // Asleep, the bulb shows up for five seconds every minute.
         for _ in 0..3 {
@@ -514,12 +516,15 @@ fn advertising_follows_sleep() {
 fn a_client_that_connects_as_advertising_stops_is_served() {
     simulate(|sim| async move {
         let (phone, tablet) = (sim.client(1), sim.client(2));
-        // The bulb stops advertising to change its name and to sleep.
-        for command in [name("Tree"), Command::SleepNow { fade_out_secs: 0 }] {
+        // The bulb stops advertising to change its name, and before it stops the radio to sleep.
+        for (command, after) in [
+            (name("Tree"), SOON),
+            (Command::SleepNow { fade_out_secs: 0 }, STOPS),
+        ] {
             assert!(phone.scan(SECOND).await.is_some());
             phone.connect_at_the_last_moment();
             sim.apply(command).await;
-            Timer::after(SOON).await;
+            Timer::after(after).await;
             let bulb = with_timeout(SECOND, phone.find_bulb()).await;
             let bulb = bulb.expect("the bulb ignores its client");
             assert_eq!(tablet.scan(SECOND).await, None);
@@ -907,5 +912,46 @@ fn no_stranger_can_crash_or_hang_the_bulb() {
             phone.disconnect();
             Timer::after(SOON).await;
         }
+    });
+}
+
+/// On the board this happens about 2,500 times a day.
+#[test]
+fn the_radio_starts_again_for_every_wake_window() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let sleep_now = Command::SleepNow { fade_out_secs: 0 };
+        let bulb = phone.connect_and_subscribe().await;
+        phone.command(&bulb, sleep_now).await;
+        phone.disconnect();
+        Timer::after(STOPS).await;
+        for night in 0..30 {
+            let starts = sim.radio.starts();
+            Timer::after(SECOND * 35 * 3).await;
+            assert_eq!(sim.radio.starts(), starts + 3, "night {night}");
+            // Connects in the window, and the bulb sleeps on afterwards.
+            assert!(phone.scan(SECOND * 40).await.is_some());
+            let bulb = phone.connect_and_subscribe().await;
+            phone
+                .command(&bulb, Command::SetBrightness { brightness: 0 })
+                .await;
+            assert!(!sim.state().await.power);
+            Timer::after(SECOND * 60).await;
+            assert!(phone.is_connected());
+            phone.disconnect();
+            Timer::after(STOPS).await;
+            assert!(!sim.radio.is_on());
+        }
+        assert!(phone.scan(SECOND * 40).await.is_some());
+        let bulb = phone.connect_and_subscribe().await;
+        phone.command(&bulb, Command::Wake).await;
+        phone.disconnect();
+        Timer::after(SECOND * 10).await;
+        assert!(phone.scan(SECOND).await.is_some());
+        let (reboots, (sleeps, _)) = sim
+            .firmware(|app| (app.hal().reboot_count, app.light_sleep_stats()))
+            .await;
+        assert_eq!(reboots, 0);
+        assert!(sleeps > 90 && sim.radio.starts() > 90);
     });
 }

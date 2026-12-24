@@ -10,11 +10,8 @@
 //!
 //! ## ESP32-C3 Rev A Sleep Hardware Constraint
 //! On the ESP32-C3, only `GPIO0..=GPIO5` are RTC low-power wake pads. `SW1` is routed to `GPIO9`.
-//! - When `sleep.wake_on_button == true` (normal user sleep), the sequencer selects **Light Sleep**
-//!   so `GPIO9` low-level digital wakeup can wake the bulb (currently active-idle standby with
-//!   paused BLE advertising while USB Serial/JTAG or BLE holds a wake lock).
-//! - When `low_battery_cutoff == true` OR `sleep.wake_on_button == false`, the sequencer selects
-//!   **Deep Sleep** (~45–50 µA standby, timer/EN-reset wake only) to maximize battery protection.
+//! So the sequencer selects **Light Sleep**, where `SW1` wakes the chip. [`crate::standby`] decides
+//! when. Only a low battery needs **Deep Sleep** (~45–50 µA, timer or `SW2` wake).
 
 use bulb_core::SleepConfig;
 
@@ -190,19 +187,10 @@ pub fn select_sleep_mode(
         };
     }
 
-    let wake_after_ms = compute_next_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms);
-
-    if cfg.wake_on_button {
-        // Rev A: SW1 is on GPIO9 (non-RTC pad), so Light Sleep is required for instant button wake.
-        SleepMode::Light {
-            wake_on_button: true,
-            wake_after_ms,
-        }
-    } else {
-        SleepMode::Deep {
-            wake_after_ms,
-            low_battery_cutoff: false,
-        }
+    // Rev A: SW1 is on GPIO9 (non-RTC pad), so only Light Sleep notices the button. Waking from Deep
+    // Sleep is also a restart, which can flash the LEDs.
+    SleepMode::Light {
+        wake_after_ms: compute_next_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms),
     }
 }
 
@@ -269,7 +257,6 @@ mod tests {
     #[test]
     fn selects_light_sleep_for_gpio9_button_wake_and_deep_sleep_for_low_batt() {
         let mut cfg = SleepConfig {
-            wake_on_button: true,
             ble_wake_interval_secs: 30,
             ..SleepConfig::default()
         };
@@ -277,7 +264,6 @@ mod tests {
         assert_eq!(
             mode,
             SleepMode::Light {
-                wake_on_button: true,
                 wake_after_ms: Some(30_000),
             }
         );
@@ -303,9 +289,8 @@ mod tests {
         let mode_sched = select_sleep_mode(&cfg, true, 23 * 60 + 30, 0, false);
         assert_eq!(
             mode_sched,
-            SleepMode::Deep {
+            SleepMode::Light {
                 wake_after_ms: Some((7 * 60 + 30) * 60_000),
-                low_battery_cutoff: false,
             }
         );
 

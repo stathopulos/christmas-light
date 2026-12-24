@@ -236,6 +236,8 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
     hub.connected_clients.fetch_add(1, Ordering::AcqRel);
     {
         let mut guard = hub.board.write().await;
+        // A WebSocket client does not have to wait for the next wake window.
+        guard.step_now();
         guard.app.set_ble_connection_state(true, false);
         send_direct(&WsServerMessage::Devices {
             devices: vec![FirmwareSimServer::snapshot_from_board(&guard)],

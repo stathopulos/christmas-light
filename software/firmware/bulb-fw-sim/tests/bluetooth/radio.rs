@@ -85,6 +85,11 @@ struct Link {
 
 #[derive(Default)]
 struct State {
+    /// How often the bulb switched its controller on, and whether it is on now.
+    starts: u32,
+    on: bool,
+    /// It was switched off without ending what it was doing.
+    cut_off: bool,
     address: Address,
     advertising: Advertising,
     links: Vec<Link>,
@@ -104,6 +109,14 @@ impl Radio {
         self.0.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    pub fn is_on(&self) -> bool {
+        self.state().on
+    }
+
+    pub fn starts(&self) -> u32 {
+        self.state().starts
+    }
+
     /// Carry data between the bulb and its clients.
     pub async fn run_links(&self) {
         loop {
@@ -119,6 +132,9 @@ impl Radio {
             let on = request.await;
             Timer::after(ADVERTISING_SWITCH_TIME).await;
             let mut state = self.state();
+            if !state.on {
+                continue;
+            }
             if let Some(client) = state.last_moment_client.take_if(|_| !on) {
                 state.connect(client);
             }
@@ -470,8 +486,42 @@ impl State {
     }
 }
 
-/// The bulb's end of the radio.
-pub struct Controller(pub Arc<Radio>);
+/// The bulb's end of the radio, while it is switched on.
+pub struct Controller(Arc<Radio>);
+
+/// The switch.
+pub struct Switch(pub Arc<Radio>);
+
+impl bulb_fw_core::ble_gatt::Radio for Switch {
+    type Controller<'a> = Controller;
+
+    fn start(&mut self) -> Controller {
+        let mut state = self.0.state();
+        assert!(!state.on, "started twice");
+        assert!(
+            !state.cut_off,
+            "switched off with a client or while advertising"
+        );
+        state.starts += 1;
+        state.on = true;
+        Controller(self.0.clone())
+    }
+}
+
+/// Switching off forgets everything, and clients only notice that the bulb is gone.
+impl Drop for Controller {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.cut_off = !state.links.is_empty() || state.advertising.since.is_some();
+        state.on = false;
+        state.links.clear();
+        state.advertising = Advertising::default();
+        state.to_host.clear();
+        state.advertising_requests.clear();
+        state.host = None;
+        state.wake();
+    }
+}
 
 impl ErrorType for Controller {
     type Error = ReadHciError<Infallible>;

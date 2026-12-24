@@ -699,6 +699,7 @@ impl AppController {
             self.last_device_list = html;
         }
         self.el("btn-ble").set_hidden(!self.model.ble_supported);
+        self.el("ble-hint").set_hidden(!self.model.ble_supported);
         self.el("no-ble").set_hidden(self.model.ble_supported);
         self.text(
             "btn-ws",
