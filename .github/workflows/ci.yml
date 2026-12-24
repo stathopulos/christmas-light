@@ -12,12 +12,15 @@ on:
       - 'img/**'
       - 'pcb/**'
       - '*.md'
+      - '.github/workflows/advisories.yml'
       - '.github/workflows/firmware.yml'
       - '.github/workflows/pages.yml'
       - '.github/workflows/pcb.yml'
       - 'software/nix/firmware.nix'
       - 'software/nix/esp-qemu.nix'
       - 'software/nix/flasher.nix'
+      - 'software/nix/flasher/**'
+      - 'software/osv-scanner.toml'
   pull_request:
     branches: [main]
     paths-ignore: *unrelated
