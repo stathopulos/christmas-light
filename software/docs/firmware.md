@@ -10,6 +10,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 | --- | --- | --- |
 | `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
 | `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
+| `firmware/bulb-fw-pcb` | Host tests | Reads the KiCad files in `pcb/` and [compares them with the firmware](#check-the-firmware-against-the-boards). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
 | `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
 
@@ -161,6 +162,18 @@ In a second terminal in `software/`, control the simulator.
 nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
 curl -s http://127.0.0.1:9754/api/hardware
 ```
+
+### Check the firmware against the boards
+
+The firmware's pins, LED order and grid, battery divider, charger settings and LED rail voltage are constants in [hardware.rs](../crates/bulb-core/src/hardware.rs). A [test](../firmware/bulb-fw-pcb/tests/boards.rs) compares them with the committed `.kicad_pcb` files. Run it in `firmware/` after editing either side.
+
+```sh
+cargo test --locked -p bulb-fw-pcb
+```
+
+To move a pin, change its number in `hardware.rs`. The device firmware then does not compile until `main.rs` passes the new pin.
+
+The test reads part values and the nets on the pads. It cannot see missing copper, the wires between the two boards, which way up the LED board sits in the bulb, or a schematic symbol whose pin names differ from the real part. `C15`, `R14` and the LED current limits are not compared either.
 
 ## Flashing and Serial Console
 
