@@ -173,6 +173,12 @@ public final class BulbViewModel: ObservableObject {
             guard let self, self.activeTransportKind == .ble else { return }
             self.applyIncomingTelemetry(next)
         }
+        bleTransport.onWriteFailed = { [weak self] error in
+            guard let self, self.activeTransportKind == .ble else { return }
+            // Forget the lost edit. The bulb's real state would look like a late echo from before it.
+            self.unconfirmed = Array(self.unconfirmed.prefix(1))
+            self.lastError = error.localizedDescription
+        }
 
         wsTransport.onStatusChanged = { [weak self] status in
             self?.wsStatus = status

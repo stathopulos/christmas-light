@@ -227,6 +227,15 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
     }
 
+    func testCatchUpAfterMissingTheFirstLook() async throws {
+        try await find()
+        mantel.fail("read state")
+        try await connected(to: mantel)
+        vm.disconnectBLEDevice()
+        mantel.fail("read telemetry")
+        try await connected(to: mantel)
+    }
+
     // MARK: - Bulbs that drop out
 
     func testBulbThatDropsOutWhileIdleAndComesBack() async throws {
@@ -450,6 +459,76 @@ final class BluetoothTests: XCTestCase {
             XCTAssertFalse(vm.isScanningBLE || radio.isScanning)
             try await connected(to: mantel)
         }
+    }
+
+    // MARK: - Commands that don't arrive
+
+    func testCommandThatIsLost() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."])
+        for change in [
+            { [self] in vm.togglePower() },
+            { [self] in vm.setSolidColor(vm.paletteSwatches[3]) },
+            { [self] in vm.setBrightness(200) },
+            { [self] in vm.setSleepTimer(minutes: 30) },
+        ] {
+            mantel.fail("write", error)
+            change()
+            try await until("A lost command should be reported") { !errors.isEmpty }
+            said("Unlikely error.")
+            try await shows(mantel)
+        }
+        // The next one still works.
+        vm.togglePower()
+        try await until("The bulb should turn off") { try !mantel.bulb.state().power }
+        try await shows(mantel)
+    }
+
+    func testCommandThatIsLostBetweenOthers() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let first = mantel.hold("write")
+        vm.setSolidColor(vm.paletteSwatches[3])
+        vm.setPower(false)
+        vm.setBrightness(77, debounced: false)
+        try await settledExcept(mantel)
+        mantel.fail("write")
+        first()
+        try await until("The last one should arrive") { try mantel.bulb.state().brightness == 77 }
+        try await shows(mantel)
+        XCTAssertTrue(vm.state.power, "The bulb never got the command to turn off")
+        XCTAssertEqual(errors.count, 1)
+        errors = []
+    }
+
+    func testCommandThatTheBulbRefuses() async throws {
+        try await find()
+        try await connected(to: mantel)
+        try await vm.bleTransport.writeGattCommand(Data([1, 0xff]))
+        try await until("A refused command should be reported") { !errors.isEmpty }
+        said("The value is not allowed.")
+        try await shows(mantel)
+    }
+
+    func testTextConsole() async throws {
+        try await find()
+        try await connected(to: mantel)
+        var result = await vm.runTextCommand("brightness 50%")
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(try mantel.bulb.state().brightness, 128)
+        try await shows(mantel)
+
+        mantel.fail("write", NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."]))
+        result = await vm.runTextCommand("off")
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.message, "Unlikely error.")
+        try await shows(mantel)
+
+        mantel.before["write"] = { [mantel] _ in mantel!.drop() }
+        result = await vm.runTextCommand("off")
+        XCTAssertFalse(result.ok)
+        try await showsNothing(of: mantel)
     }
 
     // MARK: - The layer above CoreBluetooth
