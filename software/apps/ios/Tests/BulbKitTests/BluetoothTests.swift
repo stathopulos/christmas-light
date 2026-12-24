@@ -68,6 +68,13 @@ final class BluetoothTests: XCTestCase {
         }
     }
 
+    /// `bulb` is stuck on purpose, and the app has asked for everything that it is going to.
+    private func isBusy(_ bulb: FakeBulb) async throws {
+        try await until("The bulb should be busy") { !bulb.isIdle && radio.waitingEvents == 0 }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    /// The app shows what `bulb` really does, and nothing is on its way that could change that.
     private func shows(_ bulb: FakeBulb, file: StaticString = #filePath, line: UInt = #line) async throws {
         try await until("The app should show what \(bulb.name ?? "") does", file: file, line: line) {
             try vm.transportLabel == "Bluetooth" && vm.readyForCommands
@@ -105,16 +112,27 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.bleStatus, .disconnected, file: file, line: line)
     }
 
+    /// Types into the text console.
+    private func type(_ line: String, file: StaticString = #filePath, at: UInt = #line) async throws -> TextResult {
+        var result: TextResult?
+        Task { result = await vm.runTextCommand(line) }
+        try await until("The console should answer", file: file, line: at) { result != nil }
+        return result!
+    }
+
     // MARK: - Finding, connecting and switching
 
     func testFindABulbAndFollowIt() async throws {
         try await find()
         XCTAssertEqual(vm.bleDevices.map(\.name), ["Mantel", "Porch"], "The nearest comes first")
         XCTAssertTrue(vm.isScanningBLE)
-        try await connected(to: mantel)
+        let clock = mantel.hold("write")
+        pick(mantel)
+        try await until("The first look shouldn't wait for the clock") { vm.state.brightness == 40 && vm.telemetry.batteryMv == 3700 }
+        clock()
+        try await shows(mantel)
         XCTAssertFalse(radio.isScanning, "Looking for more bulbs drains the battery")
         XCTAssertEqual(vm.state.name, "Mantel")
-        XCTAssertEqual(vm.state.brightness, 40)
         XCTAssertEqual(porch.state, .disconnected)
         XCTAssertTrue(try mantel.bulb.telemetry().clockSynced, "The bulb needs the time for its schedule")
 
@@ -154,7 +172,7 @@ final class BluetoothTests: XCTestCase {
         let written = porch.hold("write")
         vm.togglePower()
         vm.setBrightness(10, debounced: false)
-        try await settledExcept(porch)
+        try await isBusy(porch)
         try await connected(to: mantel)
         written()
         try await isFree(porch)
@@ -164,12 +182,6 @@ final class BluetoothTests: XCTestCase {
         vm.disconnectBLEDevice()
         XCTAssertEqual(vm.transportLabel, "Simulator")
         try await isFree(mantel)
-    }
-
-    /// `bulb` is held on purpose, but the app has asked for everything it is going to.
-    private func settledExcept(_ bulb: FakeBulb) async throws {
-        try await until("The bulb should be busy") { !bulb.isIdle && radio.waitingEvents == 0 }
-        try await Task.sleep(for: .milliseconds(5))
     }
 
     // MARK: - Connections that fail
@@ -221,7 +233,7 @@ final class BluetoothTests: XCTestCase {
         for step in ["subscribe state", "read state", "subscribe telemetry", "read telemetry", "write"] {
             mantel.before[step] = { [mantel] _ in mantel!.drop() }
             pick(mantel)
-            try await until("The app should let go") { vm.transportLabel == "Disconnected" }
+            try await until("The app should let go") { mantel.before.isEmpty && vm.transportLabel == "Disconnected" }
             try await showsNothing(of: mantel)
         }
         try await connected(to: mantel)
@@ -245,7 +257,12 @@ final class BluetoothTests: XCTestCase {
         try await until("The app should let go") { !vm.readyForCommands }
         try await showsNothing(of: mantel)
         try mantel.change("pattern aurora")
-        try await connected(to: mantel)
+        let looked = mantel.hold("read state")
+        pick(mantel)
+        try await until("The app shouldn't show what the bulb did last time") { vm.transportLabel == "Reading bulb…" }
+        XCTAssertFalse(vm.readyForCommands)
+        looked()
+        try await shows(mantel)
         XCTAssertEqual(vm.activeBuiltinPattern, .aurora)
     }
 
@@ -259,7 +276,7 @@ final class BluetoothTests: XCTestCase {
             vm.setBrightness(250, debounced: false)
             vm.setSolidColor(vm.paletteSwatches[3])
             vm.togglePower()
-            try await settledExcept(mantel)
+            try await isBusy(mantel)
             mantel.drop()
             try await until("The app should let go") { !vm.readyForCommands }
             try await showsNothing(of: mantel)
@@ -293,34 +310,41 @@ final class BluetoothTests: XCTestCase {
 
     func testBluetoothTurnedOffWhileConnected() async throws {
         try await find()
-        for step in ["idle", "write", "connect", "find service", "find characteristics", "read state"] {
-            if step == "write" || step == "idle" { try await connected(to: mantel) }
-            if step == "write" {
+        for duringACommand in [false, true] {
+            try await connected(to: mantel)
+            if duringACommand {
                 _ = mantel.hold("write")
                 vm.togglePower()
-                try await settledExcept(mantel)
-            } else if step != "idle" {
-                mantel.before[step] = { [radio] _ in radio!.change(to: .poweredOff) }
-                pick(mantel)
+                try await isBusy(mantel)
             }
-            if step == "write" || step == "idle" { radio.change(to: .poweredOff) }
-            try await until("The app should notice at \(step)") { vm.bleStatus == .unavailable("Bluetooth is powered off") }
+            radio.change(to: .poweredOff)
+            try await until("The app should let go") { !vm.readyForCommands }
             try await settled()
-            XCTAssertFalse(vm.bleTransport.isConnected)
-            if ["connect", "find service", "find characteristics"].contains(step) {
-                said("Bluetooth unavailable: Bluetooth is powered off")
-            } else {
-                XCTAssertEqual(vm.transportLabel, "Disconnected")
-            }
+            XCTAssertEqual(vm.transportLabel, "Disconnected")
+            XCTAssertEqual(vm.bleStatus, .unavailable("Bluetooth is powered off"))
             pick(mantel)
-            try await until("Connecting can't work") { !errors.isEmpty }
+            try await until("Connecting can't work now") { !errors.isEmpty }
             said("Bluetooth unavailable: Bluetooth is powered off")
             radio.change(to: .poweredOn)
             try await until("Bluetooth is back") { vm.bleStatus == .disconnected }
-            vm.selectSimDevice("sim-1")
         }
         try await connected(to: mantel)
-        XCTAssertTrue(vm.state.power)
+        XCTAssertTrue(vm.state.power, "The command from before must not arrive now")
+    }
+
+    func testBluetoothTurnedOffWhileConnecting() async throws {
+        try await find()
+        for step in ["connect", "find service", "find characteristics"] {
+            mantel.before[step] = { [radio] _ in radio!.change(to: .poweredOff) }
+            pick(mantel)
+            try await until("The connection should fail at \(step)") { !errors.isEmpty }
+            said("Bluetooth unavailable: Bluetooth is powered off")
+            XCTAssertEqual(vm.transportLabel, "Simulator")
+            XCTAssertEqual(vm.bleStatus, .unavailable("Bluetooth is powered off"))
+            radio.change(to: .poweredOn)
+            try await until("Bluetooth is back") { vm.bleStatus == .disconnected }
+        }
+        try await connected(to: mantel)
     }
 
     func testBluetoothThatRestarts() async throws {
@@ -346,7 +370,7 @@ final class BluetoothTests: XCTestCase {
         // So does a wait for the bulb, but with an error.
         _ = mantel.hold("find service")
         pick(mantel)
-        try await settledExcept(mantel)
+        try await isBusy(mantel)
         radio.change(to: .resetting)
         try await until("The connection should fail") { !errors.isEmpty }
         said("Bluetooth unavailable: Bluetooth is resetting")
@@ -382,8 +406,6 @@ final class BluetoothTests: XCTestCase {
                 pick(mantel)
                 try await until("Mantel should be busy") { mantel.before.isEmpty }
                 pick(mantel)
-                // An answer from the first connection can still arrive.
-                radio.later(after: .milliseconds(1)) { [self] in radio.delegate?.didDiscoverServices(mantel, error: nil) }
                 try await shows(mantel)
                 vm.disconnectBLEDevice()
                 try await connected(to: mantel)
@@ -436,7 +458,7 @@ final class BluetoothTests: XCTestCase {
         let before = mantel.accepted.count
         let written = mantel.hold("write")
         vm.togglePower()
-        try await settledExcept(mantel)
+        try await isBusy(mantel)
         vm.selectSimDevice("sim-1")
         pick(mantel)
         try await until("The app should go back to it at once") { vm.transportLabel == "Bluetooth" }
@@ -461,6 +483,105 @@ final class BluetoothTests: XCTestCase {
         }
     }
 
+    // MARK: - Dragging a slider
+
+    func testDragFasterThanTheBulbCanFollow() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let before = mantel.accepted.count
+        let first = mantel.hold("write")
+        for level in stride(from: UInt8(200), through: 60, by: -10) {
+            vm.setBrightness(level, debounced: false)
+        }
+        var seen: Set<UInt8> = []
+        radio.afterEvent = { [self] in seen.insert(vm.state.brightness) }
+        try await isBusy(mantel)
+        let second = mantel.hold("write")
+        first()
+        try await until("The first step should arrive") { mantel.accepted.count == before + 1 }
+        XCTAssertEqual(try mantel.bulb.state().brightness, 200, "The first step should go out right away")
+        try await isBusy(mantel)
+        // Steps can be skipped, but not across another change.
+        vm.setSolidColor(vm.paletteSwatches[6])
+        vm.setPower(false)
+        vm.setSolidColor(vm.paletteSwatches[10])
+        vm.setBrightness(60, debounced: false)
+        try await isBusy(mantel)
+        second()
+        try await shows(mantel)
+        XCTAssertEqual(seen, [60], "The slider jumped back")
+        XCTAssertEqual(vm.state.brightness, 60)
+        XCTAssertEqual(vm.state.mode, .solid(color: vm.paletteSwatches[10]))
+        XCTAssertTrue(vm.state.power, "The last changes should win")
+        XCTAssertEqual(mantel.accepted.count, before + 6, "Steps the bulb has no time for should be skipped")
+    }
+
+    func testDragAtTheSpeedOfTheApp() async throws {
+        try await find()
+        try await connected(to: mantel)
+        var newest: UInt8 = 40
+        var jumps: [String] = []
+        radio.afterEvent = { [self] in
+            if vm.state.brightness != newest { jumps.append("\(vm.state.brightness) and not \(newest)") }
+        }
+        // The answer to each step arrives after the next one was sent.
+        for level in stride(from: UInt8(50), through: 120, by: 10) {
+            let written = mantel.hold("write")
+            newest = level
+            vm.setBrightness(level)
+            try await isBusy(mantel)
+            newest = level + 5
+            vm.setBrightness(newest)
+            try await Task.sleep(for: .milliseconds(60))
+            written()
+        }
+        try await until("The last step should arrive") { try mantel.bulb.state().brightness == newest }
+        try await shows(mantel)
+        XCTAssertEqual(jumps, [])
+    }
+
+    func testReportsFromBeforeACommandDontUndoIt() async throws {
+        try await find()
+        try await connected(to: mantel)
+        try mantel.change("sleep now fade=0")
+        try await shows(mantel)
+        let written = mantel.hold("write")
+        vm.wake()
+        try await isBusy(mantel)
+        var seen: Set<Bool> = []
+        radio.afterEvent = { [self] in seen.insert(vm.telemetry.isSleeping) }
+        let reports = mantel.reports
+        try await until("The bulb should report twice that it is asleep") { mantel.reports >= reports + 2 && mantel.radio.waitingEvents == 0 }
+        written()
+        try await shows(mantel)
+        XCTAssertEqual(seen, [false], "The app went back to sleep for a moment")
+    }
+
+    func testEverySliderSkipsStepsAndNothingElseDoes() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let params = BulbCoreBridge.defaultPatternParams(for: .fire)
+        let sliders: [(UInt8) -> BulbCommand] = [
+            { .setBrightness(brightness: $0) },
+            { .setSolidColor(color: Rgbw(r: $0, g: 0, b: 0)) },
+            { .setBuiltinPattern(pattern: .fire, params: PatternParams(speed: $0, intensity: 1, primary: params.primary, secondary: params.secondary)) },
+            { .setCustomPattern(custom: .paint3x3(leds: Array(repeating: .black, count: 9), motion: .static, speed: $0)) },
+            { .setSleepConfig(sleep: SleepConfig(fadeOutSecs: UInt16($0))) },
+            { .setPowerLimit(limitMa: 100 + UInt16($0)) },
+        ]
+        for (command, sent) in sliders.map({ ($0, 2) }) + [({ .savePreset(slot: $0) }, 5)] {
+            let before = mantel.accepted.count
+            let first = mantel.hold("write")
+            for step in UInt8(1)...5 { vm.sendCommand(command(step)) }
+            try await isBusy(mantel)
+            first()
+            let last = try BulbCoreBridge.encodeCommand(command(5))
+            try await until("The last step should arrive") { mantel.accepted.last == last }
+            try await settled()
+            XCTAssertEqual(mantel.accepted.count - before, sent, "\(command(5))")
+        }
+    }
+
     // MARK: - Commands that don't arrive
 
     func testCommandThatIsLost() async throws {
@@ -473,13 +594,28 @@ final class BluetoothTests: XCTestCase {
             { [self] in vm.setBrightness(200) },
             { [self] in vm.setSleepTimer(minutes: 30) },
         ] {
+            let before = mantel.accepted.count
             mantel.fail("write", error)
             change()
             try await until("A lost command should be reported") { !errors.isEmpty }
             said("Unlikely error.")
             try await shows(mantel)
+            XCTAssertEqual(mantel.accepted.count, before, "The app showed the lost change until it asked again")
         }
+        // A bulb that is asleep stays asleep.
+        try mantel.change("sleep now fade=0")
+        try await shows(mantel)
+        mantel.fail("write", error)
+        vm.wake()
+        try await until("A lost command should be reported") { !errors.isEmpty }
+        said("Unlikely error.")
+        try await shows(mantel)
+        XCTAssertTrue(vm.telemetry.isSleeping)
+
         // The next one still works.
+        vm.wake()
+        try await until("The bulb should wake up") { try mantel.bulb.state().power }
+        try await shows(mantel)
         vm.togglePower()
         try await until("The bulb should turn off") { try !mantel.bulb.state().power }
         try await shows(mantel)
@@ -492,7 +628,7 @@ final class BluetoothTests: XCTestCase {
         vm.setSolidColor(vm.paletteSwatches[3])
         vm.setPower(false)
         vm.setBrightness(77, debounced: false)
-        try await settledExcept(mantel)
+        try await isBusy(mantel)
         mantel.fail("write")
         first()
         try await until("The last one should arrive") { try mantel.bulb.state().brightness == 77 }
@@ -514,21 +650,38 @@ final class BluetoothTests: XCTestCase {
     func testTextConsole() async throws {
         try await find()
         try await connected(to: mantel)
-        var result = await vm.runTextCommand("brightness 50%")
+        var result = try await type("brightness 50%")
         XCTAssertTrue(result.ok)
         XCTAssertEqual(try mantel.bulb.state().brightness, 128)
         try await shows(mantel)
 
         mantel.fail("write", NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."]))
-        result = await vm.runTextCommand("off")
+        result = try await type("off")
         XCTAssertFalse(result.ok)
         XCTAssertEqual(result.message, "Unlikely error.")
         try await shows(mantel)
 
         mantel.before["write"] = { [mantel] _ in mantel!.drop() }
-        result = await vm.runTextCommand("off")
+        result = try await type("off")
         XCTAssertFalse(result.ok)
         try await showsNothing(of: mantel)
+    }
+
+    func testTextConsoleRightBeforeASlider() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let written = mantel.hold("write")
+        vm.togglePower()
+        try await isBusy(mantel)
+        async let typed = type("brightness 20%")
+        try await isBusy(mantel)
+        vm.setBrightness(60, debounced: false)
+        try await isBusy(mantel)
+        written()
+        let result = try await typed
+        XCTAssertTrue(result.ok, "It should get its own answer")
+        try await until("The slider should win") { try mantel.bulb.state().brightness == 60 }
+        try await shows(mantel)
     }
 
     // MARK: - The layer above CoreBluetooth

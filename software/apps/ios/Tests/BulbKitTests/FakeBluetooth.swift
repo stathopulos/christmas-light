@@ -4,8 +4,9 @@ import CoreBluetooth
 /// Stands in for iOS and its radio. Like CoreBluetooth, it answers later, on the main queue and in
 /// order, never from inside a call. Misuse that iOS only writes to its log is kept for the tests.
 final class FakeBluetooth: BluetoothCentral {
-    /// What becomes of the last connection's end when the app connects to the same bulb before it is
-    /// over. Apple doesn't document it, so the app has to cope with all of these.
+    /// iOS reports the end of a connection a moment after the app asks for it. By then the app may have
+    /// asked for a new one to the same bulb. Apple doesn't document what happens then, so the app has
+    /// to cope with all of these.
     enum HangUp: CaseIterable {
         case reported, reportedAndConnectLost, unreported
     }
@@ -42,7 +43,6 @@ final class FakeBluetooth: BluetoothCentral {
     func add(_ bulb: FakeBulb) {
         bulb.radio = self
         bulbs.append(bulb)
-        if isScanning { discover(bulb) }
     }
 
     func later(after delay: DispatchTimeInterval? = nil, _ event: @escaping @MainActor () -> Void) {
@@ -142,6 +142,7 @@ final class FakeBulb: BluetoothPeripheral {
     var answersLostWrites = false
     /// The commands that the bulb accepted.
     private(set) var accepted: [Data] = []
+    private(set) var reports = 0
 
     init(_ name: String, rssi: Int) {
         bulb = RustVirtualBulb(name: name)
@@ -213,7 +214,7 @@ final class FakeBulb: BluetoothPeripheral {
                 guard self.attempt === attempt else { return }
                 self.attempt = nil
                 self.state = error == nil ? .connected : .disconnected
-                if error == nil { self.link = Link() }
+                if error == nil { self.keepReporting(over: Link()) }
                 self.tell { error == nil ? $0.didConnect(self) : $0.didFailToConnect(self, error: error) }
             }
         }
@@ -229,6 +230,8 @@ final class FakeBulb: BluetoothPeripheral {
         // It takes the radio a moment.
         radio.later(after: .milliseconds(5)) {
             guard self.hangingUp === ending else { return }
+            // Until now, an answer to an earlier request can still arrive.
+            self.radio.delegate?.didDiscoverServices(self, error: nil)
             self.hangingUp = nil
             if self.attempt != nil, self.radio.hangUp == .unreported { return self.startConnecting() }
             if self.radio.hangUp == .reportedAndConnectLost { self.attempt = nil }
@@ -282,10 +285,22 @@ final class FakeBulb: BluetoothPeripheral {
         }
     }
 
-    /// Like the firmware, notify after every command and whenever the bulb changes by itself.
-    private func report() {
+    /// Like the firmware, report telemetry all the time. A real bulb does it every second.
+    private func keepReporting(over link: Link) {
+        self.link = link
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+            guard self.link === link else { return }
+            self.report(only: "telemetry")
+            self.keepReporting(over: link)
+        }
+    }
+
+    /// The firmware also reports everything after each command and when the bulb changes by itself.
+    private func report(only: String? = nil) {
         for characteristic in link?.subscribed ?? [] {
-            guard let value = try? value(name(characteristic)) else { continue }
+            let name = name(characteristic)
+            guard only == nil || only == name, let value = try? value(name) else { continue }
+            reports += 1
             tell {
                 characteristic.value = value
                 $0.didUpdateValue(self, for: characteristic, error: nil)

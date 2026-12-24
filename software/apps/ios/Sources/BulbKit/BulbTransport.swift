@@ -322,12 +322,18 @@ public final class CoreBluetoothTransport: BulbTransport {
         let bytes: Data
         /// Whoever waits for this one in particular. Otherwise `onWriteFailed` hears of a failure.
         var answer: CheckedContinuation<Void, Error>?
+
+        var opcode: UInt8? { bytes.dropFirst().first }
     }
 
     /// Commands that the bulb hasn't answered, oldest first. iOS has the first one.
     private var writes: [Write] = []
-    /// Whether to read everything again once there are no more of them.
+    /// Whether one was lost, so that the app has to read the bulb's state after the last one.
     private var readAgain = false
+
+    /// What the sliders send: SetBrightness, SetSolidColor, SetBuiltinPattern, SetCustomPattern,
+    /// SetSleepConfig and SetPowerLimit. Each one replaces the last. The web app has the same list.
+    private static let sliderOpcodes: Set<UInt8> = [0x02, 0x03, 0x04, 0x05, 0x06, 0x0E]
 
     private var latestState = BulbState()
     private var latestTelemetry = DeviceTelemetry()
@@ -421,7 +427,7 @@ public final class CoreBluetoothTransport: BulbTransport {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
 
-        if isConnected, activeDeviceId == deviceId, hasReceivedState {
+        if isConnected, activeDeviceId == deviceId {
             // Another bulb was on screen. Setting this one up again would drop its waiting commands.
             stopScanning()
             return
@@ -457,6 +463,12 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private func send(_ write: Write) {
+        // A drag can be faster than the bulb. Skip steps that are still waiting, but only next to
+        // each other, so that no command overtakes another.
+        if writes.count > 1, let last = writes.last, last.answer == nil,
+           let opcode = write.opcode, opcode == last.opcode, Self.sliderOpcodes.contains(opcode) {
+            writes.removeLast()
+        }
         writes.append(write)
         if writes.count == 1 { sendNext() }
     }
@@ -467,10 +479,9 @@ public final class CoreBluetoothTransport: BulbTransport {
         guard let peripheral, let commandChar else { return }
         if let next = writes.first {
             peripheral.writeValue(next.bytes, for: commandChar, type: .withResponse)
-        } else if readAgain, let stateChar, let telemetryChar {
+        } else if readAgain, let stateChar {
             readAgain = false
             peripheral.readValue(for: stateChar)
-            peripheral.readValue(for: telemetryChar)
         }
     }
 
@@ -636,7 +647,6 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 rssiById.removeAll()
                 onDevicesChanged?([])
             }
-            hangingUp.removeAll()
             connectionEnded(BulbTransportError.bluetoothUnavailable(reason))
             updateStatus(wantScanWhenPoweredOn ? .scanning : .unavailable(reason))
         }
@@ -731,6 +741,11 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
     func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         guard isCurrent(peripheral) else { return }
+        if !writes.isEmpty, characteristic.uuid == stateCBUUID ? hasReceivedState : hasReceivedTelemetry {
+            // This can be from before those commands, and would undo them on the screen. The bulb
+            // reports again after each one.
+            return
+        }
         switch characteristic.uuid {
         case stateCBUUID:
             if let state = try? BulbCoreBridge.decodeState(data) {
