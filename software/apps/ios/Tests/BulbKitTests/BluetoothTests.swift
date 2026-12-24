@@ -314,6 +314,39 @@ final class BluetoothTests: XCTestCase {
         XCTAssertTrue(vm.state.power)
     }
 
+    func testBluetoothThatRestarts() async throws {
+        try await find()
+        try await connected(to: mantel)
+        radio.change(to: .resetting)
+        try await until("The app should let go") { !vm.readyForCommands }
+        try await settled()
+        XCTAssertEqual(vm.transportLabel, "Disconnected")
+        XCTAssertEqual(vm.bleStatus, .unavailable("Bluetooth is resetting"))
+        XCTAssertEqual(vm.bleDevices, [], "iOS no longer knows these bulbs")
+        radio.change(to: .poweredOn)
+        try await until("Bluetooth is back") { vm.bleStatus == .disconnected }
+
+        // A search goes on by itself.
+        try await find()
+        radio.change(to: .resetting)
+        try await until("The list should be empty") { vm.bleDevices.isEmpty }
+        XCTAssertTrue(vm.isScanningBLE)
+        radio.change(to: .poweredOn)
+        try await until("The bulbs should be found again") { vm.bleDevices.count == 2 }
+
+        // So does a wait for the bulb, but with an error.
+        _ = mantel.hold("find service")
+        pick(mantel)
+        try await settledExcept(mantel)
+        radio.change(to: .resetting)
+        try await until("The connection should fail") { !errors.isEmpty }
+        said("Bluetooth unavailable: Bluetooth is resetting")
+        radio.change(to: .poweredOn)
+        try await until("Bluetooth is back") { vm.bleStatus == .disconnected }
+        try await find()
+        try await connected(to: mantel)
+    }
+
     // MARK: - Changing one's mind
 
     func testChooseAnotherBulbWhileConnecting() async throws {

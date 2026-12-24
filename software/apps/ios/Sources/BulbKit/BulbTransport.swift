@@ -593,16 +593,20 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             } else if !isConnected {
                 updateStatus(.disconnected)
             }
-        case .poweredOff, .unauthorized, .unsupported:
-            wantScanWhenPoweredOn = false
-            let msg = describeCentralState(state)
+        default:
+            let reason = describeCentralState(state)
+            // iOS restarts Bluetooth by itself, and the search can go on after that.
+            let restarting = state == .resetting || state == .unknown
+            wantScanWhenPoweredOn = restarting && status == .scanning
+            if state != .poweredOff {
+                // It also forgets the bulbs that it found.
+                peripheralsById.removeAll()
+                rssiById.removeAll()
+                onDevicesChanged?([])
+            }
             hangingUp.removeAll()
-            connectionEnded(BulbTransportError.bluetoothUnavailable(msg))
-            updateStatus(.unavailable(msg))
-        case .unknown, .resetting:
-            break
-        @unknown default:
-            break
+            connectionEnded(BulbTransportError.bluetoothUnavailable(reason))
+            updateStatus(wantScanWhenPoweredOn ? .scanning : .unavailable(reason))
         }
     }
 
