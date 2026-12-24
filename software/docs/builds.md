@@ -212,6 +212,9 @@ cases with `PROPTEST_CASES=5000 cargo nextest run --workspace` here and in
 for both workspaces. Start there when adding a command, field or mode. The
 Swift copy is in
 [ProtocolPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ProtocolPropertyTests.swift).
+[ViewModelPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ViewModelPropertyTests.swift)
+checks that what the iPhone app shows after a tap is what the bulb then does.
+For more cases there, use `BULB_TEST_CASES=2000 swift test --package-path apps/ios`.
 
 A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the
@@ -241,6 +244,9 @@ For iOS use an Apple silicon Mac with Xcode and rustup outside the Nix shell.
 Run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`. CI uses
 macOS 26 and Xcode 26.6. `cargo xtask ios` builds the XCFramework and
 `cargo xtask check-ios` also runs Swift tests and builds the simulator app.
+Those tests connect the app to a simulated bulb through a
+[fake Bluetooth radio](../apps/ios/Tests/BulbKitTests/FakeBluetooth.swift), so they
+need neither an iPhone nor a bulb.
 
 ### Download builds
 

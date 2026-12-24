@@ -234,7 +234,7 @@ private struct SettingsView: View {
                 get: { viewModel.telemetry.charging },
                 set: { charging in
                     viewModel.simTransport.bulb()?.setCharging(charging)
-                    viewModel.telemetry.charging = charging
+                    viewModel.simTransport.stepTick(deltaMs: 0)
                 }
             ))
         }
