@@ -312,6 +312,23 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var wantScanWhenPoweredOn = false
     private var connectContinuation: CheckedContinuation<Void, Error>?
 
+    private struct Write {
+        let bytes: Data
+        /// Whoever waits for this one in particular. Otherwise `onWriteFailed` hears of a failure.
+        var answer: CheckedContinuation<Void, Error>?
+
+        var opcode: UInt8? { bytes.dropFirst().first }
+    }
+
+    /// Commands that the bulb hasn't answered, oldest first. iOS has the first one.
+    private var writes: [Write] = []
+    /// Whether one was lost, so that the app has to read the bulb's state after the last one.
+    private var readAgain = false
+
+    /// What the sliders send: SetBrightness, SetSolidColor, SetBuiltinPattern, SetCustomPattern,
+    /// SetSleepConfig and SetPowerLimit. Each one replaces the last. The web app has the same list.
+    private static let sliderOpcodes: Set<UInt8> = [0x02, 0x03, 0x04, 0x05, 0x06, 0x0E]
+
     private var latestState = BulbState()
     private var latestTelemetry = DeviceTelemetry()
     private var hasReceivedState = false
@@ -328,6 +345,8 @@ public final class CoreBluetoothTransport: BulbTransport {
     public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
     public var onStateUpdate: ((BulbState) -> Void)?
     public var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
+    /// The bulb is still connected, but a command didn't arrive. Its real state follows.
+    public var onWriteFailed: ((Error) -> Void)?
 
     public init() {}
 
@@ -402,7 +421,7 @@ public final class CoreBluetoothTransport: BulbTransport {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
 
-        if isConnected, activeDeviceId == deviceId, hasReceivedState {
+        if isConnected, activeDeviceId == deviceId {
             // Another bulb was on screen. Setting this one up again would drop its waiting commands.
             stopScanning()
             return
@@ -428,16 +447,38 @@ public final class CoreBluetoothTransport: BulbTransport {
         showDisconnected()
     }
 
+    /// Queues the command and returns. If this waited for the bulb, a later tap could get between two
+    /// commands that belong together. `onWriteFailed` tells of one that is lost.
     public func writeGattCommand(_ bytes: Data) async throws {
-        guard let peripheral, peripheral.state == .connected else {
+        guard isConnected else {
             throw BulbTransportError.notConnected
         }
-        guard let commandChar else {
-            throw BulbTransportError.characteristicMissing("Command")
+        send(Write(bytes: bytes))
+    }
+
+    private func send(_ write: Write) {
+        // A drag can be faster than the bulb. Skip steps that are still waiting, but only next to
+        // each other, so that no command overtakes another. Brightness zero can't stand in for the
+        // step before it, because it doesn't wake a sleeping bulb.
+        if writes.count > 1, let last = writes.last, last.answer == nil,
+           let opcode = write.opcode, opcode == last.opcode, Self.sliderOpcodes.contains(opcode),
+           write.bytes != Data([0x01, 0x02, 0]) {
+            writes.removeLast()
         }
-        let writeType: CBCharacteristicWriteType =
-            commandChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        peripheral.writeValue(bytes, for: commandChar, type: writeType)
+        writes.append(write)
+        if writes.count == 1 { sendNext() }
+    }
+
+    /// Asks for a response. Without one, iOS can drop commands that it has no room for, and nobody
+    /// learns of any that the bulb didn't get.
+    private func sendNext() {
+        guard let peripheral, let commandChar else { return }
+        if let next = writes.first {
+            peripheral.writeValue(next.bytes, for: commandChar, type: .withResponse)
+        } else if readAgain, let stateChar {
+            readAgain = false
+            peripheral.readValue(for: stateChar)
+        }
     }
 
     public func cachedState() -> BulbState? {
@@ -481,7 +522,8 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
         let hex = BulbCoreBridge.dataToHex(gattBytes)
         do {
-            try await writeGattCommand(gattBytes)
+            guard isConnected else { throw BulbTransportError.notConnected }
+            try await withCheckedThrowingContinuation { send(Write(bytes: gattBytes, answer: $0)) }
             return TextResult(
                 ok: true,
                 message: "Sent BLE GATT (\(gattBytes.count) bytes): \(hex)",
@@ -519,7 +561,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
     }
 
-    /// Let go of the bulb. It accepts one connection at a time, so one left open would keep every
+    /// Lets go of the bulb. It accepts one connection at a time, so one left open would keep every
     /// other app out.
     private func hangUp(_ error: Error) {
         guard let peripheral else { return }
@@ -528,6 +570,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         connectionEnded(error)
     }
 
+    /// The disconnect is on the screen, so lost commands aren't reported one by one.
     private func connectionEnded(_ error: Error) {
         peripheral = nil
         commandChar = nil
@@ -536,6 +579,10 @@ public final class CoreBluetoothTransport: BulbTransport {
         frameChar = nil
         hasReceivedState = false
         hasReceivedTelemetry = false
+        let unanswered = writes
+        writes = []
+        readAgain = false
+        for write in unanswered { write.answer?.resume(throwing: error) }
         if let cont = connectContinuation {
             connectContinuation = nil
             cont.resume(throwing: error)
@@ -566,9 +613,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         if let bytes = try? BulbCoreBridge.encodeCommand(
             .syncClock(localMinuteOfDay: localMinute, unixSecs: unixSecs)
         ) {
-            Task { @MainActor [weak self] in
-                try? await self?.writeGattCommand(bytes)
-            }
+            send(Write(bytes: bytes))
         }
     }
 }
@@ -594,7 +639,6 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 rssiById.removeAll()
                 onDevicesChanged?([])
             }
-            hangingUp.removeAll()
             connectionEnded(BulbTransportError.bluetoothUnavailable(reason))
             updateStatus(wantScanWhenPoweredOn ? .scanning : .unavailable(reason))
         }
@@ -689,6 +733,11 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
     func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         guard isCurrent(peripheral) else { return }
+        if !writes.isEmpty, characteristic.uuid == stateCBUUID ? hasReceivedState : hasReceivedTelemetry {
+            // This can be from before those commands, and would undo them on the screen. The bulb
+            // reports again after each one.
+            return
+        }
         switch characteristic.uuid {
         case stateCBUUID:
             if let state = try? BulbCoreBridge.decodeState(data) {
@@ -717,7 +766,22 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         }
     }
 
-    func didWriteValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {}
+    func didWriteValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
+        guard isCurrent(peripheral), !writes.isEmpty else { return }
+        let write = writes.removeFirst()
+        if let error {
+            // The app already shows the change.
+            readAgain = true
+            if let answer = write.answer {
+                answer.resume(throwing: error)
+            } else {
+                onWriteFailed?(error)
+            }
+        } else {
+            write.answer?.resume()
+        }
+        sendNext()
+    }
 }
 
 // MARK: - WsSimTransport (`ws://127.0.0.1:9753/ws` Live Hub Bridge)

@@ -39,6 +39,33 @@ final class ViewModelPropertyTests: XCTestCase {
         }
     }
 
+    /// Here the bulb reports its telemetry all the time, and slider steps can be skipped.
+    func testTapsShowWhatABluetoothBulbThenDoes() async throws {
+        try await forAll { g in
+            let radio = FakeBluetooth()
+            let bulb = FakeBulb("Bulb", rssi: -50)
+            radio.add(bulb)
+            try g.age(bulb.bulb)
+            let clock = Clock()
+            let vm = clock.vm
+            func until(_ condition: () -> Bool) async throws {
+                for _ in 0..<5000 where !condition() { try await Task.sleep(for: .milliseconds(1)) }
+            }
+            vm.bleTransport.makeCentral = { radio.start($0, as: .poweredOn) }
+            vm.startBLEScan()
+            try await until { !vm.bleDevices.isEmpty }
+            vm.connectBLEDevice(bulb.identifier.uuidString)
+            try await until { vm.readyForCommands && bulb.accepted.count == 1 && bulb.isIdle }
+            XCTAssertTrue(vm.readyForCommands)
+            try await self.check(clock, bulb.bulb, remote: true, &g, writes: { bulb.accepted.count }) { line in
+                try bulb.change(line)
+                try await until { bulb.isIdle }
+            }
+            vm.disconnectBLEDevice()
+            XCTAssertEqual(radio.misuse, [])
+        }
+    }
+
     private func forAll(_ count: Int = 60, _ body: @MainActor (inout Generator) async throws -> Void) async throws {
         let environment = ProcessInfo.processInfo.environment
         let fixed = environment["BULB_TEST_SEED"].flatMap(UInt64.init)
@@ -55,17 +82,23 @@ final class ViewModelPropertyTests: XCTestCase {
     }
 
     private func check(
-        _ clock: Clock, _ bulb: RustVirtualBulb, remote: Bool, _ g: inout Generator, writes: () -> Int = { 0 }
+        _ clock: Clock, _ bulb: RustVirtualBulb, remote: Bool, _ g: inout Generator, writes: () -> Int = { 0 },
+        console: ((String) async throws -> Void)? = nil
     ) async throws {
         let vm = clock.vm
+        // Bluetooth has no console command for what happens to the bulb without the app.
+        let console = console ?? { line in
+            let result = await vm.runTextCommand(line)
+            XCTAssertTrue(result.ok, result.message)
+        }
         var history: [String] = []
         /// The end of the last fade the app started, on the app's clock.
         var ownFade: UInt64?
 
-        func pass(_ ms: Int) async {
+        func pass(_ ms: Int) async throws {
             history.append("wait \(ms) ms")
             clock.ms += UInt64(ms)
-            _ = await vm.runTextCommand("sim tick \(ms)ms")
+            try await console("sim tick \(ms)ms")
         }
 
         /// Compare what the app shows with the bulb.
@@ -91,15 +124,14 @@ final class ViewModelPropertyTests: XCTestCase {
         for _ in 0..<Int.random(in: 1...8, using: &g) {
             // Leave time for an identify flash from before the app connected.
             let wait = history.isEmpty ? 2000 : g.pick([500, 1500, 20_000, .random(in: 500...3_600_000, using: &g)])
-            await pass(wait)
+            try await pass(wait)
             try compare(Shown(vm), "after")
 
             // Someone else controls the bulb too.
             if g.chance() {
                 let line = g.consoleLine(remote: remote)
                 history.append("'\(line)'")
-                let result = await vm.runTextCommand(line)
-                XCTAssertTrue(result.ok, result.message)
+                try await console(line)
                 try compare(Shown(vm), "after")
             }
 
@@ -135,7 +167,7 @@ final class ViewModelPropertyTests: XCTestCase {
             var received: Int
             repeat {
                 received = writes()
-                _ = await vm.runTextCommand("status")
+                try await console("status")
             } while writes() != received
             if fades { ownFade = try bulb.snapshot(nowMs: clock.ms).fadeUntilMs }
 
@@ -148,7 +180,7 @@ final class ViewModelPropertyTests: XCTestCase {
                 }
                 XCTAssertEqual(vm.selectedTab, tab, "tab after \(history.joined(separator: ", "))")
             } else {
-                await pass(1000) // A bulb reports its telemetry once a second.
+                try await pass(1000) // A bulb reports its telemetry once a second.
             }
             try compare(Shown(vm), "confirmed after")
             if (testRun?.totalFailureCount ?? 0) > 0 { return }

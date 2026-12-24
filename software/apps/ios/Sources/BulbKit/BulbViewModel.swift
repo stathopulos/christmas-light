@@ -112,7 +112,8 @@ public final class BulbViewModel: ObservableObject {
     var now: () -> Date = { Date() }
     private var connectionTask: Task<Void, Never>?
     private(set) var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
-    /// The last confirmed state, then what each command since should make of it.
+    /// The last confirmed state, then what each command since should make of it. Bluetooth doesn't
+    /// need those. The bulb answers each command, and the transport drops reports from before it.
     private var unconfirmed: [BulbState] = []
     private var lastEdit = Date.distantPast
     /// When a command last changed what the app expects of the bulb.
@@ -180,6 +181,12 @@ public final class BulbViewModel: ObservableObject {
             guard let self, self.activeTransportKind == .ble else { return }
             self.applyIncomingTelemetry(next)
         }
+        bleTransport.onWriteFailed = { [weak self] error in
+            guard let self, self.activeTransportKind == .ble else { return }
+            // The bulb's real state follows. A lost preset would go unnoticed, so forget them all.
+            self.sent.presets = BulbSnapshot().presets
+            self.lastError = error.localizedDescription
+        }
 
         wsTransport.onStatusChanged = { [weak self] status in
             self?.wsStatus = status
@@ -241,7 +248,7 @@ public final class BulbViewModel: ObservableObject {
         let now = now()
         return sending > 0
             || (!isConfirmed && now.timeIntervalSince(lastEdit) < 2)
-            || (activeTransportKind != .simulator && now.timeIntervalSince(lastPrediction) < 0.4)
+            || (activeTransportKind == .wsHub && now.timeIntervalSince(lastPrediction) < 0.4)
     }
 
     /// Whether the bulb can still be in the fade this app started. It doesn't report fades, but its
@@ -256,6 +263,8 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func applyIncomingState(_ next: BulbState) {
+        // The bulb reports again after a command that is only now on its way to the transport.
+        if activeTransportKind == .ble, sending > 0 { return }
         // Echoes arrive in order and can lag behind quick edits. Keep the newest
         // until the bulb confirms it. Follow a state this app didn't expect, or any
         // state once an echo is long overdue because its write was lost.
@@ -436,7 +445,7 @@ public final class BulbViewModel: ObservableObject {
                 sent.presets[Int(slot)] = PresetSlot() // It saves what the app hasn't seen yet.
             default: break
             }
-            if sent.state != previous.state {
+            if sent.state != previous.state, activeTransportKind != .ble {
                 unconfirmed.append(sent.state)
                 lastEdit = now()
             }

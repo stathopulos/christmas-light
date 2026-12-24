@@ -196,6 +196,9 @@ For iOS use an Apple silicon Mac with Xcode and rustup outside the Nix shell.
 Run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`. CI uses
 macOS 26 and Xcode 26.6. `cargo xtask ios` builds the XCFramework and
 `cargo xtask check-ios` also runs Swift tests and builds the simulator app.
+Those tests connect the app to a simulated bulb through a
+[fake Bluetooth radio](../apps/ios/Tests/BulbKitTests/FakeBluetooth.swift), so they
+need neither an iPhone nor a bulb.
 
 ### Download builds
 

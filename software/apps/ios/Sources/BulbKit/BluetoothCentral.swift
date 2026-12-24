@@ -1,7 +1,7 @@
 import CoreBluetooth
 
 // CoreBluetooth's classes can't be created in a test, so `CoreBluetoothTransport` talks to these
-// protocols and the tests put a fake bulb behind them. Nothing in this file runs in a test. It must
+// protocols and the tests put a fake bulb behind them. No test runs the code in this file. It must
 // only pass calls on, with Apple's names and types, and leave every decision to the transport.
 
 protocol BluetoothPeripheral: AnyObject {
