@@ -1,0 +1,69 @@
+name: Mutation tests
+
+# Break each line that a pull request changes and point out the breaks no test notices. This is
+# advice for the author, so it always passes and stops after a few minutes.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'software/crates/bulb-core/src/**'
+      - 'software/crates/bulb-client/src/**'
+      - 'software/firmware/bulb-fw-core/src/**'
+      - '.github/workflows/mutants.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Changed lines in the shared crates
+            workspace: software
+          - name: Changed lines in the firmware
+            workspace: software/firmware
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ matrix.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2 # The merge commit and main.
+      - name: Find the changed lines
+        id: diff
+        run: |
+          git diff --relative HEAD^1 HEAD -- '*/src/*.rs' ':!firmware' > "$RUNNER_TEMP/changes.diff"
+          [[ ! -s "$RUNNER_TEMP/changes.diff" ]] || echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - if: steps.diff.outputs.changed
+        uses: ./.github/actions/setup-nix
+      - if: steps.diff.outputs.changed
+        name: Break them one at a time
+        run: |
+          status=0
+          nix develop "$GITHUB_WORKSPACE/software" --command timeout --signal=INT 8m \
+            cargo mutants --in-place --in-diff "$RUNNER_TEMP/changes.diff" --annotations none \
+            --output "$RUNNER_TEMP" || status=$?
+          mkdir -p "$RUNNER_TEMP/mutants.out"
+          cd "$RUNNER_TEMP/mutants.out"
+          touch caught.txt missed.txt timeout.txt
+          {
+            echo '## ${{ matrix.name }}'
+            case $status in
+              0 | 2 | 3) ;;
+              *) echo "Stopped early (exit code $status), so not every change was tried." ;;
+            esac
+            echo "$(cat caught.txt timeout.txt | wc -l) breaks were caught and $(wc -l < missed.txt) were not."
+            sed 's/.*/- `&`/' missed.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          sed -E 's|^([^:]+):([0-9]+):([0-9]+): (.*)|::notice file=${{ matrix.workspace }}/\1,line=\2,col=\3,title=No test notices this change::\4|' missed.txt

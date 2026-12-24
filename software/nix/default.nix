@@ -135,6 +135,7 @@ in
         pkgs.pkg-config
         pkgs.cargo-nextest
         pkgs.cargo-llvm-cov
+        pkgs.cargo-mutants
       ];
       buildInputs = bluetooth;
     };

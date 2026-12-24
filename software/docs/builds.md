@@ -161,6 +161,8 @@ nix run -L .#verify-firmware
 The workspace checks cover formatting, Clippy, rustdoc, doctests, core feature
 combinations and the Nextest suite with LLVM coverage. The LCOV report is
 in `result-checks/tests/coverage` and uses paths relative to `software/`.
+The firmware check does the same for its workspace, with paths relative to
+`software/firmware/`. It leaves out the code that only runs on the ESP32-C3.
 Both CLI variants run integration tests. In `nix develop`, use
 `cargo nextest run --locked --workspace --all-features` for a quick test
 cycle. Chrome, Apple builds, the firmware rebuild comparison and physical
@@ -227,6 +229,34 @@ The `formats` tests read what [earlier versions](../crates/bulb-testkit/fixtures
 sent and saved. If one fails, a change would break an installed app or erase
 the settings of a bulb. The fixture is right, so don't edit it.
 
+### Mutation tests
+
+Coverage shows which lines ran, not whether a test would notice if they were
+wrong. [cargo-mutants](https://mutants.rs/) breaks the code in small ways, such
+as `<` for `<=`, and lists the breaks that pass every test. Run it on a file
+from `nix develop`, starting in `software/`. The first command covers the shared
+crates and the second the firmware.
+
+```sh
+cargo mutants --jobs 4 --file crates/bulb-core/src/sim.rs
+(cd firmware && cargo mutants --in-place --file bulb-fw-core/src/power.rs)
+```
+
+`--in-place` edits your checkout and restores it afterwards. The firmware needs
+it because it uses crates outside its workspace. Commit first, and look at
+`git diff` if you interrupt it. The list is in `mutants.out/missed.txt`. Both
+workspaces have their settings in `.cargo/mutants.toml`.
+
+Many survivors are harmless. The two versions may do the same thing, or differ
+by a rounding step or the wording of a message. Ask what a person would notice.
+If the answer is a dark bulb, a drained battery or lost settings, add a test
+that fails on the break. Prefer a rule that covers many breaks to one case each.
+The `behavior.rs` tests started this way.
+
+On a pull request, the [mutation tests](../../.github/workflows/mutants.yml) try
+only the changed lines and stop after eight minutes. They point out survivors in
+the diff and never fail.
+
 ## Native builds
 
 With [rustup](https://rustup.rs/) and a native compiler installed, run
@@ -263,6 +293,7 @@ Downloads expire after 14 days.
 | `bulb-linux-x86_64.tar.gz` | Release CLI for x86-64 Linux, built on Ubuntu 24.04 |
 | `bulb-macos-arm64.tar.gz` | Release CLI for Apple silicon Macs |
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
+| `firmware-coverage.lcov` | Firmware job. Coverage of the firmware logic, board simulator and test tool |
 | `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
 | `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |

@@ -82,6 +82,8 @@ pub struct StorageManager {
     /// Offset of the newest record.
     newest: Option<usize>,
     dirty_since_ms: Option<u64>,
+    /// When the last save failed, if none has succeeded since.
+    failed_at_ms: Option<u64>,
 }
 
 impl Default for StorageManager {
@@ -106,6 +108,7 @@ impl StorageManager {
             },
             newest: None,
             dirty_since_ms: None,
+            failed_at_ms: None,
         }
     }
 
@@ -129,13 +132,28 @@ impl StorageManager {
 
     /// Returns `true` when deferred write debounce has elapsed and flash should be committed.
     pub fn should_flush(&self, now_ms: u64) -> bool {
-        if !self.stats.scan_ok {
+        if !self.has_unsaved(now_ms) {
             return false;
         }
         match self.dirty_since_ms {
-            Some(ts) if self.stats.dirty => now_ms.saturating_sub(ts) >= SAVE_DEBOUNCE_MS,
-            _ => false,
+            Some(ts) => now_ms.saturating_sub(ts) >= SAVE_DEBOUNCE_MS,
+            None => false,
         }
+    }
+
+    /// Returns `true` when there are changes to save before sleeping. After a failed save it waits
+    /// for `SAVE_DEBOUNCE_MS`, because each try can erase a sector.
+    pub fn has_unsaved(&self, now_ms: u64) -> bool {
+        self.stats.scan_ok
+            && self.stats.dirty
+            && self
+                .failed_at_ms
+                .is_none_or(|ts| now_ms.saturating_sub(ts) >= SAVE_DEBOUNCE_MS)
+    }
+
+    /// Record that a deferred save failed, so that it isn't tried again right away.
+    pub fn note_failed_save(&mut self, now_ms: u64) {
+        self.failed_at_ms = Some(now_ms);
     }
 
     /// Scan sectors 0 and 1 on boot and return the newest CRC-valid [`PersistedConfig`], if any.
@@ -276,6 +294,7 @@ impl StorageManager {
         self.stats.commits_this_boot = self.stats.commits_this_boot.saturating_add(1);
         self.stats.dirty = false;
         self.dirty_since_ms = None;
+        self.failed_at_ms = None;
         Ok(next_seq)
     }
 

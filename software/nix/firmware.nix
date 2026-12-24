@@ -97,8 +97,8 @@ rec {
     host
     // {
       cargoArtifacts = hostDeps;
-      # The boards are only in the source of `pcb` below.
-      cargoTestExtraArgs = "--exclude bulb-fw-pcb";
+      # `tests` runs the suite.
+      doCheck = false;
       meta.mainProgram = "bulb-fw-test";
       nativeBuildInputs = host.nativeBuildInputs ++ [ pkgs.makeWrapper ];
       postFixup = ''
@@ -129,6 +129,20 @@ rec {
       buildInputs = [ ];
     }
   );
+  # Run the test suite once, with coverage instrumentation.
+  tests = rust.cargoNextest (
+    host
+    // {
+      cargoArtifacts = hostDeps;
+      doInstallCargoArtifacts = false;
+      withLlvmCov = true;
+      # Only the workspace is instrumented, so the prebuilt dependencies still fit.
+      CARGO_LLVM_COV_TARGET_DIR = "target";
+      cargoLlvmCovExtraArgs = "--lcov --output-path $out/coverage --remap-path-prefix";
+      # The boards are only in the source of `pcb` above.
+      cargoNextestExtraArgs = "--no-fail-fast --exclude bulb-fw-pcb";
+    }
+  );
   verify = pkgs.writeShellApplication {
     name = "verify-firmware";
     text = ''
@@ -141,7 +155,7 @@ rec {
     touch "$out"
   '';
   quality = pkgs.linkFarm "firmware-checks" {
-    inherit runner;
+    inherit runner tests;
     host = rust.mkCargoDerivation (
       host
       // {
