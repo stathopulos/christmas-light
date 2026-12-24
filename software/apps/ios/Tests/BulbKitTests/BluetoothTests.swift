@@ -377,6 +377,15 @@ final class BluetoothTests: XCTestCase {
             try await isFree(mantel)
             XCTAssertEqual(vm.transportLabel, "Simulator")
         }
+        // The connection succeeds, and someone taps another bulb before the app gets to it.
+        radio.afterEvent = { [self] in
+            if vm.bleStatus == .connected { vm.selectSimDevice("sim-2") }
+        }
+        pick(mantel)
+        try await until("Mantel should connect") { vm.activeDeviceId == "sim-2" }
+        radio.afterEvent = {}
+        try await isFree(mantel)
+        XCTAssertEqual(vm.transportLabel, "Simulator")
     }
 
     func testPickABulbThatIsAlreadyConnected() async throws {

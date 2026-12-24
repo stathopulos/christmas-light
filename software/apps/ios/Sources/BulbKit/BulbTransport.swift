@@ -422,6 +422,11 @@ public final class CoreBluetoothTransport: BulbTransport {
             self.connectContinuation = cont
             central.connect(peripheral)
         }
+        if Task.isCancelled, activeDeviceId == deviceId {
+            // The user moved on just as the bulb connected.
+            disconnect()
+            throw CancellationError()
+        }
     }
 
     public func disconnect() {
