@@ -357,9 +357,7 @@ fn encode_record(
     previous: Option<(&[u8; RECORD_SIZE], u32)>,
     out: &mut [u8; RECORD_SIZE],
 ) -> Result<(), FlashError> {
-    out.fill(0xFF);
-
-    let mut payload = [0u8; MAX_PAYLOAD_LEN];
+    let payload = &mut out[HEADER_LEN..CRC_OFFSET];
     let mut pos = 0usize;
 
     // Encode BulbState via canonical bulb_core::encode_state
@@ -373,25 +371,15 @@ fn encode_record(
     payload[pos..pos + state_len].copy_from_slice(&state_buf[..state_len]);
     pos += state_len;
 
-    let saved_newer = match previous {
-        Some((record, expected_seq)) => newer_presets(record, expected_seq)?,
-        None => [&[][..]; PRESET_COUNT],
-    };
-
     // Encode all 8 PresetSlots compactly
-    for (slot, newer) in cfg.presets.iter().zip(saved_newer) {
-        if is_newer(slot) {
-            if newer.is_empty() {
+    if let Some((record, expected_seq)) = previous {
+        pos = encode_presets_with_newer(cfg, record, expected_seq, payload, pos)?;
+    } else {
+        for slot in &cfg.presets {
+            if is_newer(slot) {
                 return Err(FlashError::IoError);
             }
-            let end = pos + newer.len();
-            payload
-                .get_mut(pos..end)
-                .ok_or(FlashError::OutOfBounds)?
-                .copy_from_slice(newer);
-            pos = end;
-        } else {
-            pos = encode_preset_slot(slot, &mut payload, pos)?;
+            pos = encode_preset_slot(slot, payload, pos)?;
         }
     }
 
@@ -404,6 +392,8 @@ fn encode_record(
         pos = end;
     }
 
+    payload[pos..].fill(0xFF);
+
     // Populate header
     out[0..4].copy_from_slice(&RECORD_MAGIC);
     out[4..6].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
@@ -413,11 +403,40 @@ fn encode_record(
     out[16..18].copy_from_slice(&cfg.adc_gain_permille.to_le_bytes());
     out[18] = u8::from(cfg.clean_shutdown);
     out[19] = 0;
-    out[HEADER_LEN..HEADER_LEN + pos].copy_from_slice(&payload[..pos]);
 
     let checksum = crc32(&out[..CRC_OFFSET]);
     out[CRC_OFFSET..RECORD_SIZE].copy_from_slice(&checksum.to_le_bytes());
     Ok(())
+}
+
+/// Keep downgrade preset recovery out of the hot save frame so normal saves stay within the
+/// instruction and stack budgets.
+#[cold]
+#[inline(never)]
+fn encode_presets_with_newer(
+    cfg: &PersistedConfig,
+    record: &[u8; RECORD_SIZE],
+    expected_seq: u32,
+    payload: &mut [u8],
+    mut pos: usize,
+) -> Result<usize, FlashError> {
+    let saved_newer = newer_presets(record, expected_seq)?;
+    for (slot, newer) in cfg.presets.iter().zip(saved_newer) {
+        if is_newer(slot) {
+            if newer.is_empty() {
+                return Err(FlashError::IoError);
+            }
+            let end = pos + newer.len();
+            payload
+                .get_mut(pos..end)
+                .ok_or(FlashError::OutOfBounds)?
+                .copy_from_slice(newer);
+            pos = end;
+        } else {
+            pos = encode_preset_slot(slot, payload, pos)?;
+        }
+    }
+    Ok(pos)
 }
 
 fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
