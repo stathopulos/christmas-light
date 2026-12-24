@@ -37,6 +37,7 @@
     observer.disconnect();
     const log = `${status.textContent}\n${document.getElementById("log").textContent}`;
     const passed = status.className === "done" && port.restarted;
-    fetch("/result", { method: "POST", body: passed ? "installed" : log });
+    const { innerText } = document.getElementById("build");
+    fetch("/result", { method: "POST", body: passed ? `installed ${innerText}` : log });
   }).observe(document.body, { attributes: true, childList: true, subtree: true });
 })();

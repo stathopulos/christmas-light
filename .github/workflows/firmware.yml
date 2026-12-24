@@ -37,6 +37,8 @@ jobs:
   firmware:
     name: ESP32-C3 reproducibility and emulation
     runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.export.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-nix
@@ -72,12 +74,16 @@ jobs:
           path: ${{ runner.temp }}/verified-firmware/test-reports
           if-no-files-found: ignore
           retention-days: 14
-      - name: Export the verified files and record the source and derivation
+      - id: export
+        name: Export the verified files and record the source and derivation
         run: |
           out="$RUNNER_TEMP/verified-firmware"
           cp result/* "$out/"
           (cd "$out" && sha256sum --check SHA256SUMS)
+          build=$(sha256sum "$out/firmware.elf" | cut -d ' ' -f 1)
+          echo "build=$build" >> "$GITHUB_OUTPUT"
           {
+            echo "build $build"
             git log -1 --format='source %H%ntree %T'
             nix path-info --derivation "$(readlink -f result)"
             nix hash path "$(readlink -f result)"
@@ -144,3 +150,39 @@ jobs:
             fi
           done
           exit "$status"
+
+  # On its own, because this is the only job that may write to the repository.
+  list:
+    name: Add the build to the public list
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [firmware, compare]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Add its ID, commit and date to builds.txt on the builds branch
+        env:
+          BUILD: ${{ needs.firmware.outputs.build }}
+        run: |
+          line="$BUILD $(git show -s --format='%H %cs')"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for try in {1..5}; do
+            # The first build starts the list. If it exists but could not be read, Git refuses the push.
+            if git fetch --depth 1 origin builds; then
+              git switch --detach FETCH_HEAD
+            else
+              git switch --orphan "new-$try"
+            fi
+            if grep -s "^$BUILD " builds.txt; then exit; fi
+            echo "$line" >> builds.txt
+            git add builds.txt
+            git commit -m "Add build ${BUILD:0:12}"
+            if git push origin HEAD:refs/heads/builds; then exit; fi
+            sleep 5
+          done
+          exit 1

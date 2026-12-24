@@ -82,15 +82,37 @@ with debug information, `app.bin` for the factory partition at `0x10000`,
 You can also download the [CI artifact](builds.md#download-builds), which CI
 tested on an emulated chip.
 
+### Find the commit behind a build
+
+Different builds share a version number, so the firmware also reports a build ID,
+the SHA-256 of its `firmware.elf`.
+
+1. Send `hw info` on the [serial console](#flashing-and-serial-console) and copy
+   the 64 characters after `build_id=`. USB test reports contain the ID too, and
+   the web installer shows the start of it.
+2. Find it in [builds.txt](https://github.com/stathopulos/christmas-light/blob/builds/builds.txt).
+   Each line has a build ID, its commit and the date of that commit.
+3. To check the list, build that commit [on any computer](#reproduce-a-ci-build).
+   `sha256sum result/firmware.elf` must print the same ID.
+
+Firmware CI adds a line for each new build of `main` that passes. Commits that
+don't change the firmware build the same ID, so only the first one is listed. An
+ID that is missing comes from a pull request, a branch or someone's computer. The
+ID covers the application, not the bootloader or partition table.
+
+The list is a file on the `builds` branch. CI only adds to it with an ordinary
+`git push`, which Git refuses if the existing list is not included.
+
 ### Reproduce a CI build
 
 CI publishes its x86-64 Linux build. Checking it on another kind of computer, such
 as a Mac, also catches faults that one computer would repeat in every build.
 
-1. Check out the commit in the `source` line of the download's `BUILDINFO`. For
-   pull requests, GitHub builds a temporary merge commit. If it is no longer
-   available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'` matches
-   the `tree` line. Don't change the lockfiles.
+1. Check out the commit from [builds.txt](#find-the-commit-behind-a-build), or the
+   one in the `source` line of the download's `BUILDINFO`. For pull requests,
+   GitHub builds a temporary merge commit. If it is no longer available, use a
+   clean checkout whose `git rev-parse 'HEAD^{tree}'` matches the `tree` line.
+   Don't change the lockfiles.
 2. Build the firmware in the checkout's `software/` directory and print its hash.
    The last line of `BUILDINFO` must be the same.
 
@@ -139,11 +161,11 @@ the timestamp in the application descriptor to the Unix epoch. The
 A plain `cargo build` does none of this, so its images differ between computers.
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible
-output. A checksum alone cannot identify the source revision. The build
-identity comes from the locked inputs and the derivation. When releasing a new
-version, update `firmware/Cargo.toml`, `firmware/bulb-fw-esp32c3/Cargo.toml` and
-both lockfiles together. The device rejects a version that disagrees with BLE
-and serial telemetry.
+output. The commit is not in the image either, because then every commit would
+change it. A [list](#find-the-commit-behind-a-build) links the two. When
+releasing a new version, update `firmware/Cargo.toml`,
+`firmware/bulb-fw-esp32c3/Cargo.toml` and both lockfiles together. The device
+rejects a version that disagrees with BLE and serial telemetry.
 
 ## Running Automated Tests (No Hardware Needed)
 

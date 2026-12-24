@@ -81,8 +81,9 @@ the installer under `flash/` (`nix build .#site`). Before a deploy it verifies
 the firmware and tests the finished site in Chrome for Testing. The test
 exercises [color, sequence and preset controls](controls.md), then installs the
 firmware from the page onto an ESP32-C3 in QEMU. Only successful runs on `main`
-can deploy the tested directory. Browser execution happens outside the Nix
-build sandbox.
+can deploy the tested directory. After a deploy, the workflow downloads the
+installer's firmware from the live site and compares it with the tested file.
+Browser execution happens outside the Nix build sandbox.
 
 ## Embed the web tools
 
@@ -198,7 +199,8 @@ Open the successful [CI](https://github.com/stathopulos/christmas-light/actions/
 or [Firmware](https://github.com/stathopulos/christmas-light/actions/workflows/firmware.yml)
 run for the commit you want. Sign in to GitHub and scroll to **Artifacts**.
 Workflows run for relevant changes and can also be started manually.
-Downloads expire after 14 days.
+Downloads expire after 14 days. To identify firmware later, use its
+[build ID](firmware.md#find-the-commit-behind-a-build).
 
 | Artifact | Contents |
 | --- | --- |

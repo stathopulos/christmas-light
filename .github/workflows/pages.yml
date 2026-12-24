@@ -38,6 +38,8 @@ jobs:
     name: Web controller and installer
     # Chrome for Testing needs user namespaces for its sandbox outside the system install path.
     runs-on: ubuntu-22.04
+    outputs:
+      firmware: ${{ steps.tested.outputs.firmware }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-nix
@@ -62,6 +64,8 @@ jobs:
         run: |
           qemu=$(nix path-info .#esp-qemu)
           nix run -L .#smoke-web -- "$RUNNER_TEMP/web" "$qemu/bin/qemu-system-riscv32"
+      - id: tested
+        run: echo "firmware=$(sha256sum < "$RUNNER_TEMP/web/flash/firmware.bin")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bulb-web
@@ -88,3 +92,18 @@ jobs:
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+      - name: Check that the site serves the firmware that was tested
+        working-directory: ${{ runner.temp }}
+        env:
+          URL: ${{ steps.deployment.outputs.page_url }}flash/firmware.bin
+          TESTED: ${{ needs.build.outputs.firmware }}
+        run: |
+          # The CDN can keep the previous file for 10 minutes, whatever the query string.
+          for _ in {1..45}; do
+            live=$(curl -fsS --max-time 60 "$URL" | sha256sum)
+            echo "$live"
+            if [[ "$live" == "$TESTED" ]]; then exit; fi
+            sleep 20
+          done
+          echo "::error::$URL is not the firmware that was tested"
+          exit 1
