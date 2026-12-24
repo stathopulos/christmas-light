@@ -1,5 +1,6 @@
 //! Generators and contracts shared by the property tests in both Cargo workspaces.
 //!
+//! - [`newer`]: a bulb that plays something only a later version knows
 //! - [`strategies`]: valid (and deliberately invalid) values of every `bulb-core` protocol type
 //! - [`text`]: text command lines paired with the [`bulb_core::Command`] they must parse to
 //! - [`sim`]: operations on a `VirtualBulb` and the invariants that hold after any of them
@@ -8,6 +9,7 @@
 //! Add a new command, field or mode here first. Every crate's tests then cover it.
 
 pub mod fixtures;
+pub mod newer;
 pub mod sim;
 pub mod strategies;
 pub mod text;

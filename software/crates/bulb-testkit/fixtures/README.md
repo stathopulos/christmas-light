@@ -20,7 +20,7 @@ Next to the bytes in `hex` is the `value` they stand for. Unused sequence stops 
 
 Some changes look like additions but are not:
 
-- **A new pattern, light mode, transition or motion.** Earlier apps refuse the whole state packet while the bulb uses it, and show an old state or an error. A new opcode is safe, because an earlier bulb refuses only that command.
+- **A new pattern, light mode, transition or motion.** Apps show it as "Newer pattern" if it follows [these rules](../../../docs/protocol.md#new-patterns-and-light-modes). Those from before the rules, like `901da6e`, refuse the whole state packet while the bulb uses it. A new opcode is safe, because an earlier bulb refuses only that command.
 - **A higher `SCHEMA_VERSION`.** The firmware ignores saved settings with any other version and starts from the defaults. Read the earlier version too, and convert it.
 - **A higher `PROTOCOL_VERSION`.** It locks out every installed app. It also erases settings like the point above, because the saved settings contain a state packet.
 

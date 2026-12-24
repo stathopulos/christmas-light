@@ -257,6 +257,7 @@ dependencies = [
  "axum",
  "bulb-client",
  "bulb-core",
+ "bulb-testkit",
  "clap",
  "criterion",
  "futures",

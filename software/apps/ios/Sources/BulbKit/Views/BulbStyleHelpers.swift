@@ -54,6 +54,7 @@ extension LightMode {
         case let .builtin(pattern, _): return pattern.displayName
         case .custom(.sequence): return "Sequence"
         case .custom(.paint3x3): return "Painted LEDs"
+        case .unknown: return "Newer pattern"
         }
     }
 }
