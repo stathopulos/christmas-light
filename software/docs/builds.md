@@ -64,6 +64,10 @@ nix build .#web --out-link result-web
 nix run .#smoke-web -- result-web
 ```
 
+This tests the finished app in Chrome. The app also connects to a simulated bulb
+through a [fake Bluetooth radio](../crates/smoke-web/src/bluetooth.js), so you
+need neither a bulb nor an adapter.
+
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 
 ## Web installer
