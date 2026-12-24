@@ -189,6 +189,22 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
     }
 
+    func testSomethingThatIsNotAWorkingBulb() async throws {
+        try await find()
+        for (part, message) in [
+            ("service", "Primary Service"), ("command", "Command"), ("state", "State"), ("telemetry", "Telemetry"),
+        ] {
+            mantel.missing = [part]
+            pick(mantel)
+            try await until("A bulb without \(part) should be refused") { !errors.isEmpty }
+            said("GATT characteristic missing: \(message)")
+            try await isFree(mantel)
+        }
+        // The app doesn't use this one.
+        mantel.missing = ["frame"]
+        try await connected(to: mantel)
+    }
+
     func testBulbThatDropsOutWhileConnecting() async throws {
         try await find()
         for step in ["find service", "find characteristics"] {

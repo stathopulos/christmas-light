@@ -645,32 +645,25 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             failConnecting(error)
             return
         }
-        for ch in service.characteristics ?? [] {
-            switch ch.uuid {
-            case commandCBUUID:
-                commandChar = ch
-            case stateCBUUID:
-                stateChar = ch
-                if ch.properties.contains(.notify) {
-                    peripheral.setNotifyValue(true, for: ch)
-                }
-                peripheral.readValue(for: ch)
-            case telemetryCBUUID:
-                telemetryChar = ch
-                if ch.properties.contains(.notify) {
-                    peripheral.setNotifyValue(true, for: ch)
-                }
-                peripheral.readValue(for: ch)
-            case frameCBUUID:
-                frameChar = ch
-            default:
-                break
-            }
+        func find(_ uuid: CBUUID) -> CBCharacteristic? {
+            service.characteristics?.first { $0.uuid == uuid }
         }
-
-        guard commandChar != nil else {
-            failConnecting(BulbTransportError.characteristicMissing("Command"))
-            return
+        guard let command = find(commandCBUUID) else {
+            return failConnecting(BulbTransportError.characteristicMissing("Command"))
+        }
+        guard let state = find(stateCBUUID) else {
+            return failConnecting(BulbTransportError.characteristicMissing("State"))
+        }
+        guard let telemetry = find(telemetryCBUUID) else {
+            return failConnecting(BulbTransportError.characteristicMissing("Telemetry"))
+        }
+        commandChar = command
+        stateChar = state
+        telemetryChar = telemetry
+        frameChar = find(frameCBUUID)
+        for characteristic in [state, telemetry] {
+            peripheral.setNotifyValue(true, for: characteristic)
+            peripheral.readValue(for: characteristic)
         }
 
         // iOS has nothing left to report about an earlier connection.
