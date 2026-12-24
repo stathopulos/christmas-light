@@ -102,6 +102,7 @@
       cmdChar: null,
       stateChar: null,
       ready: false,
+      rereading: false,
       writing: false,
       writeQueue: [],
     };
@@ -130,30 +131,38 @@
         frameChar = null;
       }
 
-      const attachNotify = async (ch, kind) => {
+      let initState = null;
+      let initTelem = null;
+      const attachNotify = async (ch, kind, required = false) => {
         if (!ch) return;
         try {
           await ch.startNotifications();
           ch.addEventListener("characteristicvaluechanged", (ev) => {
+            if (!isOpen(entry)) return;
+            if (kind === "state" && entry.rereading) return;
             const val = ev.target && ev.target.value;
-            if (val) {
-              invokeAsync(callbacks.onBleNotify, id, kind, dataViewToBytes(val));
+            if (!val) return;
+            const bytes = dataViewToBytes(val);
+            if (!entry.ready) {
+              if (kind === "state") initState = bytes;
+              else if (kind === "telemetry") initTelem = bytes;
+              return;
             }
+            invokeAsync(callbacks.onBleNotify, id, kind, bytes);
           });
-        } catch (_) {
-          // Characteristic may not support notifications on some adapters
+        } catch (err) {
+          if (required) throw err;
+          // Optional characteristic may not support notifications on some adapters
         }
       };
 
-      await attachNotify(entry.stateChar, "state");
+      await attachNotify(entry.stateChar, "state", true);
       await attachNotify(telemChar, "telemetry");
       if (frameChar) await attachNotify(frameChar, "frame");
 
       // Read initial snapshots BEFORE firing `onBleConnected` (which starts a `SyncClock` GATT write)
       // so initial reads never overlap with the clock-sync write on Web Bluetooth.
       // If one fails, the bulb's answer to that write has the same values.
-      let initState = null;
-      let initTelem = null;
       try {
         initState = dataViewToBytes(await entry.stateChar.readValue());
       } catch (_) {}
@@ -203,13 +212,38 @@
       }
       if (failed && entry.writeQueue.length === 0) {
         // The app already shows the lost change. Replace it with what the bulb has.
-        try {
-          const state = dataViewToBytes(await entry.stateChar.readValue());
-          // A change made during the read is newer. Read again after sending it.
-          if (entry.writeQueue.length > 0) continue;
-          invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
-        } catch (_) {}
-        failed = false;
+        let rereadOk = false;
+        for (
+          let attempt = 0;
+          attempt < 2 && isOpen(entry) && entry.writeQueue.length === 0;
+          attempt++
+        ) {
+          entry.rereading = true;
+          try {
+            const state = dataViewToBytes(await entry.stateChar.readValue());
+            if (!isOpen(entry)) break;
+            // A change made during the read is newer. Read again after sending it.
+            if (entry.writeQueue.length > 0) {
+              rereadOk = true;
+              break;
+            }
+            invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
+            failed = false;
+            rereadOk = true;
+            break;
+          } catch (_) {
+            if (!isOpen(entry)) break;
+          } finally {
+            entry.rereading = false;
+          }
+        }
+        if (!isOpen(entry)) break;
+        if (entry.writeQueue.length > 0) continue;
+        if (!rereadOk) {
+          // Could not reconcile after a lost write; release the link instead of keeping stale UI.
+          if (closeBle(entry)) invokeAsync(callbacks.onBleDisconnected, entry.id);
+          break;
+        }
       }
     }
     entry.writing = false;

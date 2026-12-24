@@ -237,9 +237,18 @@ async fn run_page(
             &url,
         ])
         .spawn()?;
-    let result = timeout(limit, result.recv()).await;
-    browser.kill().await?;
-    Ok(result?)
+    let outcome: std::result::Result<Result<Option<String>>, _> = timeout(limit, async {
+        tokio::select! {
+            msg = result.recv() => Ok(msg),
+            status = browser.wait() => Err(format!(
+                "browser exited before reporting a result: {}",
+                status?
+            ).into()),
+        }
+    })
+    .await;
+    let _ = browser.kill().await;
+    outcome?
 }
 
 /// Serve a bundle with a test script added to its page. Leave the bundle itself untouched.

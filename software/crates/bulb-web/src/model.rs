@@ -853,10 +853,18 @@ impl AppModel {
             let next = decode_state(bytes).map_err(|e| format!("state decode: {e}"))?;
             let previous = dev.state().mode;
             // The bridge reads the state again after losing a write. No echo is on its way then.
-            if let ("reread", BulbBackend::Remote { unconfirmed, .. }) =
-                (char_kind, &mut dev.backend)
+            // Presets aren't in the state packet, so drop any optimistic preset saves too.
+            if let (
+                "reread",
+                BulbBackend::Remote {
+                    unconfirmed,
+                    presets,
+                    ..
+                },
+            ) = (char_kind, &mut dev.backend)
             {
                 unconfirmed.clear();
+                *presets = [PresetSlot::default(); PRESET_COUNT];
             }
             dev.receive_state(next, now_ms);
             if dev.state().mode != previous && self.active_id == key {
@@ -1744,12 +1752,17 @@ mod tests {
         notify(&mut m, &buf[..n], 2.0);
         assert_eq!(m.active_state(), pressed);
 
-        // Once the bridge knows that a write was lost, the bulb's state counts right away.
+        // Once the bridge knows that a write was lost, the bulb's state counts right away
+        // and any optimistically cached presets are dropped too.
+        m.dispatch_command(Command::SavePreset { slot: 0 }, 3.0)
+            .unwrap();
+        assert!(m.active_device().presets()[0].occupied);
         m.dispatch_command(Command::SetBrightness { brightness: 90 }, 3.0)
             .unwrap();
         m.on_gatt_notify(TransportKind::Ble, "bulb", "reread", &buf[..n], 4.0)
             .unwrap();
         assert_eq!(m.active_state(), pressed);
+        assert!(!m.active_device().presets()[0].occupied);
         assert!(m.request_overdue_state(3000.0).is_none());
 
         // A lost write can't hide the bulb's real state for long. The first state

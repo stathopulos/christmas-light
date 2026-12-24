@@ -42,8 +42,9 @@
     const it = new EventTarget();
     const update = async () => {
       const response = await fetch(`/gatt/${name}`);
+      const buffer = await response.arrayBuffer();
       if (link !== on) return;
-      it.value = new DataView(await response.arrayBuffer());
+      it.value = new DataView(buffer);
       it.dispatchEvent(new Event("characteristicvaluechanged"));
       return it.value;
     };
@@ -290,7 +291,7 @@
         await showsBulb("Indigo");
       }
       check(writes === sent, "The app waited 2 seconds and asked for the bulb's state, instead of reading it right away");
-      // Reading the bulb's state must not undo a newer change.
+      // Reading the bulb's state must not undo a newer change, including power.
       fail("write", lost);
       slide(90);
       const read = hold("read state");
@@ -303,6 +304,37 @@
       newer();
       await showsBulb("Indigo");
       check((await bulb()).state.brightness === 120, "The next change should work");
+
+      fail("write", lost);
+      slide(80);
+      const readForPower = hold("read state");
+      await said(lost.message);
+      const powerWrite = hold("write");
+      click("btn-power");
+      readForPower();
+      await until(() => !before.has("write"), "Power off should still go out");
+      check(!app().on, "Recovery read turned the UI back on while Power Off was pending");
+      powerWrite();
+      await showsBulb("Off");
+      click("btn-power");
+      await showsBulb("Indigo");
+
+      // A single failed recovery read retries; a persistent failure releases the bulb.
+      fail("write", lost);
+      fail("read state", lost);
+      click("btn-power");
+      await said(lost.message);
+      await showsBulb("Indigo");
+
+      fail("write", lost);
+      before.set("read state", () => {
+        fail("read state", lost);
+        throw lost;
+      });
+      click("btn-power");
+      await said(lost.message, "Bluetooth disconnected");
+      check(!link && app().via === "Simulator", "Unrecoverable reread should disconnect");
+      await connected("Indigo");
     },
 
     async "drop out with changes waiting, then come back"() {
@@ -357,6 +389,11 @@
       connect();
       await said(missing.message);
       check(!link, "A bulb without a characteristic is still connected");
+      const subFail = error("NetworkError", "GATT notification start failed.");
+      fail("subscribe state", subFail);
+      connect();
+      await said(subFail.message);
+      check(!link && app().via === "Simulator", "Failed state subscription kept the bulb connected");
       for (const moment of ["find state", "read telemetry"]) {
         before.set(moment, drop);
         connect();
