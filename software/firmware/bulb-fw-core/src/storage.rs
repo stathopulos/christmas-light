@@ -86,6 +86,8 @@ pub struct StorageManager {
     failed_at_ms: Option<u64>,
     /// Whether the single last-chance retry before non-emergency deep sleep was already spent.
     final_retry_tried: bool,
+    /// Next slot to try in the peer sector after a failed write there (`0` means peer needs erase).
+    peer_next_slot: usize,
 }
 
 impl Default for StorageManager {
@@ -112,6 +114,7 @@ impl StorageManager {
             dirty_since_ms: None,
             failed_at_ms: None,
             final_retry_tried: false,
+            peer_next_slot: 0,
         }
     }
 
@@ -220,6 +223,7 @@ impl StorageManager {
         self.dirty_since_ms = None;
         self.failed_at_ms = None;
         self.final_retry_tried = false;
+        self.peer_next_slot = 0;
 
         if let Some((seq, sector, slot, cfg)) = best {
             self.stats.sequence = seq;
@@ -279,40 +283,75 @@ impl StorageManager {
         };
         encode_record(next_seq, cfg, previous, &mut record)?;
 
-        // Determine destination sector/slot.
-        // If current sector is full (or its next slot isn't erased), erase the peer sector FIRST
-        // so the current sector's valid record remains completely intact if power fails mid-erase!
-        let (target_sector, target_slot) = if self.stats.next_slot >= SLOTS_PER_SECTOR {
-            let peer = 1 - self.stats.active_sector;
-            flash.erase_sector(peer)?;
-            self.stats.erases_this_boot = self.stats.erases_this_boot.saturating_add(1);
-            (peer, 0)
-        } else {
-            // Double-check target slot is erased (handles unformatted flash on very first boot)
-            let offset =
-                self.stats.active_sector * F::SECTOR_SIZE + self.stats.next_slot * RECORD_SIZE;
+        // Find an erased slot in the active sector, skipping any dirty/damaged slots.
+        let mut target: Option<(usize, usize)> = None;
+        while self.stats.next_slot < SLOTS_PER_SECTOR {
+            let slot = self.stats.next_slot;
+            let offset = self.stats.active_sector * F::SECTOR_SIZE + slot * RECORD_SIZE;
             flash.read(offset, &mut buf)?;
             if is_erased(&buf) {
-                (self.stats.active_sector, self.stats.next_slot)
+                target = Some((self.stats.active_sector, slot));
+                break;
+            }
+            self.stats.next_slot += 1;
+        }
+
+        // If the active sector has no erased slot left, write into the peer sector without
+        // touching the active sector (so the previous valid record survives power loss).
+        // If an earlier write into the freshly erased peer sector failed, try its next erased
+        // slot before erasing the peer sector again.
+        let (target_sector, target_slot, using_peer) = if let Some((sector, slot)) = target {
+            (sector, slot, false)
+        } else {
+            let peer = 1 - self.stats.active_sector;
+            let mut peer_slot: Option<usize> = None;
+            if self.peer_next_slot > 0 && self.peer_next_slot < SLOTS_PER_SECTOR {
+                while self.peer_next_slot < SLOTS_PER_SECTOR {
+                    let slot = self.peer_next_slot;
+                    let offset = peer * F::SECTOR_SIZE + slot * RECORD_SIZE;
+                    flash.read(offset, &mut buf)?;
+                    if is_erased(&buf) {
+                        peer_slot = Some(slot);
+                        break;
+                    }
+                    self.peer_next_slot += 1;
+                }
+            }
+            if let Some(slot) = peer_slot {
+                (peer, slot, true)
             } else {
-                let peer = 1 - self.stats.active_sector;
                 flash.erase_sector(peer)?;
                 self.stats.erases_this_boot = self.stats.erases_this_boot.saturating_add(1);
-                (peer, 0)
+                self.peer_next_slot = 0;
+                (peer, 0, true)
             }
         };
 
         let offset = target_sector * F::SECTOR_SIZE + target_slot * RECORD_SIZE;
-        flash.write(offset, &record)?;
-
-        // Read-back verification guarantees flash programming succeeded before updating state
-        flash.read(offset, &mut buf)?;
-        if buf != record {
-            return Err(FlashError::IoError);
+        let write_ok = match flash.write(offset, &record) {
+            Ok(()) => {
+                // Read-back verification guarantees flash programming succeeded before updating state
+                match flash.read(offset, &mut buf) {
+                    Ok(()) if buf == record => Ok(()),
+                    Ok(()) => Err(FlashError::IoError),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = write_ok {
+            // Advance past this slot so a permanently broken cell does not block subsequent saves.
+            if using_peer {
+                self.peer_next_slot = target_slot + 1;
+            } else {
+                self.stats.next_slot = target_slot + 1;
+            }
+            return Err(err);
         }
 
         self.stats.active_sector = target_sector;
         self.stats.next_slot = target_slot + 1;
+        self.peer_next_slot = 0;
         self.newest = Some(offset);
         self.stats.sequence = next_seq;
         self.stats.commits_this_boot = self.stats.commits_this_boot.saturating_add(1);
@@ -336,6 +375,7 @@ impl StorageManager {
         self.newest = None;
         self.stats.active_sector = 0;
         self.stats.next_slot = 0;
+        self.peer_next_slot = 0;
         self.stats.sequence = 0;
         self.stats.erases_this_boot = self.stats.erases_this_boot.saturating_add(2);
         self.stats.dirty = false;
@@ -645,6 +685,10 @@ mod tests {
     struct MemNorFlash {
         bytes: [u8; 8192],
         fail_write_after: Option<usize>,
+        /// Byte offsets whose bit 0 stays 1 (cannot program to 0).
+        stuck_high: &'static [usize],
+        /// Byte offsets whose bit 0 stays 0 (cannot erase to 1).
+        stuck_low: &'static [usize],
     }
 
     impl MemNorFlash {
@@ -652,6 +696,17 @@ mod tests {
             Self {
                 bytes: [0xFF; 8192],
                 fail_write_after: None,
+                stuck_high: &[],
+                stuck_low: &[],
+            }
+        }
+
+        fn apply_stuck_cells(&mut self) {
+            for &offset in self.stuck_high {
+                self.bytes[offset] |= 0x01;
+            }
+            for &offset in self.stuck_low {
+                self.bytes[offset] &= !0x01;
             }
         }
     }
@@ -681,6 +736,7 @@ mod tests {
                 // NOR flash behavior: programming only clears bits (1 -> 0)
                 self.bytes[offset + i] &= b;
             }
+            self.apply_stuck_cells();
             Ok(())
         }
 
@@ -690,6 +746,7 @@ mod tests {
                 return Err(FlashError::OutOfBounds);
             }
             self.bytes[start..start + Self::SECTOR_SIZE].fill(0xFF);
+            self.apply_stuck_cells();
             Ok(())
         }
     }
@@ -764,5 +821,58 @@ mod tests {
         mgr.save(&mut flash, &cfg).unwrap();
         let mut reloader = StorageManager::new();
         assert_eq!(reloader.load(&mut flash).unwrap(), Some(cfg));
+    }
+
+    #[test]
+    fn skips_permanently_broken_slots_in_both_sectors() {
+        // Break sector 0 slot 1 (stuck high, bit 0 of header byte 19 can't be cleared),
+        // sector 1 slot 0 (stuck high at byte 19 -> fails first peer write after erase), and
+        // sector 1 slot 1 (stuck low -> fails erased check after erase).
+        const SECTOR1: usize = 4096;
+        let mut flash = MemNorFlash::new();
+        flash.stuck_high = &[RECORD_SIZE + 19, SECTOR1 + 19];
+        flash.stuck_low = &[SECTOR1 + RECORD_SIZE + 4];
+        flash.apply_stuck_cells();
+
+        let mut mgr = StorageManager::new();
+        assert_eq!(mgr.load(&mut flash).unwrap(), None);
+
+        let mut cfg = PersistedConfig::default();
+        for i in 1..=20u32 {
+            cfg.boot_count = i;
+            cfg.state.brightness = (i as u8).wrapping_mul(9);
+            let mut saved = None;
+            for _ in 0..3 {
+                if let Ok(seq) = mgr.save(&mut flash, &cfg) {
+                    saved = Some(seq);
+                    break;
+                }
+            }
+            assert_eq!(saved, Some(i), "save {i} stayed stuck on a broken slot");
+
+            let mut rebooted = StorageManager::new();
+            let loaded = rebooted.load(&mut flash).unwrap().unwrap();
+            assert_eq!(loaded, cfg, "reload after save {i}");
+        }
+
+        // Transient failure across all 4 peer slots wraps back to re-erase once flash recovers.
+        let mut flash = MemNorFlash::new();
+        let mut mgr = StorageManager::new();
+        mgr.load(&mut flash).unwrap();
+        for i in 1..=4u32 {
+            cfg.boot_count = i;
+            mgr.save(&mut flash, &cfg).unwrap();
+        }
+        let erases_before = mgr.stats().erases_this_boot;
+        flash.fail_write_after = Some(16);
+        for _ in 0..SLOTS_PER_SECTOR {
+            assert_eq!(mgr.save(&mut flash, &cfg), Err(FlashError::PowerLoss));
+        }
+        // Only one peer erase across all 4 peer-slot tries.
+        assert_eq!(mgr.stats().erases_this_boot, erases_before + 1);
+        flash.fail_write_after = None;
+        cfg.boot_count = 5;
+        assert_eq!(mgr.save(&mut flash, &cfg).unwrap(), 5);
+        assert_eq!(mgr.stats().erases_this_boot, erases_before + 2);
     }
 }
