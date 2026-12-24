@@ -131,7 +131,7 @@ pub async fn run_flash_and_test(
 
     if opts.run_ble {
         println!("==> Running live BLE GATT tests...");
-        let ble_report = ble_suite::run_ble_tests(None, None, 6).await?;
+        let ble_report = ble_suite::run_ble_tests(None, None, 40).await?;
         ble_report.print_table();
         ble_report.write_outputs(
             Some(&opts.report_dir.join(format!("ble-test-{stamp}.json"))),

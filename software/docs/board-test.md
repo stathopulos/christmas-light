@@ -131,23 +131,31 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000, or about 20000 if a setting was just saved, and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
 4. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
 
-## Step 7: Sleep Current and Button Checks
+## Step 7: Sleep and Button
 
-1. Disconnect USB-C and measure battery current in series with `J1` (`+BATT`):
-   - **Solid warm white (default)**: ~150–450 mA (depends on brightness)
-   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~25–45 mA
-   - **Normal sleep (`wake_on_button = true`)**: currently active-idle standby (5 V boost rail off, BLE advertising paused outside wake windows) because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` / `esp-radio 1.0.0-rc.0`. Do not expect sub-milliamp light sleep until wake-lock release is validated on Rev A hardware.
-   - **Deep sleep (`wake_on_button = false` or low battery)**: target `< 80 µA`
-2. Check `SW1` button actions:
-   - Short press: toggle power, or wake from light sleep.
-   - 1.5 s hold: next preset.
-   - 3 s hold: flash Identify.
-   - 8 s hold: factory reset.
+A sleeping bulb switches its radio and USB port off and on about 2,500 times a day. The emulator has neither, so repeat 1 to 3 after every change to sleep, the radio or their crates. `reset=` in `hw info` must stay the same throughout.
+
+1. **Over USB:** send `hw sleep light 10800`, which sleeps as if no computer were attached. The port comes back for 5 s in every 35 s. After three hours it stays, and `hw sleep status` should show about 300 `light_sleeps` and an `asleep_s` of about 9,000. `heap_used` in `hw perf` should be what it was before.
+2. **On battery:** disconnect USB-C and all apps, and measure the current in series with `J1` (`+BATT`).
+
+   | State | Expected |
+   | --- | --- |
+   | Solid warm white (default) | 150 to 450 mA, depends on brightness |
+   | Switched off, for the first 5 minutes | 25 to 45 mA |
+   | Then, and asleep | below 1 mA, and 25 to 45 mA for 5 s in every 35 s |
+   | Low battery (lower the supply to 3.10 V) | below 80 µA within 2 minutes |
+
+3. **While it draws less than 1 mA**, both switched off and asleep:
+   - `nix run .#cli -- --transport ble status` finds it within 40 s, and the LEDs stay dark.
+   - A short press of `SW1` lights it.
+   - After plugging in a computer, the port appears within 35 s.
+4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
+5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset.
 
 ## Rev A Notes for Rev B
 
 These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
 
-1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. When `wake_on_button = true`, the firmware requests Light Sleep (currently running active-idle standby with paused BLE advertising while `UsbSerialJtag` and `BleConnector` hold wake locks). For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
+1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. The firmware uses [Light Sleep](firmware.md#6-sleep-policy-and-sw1-io9) instead, which draws more and has to stop the radio and the USB console first. For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
 2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware [infers charging](firmware.md#battery-level) from USB host presence and how the battery voltage responds to the load. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
 3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.

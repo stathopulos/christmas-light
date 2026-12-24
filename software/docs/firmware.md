@@ -62,12 +62,21 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 - `trouble-host` is pinned to a commit on its main branch, because anyone in range can crash its releases up to 0.8. Once a later release has the fixes, use it in [Cargo.toml](../firmware/bulb-fw-core/Cargo.toml) and remove what [firmware.nix](../nix/firmware.nix) does for Git dependencies.
 - Legacy advertising sends AD flags (`0x06`) and the 128-bit `SERVICE_UUID` (21 B <= 31 B).
 - The scan response sends the UTF-8 `BulbName` (<= 26 B) and updates after `SetName`.
-- Before sleep with a connected BLE client, `FirmwareApp` waits `250 ms` (`BLE_SLEEP_FLUSH_GRACE_MS`) so the ATT write reply and `is_sleeping = true` notification finish sending.
 
 ### 6. Sleep Policy and `SW1` (`IO9`)
-- On ESP32-C3, only `GPIO0..=GPIO5` can wake the chip from Deep Sleep. `SW1` is on `GPIO9` with no external pull-up, so the firmware enables `Pull::Up`.
-- When `wake_on_button = true`, the power policy requests **Light Sleep** (`GPIO9` low-level wake + RTC timer wake). Because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` and `esp-radio 1.0.0-rc.0`, `enter_sleep()` refuses hardware light sleep while those locks are held and normal sleep currently runs as active-idle standby (with the 5 V boost rail off and BLE advertising paused outside periodic wake windows). True light-sleep standby current will be enabled only after wake-lock release is validated on Rev A hardware.
-- On low battery (`<= low_battery_mv`) or when `wake_on_button = false`, the firmware uses **Deep Sleep** (~45–50 µA target, RTC timer or `SW2` reset wake).
+
+A dark bulb that nobody uses switches its radio and USB console off and light-sleeps. Every 30 s it wakes for 5 s, so that apps and computers find it. A connected app, a computer or a press of `SW1` keeps it awake. [standby.rs](../firmware/bulb-fw-core/src/standby.rs) has the rule.
+
+| | Goes to sleep | Wakes for 5 s |
+| --- | --- | --- |
+| Switched off | 5 minutes after it was last used | every 30 s |
+| Asleep | 5 s after it was last used | every `sleep blewake` seconds, at least every 10 minutes |
+
+- **Why it stops the radio and USB:** the ESP32-C3 refuses light sleep while `BleConnector` or `UsbSerialJtag` exists. Plugging in a computer can't wake it either, so the port takes up to 35 s to appear.
+- **`SW1`** ends light sleep, but not deep sleep, because `GPIO9` isn't an RTC pin. It has no external pull-up, so the firmware enables `Pull::Up`. With `sleep button off`, a sleeping bulb ignores every press except the factory reset after 8 seconds.
+- **`sleep blewake off`** hides a sleeping bulb from apps. It still wakes every 10 minutes for a computer and to measure its battery.
+- **Low battery** (`<= low_battery_mv`) leads to **deep sleep** (~45–50 µA target, RTC timer or `SW2` reset wake). Waking from it is a restart.
+- **If the radio stays silent** for 3 s although it should advertise, the chip restarts.
 
 ## Production images
 
@@ -227,7 +236,7 @@ hw led <off|red|green|blue|white|walk|resume|raw idx r g b [w]>
 hw button                                Current SW1 (IO9) state and press count
 hw flash <info|save|verify|erase|factory-reset>
 hw ble                                   BLE link and GATT command counters
-hw sleep <status|light [s]|deep [s]>     Sleep status and manual sleep test
+hw sleep <status|light [s]|deep [s]>     Sleep totals since boot and manual sleep test
 hw perf                                  Heap and stack use, frame times since the last call
 diag selfcheck                           JSON firmware self-check (prefixed DIAG_JSON)
 diag state                               JSON live state snapshot (prefixed DIAG_JSON)

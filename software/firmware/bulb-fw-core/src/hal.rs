@@ -53,15 +53,12 @@ impl ResetReason {
 /// Hardware sleep mode selected by the power manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepMode {
-    /// ESP32-C3 light sleep: digital GPIO9 (`SW1`) wake + RTC timer wake.
-    /// Required on Rev A whenever `wake_on_button` is enabled because GPIO9 is not an RTC pad.
-    /// Note: falls back to active-idle standby while USB Serial/JTAG or BLE holds a wake lock.
-    Light {
-        wake_on_button: bool,
-        wake_after_ms: Option<u64>,
-    },
+    /// ESP32-C3 light sleep: digital GPIO9 (`SW1`) wake + RTC timer wake. GPIO9 is not an RTC pad, so
+    /// on Rev A only light sleep notices the button.
+    /// The board refuses it while the radio or the USB console runs. See [`crate::standby`].
+    Light { wake_after_ms: Option<u64> },
     /// ESP32-C3 deep sleep: RTC timer wake only (~45-50 uA). Resets chip on wake.
-    /// Used for low-battery cutoff or when `wake_on_button == false`.
+    /// Used for low-battery cutoff.
     Deep {
         wake_after_ms: Option<u64>,
         low_battery_cutoff: bool,
@@ -73,6 +70,8 @@ pub enum SleepMode {
 pub enum WakeEvent {
     Button,
     Timer,
+    /// Light sleep was refused because a running driver, such as BLE or the USB console, holds a
+    /// wake lock.
     BleOrConsole,
     DeepSleepEntered,
 }

@@ -144,8 +144,8 @@ enum Commands {
         /// Optional WebSocket bridge URL (dry-run against `bulb-fw-test sim-server` without BLE hardware).
         #[arg(long)]
         ws_url: Option<String>,
-        /// BLE scan timeout in seconds.
-        #[arg(long, default_value_t = 6)]
+        /// BLE scan timeout in seconds. A bulb that is off or asleep can take 35.
+        #[arg(long, default_value_t = 40)]
         timeout: u64,
         #[arg(long)]
         json_report: Option<PathBuf>,

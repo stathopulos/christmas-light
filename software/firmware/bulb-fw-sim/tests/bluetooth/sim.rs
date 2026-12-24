@@ -9,7 +9,7 @@ use bulb_core::{BulbState, Command};
 use bulb_fw_core::ble_gatt::{
     run_ble_peripheral, signal_advertising, AdvertisingSignal, SharedApp,
 };
-use bulb_fw_core::{FirmwareApp, WakeEvent};
+use bulb_fw_core::FirmwareApp;
 use bulb_fw_sim::VirtualPcbHal;
 use embassy_futures::join::join;
 use embassy_time::{Duration, Instant, MockDriver, Timer};
@@ -17,7 +17,7 @@ use futures_executor::LocalPool;
 use futures_util::task::LocalSpawnExt;
 
 use crate::client::Client;
-use crate::radio::{Address, Controller, Radio};
+use crate::radio::{Address, Radio, Switch};
 
 /// Little-endian, like the rest of Bluetooth.
 pub const BULB_ADDRESS: Address = [1, 2, 3, 4, 5, 0xC6];
@@ -34,17 +34,14 @@ const CHILD: &str = "BULB_BLUETOOTH_TEST";
 /// One bulb and the clients around it.
 #[derive(Clone)]
 pub struct Sim {
-    radio: Arc<Radio>,
+    pub radio: Arc<Radio>,
     app: Arc<SharedApp<VirtualPcbHal>>,
     adv_ctrl: Arc<AdvertisingSignal>,
 }
 
 impl Sim {
     fn new() -> Self {
-        let mut board = VirtualPcbHal::default();
-        // The radio keeps the board awake. In standby it only turns off the LEDs.
-        board.next_light_sleep_wake = WakeEvent::BleOrConsole;
-        let app = FirmwareApp::boot(board, 0);
+        let app = FirmwareApp::boot(VirtualPcbHal::default(), 0);
         Self {
             radio: Arc::default(),
             app: Arc::new(SharedApp::new(app)),
@@ -58,7 +55,10 @@ impl Sim {
 
     /// Reach into the firmware.
     pub async fn firmware<R>(&self, f: impl FnOnce(&mut FirmwareApp<VirtualPcbHal>) -> R) -> R {
-        f(&mut *self.app.lock().await)
+        let mut app = self.app.lock().await;
+        // Nothing reaches a chip in light sleep, so this only works because it wakes the board.
+        app.hal_mut().end_light_sleep();
+        f(&mut app)
     }
 
     /// Run a command as if it came from the console.
@@ -73,16 +73,24 @@ impl Sim {
 
     /// The board's main loop, with `firmware_loop_task` in the device crate as its counterpart.
     async fn run_firmware(self) {
-        let mut adv_allowed = true;
+        let mut last_radio = (true, true);
         let mut last_ms = 0;
         loop {
             let now_ms = Instant::now().as_millis();
             let interval_ms = {
                 let mut app = self.app.lock().await;
                 app.hal_mut().advance_model(now_ms - last_ms);
-                let outcome = app.step(now_ms);
-                signal_advertising(&app, &outcome, now_ms, &mut adv_allowed, &self.adv_ctrl);
-                app.step_interval_ms()
+                match app.hal().light_sleep_remaining_ms() {
+                    Some(ms) if ms > 0 => ms.min(app.step_interval_ms()),
+                    _ => {
+                        let drivers = self.radio.is_on() || app.drivers_wanted();
+                        app.hal_mut().end_light_sleep();
+                        app.hal_mut().set_drivers(drivers);
+                        let outcome = app.step(now_ms);
+                        signal_advertising(&app, &outcome, &mut last_radio, &self.adv_ctrl);
+                        app.step_interval_ms()
+                    }
+                }
             };
             last_ms = now_ms;
             Timer::after(Duration::from_millis(interval_ms)).await;
@@ -132,8 +140,8 @@ where
     let finish = done.clone();
     spawner
         .spawn_local(async move {
-            let controller = Controller(server.radio.clone());
-            run_ble_peripheral(controller, &server.app, &server.adv_ctrl, BULB_ADDRESS).await;
+            let radio = Switch(server.radio.clone());
+            run_ble_peripheral(radio, &server.app, &server.adv_ctrl, BULB_ADDRESS).await;
         })
         .unwrap();
     spawner.spawn_local(sim.run_firmware()).unwrap();
