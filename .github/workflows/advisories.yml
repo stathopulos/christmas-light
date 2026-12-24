@@ -2,7 +2,7 @@ name: Dependency advisories
 
 on:
   schedule:
-    # Mondays. GitHub notifies the last editor of this workflow (or whoever re-enabled it),
+    # Mondays. GitHub notifies whoever last changed the cron schedule or re-enabled the workflow,
     # depending on their Actions notification settings.
     - cron: '23 14 * * 1'
   push:
