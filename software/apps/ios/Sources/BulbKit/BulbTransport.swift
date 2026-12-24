@@ -431,7 +431,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     public func disconnect() {
         hangUp(CancellationError())
-        updateStatus(.disconnected)
+        showDisconnected()
     }
 
     public func writeGattCommand(_ bytes: Data) async throws {
@@ -554,7 +554,12 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     private func failConnecting(_ error: Error) {
         hangUp(error)
-        updateStatus(.disconnected)
+        showDisconnected()
+    }
+
+    /// A search for other bulbs goes on, and the user can still stop it.
+    private func showDisconnected() {
+        updateStatus(status == .scanning ? .scanning : .disconnected)
     }
 
     /// Whether an answer is about this connection. One to an earlier request can still arrive after
@@ -630,7 +635,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             return
         }
         connectionEnded(error ?? BulbTransportError.notConnected)
-        updateStatus(.disconnected)
+        showDisconnected()
     }
 
     func didDiscoverServices(_ peripheral: any BluetoothPeripheral, error: Error?) {

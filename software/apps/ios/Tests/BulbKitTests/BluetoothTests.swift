@@ -404,6 +404,21 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(mantel.accepted.count, before + 1, "Nothing needs to be set up again")
     }
 
+    func testBulbThatDropsOutDuringASearch() async throws {
+        try await find()
+        try await connected(to: mantel)
+        for leave in [{ [self] in mantel.drop() }, { [self] in vm.disconnectBLEDevice() }] {
+            vm.startBLEScan()
+            leave()
+            try await until("The app should let go") { !vm.bleTransport.isConnected }
+            try await settled()
+            XCTAssertTrue(vm.isScanningBLE && radio.isScanning, "The search should go on")
+            vm.stopBLEScan()
+            XCTAssertFalse(vm.isScanningBLE || radio.isScanning)
+            try await connected(to: mantel)
+        }
+    }
+
     // MARK: - The layer above CoreBluetooth
 
     /// Nothing else tests this layer. iOS skips a callback with a misspelled name without a word.
