@@ -299,7 +299,10 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var central: (any BluetoothCentral)?
     private var peripheralsById: [String: any BluetoothPeripheral] = [:]
     private var rssiById: [String: Int] = [:]
-    private var connectedPeripheral: (any BluetoothPeripheral)?
+    /// The bulb that the user chose, from asking iOS to connect to it until letting go of it.
+    private var peripheral: (any BluetoothPeripheral)?
+    /// Bulbs that the app let go of, until iOS reports that the connection is over.
+    private var hangingUp: Set<UUID> = []
 
     private var commandChar: CBCharacteristic?
     private var stateChar: CBCharacteristic?
@@ -307,7 +310,6 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var frameChar: CBCharacteristic?
 
     private var wantScanWhenPoweredOn = false
-    private var pendingConnectId: String?
     private var connectContinuation: CheckedContinuation<Void, Error>?
 
     private var latestState = BulbState()
@@ -316,10 +318,10 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var hasReceivedTelemetry = false
     private var latestFrame: [Rgbw]?
 
-    public private(set) var activeDeviceId: String?
+    public var activeDeviceId: String? { peripheral?.identifier.uuidString }
     public private(set) var status: BulbConnectionStatus = .disconnected
     public var isConnected: Bool {
-        connectedPeripheral?.state == .connected && commandChar != nil
+        peripheral?.state == .connected && commandChar != nil
     }
 
     public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
@@ -400,59 +402,34 @@ public final class CoreBluetoothTransport: BulbTransport {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
 
-        if let prev = connectContinuation {
-            connectContinuation = nil
-            prev.resume(throwing: BulbTransportError.notConnected)
+        if isConnected, activeDeviceId == deviceId, hasReceivedState {
+            // Another bulb was on screen. Setting this one up again would drop its waiting commands.
+            stopScanning()
+            return
         }
-        if let prevId = pendingConnectId,
-           prevId != deviceId,
-           let prevPeripheral = peripheralsById[prevId] {
-            central.cancelPeripheralConnection(prevPeripheral)
-        }
-        if let existing = connectedPeripheral, existing.identifier != peripheral.identifier {
-            connectedPeripheral = nil
-            central.cancelPeripheralConnection(existing)
-        }
-
+        hangUp(CancellationError())
         stopScanning()
-        commandChar = nil
-        stateChar = nil
-        telemetryChar = nil
-        frameChar = nil
-        hasReceivedState = false
-        hasReceivedTelemetry = false
-        activeDeviceId = deviceId
-        pendingConnectId = deviceId
+        self.peripheral = peripheral
         updateStatus(.connecting)
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             self.connectContinuation = cont
             central.connect(peripheral)
         }
+        if Task.isCancelled, activeDeviceId == deviceId {
+            // The user moved on just as the bulb connected.
+            disconnect()
+            throw CancellationError()
+        }
     }
 
     public func disconnect() {
-        if let cont = connectContinuation {
-            connectContinuation = nil
-            cont.resume(throwing: CancellationError())
-        }
-        if let peripheral = connectedPeripheral ?? pendingConnectId.flatMap({ peripheralsById[$0] }), let central {
-            central.cancelPeripheralConnection(peripheral)
-        }
-        connectedPeripheral = nil
-        commandChar = nil
-        stateChar = nil
-        telemetryChar = nil
-        frameChar = nil
-        hasReceivedState = false
-        hasReceivedTelemetry = false
-        activeDeviceId = nil
-        pendingConnectId = nil
-        updateStatus(.disconnected)
+        hangUp(CancellationError())
+        showDisconnected()
     }
 
     public func writeGattCommand(_ bytes: Data) async throws {
-        guard let peripheral = connectedPeripheral, peripheral.state == .connected else {
+        guard let peripheral, peripheral.state == .connected else {
             throw BulbTransportError.notConnected
         }
         guard let commandChar else {
@@ -472,14 +449,14 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     public func readState() async throws -> BulbState {
-        if let peripheral = connectedPeripheral, let stateChar {
+        if let peripheral, let stateChar {
             peripheral.readValue(for: stateChar)
         }
         return latestState
     }
 
     public func readTelemetry() async throws -> DeviceTelemetry {
-        if let peripheral = connectedPeripheral, let telemetryChar {
+        if let peripheral, let telemetryChar {
             peripheral.readValue(for: telemetryChar)
         }
         return latestTelemetry
@@ -542,26 +519,43 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
     }
 
-    private func failPendingConnect(peripheral: any BluetoothPeripheral, error: Error) {
+    /// Let go of the bulb. It accepts one connection at a time, so one left open would keep every
+    /// other app out.
+    private func hangUp(_ error: Error) {
+        guard let peripheral else { return }
+        hangingUp.insert(peripheral.identifier)
         central?.cancelPeripheralConnection(peripheral)
-        if connectedPeripheral?.identifier == peripheral.identifier {
-            connectedPeripheral = nil
-            commandChar = nil
-            stateChar = nil
-            telemetryChar = nil
-            frameChar = nil
-        }
-        if activeDeviceId == peripheral.identifier.uuidString {
-            activeDeviceId = nil
-        }
-        if pendingConnectId == peripheral.identifier.uuidString {
-            pendingConnectId = nil
-        }
-        updateStatus(.disconnected)
+        connectionEnded(error)
+    }
+
+    private func connectionEnded(_ error: Error) {
+        peripheral = nil
+        commandChar = nil
+        stateChar = nil
+        telemetryChar = nil
+        frameChar = nil
+        hasReceivedState = false
+        hasReceivedTelemetry = false
         if let cont = connectContinuation {
             connectContinuation = nil
             cont.resume(throwing: error)
         }
+    }
+
+    private func failConnecting(_ error: Error) {
+        hangUp(error)
+        showDisconnected()
+    }
+
+    /// A search for other bulbs goes on, and the user can still stop it.
+    private func showDisconnected() {
+        updateStatus(status == .scanning ? .scanning : .disconnected)
+    }
+
+    /// Whether an answer is about this connection. One to an earlier request can still arrive after
+    /// the user chose the same bulb again.
+    private func isCurrent(_ peripheral: any BluetoothPeripheral) -> Bool {
+        peripheral.identifier == self.peripheral?.identifier && peripheral.state == .connected
     }
 
     private func syncLocalClockOnConnect() {
@@ -589,25 +583,20 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             } else if !isConnected {
                 updateStatus(.disconnected)
             }
-        case .poweredOff, .unauthorized, .unsupported:
-            wantScanWhenPoweredOn = false
-            connectedPeripheral = nil
-            commandChar = nil
-            stateChar = nil
-            telemetryChar = nil
-            frameChar = nil
-            activeDeviceId = nil
-            pendingConnectId = nil
-            let msg = describeCentralState(state)
-            updateStatus(.unavailable(msg))
-            if let cont = connectContinuation {
-                connectContinuation = nil
-                cont.resume(throwing: BulbTransportError.bluetoothUnavailable(msg))
+        default:
+            let reason = describeCentralState(state)
+            // iOS restarts Bluetooth by itself, and the search can go on after that.
+            let restarting = state == .resetting || state == .unknown
+            wantScanWhenPoweredOn = restarting && status == .scanning
+            if state != .poweredOff {
+                // It also forgets the bulbs that it found.
+                peripheralsById.removeAll()
+                rssiById.removeAll()
+                onDevicesChanged?([])
             }
-        case .unknown, .resetting:
-            break
-        @unknown default:
-            break
+            hangingUp.removeAll()
+            connectionEnded(BulbTransportError.bluetoothUnavailable(reason))
+            updateStatus(wantScanWhenPoweredOn ? .scanning : .unavailable(reason))
         }
     }
 
@@ -619,62 +608,38 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
     }
 
     func didConnect(_ peripheral: any BluetoothPeripheral) {
-        guard peripheral.identifier.uuidString == pendingConnectId else {
+        guard peripheral.identifier == self.peripheral?.identifier else {
             central?.cancelPeripheralConnection(peripheral)
             return
         }
-        connectedPeripheral = peripheral
         peripheral.discoverServices([serviceCBUUID])
     }
 
     func didFailToConnect(_ peripheral: any BluetoothPeripheral, error: Error?) {
-        guard peripheral.identifier.uuidString == pendingConnectId else { return }
-        pendingConnectId = nil
-        if activeDeviceId == peripheral.identifier.uuidString {
-            activeDeviceId = nil
-        }
-        updateStatus(.disconnected)
-        if let cont = connectContinuation {
-            connectContinuation = nil
-            cont.resume(throwing: error ?? BulbTransportError.notConnected)
-        }
+        didDisconnect(peripheral, error: error)
     }
 
     func didDisconnect(_ peripheral: any BluetoothPeripheral, error: Error?) {
-        let id = peripheral.identifier.uuidString
-        if connectedPeripheral?.identifier == peripheral.identifier {
-            connectedPeripheral = nil
-            commandChar = nil
-            stateChar = nil
-            telemetryChar = nil
-            frameChar = nil
-            if activeDeviceId == id {
-                activeDeviceId = nil
-            }
-            if pendingConnectId == nil || pendingConnectId == id {
-                updateStatus(.disconnected)
-            }
+        let wasHangingUp = hangingUp.remove(peripheral.identifier) != nil
+        guard peripheral.identifier == self.peripheral?.identifier else { return }
+        if wasHangingUp {
+            // The user chose the same bulb again before its last connection was over. iOS may have
+            // dropped the new request along with it, and asking twice does no harm.
+            central?.connect(peripheral)
+            return
         }
-        if id == pendingConnectId {
-            pendingConnectId = nil
-            if let cont = connectContinuation {
-                connectContinuation = nil
-                cont.resume(throwing: error ?? BulbTransportError.notConnected)
-            }
-        }
+        connectionEnded(error ?? BulbTransportError.notConnected)
+        showDisconnected()
     }
 
     func didDiscoverServices(_ peripheral: any BluetoothPeripheral, error: Error?) {
-        guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        guard isCurrent(peripheral) else { return }
         if let error {
-            failPendingConnect(peripheral: peripheral, error: error)
+            failConnecting(error)
             return
         }
         guard let service = peripheral.services?.first(where: { $0.uuid == serviceCBUUID }) else {
-            failPendingConnect(
-                peripheral: peripheral,
-                error: BulbTransportError.characteristicMissing("Primary Service")
-            )
+            failConnecting(BulbTransportError.characteristicMissing("Primary Service"))
             return
         }
         peripheral.discoverCharacteristics(
@@ -684,43 +649,34 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
     }
 
     func didDiscoverCharacteristics(_ peripheral: any BluetoothPeripheral, for service: CBService, error: Error?) {
-        guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        guard isCurrent(peripheral) else { return }
         if let error {
-            failPendingConnect(peripheral: peripheral, error: error)
+            failConnecting(error)
             return
         }
-        for ch in service.characteristics ?? [] {
-            switch ch.uuid {
-            case commandCBUUID:
-                commandChar = ch
-            case stateCBUUID:
-                stateChar = ch
-                if ch.properties.contains(.notify) {
-                    peripheral.setNotifyValue(true, for: ch)
-                }
-                peripheral.readValue(for: ch)
-            case telemetryCBUUID:
-                telemetryChar = ch
-                if ch.properties.contains(.notify) {
-                    peripheral.setNotifyValue(true, for: ch)
-                }
-                peripheral.readValue(for: ch)
-            case frameCBUUID:
-                frameChar = ch
-            default:
-                break
-            }
+        func find(_ uuid: CBUUID) -> CBCharacteristic? {
+            service.characteristics?.first { $0.uuid == uuid }
+        }
+        guard let command = find(commandCBUUID) else {
+            return failConnecting(BulbTransportError.characteristicMissing("Command"))
+        }
+        guard let state = find(stateCBUUID) else {
+            return failConnecting(BulbTransportError.characteristicMissing("State"))
+        }
+        guard let telemetry = find(telemetryCBUUID) else {
+            return failConnecting(BulbTransportError.characteristicMissing("Telemetry"))
+        }
+        commandChar = command
+        stateChar = state
+        telemetryChar = telemetry
+        frameChar = find(frameCBUUID)
+        for characteristic in [state, telemetry] {
+            peripheral.setNotifyValue(true, for: characteristic)
+            peripheral.readValue(for: characteristic)
         }
 
-        guard commandChar != nil else {
-            failPendingConnect(
-                peripheral: peripheral,
-                error: BulbTransportError.characteristicMissing("Command")
-            )
-            return
-        }
-
-        pendingConnectId = nil
+        // iOS has nothing left to report about an earlier connection.
+        hangingUp.remove(peripheral.identifier)
         updateStatus(.connected)
         syncLocalClockOnConnect()
 
@@ -732,7 +688,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
     func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
-        guard peripheral.identifier == connectedPeripheral?.identifier else { return }
+        guard isCurrent(peripheral) else { return }
         switch characteristic.uuid {
         case stateCBUUID:
             if let state = try? BulbCoreBridge.decodeState(data) {
@@ -760,6 +716,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             break
         }
     }
+
+    func didWriteValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {}
 }
 
 // MARK: - WsSimTransport (`ws://127.0.0.1:9753/ws` Live Hub Bridge)
