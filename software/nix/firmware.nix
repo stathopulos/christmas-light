@@ -8,6 +8,9 @@
 let
   inherit (pkgs.lib) fileset;
   device = ../firmware/bulb-fw-esp32c3;
+  # The Git version of trouble-host includes a README from outside its own directory. An empty one
+  # will do, because it is only documentation.
+  addReadme = "touch $out/README.md";
   src = fileset.toSource {
     root = ../.;
     fileset = fileset.unions [
@@ -25,7 +28,15 @@ let
     version = (builtins.fromTOML (builtins.readFile (device + "/Cargo.toml"))).package.version;
     # Copy the locked sources into the sandbox. The device never consumes a prebuilt target directory.
     cargoRoot = "firmware/bulb-fw-esp32c3";
-    cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = device + "/Cargo.lock"; };
+    cargoDeps =
+      (pkgs.rustPlatform.importCargoLock {
+        lockFile = device + "/Cargo.lock";
+        # The commits in the lockfile pin the Git dependencies.
+        allowBuiltinFetchGit = true;
+      }).overrideAttrs
+        (old: {
+          buildCommand = old.buildCommand + addReadme;
+        });
     nativeBuildInputs = [
       toolchain
       pkgs.rustPlatform.cargoSetupHook
@@ -76,6 +87,10 @@ let
       fileset = hostFiles;
     };
     cargoLock = ../firmware/Cargo.lock;
+    cargoVendorDir = rust.vendorCargoDeps {
+      cargoLock = ../firmware/Cargo.lock;
+      overrideVendorGitCheckout = _: crates: crates.overrideAttrs { postInstall = addReadme; };
+    };
     version = (builtins.fromTOML (builtins.readFile ../firmware/Cargo.toml)).workspace.package.version;
     postUnpack = ''sourceRoot="$sourceRoot/firmware"'';
     cargoExtraArgs = "--frozen --workspace --all-features";

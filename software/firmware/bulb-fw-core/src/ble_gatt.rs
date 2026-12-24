@@ -1,63 +1,134 @@
-//! BLE 5.0 GATT Peripheral Server built on `esp-radio` + `trouble-host`.
+//! BLE 5.0 GATT Peripheral Server built on `trouble-host`.
 //!
-//! Exposes the exact `bulb-core` GATT service and characteristics:
-//! - Service:   `c1050001-b01b-4c48-9a54-786d61730001`
-//! - Command:   `c1050002-b01b-4c48-9a54-786d61730001` (Write, WriteWithoutResponse, `<= 128 B`)
-//! - State:     `c1050003-b01b-4c48-9a54-786d61730001` (Read, Notify, `<= 128 B`)
-//! - Telemetry: `c1050004-b01b-4c48-9a54-786d61730001` (Read, Notify, `23 B`)
-//! - Frame:     `c1050005-b01b-4c48-9a54-786d61730001` (Read, Notify, `36 B`)
+//! The board runs it on `esp-radio`. The tests in `bulb-fw-sim` run it on a virtual controller.
 //!
-//! Legacy Advertising carries AD Flags + 128-bit Service UUID (`bulb_fw_core::build_adv_data`),
-//! and Scan Response carries the live `BulbName` (`bulb_fw_core::build_scan_response`).
+//! Exposes the GATT service and characteristics from `bulb_core::protocol`:
+//! - Command (Write, WriteWithoutResponse, `<= 128 B`)
+//! - State (Read, Notify, `<= 128 B`)
+//! - Telemetry (Read, Notify, `23 B`)
+//! - Frame (Read, Notify, `36 B`)
+//!
+//! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
+//! and Scan Response carries the live `BulbName` (`build_scan_response`).
 
+use core::cell::RefCell;
+use core::convert::Infallible;
+
+use bt_hci_transport::{PacketToController, PacketToHost, ReadHciError, Transport};
+use bulb_core::protocol::{
+    CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
+    CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
+};
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
-use bulb_fw_core::{build_adv_data, build_scan_response};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
+use embassy_futures::yield_now;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use esp_radio::ble::controller::BleConnector;
+use embedded_io::ErrorType;
 use heapless::Vec;
+use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 
-use crate::{SharedApp, BLE_ADV_CTRL};
+use crate::{
+    build_adv_data, build_scan_response, uuid_be_to_le, BleGattSnapshot, BoardHal, FirmwareApp,
+    StepOutcome,
+};
 
-/// Maximum simultaneous BLE connections (1 control app at a time keeps SRAM lean).
-const CONNECTIONS_MAX: usize = 1;
-/// L2CAP channels (ATT + signaling).
-const L2CAP_CHANNELS_MAX: usize = 2;
+/// Firmware runtime shared by the core loop, BLE GATT and console.
+pub type SharedApp<H> = Mutex<CriticalSectionRawMutex, FirmwareApp<H>>;
+
+/// Wakes the BLE peripheral task when advertising should pause, resume, or refresh its local name.
+pub type AdvertisingSignal = Signal<CriticalSectionRawMutex, ()>;
+
+/// One client at a time, and room for one more connection in order to refuse it. The host stack
+/// hangs for good when a client connects that it has no room for.
+const CONNECTIONS_MAX: usize = 2;
+/// L2CAP channels, besides the fixed ones that every connection has.
+const L2CAP_CHANNELS_MAX: usize = 0;
+/// Time for the controller to stop advertising and report a last connection.
+const ADVERTISING_STOP_TIME: Duration = Duration::from_millis(20);
+/// How often to look for changes that a client should hear about.
+const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
 #[gatt_server]
 struct BulbGattServer {
     bulb: BulbService,
 }
 
-#[gatt_service(uuid = "c1050001-b01b-4c48-9a54-786d61730001")]
+#[gatt_service(uuid = uuid_be_to_le(SERVICE_UUID_BYTES))]
 struct BulbService {
     #[characteristic(
-        uuid = "c1050002-b01b-4c48-9a54-786d61730001",
+        uuid = uuid_be_to_le(CHAR_COMMAND_UUID_BYTES),
         write,
         write_without_response
     )]
     command: Vec<u8, MAX_PACKET_LEN>,
 
-    #[characteristic(uuid = "c1050003-b01b-4c48-9a54-786d61730001", read, notify)]
+    #[characteristic(uuid = uuid_be_to_le(CHAR_STATE_UUID_BYTES), read, notify)]
     state: Vec<u8, MAX_PACKET_LEN>,
 
-    #[characteristic(uuid = "c1050004-b01b-4c48-9a54-786d61730001", read, notify)]
+    #[characteristic(uuid = uuid_be_to_le(CHAR_TELEMETRY_UUID_BYTES), read, notify)]
     telemetry: [u8; 23],
 
-    #[characteristic(uuid = "c1050005-b01b-4c48-9a54-786d61730001", read, notify)]
+    #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,
 }
 
+/// Lets the server deal with each packet before the host stack takes the next one. The stack keeps
+/// eight messages for the server and ends the connection when there are more, which happens when a
+/// burst of commands arrives while the firmware is busy. The server also has to see a connection
+/// that fails at once. The controller has stopped advertising for it.
+struct OneByOne<T>(T);
+
+impl<T: ErrorType> ErrorType for OneByOne<T> {
+    type Error = T::Error;
+}
+
+impl<T: Transport> Transport for OneByOne<T> {
+    async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
+        yield_now().await;
+        self.0.read(rx).await
+    }
+
+    async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Self::Error> {
+        self.0.write(tx).await
+    }
+}
+
+/// Signal the BLE peripheral task if this firmware step changed what it should advertise.
+/// `was_allowed` is the caller's record of the last answer and starts out `true`.
+pub fn signal_advertising<H: BoardHal>(
+    app: &FirmwareApp<H>,
+    outcome: &StepOutcome,
+    now_ms: u64,
+    was_allowed: &mut bool,
+    adv_ctrl: &AdvertisingSignal,
+) {
+    let should_adv = app.should_ble_advertise(now_ms);
+    let connected = app.ble_stats().connected;
+    if should_adv != *was_allowed || (should_adv && !connected && outcome.adv_name_changed) {
+        *was_allowed = should_adv;
+        adv_ctrl.signal(());
+    }
+}
+
 /// Run the BLE HCI runner + GATT peripheral advertising/connection loop indefinitely.
-pub async fn run_ble_peripheral(
-    connector: BleConnector<'static>,
-    app: &'static SharedApp,
+pub async fn run_ble_peripheral<T, H>(
+    connector: T,
+    app: &SharedApp<H>,
+    adv_ctrl: &AdvertisingSignal,
     bd_addr_bytes: [u8; 6],
-) -> ! {
-    let controller: ExternalController<_, 20> = ExternalController::new(connector);
-    let mut resources: HostResources<_, DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
+) -> !
+where
+    T: Transport,
+    T::Error: From<ReadHciError<Infallible>>,
+    H: BoardHal,
+{
+    let controller: ExternalController<_, 20> = ExternalController::new(OneByOne(connector));
+    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
     let address = Address::random(bd_addr_bytes);
     let stack = trouble_host::new(controller, &mut resources)
@@ -109,10 +180,10 @@ pub async fn run_ble_peripheral(
         let adv_data = build_adv_data();
         loop {
             // Check whether advertising is allowed right now and capture the latest BulbName.
-            // Resetting BLE_ADV_CTRL inside the lock avoids missing a wake/sleep/rename signal.
+            // Resetting `adv_ctrl` inside the lock avoids missing a wake/sleep/rename signal.
             let adv_prep = {
                 let mut guard = app.lock().await;
-                BLE_ADV_CTRL.reset();
+                adv_ctrl.reset();
                 let now_ms = Instant::now().as_millis();
                 if !guard.should_ble_advertise(now_ms) {
                     guard.set_ble_connection_state(false, false);
@@ -130,7 +201,7 @@ pub async fn run_ble_peripheral(
 
             let Some((scan_buf, scan_len, name_vec)) = adv_prep else {
                 // Sleeping outside a BLE wake window: keep advertising paused until signaled.
-                BLE_ADV_CTRL.wait().await;
+                adv_ctrl.wait().await;
                 continue;
             };
 
@@ -155,16 +226,21 @@ pub async fn run_ble_peripheral(
 
             // Race connection accept against sleep-pause or live rename signals.
             // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
-            let conn = match select(advertiser.accept(), BLE_ADV_CTRL.wait()).await {
+            let conn = match select(advertiser.accept(), adv_ctrl.wait()).await {
                 Either::First(Ok(c)) => c,
                 Either::First(Err(err)) => {
                     log::warn!("BLE accept error: {:?}", err);
                     continue;
                 }
                 Either::Second(()) => {
-                    let mut guard = app.lock().await;
-                    guard.set_ble_connection_state(false, false);
-                    continue;
+                    app.lock().await.set_ble_connection_state(false, false);
+                    // A client can still connect until the controller has stopped. Left alone, it
+                    // would get no answers, and advertising again would invite another one.
+                    Timer::after(ADVERTISING_STOP_TIME).await;
+                    match peripheral.try_accept() {
+                        Some(c) => c,
+                        None => continue,
+                    }
                 }
             };
 
@@ -182,7 +258,11 @@ pub async fn run_ble_peripheral(
             }
             sync_server_attributes(&server, &device_name_char, app).await;
 
-            handle_connection(&server, &device_name_char, &gatt_conn, app).await;
+            select(
+                handle_connection(&server, &device_name_char, &gatt_conn, app),
+                refuse_others(&mut peripheral),
+            )
+            .await;
 
             {
                 let mut guard = app.lock().await;
@@ -195,55 +275,80 @@ pub async fn run_ble_peripheral(
     unreachable!()
 }
 
-async fn sync_server_attributes(
-    server: &BulbGattServer<'_>,
-    device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
-    app: &'static SharedApp,
-) {
-    let (state_vec, telemetry, frame_vec, name_vec) = {
-        let guard = app.lock().await;
-        let g = guard.gatt_snapshot();
-        let mut sv = Vec::<u8, MAX_PACKET_LEN>::new();
-        let _ = sv.extend_from_slice(g.state_bytes());
-        let mut fv = Vec::<u8, 36>::new();
-        let _ = fv.extend_from_slice(&g.frame_buf);
-        let mut nv = Vec::<u8, MAX_NAME_LEN>::new();
-        let _ = nv.extend_from_slice(guard.state().name.as_bytes());
-        (sv, g.telemetry_buf, fv, nv)
-    };
-    let _ = server.set(&server.bulb.state, &state_vec);
-    let _ = server.set(&server.bulb.telemetry, &telemetry);
-    let _ = server.set(&server.bulb.frame, &frame_vec);
-    let _ = server.set(device_name_char, &name_vec);
+/// Turn away every client that connects while another one is being served.
+async fn refuse_others<C: Controller, P: PacketPool>(peripheral: &mut Peripheral<'_, C, P>) {
+    loop {
+        drop(peripheral.try_accept());
+        Timer::after(NOTIFY_INTERVAL).await;
+    }
 }
 
-async fn handle_connection<P: PacketPool>(
+async fn sync_server_attributes<H: BoardHal>(
+    server: &BulbGattServer<'_>,
+    device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
+    app: &SharedApp<H>,
+) {
+    let guard = app.lock().await;
+    set_values(server, guard.gatt_snapshot());
+    let mut nv = Vec::<u8, MAX_NAME_LEN>::new();
+    let _ = nv.extend_from_slice(guard.state().name.as_bytes());
+    let _ = server.set(device_name_char, &nv);
+}
+
+/// Set what the client reads.
+fn set_values(server: &BulbGattServer<'_>, g: &BleGattSnapshot) {
+    let mut sv = Vec::<u8, MAX_PACKET_LEN>::new();
+    let _ = sv.extend_from_slice(g.state_bytes());
+    let mut fv = Vec::<u8, 36>::new();
+    let _ = fv.extend_from_slice(&g.frame_buf);
+    let _ = server.set(&server.bulb.state, &sv);
+    let _ = server.set(&server.bulb.telemetry, &g.telemetry_buf);
+    let _ = server.set(&server.bulb.frame, &fv);
+}
+
+async fn handle_connection<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     conn: &GattConnection<'_, '_, P>,
-    app: &'static SharedApp,
+    app: &SharedApp<H>,
 ) {
     let cmd_handle = server.bulb.command.handle;
-    let state_handle = server.bulb.state.handle;
-    let telem_handle = server.bulb.telemetry.handle;
-    let frame_handle = server.bulb.frame.handle;
-    let name_handle = device_name_char.handle;
 
+    let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
+    // The values that the client was last notified of.
+    let notified = RefCell::new(app.lock().await.gatt_snapshot().clone());
+    // Attribute and offset at which a read of a long value would go on.
+    let mut next_part = None;
     loop {
-        match select(conn.next(), Timer::after(Duration::from_millis(120))).await {
+        // Messages from the client come first. One that arrives while a notification waits for
+        // room in the send queue interrupts it, and what was not sent stays marked as changed.
+        // Otherwise a burst of writes overflows the receive queue, which drops the last ones.
+        let notify = async {
+            Timer::at(notify_at).await;
+            push_dirty_notifications(server, conn, app, &notified).await;
+        };
+        match select(conn.next(), notify).await {
             Either::First(event) => match event {
                 GattConnectionEvent::Disconnected { .. } => break,
                 GattConnectionEvent::Gatt { event } => match event {
                     GattEvent::Read(read_ev) => {
-                        let handle = read_ev.handle();
-                        // Refresh attribute buffer right before read response so reads are always fresh
-                        if handle == state_handle
-                            || handle == telem_handle
-                            || handle == frame_handle
-                            || handle == name_handle
-                        {
+                        // Refresh the values right before a read, but not between the parts of a
+                        // long one. The client would put together pieces of different states.
+                        let (handle, offset) = match read_ev.payload().incoming() {
+                            AttClient::Request(AttReq::ReadBlob { handle, offset }) => {
+                                (handle, offset)
+                            }
+                            _ => (read_ev.handle(), 0),
+                        };
+                        if offset == 0 {
                             sync_server_attributes(server, device_name_char, app).await;
+                        } else if next_part != Some((handle, offset)) {
+                            // Not a read that began here, so the rest of a notification that was
+                            // cut to the MTU.
+                            set_values(server, &notified.borrow());
                         }
+                        let part_len = conn.raw().att_mtu() - 1;
+                        next_part = Some((handle, offset.saturating_add(part_len)));
                         if let Ok(reply) = read_ev.accept() {
                             reply.send().await;
                         }
@@ -262,11 +367,10 @@ async fn handle_connection<P: PacketPool>(
                                 guard.handle_gatt_command(&cmd_copy, now_ms)
                             };
                             if res.is_ok() {
-                                sync_server_attributes(server, device_name_char, app).await;
                                 if let Ok(reply) = write_ev.accept() {
                                     reply.send().await;
                                 }
-                                push_dirty_notifications(server, conn, app).await;
+                                notify_at = Instant::now();
                             } else if let Ok(reply) =
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
@@ -277,6 +381,8 @@ async fn handle_connection<P: PacketPool>(
                         }
                     }
                     other => {
+                        // Android reads the device name by its type, which ends up here.
+                        sync_server_attributes(server, device_name_char, app).await;
                         if let Ok(reply) = other.accept() {
                             reply.send().await;
                         }
@@ -284,18 +390,16 @@ async fn handle_connection<P: PacketPool>(
                 },
                 _ => {}
             },
-            Either::Second(()) => {
-                // Periodic notification push for live telemetry / frame / state changes
-                push_dirty_notifications(server, conn, app).await;
-            }
+            Either::Second(()) => notify_at = Instant::now() + NOTIFY_INTERVAL,
         }
     }
 }
 
-async fn push_dirty_notifications<P: PacketPool>(
+async fn push_dirty_notifications<P: PacketPool, H: BoardHal>(
     server: &BulbGattServer<'_>,
     conn: &GattConnection<'_, '_, P>,
-    app: &'static SharedApp,
+    app: &SharedApp<H>,
+    notified: &RefCell<BleGattSnapshot>,
 ) {
     let (state_opt, telem_opt, frame_opt) = {
         let guard = app.lock().await;
@@ -324,7 +428,12 @@ async fn push_dirty_notifications<P: PacketPool>(
 
     if let Some((sv, seq)) = state_opt {
         let subscribed = server.bulb.state.should_notify(conn);
-        if server.bulb.state.notify(conn, &sv, true).await.is_ok() {
+        if server.bulb.state.notify(conn, &sv, false).await.is_ok() {
+            {
+                let mut notified = notified.borrow_mut();
+                notified.state_len = sv.len();
+                notified.state_buf[..sv.len()].copy_from_slice(&sv);
+            }
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(Some((seq, subscribed)), None, None);
@@ -332,7 +441,8 @@ async fn push_dirty_notifications<P: PacketPool>(
     }
     if let Some((tb, seq)) = telem_opt {
         let subscribed = server.bulb.telemetry.should_notify(conn);
-        if server.bulb.telemetry.notify(conn, &tb, true).await.is_ok() {
+        if server.bulb.telemetry.notify(conn, &tb, false).await.is_ok() {
+            notified.borrow_mut().telemetry_buf = tb;
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(None, Some((seq, subscribed)), None);
@@ -340,7 +450,8 @@ async fn push_dirty_notifications<P: PacketPool>(
     }
     if let Some((fb, seq)) = frame_opt {
         let subscribed = server.bulb.frame.should_notify(conn);
-        if server.bulb.frame.notify(conn, &fb, true).await.is_ok() {
+        if server.bulb.frame.notify(conn, &fb, false).await.is_ok() {
+            notified.borrow_mut().frame_buf.copy_from_slice(&fb);
             app.lock()
                 .await
                 .acknowledge_gatt_notifications(None, None, Some((seq, subscribed)));

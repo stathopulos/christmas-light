@@ -9,8 +9,6 @@ extern crate alloc;
 
 #[cfg(feature = "qemu")]
 mod bench;
-#[cfg(not(feature = "qemu"))]
-mod ble_gatt;
 mod board;
 mod flash_store;
 mod pads;
@@ -22,12 +20,12 @@ mod usb_console;
 
 #[cfg(not(feature = "qemu"))]
 use bulb_core::hardware::pins;
+#[cfg(not(feature = "qemu"))]
+use bulb_fw_core::ble_gatt::{run_ble_peripheral, signal_advertising, AdvertisingSignal};
 use bulb_fw_core::FirmwareApp;
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-#[cfg(not(feature = "qemu"))]
-use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
@@ -63,7 +61,7 @@ static SHARED_APP: StaticCell<SharedApp> = StaticCell::new();
 
 /// Wakes the BLE peripheral task when advertising should pause, resume, or refresh its local name.
 #[cfg(not(feature = "qemu"))]
-pub static BLE_ADV_CTRL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static BLE_ADV_CTRL: AdvertisingSignal = AdvertisingSignal::new();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
@@ -154,7 +152,7 @@ async fn main(spawner: Spawner) -> ! {
         // 9. Start ESP32-C3 BLE 5.0 controller + trouble-host GATT peripheral server
         let connector =
             BleConnector::new(peripherals.BT, Default::default()).expect("BLE controller init");
-        ble_gatt::run_ble_peripheral(connector, app, bd_addr).await
+        run_ble_peripheral(connector, app, &BLE_ADV_CTRL, bd_addr).await
     }
 }
 
@@ -173,16 +171,13 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
                 guard.record_frame_time(due.elapsed().as_micros());
             }
             #[cfg(not(feature = "qemu"))]
-            {
-                let should_adv = guard.should_ble_advertise(now_ms);
-                let connected = guard.ble_stats().connected;
-                if should_adv != last_should_adv
-                    || (should_adv && !connected && outcome.adv_name_changed)
-                {
-                    last_should_adv = should_adv;
-                    BLE_ADV_CTRL.signal(());
-                }
-            }
+            signal_advertising(
+                &guard,
+                &outcome,
+                now_ms,
+                &mut last_should_adv,
+                &BLE_ADV_CTRL,
+            );
             guard.step_interval_ms()
         };
         due = Instant::now() + Duration::from_millis(interval_ms);

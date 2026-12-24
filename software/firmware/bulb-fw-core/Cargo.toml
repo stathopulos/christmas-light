@@ -9,6 +9,18 @@ description = "Portable no_std firmware logic for the ESP32-C3 Rechargeable RGB 
 default = ["alloc"]
 alloc = ["bulb-core/alloc"]
 std = ["alloc", "bulb-core/std"]
+# The Bluetooth server. The device and its host tests turn it on.
+ble = ["dep:bt-hci-transport", "dep:embassy-futures", "dep:embassy-sync", "dep:embassy-time", "dep:embedded-io", "dep:heapless", "dep:log", "dep:static_cell", "dep:trouble-host"]
 
 [dependencies]
 bulb-core = { path = "../../crates/bulb-core", default-features = false }
+bt-hci-transport = { version = "0.1", optional = true }
+embassy-futures = { version = "0.1", optional = true }
+embassy-sync = { version = "0.9", optional = true }
+embassy-time = { version = "0.5.2", optional = true }
+embedded-io = { version = "0.7", optional = true }
+heapless = { version = "0.9", optional = true }
+log = { version = "0.4", optional = true }
+static_cell = { version = "2", optional = true }
+# Anyone in range can crash 0.7 and 0.8. Go back to a release once one has the fixes from `main`.
+trouble-host = { git = "https://github.com/embassy-rs/trouble", rev = "a146dcfcf4bc89d8e61f1720cebb9ff77ec016f3", optional = true, default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }

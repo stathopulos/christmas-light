@@ -10,7 +10,7 @@ description = "Bare-metal ESP32-C3-MINI-1-N4 firmware for the Rechargeable RGB C
 
 [features]
 default = ["ble"]
-ble = ["dep:bt-hci", "dep:esp-radio", "dep:trouble-host", "esp-println/jtag-serial", "esp-rtos/esp-radio"]
+ble = ["bulb-fw-core/ble", "dep:esp-radio", "esp-println/jtag-serial", "esp-rtos/esp-radio"]
 # Opt-in build profile for Espressif's open-source QEMU (`qemu-system-riscv32 -M esp32c3`):
 # routes the diagnostic console over QEMU's UART0 (`-serial`) and stubs only GP-SPI2, analog ADC, and
 # BLE RF PHY (not modeled in QEMU) while exercising real ESP-ROM, bootloader, SPI NOR flash,
@@ -21,11 +21,9 @@ qemu = ["esp-println/uart"]
 bulb-core = { path = "../../crates/bulb-core", default-features = false, features = ["alloc"] }
 bulb-fw-core = { path = "../bulb-fw-core", default-features = false, features = ["alloc"] }
 
-bt-hci = { version = "0.9", optional = true }
 critical-section = "1.2"
 embassy-executor = "0.10"
-embassy-futures = "0.1"
-embassy-sync = "0.8"
+embassy-sync = "0.9"
 embassy-time = "0.5.2"
 esp-alloc = { version = "0.12.0", features = ["esp32c3", "internal-heap-stats"] }
 esp-backtrace = { version = "0.21.0", features = ["esp32c3", "panic-handler", "println"] }
@@ -34,11 +32,9 @@ esp-hal = { version = "1.3.0", features = ["esp32c3", "unstable", "log-04"] }
 esp-println = { version = "0.19.0", features = ["esp32c3", "log-04"] }
 esp-radio = { version = "1.0.0-rc.0", optional = true, features = ["esp32c3", "ble", "esp-alloc", "log-04", "unstable"] }
 esp-rtos = { version = "0.5.0", features = ["esp32c3", "embassy", "esp-alloc", "log-04"] }
-heapless = "0.9"
 log = "0.4"
 nb = "1"
 static_cell = "2"
-trouble-host = { version = "0.7.0", optional = true, default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool"] }
 
 [profile.dev]
 # Rust debug builds on embedded RISC-V can be too slow for BLE timing; optimize dependencies.
