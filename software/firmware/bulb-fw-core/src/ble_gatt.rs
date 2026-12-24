@@ -5,7 +5,7 @@
 //! Exposes the GATT service and characteristics from `bulb_core::protocol`:
 //! - Command (Write, WriteWithoutResponse, `<= 128 B`)
 //! - State (Read, Notify, `<= 128 B`)
-//! - Telemetry (Read, Notify, `23 B`)
+//! - Telemetry (Read, Notify, `27 B`)
 //! - Frame (Read, Notify, `36 B`)
 //! - Update (Read, Write, `<= 244 B`)
 //!
@@ -21,7 +21,7 @@ use bulb_core::protocol::{
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
 };
 use bulb_core::update::{CHAR_UPDATE_UUID_BYTES, MAX_UPDATE_LEN};
-use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
+use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN, TELEMETRY_LEN};
 use embassy_futures::select::{select, Either};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -72,7 +72,7 @@ struct BulbService {
     state: Vec<u8, MAX_PACKET_LEN>,
 
     #[characteristic(uuid = uuid_be_to_le(CHAR_TELEMETRY_UUID_BYTES), read, notify)]
-    telemetry: [u8; 23],
+    telemetry: [u8; TELEMETRY_LEN],
 
     #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,

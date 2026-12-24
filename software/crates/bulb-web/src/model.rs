@@ -1357,18 +1357,6 @@ pub fn format_countdown(secs: u32) -> String {
     }
 }
 
-pub fn format_runtime(mins: u16, is_sleeping: bool) -> String {
-    if is_sleeping || mins == u16::MAX {
-        return "—".to_string();
-    }
-    if mins >= 60 {
-        let h = (u32::from(mins) + 30) / 60;
-        format!("~{h}h")
-    } else {
-        format!("~{mins}m")
-    }
-}
-
 pub fn pct_from_u8(v: u8) -> u8 {
     ((v as u16 * 100 + 127) / 255) as u8
 }
@@ -1798,8 +1786,5 @@ mod tests {
         assert_eq!(parse_hhmm("25:00"), None);
         assert_eq!(format_countdown(95), "01:35");
         assert_eq!(format_countdown(3661), "1:01:01");
-        assert_eq!(format_runtime(1440, false), "~24h");
-        assert_eq!(format_runtime(45, false), "~45m");
-        assert_eq!(format_runtime(100, true), "—");
     }
 }

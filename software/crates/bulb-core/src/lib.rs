@@ -27,17 +27,18 @@ pub mod update;
 
 pub use color::{gamma8, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 pub use hardware::{
-    adc_mv_to_battery_mv, apply_power_limit, battery_mv_to_percent, estimate_led_current_ma,
-    estimate_runtime_mins, estimate_total_current_ma, index_to_designator, index_to_xy,
-    xy_to_index, CHARGE_CURRENT_MA, CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA,
-    CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH, GRID_HEIGHT, GRID_WIDTH, LED_COORDS,
-    LED_COUNT,
+    adc_mv_to_battery_mv, apply_power_limit, battery_current_ma, battery_mv_to_percent,
+    estimate_led_current_ma, estimate_runtime_mins, estimate_total_current_ma, index_to_designator,
+    index_to_xy, xy_to_index, CHARGE_CURRENT_MA, CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV,
+    CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH, GRID_HEIGHT,
+    GRID_WIDTH, LED_COORDS, LED_COUNT,
 };
 pub use pattern::PatternEngine;
 pub use protocol::{
     decode_command, decode_frame, decode_state, decode_telemetry, encode_command, encode_frame,
     encode_state, encode_telemetry, Command, ProtocolError, CHAR_COMMAND_UUID, CHAR_FRAME_UUID,
     CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, MAX_PACKET_LEN, PROTOCOL_VERSION, SERVICE_UUID,
+    TELEMETRY_LEN,
 };
 pub use sim::VirtualBulb;
 pub use state::{
@@ -216,6 +217,70 @@ mod tests {
             sim.tick(16); // 60fps ticks must accumulate drain instead of truncating to 0
         }
         assert!(sim.battery_uv < before_uv);
+    }
+
+    /// The estimate used to follow every pulse of a pattern, and climb during a sleep fade.
+    #[test]
+    fn runtime_follows_the_mode_and_not_the_frame() {
+        let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
+        stops[0] = CustomStop {
+            color: Rgbw::rgb(255, 255, 255),
+            duration_ds: 10,
+        };
+        stops[1] = CustomStop {
+            color: Rgbw::BLACK,
+            duration_ds: 50,
+        };
+        let sequence = LightMode::Custom {
+            custom: CustomPattern::Sequence {
+                stops,
+                len: 2,
+                transition: TransitionMode::Snap,
+                speed: 200,
+            },
+        };
+        let builtins = BuiltinPattern::ALL.map(|pattern| LightMode::Builtin {
+            pattern,
+            params: pattern.default_params(),
+        });
+        for mode in builtins.into_iter().chain([sequence]) {
+            let mut sim = VirtualBulb::default();
+            sim.state.mode = mode;
+            let first = sim.telemetry().estimated_runtime_mins;
+            let mut live_ma = 0;
+            for _ in 0..1200 {
+                sim.tick(100);
+                let t = sim.telemetry();
+                live_ma += u32::from(t.estimated_ma);
+                assert!(t.estimated_runtime_mins.abs_diff(first) <= first / 50);
+            }
+            let live_ma = live_ma / 1200;
+            let mean_ma = battery_current_ma(PatternEngine::average_led_current_ma(&sim.state));
+            assert!(
+                u32::from(mean_ma).abs_diff(live_ma) <= live_ma / 10,
+                "{mode:?}: expected {mean_ma} mA, drew {live_ma} mA"
+            );
+        }
+
+        let mut sim = VirtualBulb::default();
+        let lit = sim.telemetry().estimated_runtime_mins;
+        sim.apply_command(Command::SleepNow { fade_out_secs: 60 });
+        sim.tick(50_000);
+        assert!(sim.telemetry().estimated_runtime_mins.abs_diff(lit) <= lit / 50);
+    }
+
+    #[test]
+    fn simulated_charge_takes_as_long_as_it_says() {
+        let mut sim = VirtualBulb::default();
+        assert_eq!(sim.telemetry().full_in_mins, None);
+        sim.set_battery_mv(3_700);
+        sim.set_charging(true);
+        let mins = sim.telemetry().full_in_mins.unwrap();
+        sim.tick(u64::from(mins - 1) * 60_000);
+        assert_eq!(sim.telemetry().full_in_mins, Some(1));
+        sim.tick(60_000);
+        let full = sim.telemetry();
+        assert_eq!((full.full_in_mins, full.charge_ma), (Some(0), Some(0)));
     }
 
     #[test]

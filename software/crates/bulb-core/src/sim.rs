@@ -6,8 +6,8 @@
 
 use crate::color::Rgbw;
 use crate::hardware::{
-    battery_mv_to_percent, estimate_runtime_mins, estimate_total_current_ma, LED_COUNT,
-    MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA,
+    battery_current_ma, battery_mv_to_percent, estimate_runtime_mins, estimate_total_current_ma,
+    LED_COUNT, MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA,
 };
 use crate::pattern::PatternEngine;
 use crate::protocol::{
@@ -19,6 +19,12 @@ use crate::state::{
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+
+/// Net charge current of the simulated charger (mA), and the voltage (uV) at which it stops.
+const SIM_CHARGE_MA: u16 = 1_500;
+const SIM_FULL_UV: u32 = 4_200_000;
+/// Voltage change (uV) of the simulated battery over one full capacity.
+const SIM_SPAN_UV: u32 = 1_200_000;
 
 /// Simulated / firmware-equivalent Christmas Bulb runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,8 +265,34 @@ impl VirtualBulb {
         )
     }
 
+    /// Minutes until the simulated charger is done.
+    fn full_in_mins(&self) -> u16 {
+        let left_uv = u64::from(SIM_FULL_UV.saturating_sub(self.battery_uv));
+        let left_mah = left_uv * u64::from(self.state.battery_capacity_mah.max(500));
+        (left_mah * 60).div_ceil(u64::from(SIM_SPAN_UV) * u64::from(SIM_CHARGE_MA)) as u16
+    }
+
     /// Compute live `DeviceTelemetry` snapshot.
     pub fn telemetry(&self) -> DeviceTelemetry {
+        let mut telemetry = self.telemetry_without_battery_estimates();
+        if !self.is_sleeping {
+            let led_ma = PatternEngine::average_led_current_ma(&self.state);
+            telemetry.estimated_runtime_mins = estimate_runtime_mins(
+                telemetry.battery_pct,
+                self.state.battery_capacity_mah,
+                battery_current_ma(led_ma),
+            );
+        }
+        if self.charging {
+            let full_in_mins = self.full_in_mins();
+            telemetry.charge_ma = Some(if full_in_mins == 0 { 0 } else { SIM_CHARGE_MA });
+            telemetry.full_in_mins = Some(full_in_mins);
+        }
+        telemetry
+    }
+
+    /// Telemetry for firmware, which fills in the estimates from a real battery instead.
+    pub fn telemetry_without_battery_estimates(&self) -> DeviceTelemetry {
         let frame = self.render_frame();
         let battery_mv = (self.battery_uv / 1000) as u16;
         let battery_pct = battery_mv_to_percent(battery_mv);
@@ -268,11 +300,6 @@ impl VirtualBulb {
             0
         } else {
             estimate_total_current_ma(&frame, self.state.power)
-        };
-        let estimated_runtime_mins = if self.is_sleeping {
-            u16::MAX
-        } else {
-            estimate_runtime_mins(battery_pct, self.state.battery_capacity_mah, estimated_ma)
         };
         let sleep_rem_ms = self
             .sleep_remaining_ms
@@ -282,7 +309,7 @@ impl VirtualBulb {
             battery_pct,
             charging: self.charging,
             estimated_ma,
-            estimated_runtime_mins,
+            estimated_runtime_mins: u16::MAX,
             uptime_secs: (self.uptime_ms / 1000) as u32,
             sleep_remaining_secs: sleep_rem_ms.div_ceil(1000) as u32,
             is_sleeping: self.is_sleeping,
@@ -292,6 +319,8 @@ impl VirtualBulb {
             fw_minor: 1,
             fw_patch: 0,
             hw_rev: 1,
+            charge_ma: None,
+            full_in_mins: None,
         }
     }
 
@@ -385,20 +414,21 @@ impl VirtualBulb {
 
         // Realistic battery voltage integration (u128 + remainder prevents 60fps truncation & large-tick wrap)
         if self.charging {
-            // BQ25302 up to ~1500 mA net charge
             let cap = self.state.battery_capacity_mah.max(500) as u128;
             let den = cap * 3_600_000;
-            let num = 1_500u128 * (delta_ms as u128) * 1_200_000 + (self.battery_uv_rem as u128);
+            let num = SIM_CHARGE_MA as u128 * (delta_ms as u128) * SIM_SPAN_UV as u128
+                + (self.battery_uv_rem as u128);
             let delta_uv = (num / den).min(u32::MAX as u128) as u32;
             self.battery_uv_rem = (num % den) as u64;
             // A battery set above the charge limit stays there instead of dropping to it.
-            let full_uv = self.battery_uv.max(4_200_000);
+            let full_uv = self.battery_uv.max(SIM_FULL_UV);
             self.battery_uv = self.battery_uv.saturating_add(delta_uv).min(full_uv);
         } else if !self.is_sleeping {
             let draw_ma = estimate_total_current_ma(&self.render_frame(), self.state.power) as u128;
             let cap = self.state.battery_capacity_mah.max(500) as u128;
             let den = cap * 3_600_000;
-            let num = draw_ma * (delta_ms as u128) * 1_200_000 + (self.battery_uv_rem as u128);
+            let num =
+                draw_ma * (delta_ms as u128) * SIM_SPAN_UV as u128 + (self.battery_uv_rem as u128);
             let delta_uv = (num / den).min(u32::MAX as u128) as u32;
             self.battery_uv_rem = (num % den) as u64;
             // Likewise, one set below the discharge floor stays there instead of recovering.

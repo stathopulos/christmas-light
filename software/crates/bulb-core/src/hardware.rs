@@ -210,10 +210,15 @@ pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u
     if !power_on {
         return CONTROLLER_ACTIVE_MA;
     }
-    let led_5v_ma = estimate_led_current_ma(frame) as u32;
-    // I_batt ≈ I_5v * (5.0 / 3.7) / 0.88 ≈ I_5v * 1.535
-    let batt_led_ma = (led_5v_ma * 154 + 50) / 100;
-    (CONTROLLER_ACTIVE_MA as u32 + batt_led_ma).min(u16::MAX as u32) as u16
+    battery_current_ma(estimate_led_current_ma(frame))
+}
+
+/// Battery-side current draw in mA while the LEDs draw `led_ma` from their rail.
+pub fn battery_current_ma(led_ma: u16) -> u16 {
+    // I_batt ≈ I_led * LED_RAIL_MV / 3700 mV / 0.88 ≈ I_led * 1.52
+    const BATTERY_SIDE: u64 = 3_700 * 88 / 100;
+    let batt_led_ma = (led_ma as u64 * LED_RAIL_MV as u64 + BATTERY_SIDE / 2) / BATTERY_SIDE;
+    (CONTROLLER_ACTIVE_MA as u64 + batt_led_ma).min(u16::MAX as u64) as u16
 }
 
 /// Proportionally scale down all LED channels if the frame exceeds `limit_ma` on the 5 V LED rail.

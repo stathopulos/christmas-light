@@ -288,8 +288,16 @@ pub fn format_status(state: &BulbState, t: &DeviceTelemetry) -> String {
         "sleep=off".to_string()
     };
     let chg = if t.charging { "+" } else { "" };
+    let time = match (t.charging, t.full_in_mins, t.estimated_runtime_mins) {
+        (true, Some(0), _) => ", full".to_string(),
+        (true, Some(mins), _) => format!(", full in ~{}", format_minutes(mins)),
+        (false, _, mins) if !t.is_sleeping && mins != u16::MAX => {
+            format!(", ~{} left", format_minutes(mins))
+        }
+        _ => String::new(),
+    };
     format!(
-        "{} [{}] bri={}% ({}) mode={} | batt={}% ({}mV{}) draw={}mA | {}",
+        "{} [{}] bri={}% ({}) mode={} | batt={}% ({}mV{}{}) draw={}mA | {}",
         state.name,
         pwr,
         bri_pct,
@@ -298,9 +306,48 @@ pub fn format_status(state: &BulbState, t: &DeviceTelemetry) -> String {
         t.battery_pct,
         t.battery_mv,
         chg,
+        time,
         t.estimated_ma,
         sleep_str
     )
+}
+
+/// Label and value for how long the battery lasts, or takes to fill up while on USB power.
+pub fn battery_time(t: &DeviceTelemetry) -> (&'static str, String) {
+    let unknown = || "—".to_string();
+    if t.charging {
+        let value = match (t.full_in_mins, t.charge_ma) {
+            (Some(0), _) => "Full".to_string(),
+            (Some(mins), Some(ma)) => format!("~{} ({ma} mA)", format_minutes(mins)),
+            (Some(mins), None) => format!("~{}", format_minutes(mins)),
+            (None, _) => unknown(),
+        };
+        ("Time to full", value)
+    } else if t.is_sleeping || t.estimated_runtime_mins == u16::MAX {
+        ("Estimated runtime", unknown())
+    } else {
+        let left = format_minutes(t.estimated_runtime_mins);
+        ("Estimated runtime", format!("~{left}"))
+    }
+}
+
+/// Format an estimated time without more precision than it has: `45m`, `1h 40m`, `17h`, `7 days`.
+pub fn format_minutes(mins: u16) -> String {
+    let mins = u32::from(mins);
+    let tens = (mins + 5) / 10;
+    let hours = (mins + 30) / 60;
+    if mins < 60 {
+        format!("{mins}m")
+    } else if tens < 60 {
+        match tens % 6 {
+            0 => format!("{}h", tens / 6),
+            rest => format!("{}h {rest}0m", tens / 6),
+        }
+    } else if hours < 48 {
+        format!("{hours}h")
+    } else {
+        format!("{} days", (hours + 12) / 24)
+    }
 }
 
 /// Format the active `LightMode` briefly for status lines and presets.
@@ -868,6 +915,51 @@ Color names:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_have_sensible_units() {
+        for (mins, expected) in [
+            (0, "0m"),
+            (59, "59m"),
+            (60, "1h"),
+            (96, "1h 40m"),
+            (118, "2h"),
+            (594, "9h 50m"),
+            (596, "10h"),
+            (1_440, "24h"),
+            (2_849, "47h"),
+            (2_850, "2 days"),
+            (10_667, "7 days"),
+        ] {
+            assert_eq!(format_minutes(mins), expected, "{mins}");
+        }
+    }
+
+    #[test]
+    fn battery_time_depends_on_the_supply() {
+        let mut t = DeviceTelemetry {
+            estimated_runtime_mins: 1_020,
+            ..DeviceTelemetry::default()
+        };
+        let state = BulbState::default();
+        let shown = |t: &DeviceTelemetry| (battery_time(t).1, format_status(&state, t));
+        let (value, status) = shown(&t);
+        assert_eq!(value, "~17h");
+        assert!(status.contains("(4050mV, ~17h left)"), "{status}");
+
+        (t.charging, t.charge_ma, t.full_in_mins) = (true, Some(850), Some(100));
+        let (value, status) = shown(&t);
+        assert_eq!(value, "~1h 40m (850 mA)");
+        assert!(status.contains("(4050mV+, full in ~1h 40m)"), "{status}");
+
+        t.full_in_mins = Some(0);
+        assert_eq!(shown(&t).0, "Full");
+        // Older firmware, and the first seconds on a charger.
+        (t.charge_ma, t.full_in_mins) = (None, None);
+        let (value, status) = shown(&t);
+        assert_eq!(value, "—");
+        assert!(status.contains("(4050mV+)"), "{status}");
+    }
 
     #[test]
     fn swatches_and_literal_channels() {
