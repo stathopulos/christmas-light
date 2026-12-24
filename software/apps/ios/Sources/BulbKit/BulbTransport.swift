@@ -770,6 +770,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             break
         }
     }
+
+    func didWriteValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {}
 }
 
 // MARK: - WsSimTransport (`ws://127.0.0.1:9753/ws` Live Hub Bridge)
