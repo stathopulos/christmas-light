@@ -408,6 +408,11 @@ public final class CoreBluetoothTransport: BulbTransport {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
 
+        if isConnected, activeDeviceId == deviceId, hasReceivedState {
+            // Another bulb was on screen. Setting this one up again would drop its waiting commands.
+            stopScanning()
+            return
+        }
         hangUp(CancellationError())
         stopScanning()
         self.peripheral = peripheral

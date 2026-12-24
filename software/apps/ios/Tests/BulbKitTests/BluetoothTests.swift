@@ -240,6 +240,26 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.activeBuiltinPattern, .aurora)
     }
 
+    func testBulbThatDropsOutDuringACommand() async throws {
+        try await find()
+        for answers in [false, true] {
+            mantel.answersLostWrites = answers
+            try await connected(to: mantel)
+            let before = mantel.accepted.count
+            _ = mantel.hold("write")
+            vm.setBrightness(250, debounced: false)
+            vm.setSolidColor(vm.paletteSwatches[3])
+            vm.togglePower()
+            try await settledExcept(mantel)
+            mantel.drop()
+            try await until("The app should let go") { !vm.readyForCommands }
+            try await showsNothing(of: mantel)
+            try await connected(to: mantel)
+            XCTAssertEqual(mantel.accepted.count, before + 1, "Only the clock should be sent")
+            XCTAssertEqual(vm.state.brightness, 40)
+        }
+    }
+
     // MARK: - Bluetooth itself
 
     func testBluetoothThatIsOffOrNotAllowed() async throws {
@@ -357,6 +377,22 @@ final class BluetoothTests: XCTestCase {
             try await isFree(mantel)
             XCTAssertEqual(vm.transportLabel, "Simulator")
         }
+    }
+
+    func testPickABulbThatIsAlreadyConnected() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let before = mantel.accepted.count
+        let written = mantel.hold("write")
+        vm.togglePower()
+        try await settledExcept(mantel)
+        vm.selectSimDevice("sim-1")
+        pick(mantel)
+        try await until("The app should go back to it at once") { vm.transportLabel == "Bluetooth" }
+        written()
+        try await until("The change should still arrive") { try !mantel.bulb.state().power }
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, before + 1, "Nothing needs to be set up again")
     }
 
     // MARK: - The layer above CoreBluetooth
