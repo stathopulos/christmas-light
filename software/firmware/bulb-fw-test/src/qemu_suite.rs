@@ -8,6 +8,7 @@
 //! - Real `esp-hal` + `esp-rtos` + `TIMG1` WDT + `esp_hal::flash::Flash` NOR flash persistence
 //! - Live interactive `bulb-fw-core` diagnostic console over emulated `UART0`
 //! - Software reset (`reboot`) and verified NOR flash recovery across reset
+//! - Clock and daily schedule across restarts (`reboot_suite`)
 
 use std::env;
 use std::fs;
@@ -560,6 +561,12 @@ pub fn run_qemu_tests(
         },
         metrics: reboot_res.ok().map(|(_, v)| v),
     });
+    drop(session);
+
+    cases.extend(crate::reboot_suite::run_reboot_tests(
+        qemu_bin,
+        qemu_merged_bin,
+    ));
 
     Ok(TestReport::from_cases(
         "ESP32-C3 QEMU Emulation Test",

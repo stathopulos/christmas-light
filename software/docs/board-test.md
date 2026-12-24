@@ -58,6 +58,11 @@ Run the `nix` commands from the `software/` directory. Do the steps in order. Th
 3. Check that:
    - `hw info` reports the expected firmware version, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
+4. Check that a [restart keeps the clock](firmware.md#clock-and-daily-schedule). The emulator has no RTC timer. `clock_ms` in `diag state` is the time in milliseconds since midnight.
+   - It is `null` after connecting power. Send `clock 12:00` when a watch shows a full minute, then `reboot` ten times. It should be less than a second off the watch.
+   - Send `off`, `sleep schedule 17:00 23:00` and `clock 16:59`. Wait 59 seconds and send `reboot`. Afterwards `status` should say `[ON]`.
+   - Flash the firmware again. The time should still be right.
+   - Press `SW2`. The time should be `null`.
 
 Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guided USB checks with the battery or bench supply and LED board connected. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
 

@@ -55,6 +55,18 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 - Deep-sleep metadata (sleep state, low-battery latch, wall clock, sub-minute ms, and fuel gauge) lives in CRC32-checked RTC-FAST RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so 30 s wake cycles do not wear flash.
 - Saves are delayed by 2 seconds (`SAVE_DEBOUNCE_MS`) so slider drags do not wear flash.
 
+#### Clock and daily schedule
+
+Every app sets the time when it connects. The daily schedule needs it.
+
+| Restart | Time and schedule |
+| --- | --- |
+| `reboot`, crash, watchdog, new firmware, reset over USB, wake from deep sleep | Go on, including schedule times that passed meanwhile |
+| `SW2`, which switches the chip off, or no power | Stop until an app connects |
+| Brownout, RTC or super watchdog | Stop, unless the RTC timer went on |
+
+Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the time and the count of the RTC timer in RTC memory, which does not wear out. After a restart, the timer shows how long ago that was. If its oscillator were off by 5%, a `reboot` would move the clock by up to 0.15 seconds and a hang by up to 0.65. `diag state` has the time as `clock_ms`, in milliseconds since midnight.
+
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.
 - [The server](../firmware/bulb-fw-core/src/ble_gatt.rs) works with any HCI controller, so the [Bluetooth tests](#bluetooth-tests) run the same code as the bulb.
@@ -103,7 +115,7 @@ Or send `hw crash` on the [serial console](#flashing-and-serial-console), save t
 - **A setting that crashes the bulb:** it is saved, so it survives a restart, and also new firmware from the web installer or `flash-and-test`. If the bulb runs for 8 seconds, hold `SW1` that long for a factory reset. Otherwise connect USB-C and erase the settings with `espflash erase-region 0x3F0000 0x2000`. This keeps the crash record.
 - **Hangs:** if the processor was idle, something never woke the main loop, and the record cannot tell what. If interrupts were off, the watchdog resets the chip a second later and only the kind and an approximate time are left.
 - **ROM code:** functions in the chip's ROM, such as `memcpy`, have no names, so look at the function below them, which called them. If one ROM function calls another, the caller of the first is missing.
-- **After the restart:** as after any other reset, a bulb that was off stays off, and a daily schedule stops until an app sets the clock again.
+- **After the restart:** the light is on or off as before, and the [clock and schedule](#clock-and-daily-schedule) go on.
 - **Not recorded:** a crash while flash is being written looks like a hang without a backtrace, because the code that saves records is in flash itself.
 
 `hw info` reports `reset=crash` after a panic or an exception, and `reset=watchdog` after a hang. `diag selfcheck` has the kind in `last_crash`, which does not fail the check.

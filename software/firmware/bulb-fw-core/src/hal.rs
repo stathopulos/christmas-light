@@ -281,6 +281,15 @@ pub trait BoardHal {
     /// Feed hardware watchdog timer.
     fn feed_watchdog(&mut self) {}
 
+    /// The clock from before the last reset and the milliseconds since it was saved, or `None` if
+    /// the time is unknown. See [`crate::clock`].
+    fn load_clock(&self) -> Option<(crate::clock::KeptClock, u64)> {
+        None
+    }
+
+    /// Save the clock for after a reset, or forget the saved one with `None`.
+    fn save_clock(&mut self, _clock: Option<crate::clock::KeptClock>) {}
+
     /// Request hardware light or deep sleep.
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
         match mode {

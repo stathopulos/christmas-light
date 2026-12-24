@@ -8,6 +8,7 @@ mod elf_audit;
 mod flash_and_test;
 mod perf_check;
 mod qemu_suite;
+mod reboot_suite;
 mod report;
 mod usb_suite;
 mod verify;

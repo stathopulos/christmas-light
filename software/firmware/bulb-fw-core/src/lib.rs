@@ -15,6 +15,7 @@ pub mod ble;
 #[cfg(feature = "ble")]
 pub mod ble_gatt;
 pub mod button;
+pub mod clock;
 pub mod console;
 pub mod crash;
 pub mod gauge;

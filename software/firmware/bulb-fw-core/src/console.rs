@@ -707,9 +707,14 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let ble = app.ble_stats();
         let frame = app.last_rendered_frame();
         let led_5v_ma = estimate_led_current_ma(&frame);
+        let clock_ms = app.clock_ms_of_day();
+        let clock_ms: &dyn core::fmt::Display = match &clock_ms {
+            Some(ms) => ms,
+            None => &"null",
+        };
         let _ = writeln!(
             out,
-            "DIAG_JSON {{\"kind\":\"state\",\"power\":{},\"brightness\":{},\"sleeping\":{},\"boost_en\":{},\"battery_mv\":{},\"battery_pct\":{},\"charging\":{},\"led_5v_ma\":{},\"power_limit_ma\":{},\"max_power_limit_ma\":{},\"uptime_s\":{},\"boot_count\":{},\"flash_seq\":{},\"ble_connected\":{},\"ble_cmds\":{},\"frames_tx\":{},\"button_presses\":{}}}",
+            "DIAG_JSON {{\"kind\":\"state\",\"power\":{},\"brightness\":{},\"sleeping\":{},\"boost_en\":{},\"battery_mv\":{},\"battery_pct\":{},\"charging\":{},\"led_5v_ma\":{},\"power_limit_ma\":{},\"max_power_limit_ma\":{},\"uptime_s\":{},\"boot_count\":{},\"flash_seq\":{},\"ble_connected\":{},\"ble_cmds\":{},\"frames_tx\":{},\"button_presses\":{},\"clock_ms\":{}}}",
             app.state().power,
             app.state().brightness,
             t.is_sleeping,
@@ -727,6 +732,7 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             ble.commands_received,
             app.frames_transmitted(),
             app.button_press_count(),
+            clock_ms,
         );
         true
     } else {
