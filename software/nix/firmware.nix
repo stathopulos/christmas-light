@@ -61,18 +61,19 @@ let
         '';
       }
     );
+  hostFiles = fileset.unions [
+    ../.cargo
+    ../Cargo.toml
+    ../crates/bulb-core
+    ../crates/bulb-client
+    ../crates/bulb-testkit
+    (fileset.difference ../firmware device)
+  ];
   host = {
     pname = "bulb-fw-test";
     src = fileset.toSource {
       root = ../.;
-      fileset = fileset.unions [
-        ../.cargo
-        ../Cargo.toml
-        ../crates/bulb-core
-        ../crates/bulb-client
-        ../crates/bulb-testkit
-        (fileset.difference ../firmware device)
-      ];
+      fileset = hostFiles;
     };
     cargoLock = ../firmware/Cargo.lock;
     version = (builtins.fromTOML (builtins.readFile ../firmware/Cargo.toml)).workspace.package.version;
@@ -96,6 +97,8 @@ rec {
     host
     // {
       cargoArtifacts = hostDeps;
+      # The boards are only in the source of `pcb` below.
+      cargoTestExtraArgs = "--exclude bulb-fw-pcb";
       meta.mainProgram = "bulb-fw-test";
       nativeBuildInputs = host.nativeBuildInputs ++ [ pkgs.makeWrapper ];
       postFixup = ''
@@ -103,6 +106,27 @@ rec {
           --set LLVM_SIZE ${llvmSize} \
           --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.espflash ]}
       '';
+    }
+  );
+  # Compare the firmware with the KiCad boards. Nothing else is rebuilt when a board changes.
+  pcb = rust.cargoTest (
+    host
+    // {
+      pname = "bulb-fw-pcb";
+      src = fileset.toSource {
+        root = ../../.;
+        fileset = fileset.unions [
+          hostFiles
+          ../../pcb/controller/controller.kicad_pcb
+          ../../pcb/leds/leds.kicad_pcb
+        ];
+      };
+      postUnpack = ''sourceRoot="$sourceRoot/software/firmware"'';
+      cargoArtifacts = null;
+      doInstallCargoArtifacts = false;
+      cargoExtraArgs = "--frozen -p bulb-fw-pcb";
+      nativeBuildInputs = [ ];
+      buildInputs = [ ];
     }
   );
   verify = pkgs.writeShellApplication {

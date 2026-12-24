@@ -1,0 +1,46 @@
+name: Boards
+
+on:
+  push:
+    branches: [main]
+    paths: &board-paths
+      - 'pcb/**.kicad_pcb'
+      - 'software/crates/bulb-core/src/hardware.rs'
+      - 'software/firmware/bulb-fw-pcb/**'
+      - 'software/firmware/Cargo.toml'
+      - 'software/firmware/Cargo.lock'
+      - 'software/firmware/.cargo/**'
+      - 'software/.cargo/**'
+      - 'software/Cargo.toml'
+      - 'software/rust-toolchain.toml'
+      - 'software/flake.*'
+      - 'software/nix/default.nix'
+      - 'software/nix/firmware.nix'
+      - '.github/actions/setup-nix/**'
+      - '.github/workflows/pcb.yml'
+  pull_request:
+    branches: [main]
+    paths: *board-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pcb-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: software
+
+jobs:
+  pcb:
+    name: Firmware matches the KiCad boards
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-nix
+        with:
+          dependency-hash: ${{ hashFiles('software/firmware/Cargo.lock') }}
+      - run: nix build -L --no-link .#checks.x86_64-linux.pcb

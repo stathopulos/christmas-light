@@ -153,6 +153,7 @@ commands require x86-64 Linux.
 nix build -L .#checks.x86_64-linux.workspace --out-link result-checks
 nix build -L --no-link .#cli .#headless
 nix build -L --no-link .#checks.x86_64-linux.web .#web
+nix build -L --no-link .#checks.x86_64-linux.pcb
 nix build -L --no-link .#checks.x86_64-linux.firmware
 nix run -L .#verify-firmware
 ```

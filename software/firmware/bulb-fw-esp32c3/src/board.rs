@@ -1,12 +1,14 @@
 //! ESP32-C3-MINI-1-N4 Rev A Controller PCB hardware abstraction (`BoardHal` implementation).
 //!
-//! Pin mapping verified against `pcb/controller/controller.kicad_pcb` (Rev A):
+//! The pins come from [`bulb_core::hardware::pins`], which `bulb-fw-pcb` tests against
+//! `pcb/controller/controller.kicad_pcb` (Rev A):
 //! - `IO4` (`ADC1_CH4`)  -> `/VBATT_ADC` (R16 1 MΩ / R15 1 MΩ + C15 100 nF; 11 dB eFuse curve cal)
 //! - `IO6`               -> `/BOOST_EN`  (TPS61023 5 V enable, R14 100 kΩ pull-down; active HIGH)
 //! - `IO7`               -> `/LED_OUT_3V3` (SPI2 MOSI + GDMA at 3.2 MHz -> SN74LV1T34 -> 9× SKC6812RGBW-WS)
 //! - `IO9`               -> `SW1` (active-LOW button with internal pull-up; light-sleep digital wakeup)
 //! - `IO18 / IO19`       -> Native USB Serial/JTAG (owned by `usb_console` task)
 
+use bulb_core::hardware::pins;
 use bulb_fw_core::{
     BoardHal, HalError, MemoryStats, ResetReason, SleepMode, SleepRetention, WakeEvent,
     SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES,
@@ -14,11 +16,13 @@ use bulb_fw_core::{
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::{UsbSofTracker, SK6812_SPI_HZ};
 #[cfg(not(feature = "qemu"))]
-use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcCalScheme, AdcConfig, AdcPin, Attenuation};
+use esp_hal::analog::adc::{
+    Adc, AdcCalCurve, AdcCalScheme, AdcChannel, AdcConfig, AdcPin, Attenuation,
+};
 use esp_hal::gpio::{Event, Input, InputConfig, Level, Output, OutputConfig, Pull};
 #[cfg(not(feature = "qemu"))]
-use esp_hal::peripherals::{ADC1, DMA_CH0, GPIO4, GPIO7, SPI2, USB_DEVICE};
-use esp_hal::peripherals::{FLASH, GPIO6, GPIO9, LPWR, TIMG1};
+use esp_hal::peripherals::{ADC1, DMA_CH0, SPI2, USB_DEVICE};
+use esp_hal::peripherals::{FLASH, LPWR, TIMG1};
 use esp_hal::rtc_cntl::sleep::{LightSleep, LowPower, RtcSleepConfig};
 use esp_hal::rtc_cntl::{reset_reason, wakeup_cause, SocResetReason, WakeLock, WakeupSource};
 #[cfg(not(feature = "qemu"))]
@@ -34,6 +38,7 @@ use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 
 use crate::flash_store::EspFlashStore;
+use crate::pads::Io;
 use crate::stack;
 
 /// Hardware watchdog timeout (seconds). Main loop feeds at ~60 Hz.
@@ -50,9 +55,11 @@ static mut RTC_SLEEP_RETENTION: [u8; SLEEP_RETENTION_BYTES] = [0; SLEEP_RETENTIO
 /// scaling (`raw * 2500 / 4095`) on uncalibrated boards.
 #[cfg(not(feature = "qemu"))]
 enum VbattPin<'d> {
-    Calibrated(AdcPin<GPIO4<'d>, ADC1<'d>, AdcCalCurve<ADC1<'d>>>),
-    Raw(AdcPin<GPIO4<'d>, ADC1<'d>>),
+    Calibrated(AdcPin<VbattIo<'d>, ADC1<'d>, AdcCalCurve<ADC1<'d>>>),
+    Raw(AdcPin<VbattIo<'d>, ADC1<'d>>),
 }
+#[cfg(not(feature = "qemu"))]
+type VbattIo<'d> = Io<'d, { pins::VBATT_ADC }>;
 
 /// Physical Rev A ESP32-C3 hardware bundle implementing [`bulb_fw_core::BoardHal`].
 pub struct Esp32C3Board<'d> {
@@ -78,10 +85,10 @@ impl<'d> Esp32C3Board<'d> {
     #[cfg(not(feature = "qemu"))]
     #[allow(clippy::too_many_arguments)]
     pub fn init(
-        gpio4: GPIO4<'d>,
-        gpio6: GPIO6<'d>,
-        gpio7: GPIO7<'d>,
-        gpio9: GPIO9<'d>,
+        vbatt_adc: VbattIo<'d>,
+        boost_en: Io<'d, { pins::BOOST_EN }>,
+        led_data: Io<'d, { pins::LED_DATA }>,
+        button_sw1: Io<'d, { pins::BUTTON_SW1 }>,
         adc1: ADC1<'d>,
         spi2: SPI2<'d>,
         dma_ch0: DMA_CH0<'d>,
@@ -92,25 +99,23 @@ impl<'d> Esp32C3Board<'d> {
         let boot_reason = map_reset_reason();
 
         // IO6: /BOOST_EN — start strictly LOW (matches R14 100 kΩ pull-down)
-        let boost_en = Output::new(gpio6, Level::Low, OutputConfig::default());
+        let boost_en = Output::new(boost_en, Level::Low, OutputConfig::default());
 
         // IO9: SW1 tactile button — active-LOW, internal pull-up required (no external pull-up on Rev A)
-        let button_sw1 = Input::new(gpio9, InputConfig::default().with_pull(Pull::Up));
+        let button_sw1 = Input::new(button_sw1, InputConfig::default().with_pull(Pull::Up));
 
         // IO4: /VBATT_ADC — 11 dB attenuation covers 1.4 V..2.1 V cleanly. Use eFuse curve
         // calibration when burned on the module, falling back cleanly if calibration is absent.
         let mut adc_cfg = AdcConfig::new();
-        let vbatt_pin = if AdcCalCurve::<ADC1<'d>>::new_cal_with_channel(Attenuation::_11dB, 4)
-            .is_ok()
-        {
-            match adc_cfg
-                .enable_pin_with_cal::<GPIO4<'d>, AdcCalCurve<ADC1<'d>>>(gpio4, Attenuation::_11dB)
-            {
+        let channel = vbatt_adc.adc_channel();
+        let curve = AdcCalCurve::<ADC1<'d>>::new_cal_with_channel(Attenuation::_11dB, channel);
+        let vbatt_pin = if curve.is_ok() {
+            match adc_cfg.enable_pin_with_cal(vbatt_adc, Attenuation::_11dB) {
                 Ok(pin) => VbattPin::Calibrated(pin),
                 Err(_) => unreachable!("calibration pre-checked"),
             }
         } else {
-            VbattPin::Raw(adc_cfg.enable_pin(gpio4, Attenuation::_11dB))
+            VbattPin::Raw(adc_cfg.enable_pin(vbatt_adc, Attenuation::_11dB))
         };
         let adc1 = Adc::new(adc1, adc_cfg).expect("ADC1 init failed");
 
@@ -125,7 +130,7 @@ impl<'d> Esp32C3Board<'d> {
                 .with_mode(SpiMode::_0),
         )
         .expect("SPI2 init failed")
-        .with_mosi(gpio7)
+        .with_mosi(led_data)
         .with_dma(dma_ch0)
         .with_buffers(dma_rx_buf, dma_tx_buf);
 
@@ -166,15 +171,15 @@ impl<'d> Esp32C3Board<'d> {
     /// bypassing GP-SPI2 and analog ADC peripherals not modeled by QEMU.
     #[cfg(feature = "qemu")]
     pub fn init_qemu(
-        gpio6: GPIO6<'d>,
-        gpio9: GPIO9<'d>,
+        boost_en: Io<'d, { pins::BOOST_EN }>,
+        button_sw1: Io<'d, { pins::BUTTON_SW1 }>,
         flash_periph: FLASH<'d>,
         lpwr: LPWR<'d>,
         timg1: TIMG1<'d>,
     ) -> Self {
         let boot_reason = map_reset_reason();
-        let boost_en = Output::new(gpio6, Level::Low, OutputConfig::default());
-        let button_sw1 = Input::new(gpio9, InputConfig::default().with_pull(Pull::Up));
+        let boost_en = Output::new(boost_en, Level::Low, OutputConfig::default());
+        let button_sw1 = Input::new(button_sw1, InputConfig::default().with_pull(Pull::Up));
         let flash = EspFlashStore::new(flash_periph);
         let low_power = LowPower::new(lpwr);
 

@@ -1,6 +1,6 @@
 # Rechargeable RGB Christmas Bulb — Hardware & BLE GATT Protocol Specification
 
-This document defines the hardware contract derived from `pcb/controller` (Rev A) and `pcb/leds` alongside the binary BLE GATT protocol implemented in `crates/bulb-core`.
+This document defines the hardware contract derived from `pcb/controller` (Rev A) and `pcb/leds` alongside the binary BLE GATT protocol implemented in `crates/bulb-core`. A test [compares the firmware with both boards](firmware.md#check-the-firmware-against-the-boards).
 
 ## 1. Hardware Mapping (Rev A)
 

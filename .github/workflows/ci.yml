@@ -15,6 +15,7 @@ on:
       - '.github/workflows/advisories.yml'
       - '.github/workflows/firmware.yml'
       - '.github/workflows/pages.yml'
+      - '.github/workflows/pcb.yml'
       - 'software/nix/firmware.nix'
       - 'software/nix/esp-qemu.nix'
       - 'software/nix/flasher.nix'
