@@ -5,7 +5,7 @@ name: Required recheck
 on:
   workflow_run:
     workflows: ['**', '!Required', '!Required recheck']
-    types: [completed]
+    types: [in_progress, completed]
 
 permissions:
   actions: write
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   recheck:
     name: Update the required check
-    if: github.event.workflow_run.event == 'pull_request'
+    if: github.event.workflow_run.event == 'pull_request' && (github.event.action == 'completed' || github.event.workflow_run.run_attempt > 1)
     runs-on: ubuntu-24.04
     steps:
       - name: Repeat the check if it finished before this run did
@@ -24,7 +24,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
           FINISHED: ${{ github.event.workflow_run.updated_at }}
+          PRS: ${{ toJson(github.event.workflow_run.pull_requests) }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
-          runs="repos/$GITHUB_REPOSITORY/actions/workflows/required.yml/runs?event=pull_request&head_sha=$COMMIT"
-          id=$(gh api "$runs" --jq '.workflow_runs | max_by(.run_number) | select(.status == "completed" and .updated_at < env.FINISHED).id')
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/required.yml/runs?event=pull_request&head_sha=$COMMIT&per_page=100"
+          id=$(gh api "$runs" --jq '
+            (($ENV.PRS | fromjson) // [] | map(.number)) as $prs
+            | .workflow_runs
+            | map(select(
+                if ($prs | length) > 0 and ((.pull_requests // []) | length) > 0 then
+                  (.pull_requests | map(.number) | any(. as $n | $prs | index($n)))
+                else
+                  .head_branch == env.HEAD_BRANCH and .head_repository.full_name == env.HEAD_REPO
+                end
+              ))
+            | max_by(.run_number)
+            | select(. != null and .status == "completed" and .updated_at < env.FINISHED)
+            | .id
+          ')
           [[ -z "$id" ]] || gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/rerun"

@@ -19,14 +19,20 @@ let
     };
   esptool = npm "esptool-js";
   md5 = npm "js-md5";
-  # Bundled into esptool-js, which leaves out its licenses.
+  # Bundled into esptool-js, which leaves out its licenses. Updating pako alone only updates
+  # LICENSES.txt; upgrade esptool-js so its bundle ships the same version.
   pako = npm "pako";
+  pakoVersion = packages."node_modules/pako".version;
 in
 runCommand "bulb-flasher" { } ''
   mkdir -p "$out" esptool md5 pako
   tar -xzf ${esptool} -C esptool --strip-components=1
   tar -xzf ${md5} -C md5 --strip-components=1
   tar -xzf ${pako} -C pako --strip-components=1
+  grep -Fq "/*! pako ${pakoVersion} " esptool/bundle.js || {
+    echo "esptool/bundle.js does not bundle pako ${pakoVersion}; update esptool-js alongside pako" >&2
+    exit 1
+  }
   cp ${../apps/flasher}/* "$out/"
   cp ${../crates/bulb-web/icon.svg} "$out/icon.svg"
   cp esptool/bundle.js "$out/esptool.js"

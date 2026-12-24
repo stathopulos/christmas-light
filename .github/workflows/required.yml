@@ -76,10 +76,15 @@ jobs:
                 core.info(`Trying again: ${error.message}`);
                 continue;
               }
-              // A commit can have several runs of a workflow. Only the last one counts, and only if it
-              // started after this event: reopening a pull request runs the same commit again.
+              // A commit can have several runs of a workflow across pull requests. Keep only runs for
+              // this pull request, only the last one per workflow, and only those started after this
+              // event (reopening a pull request runs the same commit again).
+              const samePull = run => run.pull_requests?.length
+                ? run.pull_requests.some(pr => pr.number === pull.number)
+                : run.head_branch === pull.head.ref
+                  && run.head_repository?.full_name === pull.head.repo?.full_name;
               const latest = [...new Map(runs
-                .filter(run => run.path !== self && run.created_at >= pull.updated_at)
+                .filter(run => run.path !== self && run.created_at >= pull.updated_at && samePull(run))
                 .sort((a, b) => a.run_number - b.run_number)
                 .map(run => [run.path, run])).values()];
               const unfinished = latest.filter(run =>
