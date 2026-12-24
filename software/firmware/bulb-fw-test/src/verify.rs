@@ -2,7 +2,9 @@
 
 use std::{fs, path::Path};
 
-use crate::{bench_suite, ble_suite, elf_audit, qemu_suite, report::TestReport, virtual_suite};
+use crate::{
+    bench_suite, ble_suite, build_id, elf_audit, qemu_suite, report::TestReport, virtual_suite,
+};
 
 type Result = std::result::Result<bool, Box<dyn std::error::Error>>;
 
@@ -39,7 +41,11 @@ pub async fn run_verify(
     reports: &Path,
 ) -> Result {
     let merged = firmware.join("merged.bin");
-    check_images(&fs::read(firmware.join("app.bin"))?, &fs::read(&merged)?)?;
+    let app = fs::read(firmware.join("app.bin"))?;
+    check_images(&app, &fs::read(&merged)?)?;
+    if build_id::in_app(&app)? != build_id::of_bundle(firmware)? {
+        return Err("the build ID in app.bin is not the SHA-256 of firmware.elf".into());
+    }
     let qemu = qemu_suite::find_esp_qemu(qemu_bin)?;
     let elf = elf_audit::run_elf_audit(&firmware.join("firmware.elf"))?;
     if !record(reports, "elf-audit", elf)?

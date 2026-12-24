@@ -305,6 +305,12 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
         self.boot_reason
     }
 
+    fn build_id(&self) -> Option<&[u8; 32]> {
+        // espflash writes it into the image. Versions before 4.4 leave zeros.
+        let id = crate::ESP_APP_DESC.app_elf_sha256();
+        (*id != [0; 32]).then_some(id)
+    }
+
     fn memory_stats(&self) -> Option<MemoryStats> {
         let heap = esp_alloc::HEAP.stats();
         Some(MemoryStats {

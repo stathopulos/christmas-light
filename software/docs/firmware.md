@@ -199,19 +199,25 @@ nix run .#fw-test -- ports
 nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
-The tool uses the selected ELF and partition table. `--skip-flash` runs tests
-on the installed firmware and takes no image directory. Writing `merged.bin`
-at address zero replaces the whole flash, including saved settings.
+The tool uses the selected ELF and partition table. It stops at the first test if
+the board does not report the build ID of that ELF, and saves the ID in its
+USB reports. `--skip-flash` tests the installed firmware instead, and still saves
+the bulb's settings. Add the directory to require that build. Firmware from
+before build IDs always fails the first test. With several boards connected,
+choose one with `--port`. Writing `merged.bin` at address zero replaces the whole
+flash, including saved settings.
 
 For a local development image, run `nix develop .#firmware`, then
 `cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
 This builds, flashes and opens the serial monitor using the local toolchain.
 Only the Nix build gives [identical bytes](#how-builds-stay-identical) everywhere.
+Versions of `espflash` before 4.4 leave out the build ID, and the board then
+prints `build_id=none`.
 
 On the USB Serial/JTAG console (`IO18`/`IO19`), you can run `bulb_core::text_cmd` commands (`status`, `color warm`, `pattern fire`, `frame`, `sleep ...`) plus these firmware commands:
 
 ```text
-hw info                                  Firmware/HW rev, boot count, reset reason, pins
+hw info                                  Version, build ID, HW rev, boot count, reset reason, pins
 hw pins                                  Current IO4/IO6/IO7/IO9 pin and rail snapshot
 hw boost <on|off|auto>                   Manual TPS61023 5 V boost override
 hw adc [cal <850..1150>]                 Read IO4 VBATT_ADC or set calibration trim

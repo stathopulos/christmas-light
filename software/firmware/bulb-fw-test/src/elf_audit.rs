@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
+use crate::build_id;
 use crate::report::{TestCaseResult, TestReport};
 
 /// `factory` app partition size from `firmware/bulb-fw-esp32c3/partitions.csv` (3.875 MiB).
@@ -207,5 +208,6 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
         "ESP32-C3 ELF Memory Audit",
         elf_path.display().to_string(),
         cases,
-    ))
+    )
+    .with_build_id(Some(build_id::of_elf(elf_path)?)))
 }

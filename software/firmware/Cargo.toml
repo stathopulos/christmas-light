@@ -23,4 +23,5 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 chrono = { version = "0.4", features = ["clock"] }
 serialport = "4"
+sha2 = "0.10"
 proptest = { version = "1.12", default-features = false, features = ["std"] }

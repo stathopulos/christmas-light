@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serialport::{SerialPortInfo, SerialPortType};
 
-use crate::{ble_suite, elf_audit, usb_suite};
+use crate::{ble_suite, build_id, elf_audit, usb_suite};
 
 /// Espressif Systems USB Vendor ID.
 pub const ESPRESSIF_USB_VID: u16 = 0x303A;
@@ -19,6 +19,7 @@ pub const ESP32C3_USB_JTAG_PID: u16 = 0x1001;
 #[derive(Debug, Clone)]
 pub struct FlashAndTestOptions {
     pub firmware: Option<PathBuf>,
+    pub skip_flash: bool,
     pub report_dir: PathBuf,
     pub port: Option<String>,
     pub interactive: bool,
@@ -44,31 +45,44 @@ pub fn build_espflash_args(partitions_csv: &Path, elf: &Path, port: Option<&str>
     args
 }
 
-/// Select the most likely ESP32-C3 native USB Serial/JTAG serial port from host ports.
-pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Option<String> {
-    // 1. Exact Espressif USB Serial/JTAG VID:PID match
-    if let Some(p) = ports.iter().find(|p| {
-        matches!(
-            &p.port_type,
-            SerialPortType::UsbPort(u) if u.vid == ESPRESSIF_USB_VID && u.pid == ESP32C3_USB_JTAG_PID
-        )
-    }) {
-        return Some(p.port_name.clone());
+/// Select the most likely ESP32-C3 native USB Serial/JTAG serial port from host ports. Several
+/// equally likely ones are an error, because flashing overwrites the board.
+pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Result<Option<String>, String> {
+    let kinds: [fn(&SerialPortInfo) -> bool; 3] = [
+        // 1. Exact Espressif USB Serial/JTAG VID:PID match
+        |p| {
+            matches!(
+                &p.port_type,
+                SerialPortType::UsbPort(u) if u.vid == ESPRESSIF_USB_VID && u.pid == ESP32C3_USB_JTAG_PID
+            )
+        },
+        // 2. Any Espressif USB VID match
+        |p| matches!(&p.port_type, SerialPortType::UsbPort(u) if u.vid == ESPRESSIF_USB_VID),
+        // 3. Common macOS / Linux CDC-ACM names, unless USB says that it is another device
+        |p| {
+            !matches!(&p.port_type, SerialPortType::UsbPort(_))
+                && (p.port_name.contains("cu.usbmodem") || p.port_name.contains("ttyACM"))
+        },
+    ];
+    for kind in kinds {
+        let names: Vec<_> = ports
+            .iter()
+            // macOS lists every port a second time under this name.
+            .filter(|p| !p.port_name.starts_with("/dev/tty.") && kind(p))
+            .map(|p| p.port_name.as_str())
+            .collect();
+        match names[..] {
+            [] => {}
+            [name] => return Ok(Some(name.to_string())),
+            _ => {
+                return Err(format!(
+                    "several boards are connected. Choose one with --port: {}",
+                    names.join(", ")
+                ))
+            }
+        }
     }
-    // 2. Any Espressif USB VID match
-    if let Some(p) = ports.iter().find(|p| {
-        matches!(
-            &p.port_type,
-            SerialPortType::UsbPort(u) if u.vid == ESPRESSIF_USB_VID
-        )
-    }) {
-        return Some(p.port_name.clone());
-    }
-    // 3. Common macOS / Linux CDC-ACM names
-    ports
-        .iter()
-        .find(|p| p.port_name.contains("cu.usbmodem") || p.port_name.contains("ttyACM"))
-        .map(|p| p.port_name.clone())
+    Ok(None)
 }
 
 /// Run the full physical board test flow (ELF audit -> flash -> USB test -> optional BLE test).
@@ -78,7 +92,18 @@ pub async fn run_flash_and_test(
     fs::create_dir_all(&opts.report_dir)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
 
-    if let Some(firmware) = &opts.firmware {
+    let firmware = opts.firmware.as_deref();
+    let expected_build = firmware.map(build_id::of_bundle).transpose()?;
+    // Flash and test the same board.
+    let port = match &opts.port {
+        Some(p) => Some(p.clone()),
+        None => select_esp32c3_port(&serialport::available_ports().unwrap_or_default())?,
+    };
+    if port.is_none() && expected_build.is_some() {
+        return Err("no ESP32-C3 found on USB. Run `bulb-fw-test ports` and pass --port".into());
+    }
+
+    if let Some(firmware) = firmware.filter(|_| !opts.skip_flash) {
         let elf = firmware.join("firmware.elf");
         let partitions = firmware.join("partitions.csv");
         println!("==> Auditing ELF footprint before flashing...");
@@ -91,7 +116,7 @@ pub async fn run_flash_and_test(
         println!(
             "==> Flashing ESP32-C3 via USB-C (hold SW1 + tap SW2 if board does not auto-enter bootloader)..."
         );
-        let flash_args = build_espflash_args(&partitions, &elf, opts.port.as_deref());
+        let flash_args = build_espflash_args(&partitions, &elf, port.as_deref());
         let status = Command::new("espflash")
             .args(&flash_args)
             .env("ESPFLASH_SKIP_UPDATE_CHECK", "true")
@@ -104,24 +129,24 @@ pub async fn run_flash_and_test(
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    let port = match &opts.port {
-        Some(p) => Some(p.clone()),
-        None => {
-            let ports = serialport::available_ports().unwrap_or_default();
-            select_esp32c3_port(&ports)
-        }
-    };
-
     let mut all_passed = true;
     if let Some(port_name) = port {
         println!("==> Running USB Serial/JTAG board tests on {port_name}...");
-        let usb_report = usb_suite::run_usb_tests(&port_name, 115_200, opts.interactive)?;
+        let usb_report = usb_suite::run_usb_tests(
+            &port_name,
+            115_200,
+            opts.interactive,
+            expected_build.as_deref(),
+        )?;
         usb_report.print_table();
         usb_report.write_outputs(
             Some(&opts.report_dir.join(format!("usb-test-{stamp}.json"))),
             Some(&opts.report_dir.join(format!("usb-test-{stamp}.md"))),
         )?;
         all_passed &= usb_report.passed;
+        if expected_build.is_some() && usb_report.build_id != expected_build {
+            return Ok(false);
+        }
     } else {
         println!(
             "warn: no ESP32-C3 USB Serial/JTAG port auto-detected; run `bulb-fw-test ports` and `bulb-fw-test usb --port <PORT>`"
@@ -130,7 +155,10 @@ pub async fn run_flash_and_test(
     }
 
     if opts.run_ble {
-        println!("==> Running live BLE GATT tests...");
+        println!(
+            "==> Running live BLE GATT tests on the bulb with the strongest signal. Keep others off..."
+        );
+        // No build ID in this report. Bluetooth does not tell, and another bulb may have answered.
         let ble_report = ble_suite::run_ble_tests(None, None, 6).await?;
         ble_report.print_table();
         ble_report.write_outputs(
@@ -170,11 +198,25 @@ mod tests {
                 ESPRESSIF_USB_VID,
                 ESP32C3_USB_JTAG_PID,
             ),
+            usb_port(
+                "/dev/tty.usbmodem202",
+                ESPRESSIF_USB_VID,
+                ESP32C3_USB_JTAG_PID,
+            ),
         ];
         assert_eq!(
-            select_esp32c3_port(&ports).as_deref(),
-            Some("/dev/cu.usbmodem202")
+            select_esp32c3_port(&ports),
+            Ok(Some("/dev/cu.usbmodem202".into()))
         );
+        assert_eq!(select_esp32c3_port(&ports[..1]), Ok(None));
+    }
+
+    #[test]
+    fn never_picks_one_of_two_boards() {
+        let ports = ["/dev/ttyACM0", "/dev/ttyACM1"]
+            .map(|name| usb_port(name, ESPRESSIF_USB_VID, ESP32C3_USB_JTAG_PID));
+        let err = select_esp32c3_port(&ports).unwrap_err();
+        assert!(err.contains("/dev/ttyACM0, /dev/ttyACM1"));
     }
 
     #[test]
@@ -189,7 +231,7 @@ mod tests {
                 port_type: SerialPortType::Unknown,
             },
         ];
-        assert_eq!(select_esp32c3_port(&ports).as_deref(), Some("/dev/ttyACM0"));
+        assert_eq!(select_esp32c3_port(&ports), Ok(Some("/dev/ttyACM0".into())));
     }
 
     #[test]

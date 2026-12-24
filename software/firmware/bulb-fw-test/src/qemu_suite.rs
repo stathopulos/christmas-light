@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::build_id;
 use crate::perf_check;
 use crate::report::{TestCaseResult, TestReport};
 
@@ -386,7 +387,7 @@ pub fn run_qemu_tests(
         ));
     }
 
-    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code
+    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code, and the ID of this image
     let t0 = Instant::now();
     let sc_res = (|| -> Result<(String, Value), String> {
         let info = session.exec_until("info", "Christmas Bulb [ON]", Duration::from_secs(4))?;
@@ -407,9 +408,14 @@ pub fn run_qemu_tests(
         if !ok {
             return Err(format!("selfcheck did not pass: {val}"));
         }
+        let hw_info = session.exec_until("hw info", "PINS ", Duration::from_secs(4))?;
+        let image = fs::read(qemu_merged_bin).map_err(|e| e.to_string())?;
+        let expected = build_id::in_app(image.get(0x10000..).unwrap_or_default())?;
+        build_id::check(val["build_id"].as_str(), Some(&expected))?;
+        build_id::check(build_id::reported(&hw_info), Some(&expected))?;
         Ok((
             format!(
-                "fw={} hw_rev={} boot_count={} reset={} all checks passed",
+                "fw={} hw_rev={} boot_count={} reset={} all checks passed, build_id={expected} (this QEMU image only, not the release)",
                 val["fw"].as_str().unwrap_or("?"),
                 val["hw_rev"],
                 val["boot_count"],
