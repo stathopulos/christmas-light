@@ -77,6 +77,11 @@ impl SerialConsole {
     }
 }
 
+/// Send one console command to the board on `port`.
+pub fn query(port: &str, cmd: &str) -> Result<String, String> {
+    SerialConsole::open(port, 115_200)?.exec(cmd, 1_200)
+}
+
 fn parse_button_response(resp: &str) -> Option<(bool, u32)> {
     let line = resp.lines().find(|l| l.trim_start().starts_with("OK "))?;
     let mut raw_pressed = None;
@@ -165,8 +170,14 @@ pub fn run_usb_tests(port_path: &str, baud: u32, interactive: bool) -> Result<Te
                     passed: true,
                     duration_ms: t0.elapsed().as_millis() as u64,
                     detail: format!(
-                        "all checks passed (batt={}mV adc={}mV)",
-                        val["battery_mv"], val["adc_mv"]
+                        "all checks passed (batt={}mV adc={}mV){}",
+                        val["battery_mv"],
+                        val["adc_mv"],
+                        match val["last_crash"].as_str() {
+                            None | Some("none") => String::new(),
+                            Some(kind) =>
+                                format!(", but there is a record of a {kind} in `hw crash`"),
+                        }
                     ),
                     metrics: Some(val),
                 }),

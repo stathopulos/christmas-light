@@ -109,6 +109,11 @@ impl VirtualBoard {
 
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
     pub fn reboot(self, reason: ResetReason) -> Self {
+        self.reboot_for(reason, 0)
+    }
+
+    /// Like [`Self::reboot`], for a restart that takes `ms`.
+    pub fn reboot_for(self, reason: ResetReason, ms: u64) -> Self {
         let ocv_uv = self.app.hal().battery_ocv_uv;
         let usb_vbus = self.app.hal().usb_vbus_present;
         let usb_host = self.app.hal().usb_host_attached;
@@ -125,6 +130,11 @@ impl VirtualBoard {
         } else {
             None
         };
+        let rtc_crash = self
+            .app
+            .hal()
+            .rtc_crash
+            .filter(|_| reason != ResetReason::PowerOn);
         let now = self.now_ms;
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
@@ -132,13 +142,23 @@ impl VirtualBoard {
         let mut hal = VirtualPcbHal::new(flash);
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
+        hal.rtc_crash = rtc_crash;
         hal.battery_capacity_mah = cap;
         hal.charge_current_ma = charge_ma;
         hal.battery_internal_mohm = mohm;
+        hal.rtc_drift_pct = self.app.hal().rtc_drift_pct;
+        hal.clock_note = self.app.hal().clock_note;
+        if matches!(reason, ResetReason::PowerOn | ResetReason::Brownout) {
+            // Resets the RTC timer and this register. The memory may still hold the note.
+            hal.clock_note.checksum = 0;
+        } else {
+            hal.rtc_ticks = self.app.hal().rtc_ticks;
+        }
+        hal.advance_rtc(ms);
         hal.usb_vbus_present = usb_vbus;
         hal.usb_host_attached = usb_host;
         hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);
-        Self::boot_with_hal(hal, now)
+        Self::boot_with_hal(hal, now + ms)
     }
 
     /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path. It ends a

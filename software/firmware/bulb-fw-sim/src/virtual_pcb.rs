@@ -15,13 +15,17 @@ use bulb_core::{
     estimate_led_current_ma, estimate_total_current_ma, Rgbw, CHARGE_CURRENT_MA,
     CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
 };
+use bulb_fw_core::clock::{ClockNote, KeptClock};
 use bulb_fw_core::{
-    decode_and_verify_spi_waveform, BoardHal, DecodedWaveform, HalError, ResetReason, SleepMode,
-    SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
+    decode_and_verify_spi_waveform, BoardHal, CrashRecord, DecodedWaveform, HalError, ResetReason,
+    SleepMode, SleepRetention, WakeEvent, WaveformError, BOOST_SETTLE_MS, SK6812_SPI_HZ,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::nor_flash::VirtualNorFlash;
+
+/// Period of the 136 kHz slow clock in microseconds with 19 fractional bits, as the chip measures it.
+const SLOW_CLOCK_PERIOD: u32 = 3_855_058;
 
 /// Open-circuit voltage (mV) at every 5% of charge for one NMC cell (Mohtat 2020). The fuel gauge
 /// assumes a different curve, as it would for real cells.
@@ -157,6 +161,7 @@ pub struct VirtualPcbHal {
     pub sleep_log: Vec<SleepRecord>,
     pub light_sleep_ms: u64,
     pub rtc_retention: Option<SleepRetention>,
+    pub rtc_crash: Option<CrashRecord>,
     // Flash
     flash: VirtualNorFlash,
     // Counters & violations
@@ -164,6 +169,12 @@ pub struct VirtualPcbHal {
     pub reboot_count: u32,
     pub violations: Vec<HardwareViolation>,
     noise_lfsr: u32,
+    // Clock
+    pub clock_note: ClockNote,
+    /// Count of the RTC timer. Losing power sets it to zero.
+    pub rtc_ticks: f64,
+    /// How much faster than measured the RTC timer runs, in percent.
+    pub rtc_drift_pct: f64,
 }
 
 impl Default for VirtualPcbHal {
@@ -208,11 +219,15 @@ impl VirtualPcbHal {
             sleep_log: Vec::new(),
             light_sleep_ms: 0,
             rtc_retention: None,
+            rtc_crash: None,
             flash,
             watchdog_feeds: 0,
             reboot_count: 0,
             violations: Vec::new(),
             noise_lfsr: 0xACE1_1234,
+            clock_note: ClockNote::default(),
+            rtc_ticks: 0.0,
+            rtc_drift_pct: 0.0,
         }
     }
 
@@ -341,9 +356,16 @@ impl VirtualPcbHal {
         estimate_total_current_ma(&leds, true)
     }
 
+    /// Let the RTC timer count for `ms`.
+    pub(crate) fn advance_rtc(&mut self, ms: u64) {
+        let ticks_per_ms = f64::from(1u32 << 19) * 1000.0 / f64::from(SLOW_CLOCK_PERIOD);
+        self.rtc_ticks += ms as f64 * ticks_per_ms * (1.0 + self.rtc_drift_pct / 100.0);
+    }
+
     /// Advance the board model (battery charge/discharge + C15 RC filter) by `delta_ms`.
     pub fn advance_model(&mut self, delta_ms: u64) {
         self.now_ms = self.now_ms.saturating_add(delta_ms);
+        self.advance_rtc(delta_ms);
         if delta_ms == 0 {
             return;
         }
@@ -562,6 +584,17 @@ impl BoardHal for VirtualPcbHal {
         self.watchdog_feeds = self.watchdog_feeds.saturating_add(1);
     }
 
+    fn load_clock(&self) -> Option<(KeptClock, u64)> {
+        self.clock_note
+            .read(self.rtc_ticks as u64, SLOW_CLOCK_PERIOD)
+    }
+
+    fn save_clock(&mut self, clock: Option<KeptClock>) {
+        self.clock_note = clock.map_or_else(ClockNote::default, |clock| {
+            ClockNote::new(clock, self.rtc_ticks as u64)
+        });
+    }
+
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
         let wake = match mode {
             SleepMode::Light { .. } if self.wake_lock_held() => return WakeEvent::BleOrConsole,
@@ -596,6 +629,14 @@ impl BoardHal for VirtualPcbHal {
 
     fn save_sleep_retention(&mut self, data: Option<SleepRetention>) {
         self.rtc_retention = data;
+    }
+
+    fn crash_record(&self) -> Option<CrashRecord> {
+        self.rtc_crash
+    }
+
+    fn clear_crash_record(&mut self) {
+        self.rtc_crash = None;
     }
 
     fn request_reboot(&mut self) {

@@ -11,8 +11,8 @@ use bulb_core::{
     DailySchedule, LightMode, Rgbw, SleepConfig, TransitionMode, LED_COUNT, MAX_CUSTOM_STOPS,
 };
 use bulb_fw_core::{
-    encode_frame_spi, BoardHal, BoostOverride, FlashError, ResetReason, SleepMode,
-    BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, SAVE_DEBOUNCE_MS,
+    encode_frame_spi, BoardHal, BoostOverride, CrashKind, CrashRecord, FlashError, ResetReason,
+    SleepMode, BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, SAVE_DEBOUNCE_MS,
     SK6812_SPI_BUF_LEN,
 };
 use bulb_fw_sim::{FlashFault, HardwareViolation, VirtualBoard, VirtualNorFlash, VirtualPcbHal};
@@ -943,4 +943,67 @@ fn simulated_24_hour_schedule_and_flash_wear() {
     assert!(board.app.hal().violations.is_empty());
     assert_eq!(board.app.hal().flash_ref().nor_violations(), 0);
     assert!(board.app.hal().flash_ref().total_erases() <= 2);
+}
+
+/// Reset the board the way a crash does.
+fn crash(mut board: VirtualBoard, kind: CrashKind, uptime_ms: u64) -> VirtualBoard {
+    board.app.hal_mut().rtc_crash = Some(CrashRecord::new(kind, uptime_ms, [7; 32]));
+    board.reboot(ResetReason::Crash)
+}
+
+#[test]
+fn last_crash_stays_until_cleared_or_replaced() {
+    let reported = |board: &mut VirtualBoard, uptime_ms: u64, kind: &str| {
+        let (_, record) = board.console_cmd("hw crash");
+        let (_, selfcheck) = board.console_cmd("diag selfcheck");
+        record.starts_with(&format!("OK crash={kind} uptime_ms={uptime_ms} "))
+            && selfcheck.contains(&format!("\"last_crash\":\"{kind}\""))
+    };
+    let mut board = VirtualBoard::new();
+    assert_eq!(board.console_cmd("hw crash").1, "OK crash=none\n");
+    board.console_cmd("brightness 175");
+    board.console_cmd("hw flash save");
+
+    let mut board = crash(board, CrashKind::Hang, 1);
+    assert!(reported(&mut board, 1, "hang"));
+    let mut board = crash(board, CrashKind::Panic, 2);
+    assert!(reported(&mut board, 2, "panic"));
+    assert_eq!(board.app.state().brightness, 175);
+
+    // A factory reset and pulling the batteries are what people try first.
+    assert!(board.console_cmd("hw flash factory-reset").0);
+    let mut board = board.reboot(ResetReason::PowerOn);
+    assert!(reported(&mut board, 2, "panic"));
+    let erases = board.app.hal().flash_ref().total_erases();
+    let mut board = board.reboot(ResetReason::Software);
+    assert_eq!(board.app.hal().flash_ref().total_erases(), erases);
+
+    assert!(board.console_cmd("hw crash clear").0);
+    for reason in [ResetReason::Software, ResetReason::PowerOn] {
+        board = board.reboot(reason);
+        assert_eq!(board.console_cmd("hw crash").1, "OK crash=none\n");
+    }
+}
+
+#[test]
+fn a_flash_error_does_not_hide_a_crash() {
+    for fault in [
+        FlashFault::PowerLossDuringErase,
+        FlashFault::PowerLossDuringWrite {
+            bytes_before_cut: 9,
+        },
+    ] {
+        let mut board = VirtualBoard::new();
+        board.app.hal_mut().flash().inject_fault(fault);
+        let mut board = crash(board, CrashKind::Panic, 3);
+        let errors = board.app.flash_errors();
+        assert!(board.console_cmd("hw crash").1.contains("uptime_ms=3 "));
+        assert_eq!(errors, 1);
+
+        // The next start copies it again.
+        let board = board.reboot(ResetReason::Software);
+        assert_eq!(board.app.flash_errors(), 0);
+        let mut board = board.reboot(ResetReason::PowerOn);
+        assert!(board.console_cmd("hw crash").1.contains("uptime_ms=3 "));
+    }
 }
