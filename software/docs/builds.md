@@ -125,6 +125,20 @@ Embedded tools update with this site. To host your own copy, serve the output of
 `nix build .#web` or `nix build .#flasher` from any directory. Neither needs the
 other.
 
+## Checks on pull requests
+
+Most workflows skip pull requests that don't touch the files they cover.
+`All checks` runs on every pull request to `main`. It
+[reads the other workflows' filters](../../.github/workflows/required.yml),
+waits for the ones the changes start, and fails if any of them fails, is
+cancelled or never starts. A new workflow with a `pull_request` trigger is
+included automatically.
+
+After you re-run a failed job, `All checks`
+[runs again](../../.github/workflows/required-recheck.yml) by itself. If it is
+missing, for example because the pull request used to target another branch,
+push a commit or close and reopen the pull request.
+
 ## Targeted checks
 
 On x86-64 Linux, the same checks as CI are available individually. For another

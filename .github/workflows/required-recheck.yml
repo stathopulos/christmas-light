@@ -1,0 +1,30 @@
+name: Required recheck
+
+# Re-running a failed job doesn't restart the check that waited for it, so this does. It only
+# works from main, and never checks out or runs anything from the pull request.
+on:
+  workflow_run:
+    workflows: ['**', '!Required', '!Required recheck']
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: required-recheck-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  recheck:
+    name: Update the required check
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Repeat the check if it finished before this run did
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          FINISHED: ${{ github.event.workflow_run.updated_at }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/required.yml/runs?event=pull_request&head_sha=$COMMIT"
+          id=$(gh api "$runs" --jq '.workflow_runs | max_by(.run_number) | select(.status == "completed" and .updated_at < env.FINISHED).id')
+          [[ -z "$id" ]] || gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/rerun"
