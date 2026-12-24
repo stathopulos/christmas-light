@@ -125,8 +125,9 @@ The code is in [crash.rs](../firmware/bulb-fw-core/src/crash.rs) and its [device
 ## Updates over Bluetooth
 
 > [!WARNING]
-> Nobody has tried this on a board yet. Don't claim a bulb before
-> [step 9 of the board test](board-test.md#step-9-updates-over-bluetooth) has passed.
+> This has worked on one Rev A board, also with broken firmware. Nobody has cut its power during an
+> update yet. Don't claim a bulb that is closed up before the
+> [open checks of step 9](board-test.md#step-9-updates-over-bluetooth) have passed.
 
 A bulb only takes updates from its owner. To become the owner, connect the bulb over USB once.
 Whoever can plug in a cable can replace the firmware anyway, so the cable is proof enough.
@@ -136,9 +137,9 @@ bulb owner claim                        # with the bulb on a USB cable
 bulb --transport ble update result/     # from then on, without one
 ```
 
-`result/` is a [production image](#production-images) or an unpacked download. The bulb stays lit
-during the transfer, restarts, and keeps the new firmware once `bulb` has reached it again. Until
-somebody claims a bulb, it refuses every update.
+`result/` is a [production image](#production-images) or an unpacked download. An update takes about
+two and a half minutes. The bulb stays lit during the transfer, restarts, and keeps the new firmware
+once `bulb` has reached it again. Until somebody claims a bulb, it refuses every update.
 
 **Your key.** The first claim makes a key pair. The bulb gets the public half. The private half
 stays in `~/.christmas-bulb-owner.key`, a standard OpenSSH key file encrypted with a password that
@@ -167,7 +168,7 @@ previous firmware again. That needs [our own build of the bootloader](../firmwar
 because the one in `espflash` leaves this feature out. Firmware on trial doesn't save settings, in
 case the previous version can't read them.
 
-**Limits.** The bulb needs 20% charge or USB power. The LEDs skip a frame or so for every 4 KiB,
+**Limits.** The bulb needs 20% charge or USB power. The LEDs skip up to three frames for every 4 KiB,
 when flash is erased, and stop for about half a second before the restart. Anybody in range can
 still connect and send junk, as with any other command, but can't erase or start anything.
 

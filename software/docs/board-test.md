@@ -171,9 +171,11 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 
 ## Step 9: Updates over Bluetooth
 
-None of this has run on a board yet. **Don't claim a bulb that is closed up before this step has
-passed**, because a mistake here may only be fixable over USB. Use a board on the bench with its USB
-port in reach, and a throwaway key: add `--key test.key` to `claim`, `status` and `update` below.
+On one Rev A board, 3, 4, 6 and 7 worked, 4 also on battery, and so did 1 with `espflash`. Nobody has
+removed its power, used the web installer, watched the LEDs closely or tried 2, 8, 9 and 10. **Don't claim
+a bulb that is closed up before that has worked too**, because a mistake may only be fixable over USB.
+Use a board on the bench with its USB port in reach, and a throwaway key: add `--key test.key` to
+`claim`, `status` and `update` below.
 
 The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
 [Step 2](#step-2-flash-firmware-and-check-serial-console-no-battery-no-led-board).
