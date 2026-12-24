@@ -171,7 +171,7 @@ proptest! {
 /// The bulb's daily schedule runs on the time the app or CLI sends.
 #[test]
 fn the_bulb_gets_the_local_time() {
-    let now = chrono::Local::now();
+    let before = jiff::Timestamp::now().as_second().max(0) as u64;
     let Command::SyncClock {
         local_minute_of_day,
         unix_secs,
@@ -179,10 +179,16 @@ fn the_bulb_gets_the_local_time() {
     else {
         panic!("not a clock command");
     };
-    let minute = (now.time() - chrono::NaiveTime::MIN).num_minutes() as u16;
-    let late = (local_minute_of_day + 1440 - minute) % 1440;
-    assert!(late <= 1, "sent {local_minute_of_day} at minute {minute}");
-    assert!(unix_secs.abs_diff(now.timestamp() as u64) <= 1);
+    let after = jiff::Timestamp::now().as_second().max(0) as u64;
+    assert!(
+        (before..=after).contains(&unix_secs),
+        "unix_secs {unix_secs} outside {before}..={after}"
+    );
+    let local = jiff::Timestamp::from_second(unix_secs as i64)
+        .unwrap()
+        .to_zoned_datetime(jiff::tz::TimeZone::system());
+    let expected = local.hour() as u16 * 60 + local.minute() as u16;
+    assert_eq!(local_minute_of_day, expected);
 }
 
 #[test]
