@@ -1,0 +1,9 @@
+[package]
+name = "bulb-fw-pcb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Checks that the firmware agrees with the KiCad boards in `pcb/`"
+
+[dev-dependencies]
+bulb-core = { path = "../../crates/bulb-core", default-features = false }

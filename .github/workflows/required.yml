@@ -1,0 +1,105 @@
+name: Required
+
+# One check for main's rules to require. The other workflows skip pull requests that don't touch
+# their files, and GitHub would wait forever for a required check that was skipped.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+# No concurrency group. When a new push cancels the other runs, this one sees that and stops, and
+# required-recheck.yml can re-run the check for an old commit without cancelling the newest one.
+
+jobs:
+  all:
+    name: All checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # Finding what the branch changed can take its whole history.
+      - name: Wait for every workflow that these changes start
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const read = async (command, ...args) => (await exec.getExecOutput(command, args, { silent: true })).stdout;
+            const list = async (...args) => (await read('git', ...args, '-z')).split('\0').filter(Boolean);
+            const self = '.github/workflows/required.yml';
+
+            // https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet
+            const wildcards = { '**/': '(.+/)?', '**': '.*', '*': '[^/]*' };
+            const regex = pattern => {
+              // GitHub reads these in ways that this doesn't.
+              if (/\\|[^/]\*\*\//.test(pattern)) throw new Error(`Can't check the filter pattern ${pattern}`);
+              return new RegExp(
+                `^${pattern.replace(/\*\*\/|\*\*?|[.^$(){}|]/g, token => wildcards[token] ?? `\\${token}`)}$`);
+            };
+            // The last pattern that matches decides.
+            const matches = (patterns, name) => [patterns].flat().reduce((matched, pattern) =>
+              pattern.startsWith('!')
+                ? matched && !regex(pattern.slice(1)).test(name)
+                : matched || regex(pattern).test(name), false);
+
+            // Work out from the filters which workflows must run, so that one GitHub is slow to
+            // start isn't mistaken for one that doesn't apply.
+            const { action, pull_request: pull } = context.payload;
+            // Like GitHub, compare the branch with where it last met main, not with main as it is now,
+            // and count a renamed file under both names.
+            const changed = await list('diff', '--name-only', '--no-renames', 'HEAD^1...HEAD^2');
+            const expected = [];
+            for (const path of await list('ls-files', ':(glob).github/workflows/*.yml', ':(glob).github/workflows/*.yaml')) {
+              const { on } = JSON.parse(await read('yq', '-o=json', 'explode(.)', path));
+              const events = typeof on === 'object' && !Array.isArray(on)
+                ? on : Object.fromEntries([on].flat().map(event => [event, null]));
+              if (path === self || !('pull_request' in events)) continue;
+              const filter = { types: ['opened', 'synchronize', 'reopened'], ...events.pull_request };
+              const skipped = !matches(filter.types, action)
+                || filter.branches && !matches(filter.branches, pull.base.ref)
+                || filter['branches-ignore'] && matches(filter['branches-ignore'], pull.base.ref)
+                || filter.paths && !changed.some(file => matches(filter.paths, file))
+                || filter['paths-ignore'] && changed.every(file => matches(filter['paths-ignore'], file));
+              if (!skipped) expected.push(path);
+            }
+            core.info(`Expecting ${expected.join(', ') || 'nothing'}`);
+
+            const deadline = Date.now() + 10 * 60_000;
+            for (;; await new Promise(resolve => setTimeout(resolve, 20_000))) {
+              let runs;
+              try {
+                ({ data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRunsForRepo({
+                  ...context.repo, event: 'pull_request', head_sha: pull.head.sha, per_page: 100 }));
+              } catch (error) {
+                core.info(`Trying again: ${error.message}`);
+                continue;
+              }
+              // A commit can have several runs of a workflow across pull requests. Keep only runs for
+              // this pull request, only the last one per workflow, and only those started after this
+              // event (reopening a pull request runs the same commit again).
+              const samePull = run => run.pull_requests?.length
+                ? run.pull_requests.some(pr => pr.number === pull.number)
+                : run.head_branch === pull.head.ref
+                  && run.head_repository?.full_name === pull.head.repo?.full_name;
+              const latest = [...new Map(runs
+                .filter(run => run.path !== self && run.created_at >= pull.updated_at && samePull(run))
+                .sort((a, b) => a.run_number - b.run_number)
+                .map(run => [run.path, run])).values()];
+              const unfinished = latest.filter(run =>
+                run.status !== 'completed' || run.conclusion === 'action_required');
+              const missing = expected.filter(path => !latest.some(run => run.path === path));
+              if (unfinished.length || missing.length && Date.now() < deadline) continue;
+
+              for (const path of missing) {
+                core.error(`${path} should run for these changes but hasn't started. If GitHub paused it, run `
+                  + `"gh workflow enable ${path.split('/').pop()}", then close and reopen the pull request.`);
+              }
+              const failed = latest.filter(run => !['success', 'neutral', 'skipped'].includes(run.conclusion));
+              for (const run of latest) {
+                (failed.includes(run) ? core.error : core.info)(`${run.name}: ${run.conclusion} ${run.html_url}`);
+              }
+              if (missing.length || failed.length) core.setFailed('Not every check passed');
+              return;
+            }

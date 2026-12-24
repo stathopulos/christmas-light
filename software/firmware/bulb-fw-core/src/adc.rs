@@ -33,7 +33,7 @@ pub const BATT_PLAUSIBLE_MAX_MV: u16 = 4_350;
 
 /// Battery-side efficiency of the `TPS61023` boost converter that feeds the LEDs.
 const BOOST_EFFICIENCY: f32 = 0.88;
-const LED_RAIL_V: f32 = 5.0;
+const LED_RAIL_V: f32 = bulb_core::hardware::LED_RAIL_MV as f32 / 1000.0;
 const ACTIVE_A: f32 = CONTROLLER_ACTIVE_MA as f32 / 1000.0;
 const SLEEP_A: f32 = CONTROLLER_SLEEP_UA as f32 / 1_000_000.0;
 /// Time constant (ms) of `C15`, which averages the load seen by one ADC sample.

@@ -120,6 +120,7 @@ in
       }
     );
     web-bundle = web;
+    inherit (firmware) pcb;
   }
   // lib.optionalAttrs canonical {
     inherit site;

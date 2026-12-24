@@ -64,6 +64,10 @@ nix build .#web --out-link result-web
 nix run .#smoke-web -- result-web
 ```
 
+This tests the finished app in Chrome. The app also connects to a simulated bulb
+through a [fake Bluetooth radio](../crates/smoke-web/src/bluetooth.js), so you
+need neither a bulb nor an adapter.
+
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 
 ## Web installer
@@ -125,6 +129,20 @@ Embedded tools update with this site. To host your own copy, serve the output of
 `nix build .#web` or `nix build .#flasher` from any directory. Neither needs the
 other.
 
+## Checks on pull requests
+
+Most workflows skip pull requests that don't touch the files they cover.
+`All checks` runs on every pull request to `main`. It
+[reads the other workflows' filters](../../.github/workflows/required.yml),
+waits for the ones the changes start, and fails if any of them fails, is
+cancelled or never starts. A new workflow with a `pull_request` trigger is
+included automatically.
+
+After you re-run a failed job, `All checks`
+[runs again](../../.github/workflows/required-recheck.yml) by itself. If it is
+missing, for example because the pull request used to target another branch,
+push a commit or close and reopen the pull request.
+
 ## Targeted checks
 
 On x86-64 Linux, the same checks as CI are available individually. For another
@@ -135,6 +153,7 @@ commands require x86-64 Linux.
 nix build -L .#checks.x86_64-linux.workspace --out-link result-checks
 nix build -L --no-link .#cli .#headless
 nix build -L --no-link .#checks.x86_64-linux.web .#web
+nix build -L --no-link .#checks.x86_64-linux.pcb
 nix build -L --no-link .#checks.x86_64-linux.firmware
 nix run -L .#verify-firmware
 ```
@@ -157,6 +176,30 @@ in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
 
 [Benchmarks](benchmarks.md) cover the firmware's instruction counts and memory,
 the size of the web app, and the speed of the CLI.
+
+### Known vulnerabilities
+
+The [Dependency advisories workflow](../../.github/workflows/advisories.yml)
+looks up every package in the Cargo and npm lockfiles in the
+[OSV database](https://osv.dev/). It runs each Monday and when a lockfile
+changes, and fails if a package has a known vulnerability or is unmaintained.
+To run the same check from `software/`:
+
+```sh
+nix run --inputs-from . nixpkgs#osv-scanner -- scan source --recursive --config osv-scanner.toml .
+```
+
+If you can't update or replace the package, add the advisory to
+[osv-scanner.toml](../osv-scanner.toml) with the reason it is acceptable.
+
+The web installer's npm packages are pinned in [nix/flasher](../nix/flasher/).
+After changing a version in `package.json`, run
+`npm install --package-lock-only` in that directory.
+
+GitHub pauses this workflow after 60 days without activity in the repository.
+`All checks` then fails on pull requests that change a lockfile. Turn the workflow
+back on with `gh workflow enable advisories.yml`, then close and reopen the
+pull request.
 
 ### Property tests
 
