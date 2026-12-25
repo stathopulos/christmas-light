@@ -189,6 +189,7 @@ public final class BulbViewModel: ObservableObject {
             self.sent.clearFade()
             self.sent.identifyUntilMs = 0
             self.sent.presets = BulbSnapshot().presets
+            self.awaitsUnknownPreset = true
             self.showPendingEdits()
             self.lastError = error.localizedDescription
         }
@@ -279,7 +280,8 @@ public final class BulbViewModel: ObservableObject {
         } else {
             unconfirmed = [next]
         }
-        if !(activeTransportKind == .wsHub && wsTransport.hasPendingWrite)
+        if sending == 0
+            && !(activeTransportKind == .wsHub && wsTransport.hasPendingWrite)
             && !(activeTransportKind == .ble && bleTransport.hasPendingWrites) {
             awaitsUnknownPreset = false
         }

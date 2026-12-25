@@ -312,6 +312,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var wantScanWhenPoweredOn = false
     private var connectContinuation: CheckedContinuation<Void, Error>?
     private var connectGeneration: UInt64 = 0
+    private var initialReadGeneration: UInt64 = 0
     private var initialReadTask: Task<Void, Never>?
 
     private struct Write {
@@ -345,7 +346,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         peripheral?.state == .connected && commandChar != nil
     }
     public var hasPendingWrites: Bool {
-        !writes.isEmpty || readAgain || recoveringState || recoveringTelemetry
+        !writes.isEmpty || readAgain || recoveringState
     }
 
     public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
@@ -747,11 +748,12 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         // iOS has nothing left to report about an earlier connection.
         hangingUp.remove(peripheral.identifier)
         updateStatus(.connected)
-        let generation = connectGeneration
+        initialReadGeneration &+= 1
+        let generation = initialReadGeneration
         initialReadTask?.cancel()
         initialReadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: self?.initialReadTimeout ?? .seconds(5))
-            guard !Task.isCancelled, let self, self.connectGeneration == generation,
+            guard !Task.isCancelled, let self, self.initialReadGeneration == generation,
                   self.isConnected, (!self.hasReceivedState || !self.hasReceivedTelemetry)
             else { return }
             self.failConnecting(BulbTransportError.notConnected)
@@ -792,7 +794,12 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             }
             return
         }
-        guard let data = characteristic.value else { return }
+        guard let data = characteristic.value else {
+            if isRecovering {
+                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
+            }
+            return
+        }
         if !writes.isEmpty, characteristic.uuid == stateCBUUID ? hasReceivedState : hasReceivedTelemetry {
             // This can be from before those commands, and would undo them on the screen. The bulb
             // reports again after each one.
@@ -939,13 +946,15 @@ public final class WsSimTransport: BulbTransport {
     private var latestTelemetry: [String: DeviceTelemetry] = [:]
     private var pendingTextRequest: PendingTextRequest?
     private var nextWriteReqId: UInt64 = 0
-    private var pendingWriteReqId: UInt64?
+    private var pendingWriteReqIds: [String: UInt64] = [:]
 
     public private(set) var urlString: String
     public private(set) var activeDeviceId: String?
     public private(set) var status: BulbConnectionStatus = .disconnected
     public var isConnected: Bool { status == .connected && socketTask != nil }
-    public var hasPendingWrite: Bool { pendingWriteReqId != nil }
+    public var hasPendingWrite: Bool {
+        activeDeviceId.flatMap { pendingWriteReqIds[$0] } != nil
+    }
 
     public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
     public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
@@ -1010,7 +1019,6 @@ public final class WsSimTransport: BulbTransport {
             try await connectHub()
         }
         activeDeviceId = deviceId
-        pendingWriteReqId = nil
         try await sendJSON(["type": "select", "device_id": deviceId])
         if let st = latestStates[deviceId] {
             onStateUpdate?(st)
@@ -1025,7 +1033,7 @@ public final class WsSimTransport: BulbTransport {
         receiveTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
-        pendingWriteReqId = nil
+        pendingWriteReqIds.removeAll()
         failPendingTextRequest(message: "WebSocket disconnected")
         // Device IDs are scoped to one server. A new hub may reuse the same IDs.
         activeDeviceId = nil
@@ -1054,7 +1062,7 @@ public final class WsSimTransport: BulbTransport {
         activeDeviceId = deviceId
         nextWriteReqId &+= 1
         let reqId = nextWriteReqId
-        pendingWriteReqId = reqId
+        pendingWriteReqIds[deviceId] = reqId
         let message = try Self.message([
             "type": "gatt_write",
             "device_id": deviceId,
@@ -1206,6 +1214,7 @@ public final class WsSimTransport: BulbTransport {
                 } catch {
                     guard let self, self.socketTask === task else { break }
                     self.socketTask = nil
+                    self.pendingWriteReqIds.removeAll()
                     self.failPendingTextRequest(message: "WebSocket disconnected")
                     self.updateStatus(.disconnected)
                     break
@@ -1230,6 +1239,7 @@ public final class WsSimTransport: BulbTransport {
                 latestTelemetry[snap.id] = snap.telemetry
             }
             snapshotsById = nextMap
+            pendingWriteReqIds = pendingWriteReqIds.filter { nextMap[$0.key] != nil }
             if activeDeviceId == nil || nextMap[activeDeviceId ?? ""] == nil {
                 activeDeviceId = list.first?.id
             }
@@ -1246,8 +1256,8 @@ public final class WsSimTransport: BulbTransport {
         case let .gattNotify(deviceId, charName, hex, reqId):
             guard let bytes = BulbCoreBridge.hexToData(hex) else { return }
             if charName == "state", let state = try? BulbCoreBridge.decodeState(bytes) {
-                if let reqId, reqId == pendingWriteReqId {
-                    pendingWriteReqId = nil
+                if let reqId, pendingWriteReqIds[deviceId] == reqId {
+                    pendingWriteReqIds.removeValue(forKey: deviceId)
                 }
                 let renamed = latestStates[deviceId]?.name != state.name
                 latestStates[deviceId] = state
@@ -1275,10 +1285,11 @@ public final class WsSimTransport: BulbTransport {
             break
 
         case let .error(deviceId, message, reqId):
-            if let reqId, reqId == pendingWriteReqId {
-                pendingWriteReqId = nil
+            if let reqId {
+                pendingWriteReqIds = pendingWriteReqIds.filter { $0.value != reqId }
+            } else {
+                failPendingTextRequest(message: message, deviceId: deviceId)
             }
-            failPendingTextRequest(message: message, deviceId: deviceId)
         }
     }
 

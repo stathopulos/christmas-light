@@ -753,11 +753,16 @@ final class BluetoothTests: XCTestCase {
         let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."])
 
         // First recovery read fails, retry succeeds -> real state restored.
+        // Also verify that saving a preset before recovery finishes does not cache failed 220.
         mantel.fail("write", error)
-        mantel.fail("read state", error)
+        let holdRecovery = mantel.hold("read state")
         vm.setBrightness(220, debounced: false)
         try await until("Write failure should be reported") { !errors.isEmpty }
         said("Unlikely error.")
+        vm.savePreset(0)
+        XCTAssertFalse(vm.presets[0].occupied, "Must not cache failed optimistic state as preset")
+        mantel.fail("read state", error)
+        holdRecovery()
         try await shows(mantel)
         XCTAssertEqual(vm.state.brightness, 40)
 
@@ -817,6 +822,19 @@ final class BluetoothTests: XCTestCase {
         try await until("Real connect failure must not be swallowed") { !errors.isEmpty }
         said("Connect failed.")
         try await isFree(mantel)
+    }
+
+    func testRetappingPendingBulbStillEnforcesInitialReadTimeout() async throws {
+        vm.bleTransport.initialReadTimeout = .milliseconds(80)
+        try await find()
+        let releaseRead = mantel.hold("read state")
+        pick(mantel)
+        try await until("Waiting for initial read") { vm.bleStatus == .connected && !vm.readyForCommands }
+        // Re-selecting the same bulb while still reading must not disable the initial read timeout.
+        pick(mantel)
+        try await until("Initial read timeout should still release the bulb") { vm.transportLabel == "Disconnected" }
+        releaseRead()
+        try await showsNothing(of: mantel)
     }
 
     func testSimulatorTelemetryUpdatesImmediatelyAfterSendCommandNow() async throws {
