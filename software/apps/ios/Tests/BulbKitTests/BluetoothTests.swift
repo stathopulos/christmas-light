@@ -752,8 +752,8 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
         let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."])
 
-        // First recovery read fails, retry succeeds -> real state restored.
-        // Also verify that saving a preset before recovery finishes does not cache failed 220.
+        // Saving a preset while recovery read is still pending must not cache the failed optimistic 220;
+        // once the recovery read returns, subsequent saves cache the real state (40).
         mantel.fail("write", error)
         let holdRecovery = mantel.hold("read state")
         vm.setBrightness(220, debounced: false)
@@ -761,9 +761,23 @@ final class BluetoothTests: XCTestCase {
         said("Unlikely error.")
         vm.savePreset(0)
         XCTAssertFalse(vm.presets[0].occupied, "Must not cache failed optimistic state as preset")
-        mantel.fail("read state", error)
         holdRecovery()
         try await shows(mantel)
+        XCTAssertEqual(vm.state.brightness, 40)
+        vm.savePreset(1)
+        XCTAssertTrue(vm.presets[1].occupied)
+        XCTAssertEqual(vm.presets[1].brightness, 40)
+        try await until("Preset save write completes") { !vm.bleTransport.hasPendingWrites }
+        try await shows(mantel)
+
+        // First recovery read fails, retry succeeds -> real state restored.
+        mantel.fail("write", error)
+        mantel.fail("read state", error)
+        vm.setBrightness(220, debounced: false)
+        try await until("Write failure should be reported") { !errors.isEmpty }
+        said("Unlikely error.")
+        try await shows(mantel)
+        XCTAssertTrue(mantel.before.isEmpty, "Failed recovery read hook should have been consumed")
         XCTAssertEqual(vm.state.brightness, 40)
 
         // Both recovery read and retry fail -> disconnects cleanly instead of leaving 220 on screen.

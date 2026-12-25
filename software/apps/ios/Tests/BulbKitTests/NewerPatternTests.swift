@@ -118,6 +118,7 @@ final class NewerPatternTests: XCTestCase {
 
         vm.savePreset(1)
         XCTAssertFalse(vm.presets[1].occupied, "Stale pre-recall state must not be cached in preset slot")
+        try await wait("save write reached hub") { hub.heldWrites.count == 2 }
 
         hub.flushHeldWrites()
         try await wait("recalled brightness arrives") { vm.state.brightness == 200 && !vm.wsTransport.hasPendingWrite }
