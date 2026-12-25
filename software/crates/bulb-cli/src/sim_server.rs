@@ -461,7 +461,11 @@ async fn handle_ws(socket: WebSocket, hub: Arc<SimHub>) {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Direct tagged replies share this channel, so disconnect lagged clients
+                        // instead of silently dropping acknowledgements.
+                        break;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -800,6 +804,49 @@ mod tests {
             saw_brightness_after_req2.iter().all(|&b| b == 100),
             "older brightness broadcast arrived after req_id=2: {saw_brightness_after_req2:?}"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lagged_ws_client_is_disconnected_instead_of_dropping_replies() {
+        let hub = SimHub::new_default();
+        let app = build_router(Arc::clone(&hub));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        // Wait for initial snapshot so the server task is subscribed and in its select loop.
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Overflow the 512-entry broadcast channel without reading from `ws`.
+        for _ in 0..600 {
+            hub.broadcast_msg(&WsServerMessage::Pong);
+        }
+
+        // Drain whatever buffered frames were already written before the server noticed lag, then
+        // confirm the connection closes rather than silently skipping messages.
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
+                Ok(None) | Ok(Some(Ok(ClientMsg::Close(_)))) | Ok(Some(Err(_))) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Some(Ok(_))) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(closed, "lagged WebSocket client should be disconnected");
         server.abort();
     }
 }

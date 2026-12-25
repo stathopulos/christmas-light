@@ -112,6 +112,8 @@ public final class BulbViewModel: ObservableObject {
     var now: () -> Date = { Date() }
     private var connectionTask: Task<Void, Never>?
     private var connectingKind: BulbDeviceKind?
+    private var connectionGeneration: UInt64 = 0
+    public var isConnectingRemote: Bool { connectingKind != nil }
     private(set) var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
     /// The last confirmed state, then what each command since should make of it. Bluetooth doesn't
     /// need those. The bulb answers each command, and the transport drops reports from before it.
@@ -182,7 +184,7 @@ public final class BulbViewModel: ObservableObject {
             guard let self else { return }
             self.bleStatus = status
             switch status {
-            case .disconnected, .unavailable:
+            case .disconnected, .unavailable, .connecting:
                 self.resetBleSession()
             default:
                 break
@@ -192,17 +194,21 @@ public final class BulbViewModel: ObservableObject {
             self?.bleDevices = list
         }
         bleTransport.onStateUpdate = { [weak self] next in
-            guard let self else { return }
+            guard let self, self.bleTransport.isConnected,
+                  let currentId = self.bleTransport.activeDeviceId,
+                  self.bleSessionDeviceId == currentId else { return }
             self.confirmedBle.state = next
             if !self.bleTransport.hasPendingWrites
                 && (self.activeTransportKind != .ble || self.sending == 0) {
                 self.bleAwaitsUnknownPreset = false
             }
-            guard self.activeTransportKind == .ble else { return }
+            guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             self.applyIncomingState(next)
         }
         bleTransport.onTelemetryUpdate = { [weak self] next in
-            guard let self else { return }
+            guard let self, self.bleTransport.isConnected,
+                  let currentId = self.bleTransport.activeDeviceId,
+                  self.bleSessionDeviceId == currentId else { return }
             if !self.fadeContinues(next, in: self.confirmedBle) {
                 self.confirmedBle.clearFade()
             }
@@ -210,7 +216,7 @@ public final class BulbViewModel: ObservableObject {
                 self.confirmedBle.identifyUntilMs = 0
             }
             self.confirmedBle.telemetry = next
-            guard self.activeTransportKind == .ble else { return }
+            guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             self.applyIncomingTelemetry(next)
         }
         bleTransport.onWriteDropped = { [weak self] tag in
@@ -928,6 +934,7 @@ public final class BulbViewModel: ObservableObject {
             if bleSessionDeviceId == id && bleTransport.isConnected {
                 sent = rebuiltBleSnapshot()
                 awaitsUnknownPreset = bleAwaitsUnknownPreset || bleTransport.hasPendingWrites
+                bleAwaitsUnknownPreset = awaitsUnknownPreset
             } else {
                 resetBleSession()
                 bleSessionDeviceId = id
@@ -936,6 +943,7 @@ public final class BulbViewModel: ObservableObject {
                 confirmedBle.telemetry = bleTransport.cachedTelemetry() ?? DeviceTelemetry()
                 sent = confirmedBle
                 awaitsUnknownPreset = bleTransport.hasPendingWrites
+                bleAwaitsUnknownPreset = awaitsUnknownPreset
             }
         } else {
             sent = BulbSnapshot()
@@ -953,6 +961,7 @@ public final class BulbViewModel: ObservableObject {
     // The last choice wins, even when an earlier radio or socket request finishes late.
     func cancelConnection(for kind: BulbDeviceKind? = nil) {
         if kind == nil || connectingKind == kind {
+            connectionGeneration &+= 1
             connectionTask?.cancel()
             connectionTask = nil
             connectingKind = nil
@@ -963,19 +972,26 @@ public final class BulbViewModel: ObservableObject {
 
     private func connectRemote(_ kind: BulbDeviceKind, using connect: @escaping @MainActor () async throws -> String) {
         cancelConnection()
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
         connectingKind = kind
         connectionTask = Task { [weak self] in
             defer {
-                if self?.connectingKind == kind {
+                if self?.connectionGeneration == generation {
+                    self?.connectionTask = nil
                     self?.connectingKind = nil
                 }
             }
             do {
                 try Task.checkCancellation()
                 let id = try await connect()
-                if !Task.isCancelled { self?.activateRemote(kind, id: id) }
+                if !Task.isCancelled, self?.connectionGeneration == generation {
+                    self?.activateRemote(kind, id: id)
+                }
             } catch {
-                if !Task.isCancelled { self?.lastError = error.localizedDescription }
+                if !Task.isCancelled, self?.connectionGeneration == generation {
+                    self?.lastError = error.localizedDescription
+                }
             }
         }
     }
@@ -1026,20 +1042,23 @@ public final class BulbViewModel: ObservableObject {
             ? BulbCoreBridge.parseTextCommandToGatt(trimmed, state: state)
             : nil
         let result = await activeTransport.execTextCommand(trimmed, currentState: state)
+        let savedSlot: Int? = if result.ok, kind != .simulator, let bytes = gattBefore,
+                                 bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
+            Int(bytes[2])
+        } else {
+            nil
+        }
+        if let slot = savedSlot, kind == .ble, bleSessionDeviceId == id,
+           confirmedBle.presets.indices.contains(slot) {
+            confirmedBle.presets[slot] = PresetSlot()
+        }
         guard activeTransportKind == kind, activeDeviceId == id else { return result }
 
-        if result.ok, kind != .simulator, let bytes = gattBefore,
-           bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
+        if let slot = savedSlot, sent.presets.indices.contains(slot) {
             // Protocol v1 opcode 0x0B = SavePreset { slot }; only invalidate when the command
             // actually executed (not inspect-only `ble preset save ...` where `gattBefore == nil`).
-            let slot = Int(bytes[2])
-            if sent.presets.indices.contains(slot) {
-                sent.presets[slot] = PresetSlot()
-                if kind == .ble, confirmedBle.presets.indices.contains(slot) {
-                    confirmedBle.presets[slot] = PresetSlot()
-                }
-                showPendingEdits()
-            }
+            sent.presets[slot] = PresetSlot()
+            showPendingEdits()
         }
 
         consoleHistory.append(

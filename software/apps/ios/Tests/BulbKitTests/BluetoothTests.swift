@@ -833,18 +833,86 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.state.brightness, 160, "Re-selecting after ack must not revert to stale pre-write state")
         vm.savePreset(0)
         XCTAssertFalse(vm.presets[0].occupied, "Must not cache preset before post-write state notification arrives")
+        // Withheld preset must not reappear from confirmedBle on another transport roundtrip either.
+        vm.selectSimDevice("sim-1")
+        pick(mantel)
+        try await until("Back on Bluetooth again") { vm.transportLabel == "Bluetooth" }
+        XCTAssertFalse(vm.presets[0].occupied, "Withheld preset must stay unoccupied across re-selection")
         releaseNotify()
         try await shows(mantel)
         XCTAssertEqual(vm.state.brightness, 160)
 
-        // Save preset 0 normally (now cached), then overwrite via remote console -> cache cleared.
+        // Save preset 0 normally (now cached), then overwrite via remote console while switching away:
+        // confirmedBle must still be invalidated when returning to the still-connected bulb.
         vm.savePreset(0)
         XCTAssertTrue(vm.presets[0].occupied)
         XCTAssertEqual(vm.presets[0].brightness, 160)
-        let res = try await type("preset save 1")
+        try await until("Save write completes") { !vm.bleTransport.hasPendingWrites }
+        let holdConsoleSave = mantel.hold("write")
+        let consoleTask = Task { await vm.runTextCommand("preset save 1") }
+        try await isBusy(mantel)
+        vm.selectSimDevice("sim-1")
+        holdConsoleSave()
+        let res = await consoleTask.value
         XCTAssertTrue(res.ok)
-        XCTAssertFalse(vm.presets[0].occupied)
+        pick(mantel)
+        try await until("Back on Bluetooth after inactive console save") { vm.transportLabel == "Bluetooth" }
+        XCTAssertFalse(vm.presets[0].occupied, "Console save completed while inactive must invalidate confirmed preset")
         try await shows(mantel)
+    }
+
+    func testPeriodicTelemetryDoesNotOverwriteScanningStatus() async throws {
+        try await find()
+        try await connected(to: mantel)
+        vm.startBLEScan()
+        XCTAssertEqual(vm.bleStatus, .scanning)
+        let before = mantel.reports
+        try await until("Periodic telemetry should arrive while scanning") { mantel.reports >= before + 2 && radio.waitingEvents == 0 }
+        XCTAssertEqual(vm.bleStatus, .scanning, "Periodic telemetry must not hide an active scan")
+        XCTAssertTrue(vm.isScanningBLE && radio.isScanning)
+        vm.stopBLEScan()
+        XCTAssertEqual(vm.bleStatus, .connected)
+    }
+
+    func testFailedSetupForSecondBulbDoesNotLeakStateOntoFirstBulb() async throws {
+        try await find()
+        try await connected(to: mantel)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        let mantelId = vm.activeDeviceId
+
+        // Switching to Porch where state read succeeds but telemetry subscription fails must not
+        // overwrite Mantel's name/state on screen.
+        let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Subscribe failed."])
+        porch.fail("subscribe telemetry", error)
+        pick(porch)
+        try await until("Failed second bulb setup should report error") { !errors.isEmpty }
+        said("Subscribe failed.")
+        try await isFree(porch)
+        XCTAssertEqual(vm.activeDeviceId, mantelId)
+        XCTAssertEqual(vm.state.name, "Mantel", "Incomplete setup for Porch must not leak onto Mantel")
+    }
+
+    func testOverlappingBleConnectThenDisconnectCancelsSecondAttemptCleanly() async throws {
+        try await find()
+        let releaseFirst = mantel.hold("find service")
+        pick(mantel)
+        try await until("First connect pending") { mantel.before.isEmpty && vm.bleStatus == .connecting }
+
+        let releaseSecond = porch.hold("find service")
+        pick(porch)
+        try await until("Second connect pending") { porch.before.isEmpty && vm.bleStatus == .connecting }
+        // Let Task1's cancellation defer settle on MainActor before disconnecting.
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(10))
+
+        vm.disconnectBLEDevice()
+        XCTAssertEqual(vm.bleStatus, .disconnected)
+        XCTAssertFalse(vm.isConnectingRemote)
+        releaseFirst()
+        releaseSecond()
+        try await isFree(mantel)
+        try await isFree(porch)
+        said()
     }
 
     func testUnrelatedRejectedWritePreservesConfirmedFade() async throws {
@@ -881,8 +949,10 @@ final class BluetoothTests: XCTestCase {
 
         vm.disconnectWSHub()
         XCTAssertEqual(vm.bleStatus, .connecting, "Disconnecting the hub must not cancel a pending BLE connection")
+        XCTAssertTrue(vm.isConnectingRemote, "Picker must remain open while the other transport is still connecting")
         releaseService()
         try await shows(mantel)
+        XCTAssertFalse(vm.isConnectingRemote)
     }
 
     func testBluetoothResetAfterCancelDoesNotSwallowNextFailure() async throws {

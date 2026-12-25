@@ -319,7 +319,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         let bytes: Data
         let tag: UInt64?
         let isUserWrite: Bool
-        let expectsState: Bool
+        var expectsState: Bool
         /// Whoever waits for this one in particular. Otherwise `onWriteFailed` hears of a failure.
         var answer: CheckedContinuation<Void, Error>?
 
@@ -490,6 +490,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private func send(_ write: Write) {
+        var write = write
         // A drag can be faster than the bulb. Skip steps that are still waiting, but only next to
         // each other, so that no command overtakes another. Brightness zero can't stand in for the
         // step before it, because it doesn't wake a sleeping bulb.
@@ -497,6 +498,7 @@ public final class CoreBluetoothTransport: BulbTransport {
            let opcode = write.opcode, opcode == last.opcode, Self.sliderOpcodes.contains(opcode),
            write.bytes != Data([0x01, 0x02, 0]) {
             let dropped = writes.removeLast()
+            write.expectsState = write.expectsState || dropped.expectsState
             if let tag = dropped.tag { onWriteDropped?(tag) }
         }
         writes.append(write)
@@ -668,16 +670,14 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private func completeSetupIfReady() {
-        guard isSetupComplete else { return }
+        guard isSetupComplete, let cont = connectContinuation else { return }
+        connectContinuation = nil
         initialReadTask?.cancel()
         initialReadTask = nil
-        if status != .connected {
+        if status == .connecting {
             updateStatus(.connected)
         }
-        if let cont = connectContinuation {
-            connectContinuation = nil
-            cont.resume()
-        }
+        cont.resume()
     }
 }
 
@@ -852,6 +852,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             // reports again after each one.
             return
         }
+        let wasSetupComplete = isSetupComplete
         switch characteristic.uuid {
         case stateCBUUID:
             if let state = try? BulbCoreBridge.decodeState(data) {
@@ -861,7 +862,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 if writes.isEmpty && !readAgain {
                     awaitingPostWriteState = false
                 }
-                onStateUpdate?(state)
+                if wasSetupComplete {
+                    onStateUpdate?(state)
+                }
                 completeSetupIfReady()
             } else if isRecovering {
                 handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
@@ -871,7 +874,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 latestTelemetry = telemetry
                 hasReceivedTelemetry = true
                 recoveringTelemetry = false
-                onTelemetryUpdate?(telemetry)
+                if wasSetupComplete {
+                    onTelemetryUpdate?(telemetry)
+                }
                 completeSetupIfReady()
             } else if isRecovering {
                 handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
