@@ -3,6 +3,7 @@
 
 pub mod board;
 pub mod nor_flash;
+pub mod recording;
 pub mod virtual_pcb;
 pub mod ws_bridge;
 
