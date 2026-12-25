@@ -9,7 +9,7 @@ use bulb_core::{
     Command, DeviceTelemetry, PatternEngine, PatternParams, Rgbw, SleepConfig, VirtualBulb,
     LED_COUNT, MAX_PACKET_LEN,
 };
-use chrono::{Local, Timelike};
+use jiff::ZonedDateTime;
 
 use crate::error::BulbError;
 use crate::transport::{BulbDeviceInfo, BulbTransport, TransportKind};
@@ -61,9 +61,9 @@ impl BulbController {
 
     /// Initialize a simulator or a connected bulb with the host's wall clock.
     pub fn local_clock_command() -> Command {
-        let now = Local::now();
-        let local_minute_of_day = (now.hour() * 60 + now.minute()) as u16;
-        let unix_secs = now.timestamp().max(0) as u64;
+        let now = ZonedDateTime::now();
+        let local_minute_of_day = now.hour() as u16 * 60 + now.minute() as u16;
+        let unix_secs = now.timestamp().as_second().max(0) as u64;
         Command::SyncClock {
             local_minute_of_day,
             unix_secs,

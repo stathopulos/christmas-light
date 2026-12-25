@@ -135,7 +135,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 
 1. Disconnect USB-C and measure battery current in series with `J1` (`+BATT`):
    - **Solid warm white (default)**: ~150–450 mA (depends on brightness)
-   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~25–45 mA
+   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~60–90 mA
    - **Normal sleep (`wake_on_button = true`)**: currently active-idle standby (5 V boost rail off, BLE advertising paused outside wake windows) because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` / `esp-radio 1.0.0-rc.0`. Do not expect sub-milliamp light sleep until wake-lock release is validated on Rev A hardware.
    - **Deep sleep (`wake_on_button = false` or low battery)**: target `< 80 µA`
 2. Check `SW1` button actions:

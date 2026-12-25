@@ -1,6 +1,7 @@
 # Rust / Cargo
 /target
 /test-reports
+/mutants.out*
 crates/bulb-web/dist
 *.xcframework
 

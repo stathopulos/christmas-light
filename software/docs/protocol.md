@@ -1,6 +1,6 @@
 # Rechargeable RGB Christmas Bulb — Hardware & BLE GATT Protocol Specification
 
-This document defines the hardware contract derived from `pcb/controller` (Rev A) and `pcb/leds` alongside the binary BLE GATT protocol implemented in `crates/bulb-core`.
+This document defines the hardware contract derived from `pcb/controller` (Rev A) and `pcb/leds` alongside the binary BLE GATT protocol implemented in `crates/bulb-core`. A test [compares the firmware with both boards](firmware.md#check-the-firmware-against-the-boards).
 
 ## 1. Hardware Mapping (Rev A)
 
@@ -124,3 +124,28 @@ pattern breathe primary=peach secondary=sky
 custom sequence fade 1200 red@400 blush lavender@2500 speed=160
 custom paint static all:seafoam 1,1:butter
 ```
+
+## 4. Changing a Format
+
+Bulbs, apps and saved data are not updated together, so every version has to understand what earlier ones wrote. An installed app also has to understand a newer bulb.
+
+- **Readers ignore bytes after the fields they know** in commands, state and telemetry, and unknown fields in JSON.
+- **New fields go at the end of a packet** and are optional when reading.
+
+Tests check both against [packets, saved settings and messages from earlier versions](../crates/bulb-testkit/fixtures/README.md). Follow the rules there before changing a format.
+
+### New patterns and light modes
+
+A state packet has the light mode in the middle, so an app has to know how long a mode is even if it doesn't know what it means. The bulb saves presets in the same form.
+
+| Kind | Mode | Body |
+| :---: | --- | --- |
+| `0` | Solid | `rgbw` |
+| `1` | Built-in pattern | As in `SetBuiltinPattern` |
+| `2` | Custom pattern | As in `SetCustomPattern`, which starts with a kind of its own |
+| `3` and up | Not used yet | `len: u8`, then `len` bytes |
+
+- **A new pattern, transition or motion** takes the next free ID and keeps the body of its kind. If it needs other settings, it has to be a new kind.
+- **A new kind**, also of custom pattern, starts with the length of its body. A mode has at most 54 bytes in all.
+
+An app shows a mode it doesn't know as "Newer pattern", or `{"kind":"unknown"}` in JSON, and never sends it. A bulb refuses commands it doesn't understand. Apps from before this rule can't read the state at all while the bulb plays a newer mode.

@@ -249,6 +249,7 @@ impl<'a> Writer<'a> {
                 self.push_u8(2)?;
                 self.push_custom(custom)
             }
+            LightMode::Unknown => Err(ProtocolError::InvalidValue),
         }
     }
 
@@ -372,7 +373,54 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Read a mode, even one that only a newer version knows.
     fn take_mode(&mut self) -> Result<LightMode, ProtocolError> {
+        let start = self.pos;
+        match self.take_known_mode() {
+            Err(ProtocolError::InvalidValue) => {
+                self.pos = start;
+                self.skip_mode()?;
+                Ok(LightMode::Unknown)
+            }
+            result => result,
+        }
+    }
+
+    /// Step over a mode by the layout rules in `docs/protocol.md`, without knowing what it means.
+    fn skip_mode(&mut self) -> Result<(), ProtocolError> {
+        const RGBW: usize = 4;
+        const MAX_MODE_BYTES: usize = 54;
+        let start = self.pos;
+        let rest = match self.take_u8()? {
+            // Solid
+            0 => RGBW,
+            // Builtin: pattern, speed, intensity and two colors
+            1 => 3 + 2 * RGBW,
+            2 => match self.take_u8()? {
+                // Sequence: transition, speed, count, then a color and duration per stop
+                0 => {
+                    self.take_slice(2)?;
+                    let count = usize::from(self.take_u8()?);
+                    if count == 0 || count > MAX_CUSTOM_STOPS {
+                        return Err(ProtocolError::InvalidValue);
+                    }
+                    count * (RGBW + 2)
+                }
+                // Paint: motion, speed and nine colors
+                1 => 2 + LED_COUNT * RGBW,
+                _ => self.take_u8()?.into(),
+            },
+            // Every kind added after these starts with the length of its body.
+            _ => self.take_u8()?.into(),
+        };
+        self.take_slice(rest)?;
+        if self.pos - start > MAX_MODE_BYTES {
+            return Err(ProtocolError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    fn take_known_mode(&mut self) -> Result<LightMode, ProtocolError> {
         match self.take_u8()? {
             0 => Ok(LightMode::Solid {
                 color: self.take_rgbw()?,
@@ -582,6 +630,27 @@ pub fn decode_command(input: &[u8]) -> Result<Command, ProtocolError> {
     }
 }
 
+/// Encode a light mode as in a state packet. Firmware saves its presets in this form.
+pub fn encode_mode(mode: &LightMode, out: &mut [u8]) -> Result<usize, ProtocolError> {
+    let mut w = Writer::new(out);
+    w.push_mode(mode)?;
+    Ok(w.pos)
+}
+
+/// Decode the light mode at the start of `input`, and return its length.
+pub fn decode_mode(input: &[u8]) -> Result<(LightMode, usize), ProtocolError> {
+    let mut r = Reader::new(input);
+    let mode = r.take_mode()?;
+    Ok((mode, r.pos))
+}
+
+/// Length of the light mode at the start of `input`, for a reader that may not know it.
+pub fn encoded_mode_len(input: &[u8]) -> Result<usize, ProtocolError> {
+    let mut r = Reader::new(input);
+    r.skip_mode()?;
+    Ok(r.pos)
+}
+
 /// Encode `BulbState` into the BLE State characteristic payload.
 pub fn encode_state(state: &BulbState, out: &mut [u8]) -> Result<usize, ProtocolError> {
     let mut w = Writer::new(out);
@@ -606,6 +675,8 @@ pub fn encode_state(state: &BulbState, out: &mut [u8]) -> Result<usize, Protocol
 }
 
 /// Decode `BulbState` from raw BLE State characteristic bytes.
+///
+/// A mode from a newer version becomes [`LightMode::Unknown`], and the rest is read as usual.
 pub fn decode_state(input: &[u8]) -> Result<BulbState, ProtocolError> {
     let mut r = Reader::new(input);
     let ver = r.take_u8()?;

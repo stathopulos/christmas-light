@@ -64,6 +64,10 @@ nix build .#web --out-link result-web
 nix run .#smoke-web -- result-web
 ```
 
+This tests the finished app in Chrome. The app also connects to a simulated bulb
+through a [fake Bluetooth radio](../crates/smoke-web/src/bluetooth.js), so you
+need neither a bulb nor an adapter.
+
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 
 ## Web installer
@@ -125,6 +129,20 @@ Embedded tools update with this site. To host your own copy, serve the output of
 `nix build .#web` or `nix build .#flasher` from any directory. Neither needs the
 other.
 
+## Checks on pull requests
+
+Most workflows skip pull requests that don't touch the files they cover.
+`All checks` runs on every pull request to `main`. It
+[reads the other workflows' filters](../../.github/workflows/required.yml),
+waits for the ones the changes start, and fails if any of them fails, is
+cancelled or never starts. A new workflow with a `pull_request` trigger is
+included automatically.
+
+After you re-run a failed job, `All checks`
+[runs again](../../.github/workflows/required-recheck.yml) by itself. If it is
+missing, for example because the pull request used to target another branch,
+push a commit or close and reopen the pull request.
+
 ## Targeted checks
 
 On x86-64 Linux, the same checks as CI are available individually. For another
@@ -135,6 +153,7 @@ commands require x86-64 Linux.
 nix build -L .#checks.x86_64-linux.workspace --out-link result-checks
 nix build -L --no-link .#cli .#headless
 nix build -L --no-link .#checks.x86_64-linux.web .#web
+nix build -L --no-link .#checks.x86_64-linux.pcb
 nix build -L --no-link .#checks.x86_64-linux.firmware
 nix run -L .#verify-firmware
 ```
@@ -142,6 +161,8 @@ nix run -L .#verify-firmware
 The workspace checks cover formatting, Clippy, rustdoc, doctests, core feature
 combinations and the Nextest suite with LLVM coverage. The LCOV report is
 in `result-checks/tests/coverage` and uses paths relative to `software/`.
+The firmware check does the same for its workspace, with paths relative to
+`software/firmware/`. It leaves out the code that only runs on the ESP32-C3.
 Both CLI variants run integration tests. In `nix develop`, use
 `cargo nextest run --locked --workspace --all-features` for a quick test
 cycle. Chrome, Apple builds, the firmware rebuild comparison and physical
@@ -157,6 +178,30 @@ in sync with `wasm-bindgen` in Cargo.lock and Binaryen in Nixpkgs. Verify a
 
 [Benchmarks](benchmarks.md) cover the firmware's instruction counts and memory,
 the size of the web app, and the speed of the CLI.
+
+### Known vulnerabilities
+
+The [Dependency advisories workflow](../../.github/workflows/advisories.yml)
+looks up every package in the Cargo and npm lockfiles in the
+[OSV database](https://osv.dev/). It runs each Monday and when a lockfile
+changes, and fails if a package has a known vulnerability or is unmaintained.
+To run the same check from `software/`:
+
+```sh
+nix run --inputs-from . nixpkgs#osv-scanner -- scan source --recursive --config osv-scanner.toml .
+```
+
+If you can't update or replace the package, add the advisory to
+[osv-scanner.toml](../osv-scanner.toml) with the reason it is acceptable.
+
+The web installer's npm packages are pinned in [nix/flasher](../nix/flasher/).
+After changing a version in `package.json`, run
+`npm install --package-lock-only` in that directory.
+
+GitHub pauses this workflow after 60 days without activity in the repository.
+`All checks` then fails on pull requests that change a lockfile. Turn the workflow
+back on with `gh workflow enable advisories.yml`, then close and reopen the
+pull request.
 
 ### Property tests
 
@@ -174,6 +219,40 @@ Swift copy is in
 A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the
 rule, then delete the file or commit it to keep that case.
+
+### Format fixtures
+
+The `formats` tests read what [earlier versions](../crates/bulb-testkit/fixtures/README.md)
+sent and saved. If one fails, a change would break an installed app or erase
+the settings of a bulb. The fixture is right, so don't edit it.
+
+### Mutation tests
+
+Coverage shows which lines ran, not whether a test would notice if they were
+wrong. [cargo-mutants](https://mutants.rs/) breaks the code in small ways, such
+as `<` for `<=`, and lists the breaks that pass every test. Run it on a file
+from `nix develop`, starting in `software/`. The first command covers the shared
+crates and the second the firmware.
+
+```sh
+cargo mutants --jobs 4 --file crates/bulb-core/src/sim.rs
+(cd firmware && cargo mutants --in-place --file bulb-fw-core/src/power.rs)
+```
+
+`--in-place` edits your checkout and restores it afterwards. The firmware needs
+it because it uses crates outside its workspace. Commit first, and look at
+`git diff` if you interrupt it. The list is in `mutants.out/missed.txt`. Both
+workspaces have their settings in `.cargo/mutants.toml`.
+
+Many survivors are harmless. The two versions may do the same thing, or differ
+by a rounding step or the wording of a message. Ask what a person would notice.
+If the answer is a dark bulb, a drained battery or lost settings, add a test
+that fails on the break. Prefer a rule that covers many breaks to one case each.
+The `behavior.rs` tests started this way.
+
+On a pull request, the [mutation tests](../../.github/workflows/mutants.yml) try
+only the changed lines and stop after eight minutes. They point out survivors in
+the diff and never fail.
 
 ## Native builds
 
@@ -208,6 +287,7 @@ Downloads expire after 14 days.
 | `bulb-linux-x86_64.tar.gz` | Release CLI for x86-64 Linux, built on Ubuntu 24.04 |
 | `bulb-macos-arm64.tar.gz` | Release CLI for Apple silicon Macs |
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
+| `firmware-coverage.lcov` | Firmware job. Coverage of the firmware logic, board simulator and test tool |
 | `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
 | `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |

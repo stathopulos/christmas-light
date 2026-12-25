@@ -444,6 +444,8 @@ public enum LightMode: Equatable, Hashable, Sendable {
     case solid(color: Rgbw)
     case builtin(pattern: BuiltinPattern, params: PatternParams)
     case custom(custom: CustomPattern)
+    /// A mode, pattern, transition or motion from a newer version. No `BulbCommand` can hold it.
+    case unknown
 }
 
 extension LightMode: Codable {
@@ -458,23 +460,23 @@ extension LightMode: Codable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let kind = try container.decode(String.self, forKey: .kind)
+        // As in Rust, anything this version can't read is a newer mode.
+        self = (try? Self.known(kind, in: container)) ?? .unknown
+    }
+
+    private static func known(_ kind: String, in container: KeyedDecodingContainer<CodingKeys>) throws -> LightMode? {
         switch kind {
         case "solid":
-            let color = try container.decode(Rgbw.self, forKey: .color)
-            self = .solid(color: color)
+            return .solid(color: try container.decode(Rgbw.self, forKey: .color))
         case "builtin":
-            let pattern = try container.decode(BuiltinPattern.self, forKey: .pattern)
-            let params = try container.decode(PatternParams.self, forKey: .params)
-            self = .builtin(pattern: pattern, params: params)
-        case "custom":
-            let custom = try container.decode(CustomPattern.self, forKey: .custom)
-            self = .custom(custom: custom)
-        default:
-            throw DecodingError.dataCorruptedError(
-                forKey: .kind,
-                in: container,
-                debugDescription: "Unknown LightMode kind '\(kind)'"
+            return .builtin(
+                pattern: try container.decode(BuiltinPattern.self, forKey: .pattern),
+                params: try container.decode(PatternParams.self, forKey: .params)
             )
+        case "custom":
+            return .custom(custom: try container.decode(CustomPattern.self, forKey: .custom))
+        default:
+            return nil
         }
     }
 
@@ -491,6 +493,8 @@ extension LightMode: Codable {
         case let .custom(custom):
             try container.encode("custom", forKey: .kind)
             try container.encode(custom, forKey: .custom)
+        case .unknown:
+            try container.encode("unknown", forKey: .kind)
         }
     }
 }

@@ -1,4 +1,5 @@
 target/
 bulb-fw-esp32c3/target/
 test-reports/
+mutants.out*/
 !bulb-fw-esp32c3/partitions.csv

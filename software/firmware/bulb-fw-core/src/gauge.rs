@@ -128,6 +128,9 @@ const CHARGE_CURRENT_DOUBT: f32 = 0.35;
 /// Error left after the first correction that means the cells were swapped. Near empty the voltage
 /// curve is so steep that very different cells can still pass for the old ones.
 const RESTART_MISMATCH_V: f32 = 0.03;
+/// Error left after a correction that means that a change of supply or contacts does not explain the
+/// sample. Small cells settle by almost as much in the first minute.
+const EXPLAINED_V: f32 = 0.06;
 
 const BATTERY: usize = 0;
 const USB: usize = 1;
@@ -542,42 +545,36 @@ impl FuelGauge {
                 (estimate, score + likelihood, fits)
             };
             let mut best = run(self.estimates[supply], self.scores[supply]);
+            // Something happened just now. That has to explain the sample, not only come closer.
+            let better = |estimate: Estimate, score: f32, best: &(Estimate, f32, bool)| {
+                let new = run(estimate, score);
+                let explains = new.0.error(supply, sample).abs() < EXPLAINED_V;
+                (explains && new.1 > best.1).then_some(new)
+            };
             if supply != self.leader {
-                let new = run(switched, -SWITCH_COST);
-                if new.1 > best.1 {
-                    best = new;
-                }
-            }
-            if supply == BATTERY && self.leader == BATTERY {
+                best = better(switched, -SWITCH_COST, &best).unwrap_or(best);
+            } else if supply == BATTERY {
                 // The rest voltage stays the same, so the charge did not change either.
                 let mut contact = self.estimates[BATTERY];
                 contact.loosen(RES);
-                let new = run(contact, self.scores[BATTERY] - CONTACT_COST);
+                let new = better(contact, self.scores[BATTERY] - CONTACT_COST, &best);
                 // A single odd sample is noise.
-                let odd_before = core::mem::replace(&mut self.odd, new.1 > best.1);
-                if self.odd && odd_before {
-                    best = new;
-                }
+                let odd_before = core::mem::replace(&mut self.odd, new.is_some());
+                best = new.filter(|_| odd_before).unwrap_or(best);
             }
-            let charging = &self.estimates[USB];
+            let charging = self.estimates[USB];
             if supply == USB
                 && (FINISHED_A..STOP_BELOW_A).contains(&charging.charge_current())
                 && charging.x[SOC] > self.full_soc - STOP_MARGIN
             {
-                let mut stopped = *charging;
+                let mut stopped = charging;
                 stopped.stop_charging();
-                let new = run(stopped, self.scores[USB] - STOP_COST);
-                if new.1 > best.1 {
-                    best = new;
-                }
+                best = better(stopped, self.scores[USB] - STOP_COST, &best).unwrap_or(best);
             }
             if supply == USB && !best.2 {
-                let mut changed = *charging;
+                let mut changed = charging;
                 changed.change_charging();
-                let new = run(changed, self.scores[USB] - CHARGER_COST);
-                if new.1 > best.1 {
-                    best = new;
-                }
+                best = better(changed, self.scores[USB] - CHARGER_COST, &best).unwrap_or(best);
             }
             // Other cells, or a level that was wrong before, explain the voltage as well as a
             // charger does. Let both compete.

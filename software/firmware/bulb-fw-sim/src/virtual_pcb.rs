@@ -8,6 +8,7 @@
 //! - `U1` (`BQ25302` CC/CV charge to 4.1 V) + `Q1`/`D1` power path + `U6` (`XB7608AJ` 2.4 V hard cutoff)
 //! - Internal 4 MiB SPI NOR flash (`bulb_cfg` partition via [`VirtualNorFlash`])
 
+use bulb_core::hardware::LED_RAIL_MV;
 use bulb_core::{
     estimate_led_current_ma, estimate_total_current_ma, Rgbw, CHARGE_CURRENT_MA,
     CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
@@ -233,9 +234,11 @@ impl VirtualPcbHal {
     }
 
     /// Continue with the battery and supply of `old`, which a reset of the controller leaves alone.
-    pub fn keep_power_from(&mut self, old: &Self) {
+    /// The cells settle for the `asleep_ms` since then.
+    pub fn keep_power_from(&mut self, old: &Self, asleep_ms: u32) {
         self.battery_ocv_uv = old.battery_ocv_uv;
-        self.polarization_mv = old.polarization_mv;
+        self.polarization_mv =
+            old.polarization_mv * (-f64::from(asleep_ms) / 1000.0 / POLARIZATION_TAU_S).exp();
         self.charge_finished = old.charge_finished;
         self.battery_capacity_mah = old.battery_capacity_mah;
         self.battery_internal_mohm = old.battery_internal_mohm;
@@ -290,9 +293,9 @@ impl VirtualPcbHal {
             .map(|t| self.now_ms.saturating_sub(t))
             .unwrap_or(BOOST_SETTLE_MS);
         if elapsed >= BOOST_SETTLE_MS {
-            4_950 // R8=732k, R9=100k -> 0.595 * 8.32 = 4.95 V
+            LED_RAIL_MV
         } else {
-            ((4_950 * elapsed) / BOOST_SETTLE_MS) as u16
+            (u64::from(LED_RAIL_MV) * elapsed / BOOST_SETTLE_MS) as u16
         }
     }
 

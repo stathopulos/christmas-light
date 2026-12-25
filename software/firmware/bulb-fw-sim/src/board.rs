@@ -85,7 +85,11 @@ impl VirtualBoard {
         let mut hal = VirtualPcbHal::new(flash);
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
-        hal.keep_power_from(self.app.hal());
+        let asleep_ms = match (reason, rtc_retention) {
+            (ResetReason::DeepSleepWakeTimer, Some(retained)) => retained.sleep_duration_ms,
+            _ => 0,
+        };
+        hal.keep_power_from(self.app.hal(), asleep_ms);
         Self::boot_with_hal(hal, now)
     }
 

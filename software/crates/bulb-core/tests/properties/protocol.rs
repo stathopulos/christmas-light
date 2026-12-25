@@ -102,6 +102,16 @@ proptest! {
         }
     }
 
+    /// If this fails for a new mode, installed apps can't read what comes after it in a state. See
+    /// "New patterns and light modes" in docs/protocol.md.
+    #[test]
+    fn older_apps_can_step_over_every_mode(mode in light_mode(), after in vec(any::<u8>(), 0..8)) {
+        let encoded = bytes(|buf| protocol::encode_mode(&mode, buf));
+        let input = [&encoded[..], &after].concat();
+        prop_assert_eq!(protocol::encoded_mode_len(&input), Ok(encoded.len()));
+        prop_assert_eq!(protocol::decode_mode(&input), Ok((mode, encoded.len())));
+    }
+
     /// Bytes from the radio may be anything. Whatever is accepted has one meaning.
     #[test]
     fn arbitrary_bytes_never_panic(
@@ -115,9 +125,16 @@ proptest! {
                 let again = bytes(|buf| encode_command(&cmd, buf));
                 prop_assert_eq!(decode_command(&again), Ok(cmd));
             }
-            if let Ok(state) = decode_state(input) {
-                let again = bytes(|buf| encode_state(&state, buf));
-                prop_assert_eq!(decode_state(&again), Ok(state));
+            match decode_state(input) {
+                Ok(state) if state.mode == LightMode::Unknown => {
+                    let sent = encode_state(&state, &mut [0u8; MAX_PACKET_LEN]);
+                    prop_assert_eq!(sent, Err(ProtocolError::InvalidValue));
+                }
+                Ok(state) => {
+                    let again = bytes(|buf| encode_state(&state, buf));
+                    prop_assert_eq!(decode_state(&again), Ok(state));
+                }
+                Err(_) => {}
             }
             let _ = decode_telemetry(input);
             let _ = decode_frame(input);

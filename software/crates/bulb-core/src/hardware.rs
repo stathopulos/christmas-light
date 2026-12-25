@@ -1,5 +1,7 @@
 //! Hardware geometry, electrical limits, and pinout constants derived from
 //! `pcb/controller/controller.kicad_pcb` (Rev A) and `pcb/leds/leds.kicad_pcb`.
+//!
+//! `firmware/bulb-fw-pcb` tests the pins, LED order, divider, charger and LED rail against them.
 
 use crate::color::Rgbw;
 
@@ -50,6 +52,9 @@ pub const CONTROLLER_SLEEP_UA: u16 = 50;
 /// Battery ADC voltage divider on IO4 (R16 = 1 MΩ to +BATT, R15 = 1 MΩ to GND => 2:1 ratio).
 pub const VBATT_ADC_DIVIDER_NUM: u32 = 2;
 pub const VBATT_ADC_DIVIDER_DEN: u32 = 1;
+
+/// `TPS61023` output that feeds the LEDs in mV (`595 * (1 + R8 / R9)`, `R8` = 732 kΩ, `R9` = 100 kΩ).
+pub const LED_RAIL_MV: u16 = 4950;
 
 /// ESP32-C3-MINI-1-N4 Rev A GPIO assignments from `pcb/controller/controller.kicad_pcb`.
 pub mod pins {
@@ -217,8 +222,8 @@ pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u
 
 /// Battery-side current draw in mA while the LEDs draw `led_ma` from the 5 V rail.
 pub fn battery_current_ma(led_ma: u16) -> u16 {
-    // I_batt = I_5v * (5.0 V / 3.7 V) / efficiency
-    let batt_led_ma = led_ma as u32 * 5000 / (37 * BOOST_EFFICIENCY_PCT as u32);
+    // Power stays the same apart from the losses, and a pack is at about 3.7 V.
+    let batt_led_ma = led_ma as u32 * LED_RAIL_MV as u32 / (37 * BOOST_EFFICIENCY_PCT as u32);
     (CONTROLLER_ACTIVE_MA as u32 + batt_led_ma).min(u16::MAX as u32) as u16
 }
 
@@ -232,10 +237,10 @@ pub fn apply_power_limit(frame: &mut [Rgbw; LED_COUNT], limit_ma: u16) {
     // Dimming does not change the idle current.
     let lit = (rgb * LED_COLOR_TENTH_MA + w * LED_WHITE_TENTH_MA) / 255;
     let allowed = (u32::from(limit_ma) * 10).saturating_sub(LED_IDLE_TENTH_MA * LED_COUNT as u32);
-    let scale = allowed * 256 / lit.max(1);
+    let scale = (allowed << 16) / lit.max(1);
     for led in frame {
         for channel in [&mut led.r, &mut led.g, &mut led.b, &mut led.w] {
-            *channel = ((u32::from(*channel) * scale) >> 8).min(255) as u8;
+            *channel = ((u32::from(*channel) * scale) >> 16).min(255) as u8;
         }
     }
 }

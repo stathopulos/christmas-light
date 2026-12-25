@@ -18,8 +18,9 @@
   };
 
   // High-rate drag opcodes safe to coalesce when already queued behind an in-flight BLE write:
-  // 0x02 = SetBrightness, 0x03 = SetSolidColor, 0x04 = SetBuiltinPattern, 0x05 = SetCustomPattern
-  const COALESCE_OPCODES = new Set([0x02, 0x03, 0x04, 0x05]);
+  // 0x02 = SetBrightness, 0x03 = SetSolidColor, 0x04 = SetBuiltinPattern, 0x05 = SetCustomPattern,
+  // 0x06 = SetSleepConfig, 0x0E = SetPowerLimit
+  const COALESCE_OPCODES = new Set([0x02, 0x03, 0x04, 0x05, 0x06, 0x0e]);
 
   function isBleSupported() {
     return typeof navigator !== "undefined" && !!navigator.bluetooth;
@@ -52,22 +53,75 @@
     invokeAsync(callbacks.onBleError, msg);
   }
 
+  const isOpen = (entry) => bleDevices.get(entry.id) === entry;
+
+  // Forget a bulb and hang up. It accepts one connection at a time, so one left open would
+  // keep every other app out. Returns false if that was already done.
+  function closeBle(entry) {
+    if (!isOpen(entry)) return false;
+    bleDevices.delete(entry.id);
+    entry.writeQueue.length = 0;
+    try {
+      if (entry.device.gatt.connected) entry.device.gatt.disconnect();
+    } catch (_) {}
+    return true;
+  }
+
   async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid) {
     if (!isBleSupported()) {
       emitBleError("Web Bluetooth unavailable");
       return;
     }
+    let device;
     try {
-      const device = await navigator.bluetooth.requestDevice({
+      device = await navigator.bluetooth.requestDevice({
         filters: [{ services: [serviceUuid] }],
       });
-      const id = device.id || ("ble-" + Math.random().toString(36).slice(2, 8));
-      const name = device.name || "Christmas Bulb";
+    } catch (err) {
+      // Closing the chooser is not an error. A missing adapter or permission is, but only the
+      // message tells them apart.
+      const closed = err && err.name === "NotFoundError" && /cancel/i.test(err.message);
+      if (!closed) emitBleError(err);
+      return;
+    }
+    const id = device.id || ("ble-" + Math.random().toString(36).slice(2, 8));
+    const name = device.name || "Christmas Bulb";
 
+    // The chooser also lists bulbs that are connected or connecting. Another setup would
+    // share the link, so its GATT operations could overlap with the first one's.
+    const existing = bleDevices.get(id);
+    if (existing) {
+      if (existing.ready) invokeAsync(callbacks.onBleConnected, id, name);
+      else emitBleError("Still connecting to " + name);
+      return;
+    }
+
+    const entry = {
+      id,
+      device,
+      cmdChar: null,
+      stateChar: null,
+      ready: false,
+      rereading: false,
+      writing: false,
+      writeQueue: [],
+    };
+    bleDevices.set(id, entry);
+
+    try {
       const server = await device.gatt.connect();
+      device.addEventListener(
+        "gattserverdisconnected",
+        () => {
+          if (!closeBle(entry)) return;
+          if (entry.ready) invokeAsync(callbacks.onBleDisconnected, id);
+          else emitBleError("Bluetooth disconnected");
+        },
+        { once: true }
+      );
       const service = await server.getPrimaryService(serviceUuid);
-      const cmdChar = await service.getCharacteristic(cmdUuid);
-      const stateChar = await service.getCharacteristic(stateUuid);
+      entry.cmdChar = await service.getCharacteristic(cmdUuid);
+      entry.stateChar = await service.getCharacteristic(stateUuid);
       const telemChar = await service.getCharacteristic(telemUuid);
 
       let frameChar = null;
@@ -77,92 +131,65 @@
         frameChar = null;
       }
 
-      const entry = {
-        id,
-        name,
-        device,
-        cmdChar,
-        stateChar,
-        telemChar,
-        frameChar,
-        writing: false,
-        writeQueue: [],
-        manualDisconnect: false,
-      };
-      bleDevices.set(id, entry);
-
-      device.addEventListener(
-        "gattserverdisconnected",
-        () => {
-          if (bleDevices.get(id) === entry) {
-            bleDevices.delete(id);
-          }
-          if (!entry.manualDisconnect) {
-            invokeAsync(callbacks.onBleDisconnected, id);
-          }
-        },
-        { once: true }
-      );
-
-      const attachNotify = async (ch, kind) => {
+      let initState = null;
+      let initTelem = null;
+      const attachNotify = async (ch, kind, required = false) => {
         if (!ch) return;
         try {
           await ch.startNotifications();
           ch.addEventListener("characteristicvaluechanged", (ev) => {
+            if (!isOpen(entry)) return;
+            if (kind === "state" && entry.rereading) return;
             const val = ev.target && ev.target.value;
-            if (val) {
-              invokeAsync(callbacks.onBleNotify, id, kind, dataViewToBytes(val));
+            if (!val) return;
+            const bytes = dataViewToBytes(val);
+            if (!entry.ready) {
+              if (kind === "state") initState = bytes;
+              else if (kind === "telemetry") initTelem = bytes;
+              return;
             }
+            invokeAsync(callbacks.onBleNotify, id, kind, bytes);
           });
-        } catch (_) {
-          // Characteristic may not support notifications on some adapters
+        } catch (err) {
+          if (required) throw err;
+          // Optional characteristic may not support notifications on some adapters
         }
       };
 
-      await attachNotify(stateChar, "state");
+      await attachNotify(entry.stateChar, "state", true);
       await attachNotify(telemChar, "telemetry");
       if (frameChar) await attachNotify(frameChar, "frame");
 
       // Read initial snapshots BEFORE firing `onBleConnected` (which starts a `SyncClock` GATT write)
       // so initial reads never overlap with the clock-sync write on Web Bluetooth.
-      let initState = null;
-      let initTelem = null;
+      // If one fails, the bulb's answer to that write has the same values.
       try {
-        initState = dataViewToBytes(await stateChar.readValue());
+        initState = dataViewToBytes(await entry.stateChar.readValue());
       } catch (_) {}
       try {
         initTelem = dataViewToBytes(await telemChar.readValue());
       } catch (_) {}
+      if (!isOpen(entry)) return;
 
+      entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
       if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
       if (initTelem) invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
     } catch (err) {
-      // Ignore user cancellation silently
-      if (err && err.name === "NotFoundError") return;
-      emitBleError(err);
+      // A disconnect was already reported.
+      if (closeBle(entry)) emitBleError(err);
     }
   }
 
   function disconnectBle(id) {
     const entry = bleDevices.get(id);
-    if (!entry) return;
-    entry.manualDisconnect = true;
-    entry.writeQueue.length = 0;
-    bleDevices.delete(id);
-    try {
-      if (entry.device && entry.device.gatt && entry.device.gatt.connected) {
-        entry.device.gatt.disconnect();
-      }
-    } catch (_) {}
-    invokeAsync(callbacks.onBleDisconnected, id);
+    if (entry && closeBle(entry)) invokeAsync(callbacks.onBleDisconnected, id);
   }
 
+  // Wait for the bulb to accept each write. Without a response, Chrome on a Mac reports success
+  // before sending anything. Lost writes would go unnoticed and drag steps would never coalesce.
   async function writeCharacteristic(cmdChar, payload) {
-    const props = cmdChar.properties || {};
-    if (props.writeWithoutResponse && typeof cmdChar.writeValueWithoutResponse === "function") {
-      await cmdChar.writeValueWithoutResponse(payload);
-    } else if (typeof cmdChar.writeValueWithResponse === "function") {
+    if (typeof cmdChar.writeValueWithResponse === "function") {
       await cmdChar.writeValueWithResponse(payload);
     } else {
       await cmdChar.writeValue(payload);
@@ -172,19 +199,54 @@
   async function flushBleWrite(entry) {
     if (entry.writing) return;
     entry.writing = true;
-    try {
-      while (entry.writeQueue.length > 0 && !entry.manualDisconnect) {
-        const payload = entry.writeQueue.shift();
-        await writeCharacteristic(entry.cmdChar, payload);
+    let failed = false;
+    // Disconnecting empties the queue.
+    while (entry.writeQueue.length > 0) {
+      try {
+        await writeCharacteristic(entry.cmdChar, entry.writeQueue.shift());
+      } catch (err) {
+        // A disconnect was already reported.
+        if (!isOpen(entry)) break;
+        failed = true;
+        emitBleError(err);
       }
-    } catch (err) {
-      emitBleError(err);
-    } finally {
-      entry.writing = false;
-      if (entry.writeQueue.length > 0 && !entry.manualDisconnect) {
-        flushBleWrite(entry);
+      if (failed && entry.writeQueue.length === 0) {
+        // The app already shows the lost change. Replace it with what the bulb has.
+        let rereadOk = false;
+        for (
+          let attempt = 0;
+          attempt < 2 && isOpen(entry) && entry.writeQueue.length === 0;
+          attempt++
+        ) {
+          entry.rereading = true;
+          try {
+            const state = dataViewToBytes(await entry.stateChar.readValue());
+            if (!isOpen(entry)) break;
+            // A change made during the read is newer. Read again after sending it.
+            if (entry.writeQueue.length > 0) {
+              rereadOk = true;
+              break;
+            }
+            invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
+            failed = false;
+            rereadOk = true;
+            break;
+          } catch (_) {
+            if (!isOpen(entry)) break;
+          } finally {
+            entry.rereading = false;
+          }
+        }
+        if (!isOpen(entry)) break;
+        if (entry.writeQueue.length > 0) continue;
+        if (!rereadOk) {
+          // Could not reconcile after a lost write; release the link instead of keeping stale UI.
+          if (closeBle(entry)) invokeAsync(callbacks.onBleDisconnected, entry.id);
+          break;
+        }
       }
     }
+    entry.writing = false;
   }
 
   function writeBle(id, bytes) {

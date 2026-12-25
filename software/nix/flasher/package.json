@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "esptool-js": "0.7.1",
+    "js-md5": "0.11.0",
+    "pako": "2.1.0"
+  }
+}
