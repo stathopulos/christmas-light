@@ -12,7 +12,8 @@
 //! runtime and USB power detection come from the [`FuelGauge`], which sees every raw sample.
 
 use bulb_core::{
-    adc_mv_to_battery_mv, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH,
+    adc_mv_to_battery_mv, BOOST_EFFICIENCY_PCT, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA,
+    DEFAULT_BATTERY_CAPACITY_MAH,
 };
 
 use crate::gauge::{FuelGauge, GaugeCheckpoint, GaugeSample};
@@ -32,7 +33,7 @@ pub const BATT_PLAUSIBLE_MIN_MV: u16 = 2_400;
 pub const BATT_PLAUSIBLE_MAX_MV: u16 = 4_350;
 
 /// Battery-side efficiency of the `TPS61023` boost converter that feeds the LEDs.
-const BOOST_EFFICIENCY: f32 = 0.88;
+const BOOST_EFFICIENCY: f32 = BOOST_EFFICIENCY_PCT as f32 / 100.0;
 const LED_RAIL_V: f32 = 5.0;
 const ACTIVE_A: f32 = CONTROLLER_ACTIVE_MA as f32 / 1000.0;
 const SLEEP_A: f32 = CONTROLLER_SLEEP_UA as f32 / 1_000_000.0;

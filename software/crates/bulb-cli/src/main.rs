@@ -183,7 +183,7 @@ Examples:
     Ble { args: Vec<String> },
     /// Simulator-only controls (`sim tick 30s`, `sim battery 3250`, `sim charge on`, `sim button`).
     Sim { args: Vec<String> },
-    /// Set maximum LED rail current cap in mA (`50-720`).
+    /// Set maximum LED rail current cap in mA (`50-370`).
     Powerlimit { args: Vec<String> },
     /// Configure Li-ion battery capacity in mAh (`500-30000`).
     Batterycap { args: Vec<String> },

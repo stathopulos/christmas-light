@@ -89,7 +89,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    color 255 255 255 255
    diag state
    ```
-   Check that `led_5v_ma <= 450` and that measured 5 V rail current is `<= 500 mA`.
+   Check that `led_5v_ma` is 367 and that the measured 5 V rail current is within about 10% of that.
 4. Optional oscilloscope check on `J4` (`/Dout`): check for a clean 5 V signal from `U2` (`SN74LV1T34`), `T0H ≈ 312 ns`, `T1H ≈ 625 ns`, and a LOW reset gap `>= 300 µs` while BLE is active.
 
 ## Step 5: Battery, Charger, and ADC Calibration

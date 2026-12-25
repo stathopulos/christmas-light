@@ -5,6 +5,7 @@
 //! IO4 RC-filtered battery ADC monitor, IO9 `SW1` debouncer/gestures, A/B CRC32 NOR flash store,
 //! BLE advertising/GATT snapshot manager, and USB Serial/JTAG board test/diagnostic console.
 
+use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::{
     apply_power_limit, decode_command, decode_state, encode_command, encode_frame, encode_state,
     encode_telemetry, estimate_led_current_ma, BulbState, Command, DeviceTelemetry, LightMode,
@@ -172,6 +173,8 @@ pub struct FirmwareApp<H: BoardHal> {
     force_frame_tx: bool,
     /// Battery level in the last flash record.
     saved_battery_pct: u8,
+    /// The charger had finished at the last sample, so that is already on its way to flash.
+    charge_finished: bool,
     /// Light mode whose mean LED current the battery monitor has.
     measured_mode: MeasuredMode,
     /// The time until the next step was spent in hardware light sleep.
@@ -206,6 +209,11 @@ impl<H: BoardHal> FirmwareApp<H> {
         let (boot_count, adc_gain_permille, clean_prev_shutdown, saved_gauge) =
             if let Some(cfg) = persisted {
                 bulb.state = cfg.state;
+                // Older firmware counted more current for the same light and allowed up to 720 mA.
+                bulb.state.power_limit_ma = bulb
+                    .state
+                    .power_limit_ma
+                    .clamp(MIN_POWER_LIMIT_MA, MAX_POWER_LIMIT_MA);
                 bulb.presets = cfg.presets;
                 (
                     cfg.boot_count.saturating_add(1),
@@ -358,6 +366,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             reboot_requested: false,
             force_frame_tx: true,
             saved_battery_pct,
+            charge_finished: false,
             measured_mode,
             light_slept: false,
         };
@@ -707,13 +716,18 @@ impl<H: BoardHal> FirmwareApp<H> {
                 );
                 self.bulb.set_battery_mv(reading.battery_mv);
                 self.bulb.set_charging(reading.charging_detected);
-                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT {
+                // A finished charge also tells the gauge what "full" is, which a reset must not undo.
+                let finished = self.battery.gauge().charge_finished();
+                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT
+                    || (finished && !self.charge_finished)
+                {
                     self.saved_battery_pct = reading.battery_pct;
                     // A save that is already pending includes the gauge. Don't postpone it.
                     if !self.storage.stats().dirty {
                         self.storage.mark_dirty(now_ms);
                     }
                 }
+                self.charge_finished = finished;
                 self.refresh_gatt_telemetry();
                 reading
             }

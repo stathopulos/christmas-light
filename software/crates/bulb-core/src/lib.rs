@@ -27,9 +27,9 @@ pub use color::{gamma8, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 pub use hardware::{
     adc_mv_to_battery_mv, apply_power_limit, battery_current_ma, battery_mv_to_percent,
     estimate_led_current_ma, estimate_runtime_mins, estimate_total_current_ma, index_to_designator,
-    index_to_xy, xy_to_index, CHARGE_CURRENT_MA, CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV,
-    CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH, GRID_HEIGHT,
-    GRID_WIDTH, LED_COORDS, LED_COUNT,
+    index_to_xy, xy_to_index, BOOST_EFFICIENCY_PCT, CHARGE_CURRENT_MA, CHARGE_TERMINATION_MA,
+    CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH,
+    GRID_HEIGHT, GRID_WIDTH, LED_COORDS, LED_COUNT,
 };
 pub use pattern::PatternEngine;
 pub use protocol::{
@@ -156,9 +156,13 @@ mod tests {
     #[test]
     fn power_limiter_caps_led_rail_current() {
         let mut frame = [Rgbw::new(255, 255, 255, 255); LED_COUNT];
-        assert!(estimate_led_current_ma(&frame) > 700);
-        apply_power_limit(&mut frame, 450);
-        assert!(estimate_led_current_ma(&frame) <= 450);
+        // Nine LEDs at 3 x 8 mA + 16.5 mA.
+        assert_eq!(estimate_led_current_ma(&frame), 367);
+        let full = frame;
+        apply_power_limit(&mut frame, hardware::MAX_POWER_LIMIT_MA);
+        assert_eq!(frame, full, "the highest limit dims nothing");
+        apply_power_limit(&mut frame, 200);
+        assert!((195..=200).contains(&estimate_led_current_ma(&frame)));
     }
 
     #[test]

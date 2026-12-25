@@ -115,7 +115,7 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
         "powerlimit" | "limit" => {
             let v = rest
                 .first()
-                .ok_or_else(|| "usage: powerlimit <50-720 mA>".to_string())?;
+                .ok_or_else(|| "usage: powerlimit <50-370 mA>".to_string())?;
             let ma: u16 = v
                 .trim_end_matches("ma")
                 .trim_end_matches("mA")

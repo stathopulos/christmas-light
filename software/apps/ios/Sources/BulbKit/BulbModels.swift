@@ -10,9 +10,9 @@ public enum BulbHardware {
     public static let gridHeight: Int = 3
     public static let maxCustomStops: Int = 8
     public static let presetCount: Int = 8
-    public static let defaultPowerLimitMa: UInt16 = 450
+    public static let defaultPowerLimitMa: UInt16 = 370
     public static let minPowerLimitMa: UInt16 = 50
-    public static let maxPowerLimitMa: UInt16 = 720
+    public static let maxPowerLimitMa: UInt16 = 370
     public static let defaultBatteryCapacityMah: UInt16 = 5000
     public static let defaultLowBatteryMv: UInt16 = 3200
     public static let centerLedIndex: Int = 4

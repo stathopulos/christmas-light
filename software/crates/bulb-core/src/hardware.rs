@@ -10,12 +10,21 @@ pub const GRID_WIDTH: usize = 3;
 /// Logical 2D grid height (rows 0..3, top to bottom).
 pub const GRID_HEIGHT: usize = 3;
 
-/// Default LED current cap in mA (<500 mA recommended for 26–28 AWG LED board wire).
-pub const DEFAULT_POWER_LIMIT_MA: u16 = 450;
-/// Maximum configurable LED current cap in mA (9 × 4ch × 20 mA = 720 mA).
-pub const MAX_POWER_LIMIT_MA: u16 = 720;
+/// Default LED current cap in mA. All LEDs at full white and color stay below it, and it is well
+/// below the 500 mA that the 26–28 AWG wire to the LED board is meant for.
+pub const DEFAULT_POWER_LIMIT_MA: u16 = MAX_POWER_LIMIT_MA;
+/// Maximum configurable LED current cap in mA: 9 × (3 × 8 mA + 16.5 mA) plus idle current.
+pub const MAX_POWER_LIMIT_MA: u16 = 370;
 /// Minimum configurable LED current cap in mA.
 pub const MIN_POWER_LIMIT_MA: u16 = 50;
+
+/// Current of a red, green or blue channel at full level (0.1 mA), from the `SKC6812RGBW-WS`
+/// datasheet. The power that a Rev A board draws agrees with these numbers to about 5%.
+const LED_COLOR_TENTH_MA: u32 = 80;
+/// The same for a white channel.
+const LED_WHITE_TENTH_MA: u32 = 165;
+/// Current of one LED that shows black (0.1 mA).
+const LED_IDLE_TENTH_MA: u32 = 3;
 
 /// Default battery pack capacity in mAh (2× 18650 cells in parallel).
 pub const DEFAULT_BATTERY_CAPACITY_MAH: u16 = 5000;
@@ -29,8 +38,12 @@ pub const CHARGE_CURRENT_MA: u16 = 2000;
 /// Charging stops once the current falls to this level (10% of the fast-charge current).
 pub const CHARGE_TERMINATION_MA: u16 = 200;
 
-/// Controller base current draw (ESP32-C3 active BLE + boost quiescent) in mA.
-pub const CONTROLLER_ACTIVE_MA: u16 = 35;
+/// Efficiency of the TPS61023 that makes 5 V for the LEDs from the battery (%), from a recorded 9 h
+/// discharge of a Rev A board.
+pub const BOOST_EFFICIENCY_PCT: u8 = 93;
+
+/// Draw of the controller while awake with Bluetooth on (mA), measured on a Rev A board.
+pub const CONTROLLER_ACTIVE_MA: u16 = 70;
 /// Deep-sleep quiescent current in uA (ME6210A33M3G 1.6 uA + ESP32-C3 deep sleep ~45 uA, BOOST_EN low).
 pub const CONTROLLER_SLEEP_UA: u16 = 50;
 
@@ -176,31 +189,25 @@ pub const fn battery_mv_to_percent(mv: u16) -> u8 {
     100
 }
 
-/// Estimate LED rail current draw in mA for a 9-LED SK6812RGBW frame.
-///
-/// Each channel at 255 draws ~20 mA (plus ~1 mA quiescent per LED when 5 V boost is on).
-pub fn estimate_led_current_ma(frame: &[Rgbw; LED_COUNT]) -> u16 {
-    let mut channel_sum: u32 = 0;
-    let mut any_lit = false;
-    let mut i = 0;
-    while i < LED_COUNT {
-        let p = frame[i];
-        let s = p.r as u32 + p.g as u32 + p.b as u32 + p.w as u32;
-        if s > 0 {
-            any_lit = true;
-        }
-        channel_sum += s;
-        i += 1;
-    }
-    if !any_lit {
-        return 0;
-    }
-    // 20 mA per 255 channel units + 9 mA SK6812 idle when boost enabled.
-    let led_ma = (channel_sum * 20 + 127) / 255 + 9;
-    led_ma.min(u16::MAX as u32) as u16
+/// Channel sums `(red + green + blue, white)` of all LEDs in a frame.
+fn channel_sums(frame: &[Rgbw; LED_COUNT]) -> (u32, u32) {
+    frame.iter().fold((0, 0), |(rgb, w), led| {
+        let color = u32::from(led.r) + u32::from(led.g) + u32::from(led.b);
+        (rgb + color, w + u32::from(led.w))
+    })
 }
 
-/// Estimate total battery-side current draw in mA (accounting for ~88% boost efficiency at 3.7V -> 5V).
+/// Estimate the current (mA) that the LEDs draw from the 5 V rail to show a frame.
+pub fn estimate_led_current_ma(frame: &[Rgbw; LED_COUNT]) -> u16 {
+    let (rgb, w) = channel_sums(frame);
+    if rgb + w == 0 {
+        return 0;
+    }
+    let tenths = (rgb * LED_COLOR_TENTH_MA + w * LED_WHITE_TENTH_MA) / 255;
+    ((tenths + LED_IDLE_TENTH_MA * LED_COUNT as u32 + 5) / 10) as u16
+}
+
+/// Estimate total battery-side current draw in mA (with the 5 V boost converter at 3.7 V).
 pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u16 {
     if !power_on {
         return CONTROLLER_ACTIVE_MA;
@@ -210,31 +217,26 @@ pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u
 
 /// Battery-side current draw in mA while the LEDs draw `led_ma` from the 5 V rail.
 pub fn battery_current_ma(led_ma: u16) -> u16 {
-    // I_batt ≈ I_5v * (5.0 / 3.7) / 0.88 ≈ I_5v * 1.535
-    let batt_led_ma = (led_ma as u32 * 154 + 50) / 100;
+    // I_batt = I_5v * (5.0 V / 3.7 V) / efficiency
+    let batt_led_ma = led_ma as u32 * 5000 / (37 * BOOST_EFFICIENCY_PCT as u32);
     (CONTROLLER_ACTIVE_MA as u32 + batt_led_ma).min(u16::MAX as u32) as u16
 }
 
-/// Proportionally scale down all LED channels if the frame exceeds `limit_ma` on the 5 V LED rail.
+/// Dim all LEDs by the same factor if the frame would draw more than `limit_ma` from the 5 V rail.
+/// Zero means no limit.
 pub fn apply_power_limit(frame: &mut [Rgbw; LED_COUNT], limit_ma: u16) {
-    if limit_ma == 0 {
+    if limit_ma == 0 || estimate_led_current_ma(frame) <= limit_ma {
         return;
     }
-    let est = estimate_led_current_ma(frame);
-    if est <= limit_ma || est <= 9 {
-        return;
-    }
-    // Account for the fixed 9 mA SK6812 quiescent overhead so the post-scale total stays <= limit_ma.
-    let target_active = limit_ma.saturating_sub(9) as u32;
-    let current_active = est.saturating_sub(9) as u32;
-    let scale = (target_active * 256) / current_active;
-    let mut i = 0;
-    while i < LED_COUNT {
-        frame[i].r = ((frame[i].r as u32 * scale) >> 8) as u8;
-        frame[i].g = ((frame[i].g as u32 * scale) >> 8) as u8;
-        frame[i].b = ((frame[i].b as u32 * scale) >> 8) as u8;
-        frame[i].w = ((frame[i].w as u32 * scale) >> 8) as u8;
-        i += 1;
+    let (rgb, w) = channel_sums(frame);
+    // Dimming does not change the idle current.
+    let lit = (rgb * LED_COLOR_TENTH_MA + w * LED_WHITE_TENTH_MA) / 255;
+    let allowed = (u32::from(limit_ma) * 10).saturating_sub(LED_IDLE_TENTH_MA * LED_COUNT as u32);
+    let scale = allowed * 256 / lit.max(1);
+    for led in frame {
+        for channel in [&mut led.r, &mut led.g, &mut led.b, &mut led.w] {
+            *channel = ((u32::from(*channel) * scale) >> 8).min(255) as u8;
+        }
     }
 }
 
