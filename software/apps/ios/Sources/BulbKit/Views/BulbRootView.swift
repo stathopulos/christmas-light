@@ -237,8 +237,9 @@ extension BulbViewModel {
         switch activeTransportKind {
         case .simulator: return "Simulator"
         case .ble:
-            if !bleTransport.isConnected { return "Disconnected" }
-            return readyForCommands ? "Bluetooth" : "Reading bulb…"
+            if bleTransport.isConnected { return readyForCommands ? "Bluetooth" : "Reading bulb…" }
+            if bleTransport.status == .connecting { return "Reading bulb…" }
+            return "Disconnected"
         case .wsHub:
             if !wsTransport.isConnected { return "Disconnected" }
             return readyForCommands ? "Simulator hub" : "Waiting for bulbs…"

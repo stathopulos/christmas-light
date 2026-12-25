@@ -295,13 +295,28 @@ final class FakeBulb: BluetoothPeripheral {
 
     /// The firmware also reports everything after each command and when the bulb changes by itself.
     private func report(only: String? = nil) {
-        for characteristic in link?.subscribed ?? [] {
+        let currentLink = link
+        for characteristic in currentLink?.subscribed ?? [] {
             let name = name(characteristic)
             guard only == nil || only == name, let value = try? value(name) else { continue }
             reports += 1
-            tell {
-                characteristic.value = value
-                $0.didUpdateValue(self, for: characteristic, error: nil)
+            if let event = before.removeValue(forKey: "notify \(name)") {
+                radio.later {
+                    event { error in
+                        guard self.link === currentLink, error == nil else { return }
+                        self.tell {
+                            guard self.link === currentLink else { return }
+                            characteristic.value = value
+                            $0.didUpdateValue(self, for: characteristic, error: nil)
+                        }
+                    }
+                }
+            } else {
+                tell {
+                    guard self.link === currentLink else { return }
+                    characteristic.value = value
+                    $0.didUpdateValue(self, for: characteristic, error: nil)
+                }
             }
         }
     }

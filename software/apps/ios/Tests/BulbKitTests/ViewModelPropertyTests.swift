@@ -39,6 +39,31 @@ final class ViewModelPropertyTests: XCTestCase {
         }
     }
 
+    func testInspectingSaveDoesNotInvalidateHubPreset() async throws {
+        let hub = try Hub()
+        let url = await hub.start()
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.connectWSHub(url: url)
+        for _ in 0..<2000 where vm.activeDeviceId != "bulb" { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(vm.readyForCommands)
+
+        vm.savePreset(0)
+        XCTAssertTrue(vm.presets[0].occupied)
+        for _ in 0..<2000 where hub.writes == 0 { try await Task.sleep(for: .milliseconds(1)) }
+
+        // `ble preset save 1` inspects the GATT packet without executing on the bulb.
+        let inspected = await vm.runTextCommand("ble preset save 1")
+        XCTAssertTrue(inspected.ok)
+        XCTAssertNotNil(inspected.gattHex)
+        XCTAssertTrue(vm.presets[0].occupied, "Inspect-only `ble preset save` must not invalidate cached preset")
+
+        // Real `preset save 1` executes on the bulb and must invalidate the cached preview.
+        let executed = await vm.runTextCommand("preset save 1")
+        XCTAssertTrue(executed.ok)
+        XCTAssertFalse(vm.presets[0].occupied, "Executed remote console save must invalidate cached preset")
+        vm.disconnectWSHub()
+    }
+
     /// Here the bulb reports its telemetry all the time, and slider steps can be skipped.
     func testTapsShowWhatABluetoothBulbThenDoes() async throws {
         try await forAll { g in
@@ -417,7 +442,23 @@ private final class Hub {
             send(Message(type: "gatt_notify", char: "state", hex: BulbCoreBridge.dataToHex(try bulb.readStateGatt()), req_id: message.req_id))
             send(Message(type: "gatt_notify", char: "telemetry", hex: BulbCoreBridge.dataToHex(try bulb.readTelemetryGatt()), req_id: message.req_id))
         } else if let line = message.line {
-            send(Message(type: "text_result", result: try bulb.execTextCommand(line)))
+            if line.hasPrefix("ble ") {
+                let inner = String(line.dropFirst(4))
+                let state = try bulb.state()
+                let telemetry = try bulb.telemetry()
+                let gatt = BulbCoreBridge.parseTextCommandToGatt(inner, state: state)
+                let result = TextResult(
+                    ok: gatt != nil,
+                    message: "inspect",
+                    gattHex: gatt.map(BulbCoreBridge.dataToHex),
+                    state: state,
+                    telemetry: telemetry,
+                    frame: bulb.renderFrame(timeMs: 0)
+                )
+                send(Message(type: "text_result", result: result))
+            } else {
+                send(Message(type: "text_result", result: try bulb.execTextCommand(line)))
+            }
         }
     }
 }

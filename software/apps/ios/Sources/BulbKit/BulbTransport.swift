@@ -282,7 +282,7 @@ public final class SimBulbTransport: BulbTransport {
 // MARK: - CoreBluetoothTransport (Real Apple CoreBluetooth BLE)
 
 /// Real Apple `CoreBluetooth` transport scanning for `BulbCoreBridge.serviceUUID`,
-/// discovering all 4 GATT characteristics, subscribing to State & Telemetry notifications,
+/// discovering the 3 GATT characteristics, subscribing to State & Telemetry notifications,
 /// syncing the device clock on connect, and writing Rust-encoded binary GATT packets.
 @MainActor
 public final class CoreBluetoothTransport: BulbTransport {
@@ -317,6 +317,9 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     private struct Write {
         let bytes: Data
+        let tag: UInt64?
+        let isUserWrite: Bool
+        let expectsState: Bool
         /// Whoever waits for this one in particular. Otherwise `onWriteFailed` hears of a failure.
         var answer: CheckedContinuation<Void, Error>?
 
@@ -327,6 +330,9 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var writes: [Write] = []
     /// Whether one was lost, so that the app has to read the bulb's state after the last one.
     private var readAgain = false
+    /// Whether a state-changing write was acknowledged and its post-write state notification has
+    /// not yet arrived.
+    private var awaitingPostWriteState = false
     private var recoveringState = false
     private var recoveringTelemetry = false
     private var recoveryRetriesRemaining = 0
@@ -337,16 +343,26 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     private var latestState = BulbState()
     private var latestTelemetry = DeviceTelemetry()
+    private var subscribedState = false
+    private var subscribedTelemetry = false
     private var hasReceivedState = false
     private var hasReceivedTelemetry = false
+
+    private var isSetupComplete: Bool {
+        commandChar != nil
+            && subscribedState
+            && subscribedTelemetry
+            && hasReceivedState
+            && hasReceivedTelemetry
+    }
 
     public var activeDeviceId: String? { peripheral?.identifier.uuidString }
     public private(set) var status: BulbConnectionStatus = .disconnected
     public var isConnected: Bool {
-        peripheral?.state == .connected && commandChar != nil
+        peripheral?.state == .connected && isSetupComplete
     }
     public var hasPendingWrites: Bool {
-        !writes.isEmpty || readAgain || recoveringState
+        writes.contains(where: \.isUserWrite) || readAgain || recoveringState || awaitingPostWriteState
     }
 
     public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
@@ -355,6 +371,9 @@ public final class CoreBluetoothTransport: BulbTransport {
     public var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
     /// The bulb is still connected, but a command didn't arrive. Its real state follows.
     public var onWriteFailed: ((Error) -> Void)?
+    var onWriteDropped: ((UInt64) -> Void)?
+    var onWriteSucceeded: ((UInt64?) -> Void)?
+    var onWriteRejected: ((UInt64?, Error, Bool) -> Void)?
 
     public init() {}
 
@@ -460,10 +479,14 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// Queues the command and returns. If this waited for the bulb, a later tap could get between two
     /// commands that belong together. `onWriteFailed` tells of one that is lost.
     public func writeGattCommand(_ bytes: Data) async throws {
+        try enqueueCommand(bytes, tag: nil, expectsState: true)
+    }
+
+    func enqueueCommand(_ bytes: Data, tag: UInt64?, expectsState: Bool) throws {
         guard isConnected else {
             throw BulbTransportError.notConnected
         }
-        send(Write(bytes: bytes))
+        send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState))
     }
 
     private func send(_ write: Write) {
@@ -473,7 +496,8 @@ public final class CoreBluetoothTransport: BulbTransport {
         if writes.count > 1, let last = writes.last, last.answer == nil,
            let opcode = write.opcode, opcode == last.opcode, Self.sliderOpcodes.contains(opcode),
            write.bytes != Data([0x01, 0x02, 0]) {
-            writes.removeLast()
+            let dropped = writes.removeLast()
+            if let tag = dropped.tag { onWriteDropped?(tag) }
         }
         writes.append(write)
         if writes.count == 1 { sendNext() }
@@ -540,7 +564,9 @@ public final class CoreBluetoothTransport: BulbTransport {
         let hex = BulbCoreBridge.dataToHex(gattBytes)
         do {
             guard isConnected else { throw BulbTransportError.notConnected }
-            try await withCheckedThrowingContinuation { send(Write(bytes: gattBytes, answer: $0)) }
+            try await withCheckedThrowingContinuation {
+                send(Write(bytes: gattBytes, tag: nil, isUserWrite: true, expectsState: true, answer: $0))
+            }
             return TextResult(
                 ok: true,
                 message: "Sent BLE GATT (\(gattBytes.count) bytes): \(hex)",
@@ -595,11 +621,14 @@ public final class CoreBluetoothTransport: BulbTransport {
         commandChar = nil
         stateChar = nil
         telemetryChar = nil
+        subscribedState = false
+        subscribedTelemetry = false
         hasReceivedState = false
         hasReceivedTelemetry = false
         let unanswered = writes
         writes = []
         readAgain = false
+        awaitingPostWriteState = false
         recoveringState = false
         recoveringTelemetry = false
         recoveryRetriesRemaining = 0
@@ -634,7 +663,20 @@ public final class CoreBluetoothTransport: BulbTransport {
         if let bytes = try? BulbCoreBridge.encodeCommand(
             .syncClock(localMinuteOfDay: localMinute, unixSecs: unixSecs)
         ) {
-            send(Write(bytes: bytes))
+            send(Write(bytes: bytes, tag: nil, isUserWrite: false, expectsState: false))
+        }
+    }
+
+    private func completeSetupIfReady() {
+        guard isSetupComplete else { return }
+        initialReadTask?.cancel()
+        initialReadTask = nil
+        if status != .connected {
+            updateStatus(.connected)
+        }
+        if let cont = connectContinuation {
+            connectContinuation = nil
+            cont.resume()
         }
     }
 }
@@ -740,6 +782,10 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         commandChar = command
         stateChar = state
         telemetryChar = telemetry
+        subscribedState = false
+        subscribedTelemetry = false
+        hasReceivedState = false
+        hasReceivedTelemetry = false
         for characteristic in [state, telemetry] {
             peripheral.setNotifyValue(true, for: characteristic)
             peripheral.readValue(for: characteristic)
@@ -747,30 +793,31 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
         // iOS has nothing left to report about an earlier connection.
         hangingUp.remove(peripheral.identifier)
-        updateStatus(.connected)
         initialReadGeneration &+= 1
         let generation = initialReadGeneration
         initialReadTask?.cancel()
         initialReadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: self?.initialReadTimeout ?? .seconds(5))
             guard !Task.isCancelled, let self, self.initialReadGeneration == generation,
-                  self.isConnected, (!self.hasReceivedState || !self.hasReceivedTelemetry)
+                  self.peripheral?.state == .connected, !self.isSetupComplete
             else { return }
             self.failConnecting(BulbTransportError.notConnected)
         }
         syncLocalClockOnConnect()
-
-        if let cont = connectContinuation {
-            connectContinuation = nil
-            cont.resume()
-        }
     }
 
     func didUpdateNotificationState(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard isCurrent(peripheral) else { return }
         if let error {
             failConnecting(error)
+            return
         }
+        switch characteristic.uuid {
+        case stateCBUUID: subscribedState = true
+        case telemetryCBUUID: subscribedTelemetry = true
+        default: break
+        }
+        completeSetupIfReady()
     }
 
     private func handleRecoveryFailure(_ peripheral: any BluetoothPeripheral, characteristic: CBCharacteristic, error: Error) {
@@ -811,11 +858,11 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 latestState = state
                 hasReceivedState = true
                 recoveringState = false
-                if hasReceivedTelemetry {
-                    initialReadTask?.cancel()
-                    initialReadTask = nil
+                if writes.isEmpty && !readAgain {
+                    awaitingPostWriteState = false
                 }
                 onStateUpdate?(state)
+                completeSetupIfReady()
             } else if isRecovering {
                 handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
             }
@@ -824,11 +871,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 latestTelemetry = telemetry
                 hasReceivedTelemetry = true
                 recoveringTelemetry = false
-                if hasReceivedState {
-                    initialReadTask?.cancel()
-                    initialReadTask = nil
-                }
                 onTelemetryUpdate?(telemetry)
+                completeSetupIfReady()
             } else if isRecovering {
                 handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
             }
@@ -843,12 +887,19 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         if let error {
             // The app already shows the change.
             readAgain = true
+            awaitingPostWriteState = false
+            let reportError = write.answer == nil
+            onWriteRejected?(write.tag, error, reportError)
             if let answer = write.answer {
                 answer.resume(throwing: error)
             } else {
                 onWriteFailed?(error)
             }
         } else {
+            if write.expectsState {
+                awaitingPostWriteState = true
+            }
+            onWriteSucceeded?(write.tag)
             write.answer?.resume()
         }
         sendNext()

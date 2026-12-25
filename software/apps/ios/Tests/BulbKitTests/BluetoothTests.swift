@@ -219,23 +219,21 @@ final class BluetoothTests: XCTestCase {
 
     func testBulbThatDropsOutWhileConnecting() async throws {
         try await find()
-        for step in ["find service", "find characteristics"] {
+        for step in ["find service", "find characteristics", "subscribe state", "read state", "subscribe telemetry", "read telemetry"] {
             mantel.before[step] = { [mantel] _ in mantel!.drop() }
             pick(mantel)
-            try await until("Losing the bulb should be reported") { !errors.isEmpty }
+            try await until("Losing the bulb at \(step) should be reported") { !errors.isEmpty }
             XCTAssertEqual(errors.count, 1)
             errors = []
             try await isFree(mantel)
             XCTAssertEqual(vm.transportLabel, "Simulator")
             XCTAssertEqual(vm.bleStatus, .disconnected)
         }
-        // From here on the app has already moved on to the bulb.
-        for step in ["subscribe state", "read state", "subscribe telemetry", "read telemetry", "write"] {
-            mantel.before[step] = { [mantel] _ in mantel!.drop() }
-            pick(mantel)
-            try await until("The app should let go") { mantel.before.isEmpty && vm.transportLabel == "Disconnected" }
-            try await showsNothing(of: mantel)
-        }
+        // Once subscriptions and initial reads finish, the app has moved on to the bulb.
+        mantel.before["write"] = { [mantel] _ in mantel!.drop() }
+        pick(mantel)
+        try await until("The app should let go") { mantel.before.isEmpty && vm.transportLabel == "Disconnected" }
+        try await showsNothing(of: mantel)
         try await connected(to: mantel)
     }
 
@@ -732,19 +730,29 @@ final class BluetoothTests: XCTestCase {
 
     func testFailedSubscribeOrMissingInitialStateReleasesBulb() async throws {
         try await find()
-        mantel.fail("subscribe state")
-        pick(mantel)
-        try await until("Failed subscription should release the bulb") { mantel.before.isEmpty && vm.transportLabel == "Disconnected" }
-        try await showsNothing(of: mantel)
+        let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Subscribe failed."])
+        for step in ["subscribe state", "subscribe telemetry"] {
+            mantel.fail(step, error)
+            pick(mantel)
+            try await until("Failed \(step) should fail connect and release the bulb") { !errors.isEmpty }
+            said("Subscribe failed.")
+            XCTAssertEqual(vm.transportLabel, "Simulator")
+            try await isFree(mantel)
+        }
 
-        // If subscriptions succeed but initial state never arrives, time out and release the bulb.
+        // If any subscription or initial read never finishes, time out, report the error, and release the bulb.
         vm.bleTransport.initialReadTimeout = .milliseconds(50)
-        let releaseRead = mantel.hold("read state")
-        pick(mantel)
-        try await until("Initial read should start") { mantel.before.isEmpty }
-        try await until("Missing initial state should time out and release the bulb") { vm.transportLabel == "Disconnected" }
-        releaseRead()
-        try await showsNothing(of: mantel)
+        for step in ["subscribe state", "read state", "read telemetry"] {
+            let release = mantel.hold(step)
+            pick(mantel)
+            try await until("Initial \(step) should start") { mantel.before.isEmpty }
+            try await until("Missing \(step) should time out and release the bulb") { !errors.isEmpty }
+            XCTAssertEqual(errors.count, 1)
+            errors = []
+            XCTAssertEqual(vm.transportLabel, "Simulator")
+            release()
+            try await isFree(mantel)
+        }
     }
 
     func testFailedRecoveryReadRetriesOnceThenDisconnects() async throws {
@@ -796,25 +804,84 @@ final class BluetoothTests: XCTestCase {
         try await find()
         try await connected(to: mantel)
 
-        // Hold brightness 200, switch away and back, save preset 0 -> must not cache stale 40.
+        // Hold brightness 200, switch away and back -> keeps predicted 200 and must not cache stale 40.
         let written = mantel.hold("write")
         vm.setBrightness(200, debounced: false)
         try await isBusy(mantel)
         vm.selectSimDevice("sim-1")
         pick(mantel)
         try await until("Back on Bluetooth") { vm.transportLabel == "Bluetooth" }
+        XCTAssertEqual(vm.state.brightness, 200, "Re-selecting must preserve pending predicted state")
         vm.savePreset(0)
-        XCTAssertFalse(vm.presets[0].occupied, "Must not cache pre-write brightness as preset preview")
+        XCTAssertFalse(vm.presets[0].occupied, "Must not cache unconfirmed state as preset preview")
         written()
         try await shows(mantel)
         XCTAssertEqual(vm.state.brightness, 200)
 
+        // Write acknowledgement delivered while post-write state notification is still held separately:
+        // re-selecting during that interval must still preserve brightness 160 and withhold preset caching.
+        let beforeCount = mantel.accepted.count
+        let releaseNotify = mantel.hold("notify state")
+        vm.setBrightness(160, debounced: false)
+        try await until("Write should be acknowledged while notify is held") {
+            mantel.accepted.count == beforeCount + 1 && mantel.before.isEmpty
+        }
+        XCTAssertTrue(vm.bleTransport.hasPendingWrites, "Post-write state notification has not arrived yet")
+        vm.selectSimDevice("sim-1")
+        pick(mantel)
+        try await until("Back on Bluetooth after ack") { vm.transportLabel == "Bluetooth" }
+        XCTAssertEqual(vm.state.brightness, 160, "Re-selecting after ack must not revert to stale pre-write state")
+        vm.savePreset(0)
+        XCTAssertFalse(vm.presets[0].occupied, "Must not cache preset before post-write state notification arrives")
+        releaseNotify()
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.brightness, 160)
+
         // Save preset 0 normally (now cached), then overwrite via remote console -> cache cleared.
         vm.savePreset(0)
         XCTAssertTrue(vm.presets[0].occupied)
+        XCTAssertEqual(vm.presets[0].brightness, 160)
         let res = try await type("preset save 1")
         XCTAssertTrue(res.ok)
         XCTAssertFalse(vm.presets[0].occupied)
+        try await shows(mantel)
+    }
+
+    func testUnrelatedRejectedWritePreservesConfirmedFade() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."])
+
+        vm.sendCommand(.sleepNow(fadeOutSecs: 90))
+        try await until("Fade write should be confirmed") { !vm.bleTransport.hasPendingWrites && vm.shown.fadeTotalMs == 90_000 }
+        try await shows(mantel)
+        XCTAssertEqual(vm.shown.fadeTotalMs, 90_000)
+        XCTAssertGreaterThan(vm.shown.fadeUntilMs, 0)
+        XCTAssertTrue(vm.animatesPreview)
+
+        // Reject an unrelated rename -> fade timing must survive the failure and recovery read.
+        mantel.fail("write", error)
+        vm.setName("Porch")
+        try await until("Rename failure should be reported") { !errors.isEmpty }
+        said("Unlikely error.")
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        XCTAssertEqual(vm.shown.fadeTotalMs, 90_000, "Unrelated rejected write must not erase a confirmed fade")
+        XCTAssertGreaterThan(vm.shown.fadeUntilMs, 0)
+        XCTAssertTrue(vm.animatesPreview)
+    }
+
+    func testDisconnectingOneTransportDoesNotCancelOtherPendingConnection() async throws {
+        try await find()
+        // Simulate an active hub session while a Bluetooth connection is pending.
+        vm.activeTransportKind = .wsHub
+        let releaseService = mantel.hold("find service")
+        pick(mantel)
+        try await until("Bluetooth connect should be pending") { mantel.before.isEmpty && vm.bleStatus == .connecting }
+
+        vm.disconnectWSHub()
+        XCTAssertEqual(vm.bleStatus, .connecting, "Disconnecting the hub must not cancel a pending BLE connection")
+        releaseService()
         try await shows(mantel)
     }
 
@@ -839,16 +906,20 @@ final class BluetoothTests: XCTestCase {
     }
 
     func testRetappingPendingBulbStillEnforcesInitialReadTimeout() async throws {
-        vm.bleTransport.initialReadTimeout = .milliseconds(80)
+        vm.bleTransport.initialReadTimeout = .milliseconds(150)
         try await find()
         let releaseRead = mantel.hold("read state")
         pick(mantel)
-        try await until("Waiting for initial read") { vm.bleStatus == .connected && !vm.readyForCommands }
+        try await until("Waiting for initial read") { mantel.before.isEmpty && vm.bleStatus == .connecting && !vm.bleTransport.isConnected }
         // Re-selecting the same bulb while still reading must not disable the initial read timeout.
+        let releaseRead2 = mantel.hold("read state")
         pick(mantel)
-        try await until("Initial read timeout should still release the bulb") { vm.transportLabel == "Disconnected" }
+        try await until("Initial read timeout should still release the bulb") { !errors.isEmpty }
+        XCTAssertEqual(errors.count, 1)
+        errors = []
         releaseRead()
-        try await showsNothing(of: mantel)
+        releaseRead2()
+        try await isFree(mantel)
     }
 
     func testSimulatorTelemetryUpdatesImmediatelyAfterSendCommandNow() async throws {
