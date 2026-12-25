@@ -402,11 +402,12 @@ impl HciState {
         !self.has_hci_stall(Some(stops_before))
     }
 
+    fn has_pending_links(&self) -> bool {
+        !self.disconnect_pending.borrow().is_empty() || !self.active_handles.borrow().is_empty()
+    }
+
     fn is_quiesced(&self) -> bool {
-        !self.has_hci_stall(None)
-            && self.disconnect_pending.borrow().is_empty()
-            && self.active_handles.borrow().is_empty()
-            && !self.last_write_was_acl.get()
+        !self.has_hci_stall(None) && !self.has_pending_links() && !self.last_write_was_acl.get()
     }
 }
 
@@ -570,35 +571,51 @@ pub async fn run_ble_peripheral<R: Radio, H: BoardHal>(
 enum AdvStopOutcome<'d, P: PacketPool> {
     Accepted(Connection<'d, P>),
     Stopped,
-    TimedOut,
+    TimedOut(Option<Connection<'d, P>>),
 }
 
-/// Wait for `LeSetAdvEnable(false)`'s matching `CommandComplete(0x200A)` while accepting any late
-/// client that connected before advertising stopped.
+/// Wait for `LeSetAdvEnable(false)`'s matching `CommandComplete(0x200A)` while preserving any late
+/// client that connected before advertising stopped. Never returns `Accepted` until the stop
+/// command completes so a late connection cannot bypass stalled-advertising recovery.
 async fn wait_adv_stopped_or_accept<'d, C: Controller, P: PacketPool>(
     peripheral: &mut Peripheral<'d, C, P>,
     hci: &HciState,
     stops_before: u32,
 ) -> AdvStopOutcome<'d, P> {
     let deadline = Instant::now() + RADIO_SHUTDOWN_TIMEOUT;
+    let mut late_conn: Option<Connection<'d, P>> = None;
     loop {
         yield_now().await;
-        if let Some(c) = peripheral.try_accept() {
-            return AdvStopOutcome::Accepted(c);
+        while let Some(c) = peripheral.try_accept() {
+            if late_conn.is_none() {
+                late_conn = Some(c);
+            } else {
+                drop(c);
+            }
         }
         if hci.adv_stop_done(stops_before) {
-            return AdvStopOutcome::Stopped;
+            return match late_conn {
+                Some(c) => AdvStopOutcome::Accepted(c),
+                None => AdvStopOutcome::Stopped,
+            };
         }
         match select(hci.hci_event.wait(), Timer::at(deadline)).await {
             Either::First(()) => {}
             Either::Second(()) => {
-                if let Some(c) = peripheral.try_accept() {
-                    return AdvStopOutcome::Accepted(c);
+                while let Some(c) = peripheral.try_accept() {
+                    if late_conn.is_none() {
+                        late_conn = Some(c);
+                    } else {
+                        drop(c);
+                    }
                 }
                 return if hci.adv_stop_done(stops_before) {
-                    AdvStopOutcome::Stopped
+                    match late_conn {
+                        Some(c) => AdvStopOutcome::Accepted(c),
+                        None => AdvStopOutcome::Stopped,
+                    }
                 } else {
-                    AdvStopOutcome::TimedOut
+                    AdvStopOutcome::TimedOut(late_conn)
                 };
             }
         }
@@ -639,40 +656,70 @@ enum RecoveryOutcome<'d, P: PacketPool> {
     ResumeRadio,
 }
 
+enum RecoveryMode<'d, P: PacketPool> {
+    StopAdvertising {
+        stops_before: u32,
+        late_conn: Option<Connection<'d, P>>,
+    },
+    Shutdown,
+}
+
 /// Controlled recovery when advertising stop or radio shutdown times out with unresolved work.
 /// Distinguishes genuine HCI controller stalls (`RADIO_RECOVERY_TIMEOUT`, 3 s) from normal
 /// air-link supervision-timeout disconnects (`LINK_DISCONNECT_TIMEOUT`, 33 s) so a vanished peer
-/// never causes a spurious reboot. Keeps `BleConnector` alive until quiesced (or until the bulb
-/// wants to advertise again) and requests a clean restart without dropping the controller if the
-/// controller truly wedges.
+/// never causes a spurious reboot. `shutdown_link_since` persists across wake-window resumes so
+/// periodic 30 s wake windows cannot reset the 33 s deadline for a missing disconnect event.
+/// Keeps `BleConnector` alive until quiesced (or until the bulb wants to advertise again) and
+/// requests a clean restart without dropping the controller if the controller truly wedges.
 async fn recover_stalled_radio<'d, C: Controller, P: PacketPool, H: BoardHal>(
     peripheral: &mut Peripheral<'d, C, P>,
     hci: &HciState,
     app: &SharedApp<H>,
     adv_ctrl: &AdvertisingSignal,
-    stops_before: Option<u32>,
-    accept_late: bool,
+    mut mode: RecoveryMode<'d, P>,
+    shutdown_link_since: &mut Option<Instant>,
 ) -> RecoveryOutcome<'d, P> {
-    let link_deadline = Instant::now() + LINK_DISCONNECT_TIMEOUT;
     let mut hci_stall_deadline: Option<Instant> = None;
     let mut reboot_requested = false;
     loop {
         yield_now().await;
         while let Some(c) = peripheral.try_accept() {
-            if accept_late {
-                return RecoveryOutcome::Accepted(c);
+            match &mut mode {
+                RecoveryMode::StopAdvertising {
+                    late_conn: slot @ None,
+                    ..
+                } => *slot = Some(c),
+                _ => drop(c),
             }
-            drop(c);
         }
-        let done = if let Some(b) = stops_before {
-            hci.adv_stop_done(b)
-        } else {
-            hci.is_quiesced()
+        if !hci.has_pending_links() {
+            *shutdown_link_since = None;
+        }
+        let stops_before = match &mode {
+            RecoveryMode::StopAdvertising { stops_before, .. } => Some(*stops_before),
+            RecoveryMode::Shutdown => None,
+        };
+        let is_shutdown = matches!(mode, RecoveryMode::Shutdown);
+        let done = match stops_before {
+            Some(b) => hci.adv_stop_done(b),
+            None => hci.is_quiesced(),
         };
         if done {
-            return RecoveryOutcome::Quiesced;
+            return match mode {
+                RecoveryMode::StopAdvertising {
+                    late_conn: Some(c), ..
+                } => RecoveryOutcome::Accepted(c),
+                _ => RecoveryOutcome::Quiesced,
+            };
         }
-        let stalled = hci.has_hci_stall(stops_before) || hci.last_write_was_acl.get();
+        let link_deadline = if is_shutdown && hci.has_pending_links() {
+            let since = *shutdown_link_since.get_or_insert_with(Instant::now);
+            Some(since + LINK_DISCONNECT_TIMEOUT)
+        } else {
+            None
+        };
+        let stalled =
+            hci.has_hci_stall(stops_before) || (is_shutdown && hci.last_write_was_acl.get());
         if stalled {
             if hci_stall_deadline.is_none() {
                 hci_stall_deadline = Some(Instant::now() + RADIO_RECOVERY_TIMEOUT);
@@ -680,8 +727,12 @@ async fn recover_stalled_radio<'d, C: Controller, P: PacketPool, H: BoardHal>(
         } else {
             hci_stall_deadline = None;
             // If we are shutting down only because the bulb went idle, and it wakes up again while
-            // waiting out a vanished peer's supervision timeout, resume advertising immediately.
-            if !accept_late && app.lock().await.should_ble_advertise() {
+            // waiting out a vanished peer's supervision timeout, resume advertising immediately
+            // (preserving `shutdown_link_since` if the link has not disconnected yet).
+            if is_shutdown
+                && link_deadline.is_none_or(|d| Instant::now() < d)
+                && app.lock().await.should_ble_advertise()
+            {
                 return RecoveryOutcome::ResumeRadio;
             }
         }
@@ -689,11 +740,13 @@ async fn recover_stalled_radio<'d, C: Controller, P: PacketPool, H: BoardHal>(
             hci.hci_event.wait().await;
             continue;
         }
-        let next_deadline = match hci_stall_deadline {
-            Some(d) => d.min(link_deadline),
-            None => link_deadline,
+        let next_deadline = match (hci_stall_deadline, link_deadline) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => Instant::now() + RADIO_RECOVERY_TIMEOUT,
         };
-        if !accept_late {
+        if is_shutdown {
             match select3(
                 hci.hci_event.wait(),
                 adv_ctrl.wait(),
@@ -705,7 +758,8 @@ async fn recover_stalled_radio<'d, C: Controller, P: PacketPool, H: BoardHal>(
                 Either3::Third(()) => {
                     let still_stalled =
                         hci.has_hci_stall(stops_before) || hci.last_write_was_acl.get();
-                    if still_stalled || Instant::now() >= link_deadline {
+                    let link_expired = link_deadline.is_some_and(|d| Instant::now() >= d);
+                    if still_stalled || link_expired {
                         log::warn!(
                             "BLE controller wedged during shutdown; requesting controlled restart"
                         );
@@ -718,9 +772,7 @@ async fn recover_stalled_radio<'d, C: Controller, P: PacketPool, H: BoardHal>(
             match select(hci.hci_event.wait(), Timer::at(next_deadline)).await {
                 Either::First(()) => {}
                 Either::Second(()) => {
-                    let still_stalled =
-                        hci.has_hci_stall(stops_before) || hci.last_write_was_acl.get();
-                    if still_stalled || Instant::now() >= link_deadline {
+                    if hci.has_hci_stall(stops_before) {
                         log::warn!(
                             "BLE controller wedged stopping advertising; requesting controlled restart"
                         );
@@ -769,7 +821,11 @@ async fn run_radio<T, H>(
 
     let peripheral_fut = async {
         let adv_data = build_adv_data();
+        let mut shutdown_link_since: Option<Instant> = None;
         loop {
+            if !hci.has_pending_links() {
+                shutdown_link_since = None;
+            }
             // Serve a late connection that landed while advertising was stopping before either
             // shutting the radio down or starting a new advertiser.
             let conn = if let Some(c) = peripheral.try_accept() {
@@ -814,8 +870,15 @@ async fn run_radio<T, H>(
                     if wait_hci_quiesced(&mut peripheral, &hci, RADIO_SHUTDOWN_TIMEOUT).await {
                         break;
                     }
-                    match recover_stalled_radio(&mut peripheral, &hci, app, adv_ctrl, None, false)
-                        .await
+                    match recover_stalled_radio(
+                        &mut peripheral,
+                        &hci,
+                        app,
+                        adv_ctrl,
+                        RecoveryMode::Shutdown,
+                        &mut shutdown_link_since,
+                    )
+                    .await
                     {
                         RecoveryOutcome::ResumeRadio => continue,
                         RecoveryOutcome::Quiesced | RecoveryOutcome::Accepted(_) => break,
@@ -863,14 +926,17 @@ async fn run_radio<T, H>(
                         {
                             AdvStopOutcome::Accepted(c) => c,
                             AdvStopOutcome::Stopped => continue,
-                            AdvStopOutcome::TimedOut => {
+                            AdvStopOutcome::TimedOut(late_conn) => {
                                 match recover_stalled_radio(
                                     &mut peripheral,
                                     &hci,
                                     app,
                                     adv_ctrl,
-                                    Some(stops_before),
-                                    true,
+                                    RecoveryMode::StopAdvertising {
+                                        stops_before,
+                                        late_conn,
+                                    },
+                                    &mut shutdown_link_since,
                                 )
                                 .await
                                 {
