@@ -24,6 +24,9 @@ runs:
           nix-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{
           hashFiles('software/flake.lock', 'software/rust-toolchain.toml', 'software/Cargo.toml') }}-${{
           inputs.dependency-hash || hashFiles('software/Cargo.lock', 'software/crates/*/Cargo.toml', 'software/xtask/Cargo.toml') }}
+        # Pull requests restore main's caches but don't save their own, keeping total cache size
+        # under GitHub's 10 GB eviction limit.
+        save: ${{ github.ref == 'refs/heads/main' }}
     - name: Require the committed flake lock
       shell: bash
       working-directory: software

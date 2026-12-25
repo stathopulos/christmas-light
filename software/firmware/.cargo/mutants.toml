@@ -1,0 +1,12 @@
+# Mutation tests of the firmware logic. See docs/builds.md#mutation-tests.
+profile = "mutants"
+minimum_test_timeout = 60
+examine_globs = ["bulb-fw-core/src/**"]
+exclude_re = [
+    # Flags that never overlap, so both operators give the same byte.
+    'replace \| with \^',
+    # Defaults that no board uses.
+    "BoardHal::",
+]
+test_package = ["bulb-fw-core", "bulb-fw-sim"]
+additional_cargo_test_args = ["--lib", "--tests"]

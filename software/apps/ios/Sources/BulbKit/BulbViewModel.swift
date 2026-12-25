@@ -257,7 +257,7 @@ public final class BulbViewModel: ObservableObject {
                 selectedTab = .color
                 solidDraft = color
             }
-        case .builtin:
+        case .builtin, .unknown:
             selectedTab = .patterns
         case let .custom(.sequence(stops, len, transition, speed)):
             selectedTab = .custom
@@ -285,7 +285,7 @@ public final class BulbViewModel: ObservableObject {
             return true
         }
         switch state.mode {
-        case .solid, .builtin(.solid, _), .custom(.paint3x3(_, .static, _)): return false
+        case .solid, .builtin(.solid, _), .custom(.paint3x3(_, .static, _)), .unknown: return false
         default: return true
         }
     }
@@ -507,8 +507,9 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func updatePatternParams(_ params: PatternParams, debounced: Bool = true) {
+        // Without a pattern that this app knows, there is nothing to adjust.
+        guard let pattern = activeBuiltinPattern else { return }
         clearLocalFade()
-        let pattern = activeBuiltinPattern ?? .fire
         state.mode = .builtin(pattern: pattern, params: params)
         state.activePreset = nil
         state.power = true

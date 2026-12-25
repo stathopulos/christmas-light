@@ -10,7 +10,7 @@
 //! - `diag ...` machine-readable self-checks and bench automation
 //! - All shared `bulb_core::text_cmd` commands (when `alloc` is enabled)
 
-use bulb_core::hardware::MAX_POWER_LIMIT_MA;
+use bulb_core::hardware::{pins, MAX_POWER_LIMIT_MA};
 use bulb_core::{estimate_led_current_ma, index_to_designator, index_to_xy, Rgbw, LED_COUNT};
 
 use crate::hal::{
@@ -275,7 +275,13 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         );
         let _ = writeln!(
             out,
-            "PINS vbatt_adc=IO4 boost_en=IO6 led_data=IO7 button_sw1=IO9 usb_dm=IO18 usb_dp=IO19"
+            "PINS vbatt_adc=IO{} boost_en=IO{} led_data=IO{} button_sw1=IO{} usb_dm=IO{} usb_dp=IO{}",
+            pins::VBATT_ADC,
+            pins::BOOST_EN,
+            pins::LED_DATA,
+            pins::BUTTON_SW1,
+            pins::USB_DM,
+            pins::USB_DP
         );
         return true;
     }
@@ -824,5 +830,20 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use alloc::format;
+
+    use super::BuildId;
+
+    #[test]
+    fn build_id_formats_hex_or_none() {
+        assert_eq!(format!("{}", BuildId(None)), "none");
+        let id = [0xab; 32];
+        assert_eq!(format!("{}", BuildId(Some(&id))), "ab".repeat(32));
     }
 }

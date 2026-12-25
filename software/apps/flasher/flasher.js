@@ -35,7 +35,10 @@ async function readImage(bytes) {
     // esp_app_desc_t follows the image and segment headers.
     const version = new TextDecoder().decode(bytes.subarray(app + 48, app + 80)).split("\0")[0];
     // Start of the build ID, which `hw info` prints on the bulb.
-    const build = Array.from(bytes.subarray(app + 176, app + 182), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const rawId = bytes.subarray(app + 176, app + 208);
+    const build = rawId.some(Boolean)
+      ? Array.from(rawId.subarray(0, 6), (byte) => byte.toString(16).padStart(2, "0")).join("")
+      : "";
     const files = [
       { address: 0, data: bytes.slice(0, PARTITION_TABLE + FLASH_SECTOR) },
       { address: app, data: bytes.slice(app) },
@@ -123,8 +126,10 @@ if (!navigator.serial) {
     if (!response.ok) throw new Error(`firmware.bin: HTTP ${response.status}`);
     const image = await readImage(new Uint8Array(await response.arrayBuffer()));
     button.textContent = `Install version ${image.version}`;
-    $("build").querySelector("code").textContent = image.build;
-    $("build").hidden = false;
+    if (image.build) {
+      $("build").querySelector("code").textContent = image.build;
+      $("build").hidden = false;
+    }
     button.onclick = () => install(image);
     button.disabled = false;
   } catch (err) {

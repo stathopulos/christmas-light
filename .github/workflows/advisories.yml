@@ -1,0 +1,36 @@
+name: Dependency advisories
+
+on:
+  schedule:
+    # Mondays. GitHub notifies whoever last changed the cron schedule or re-enabled the workflow,
+    # depending on their Actions notification settings.
+    - cron: '23 14 * * 1'
+  push:
+    branches: [main]
+    paths: &dependency-paths
+      - 'software/**/Cargo.lock'
+      - 'software/**/package-lock.json'
+      - 'software/osv-scanner.toml'
+      - '.github/workflows/advisories.yml'
+  pull_request:
+    branches: [main]
+    # New advisories are published at any time. Leave pull requests that don't change dependencies alone.
+    paths: *dependency-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: software
+
+jobs:
+  scan:
+    name: Known vulnerabilities in Cargo and npm packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-nix
+      - name: Look up every locked package in the OSV database
+        run: nix run --inputs-from . nixpkgs#osv-scanner -- scan source --recursive --config osv-scanner.toml .

@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bulb_core::hardware::pins;
 use bulb_core::{Rgbw, LED_COUNT};
 use bulb_fw_core::decode_and_verify_spi_waveform;
 
@@ -42,6 +43,8 @@ const STOP_LIMIT: u32 = 100_000;
 /// Longest wait for the next stop. The firmware normally uses a modelled register in every LED
 /// frame, 60 times a second. Once the watchdog is on, a hang ends in a reset well before this.
 const QUIET_LIMIT: Duration = Duration::from_secs(90);
+/// Overall wall-clock cap so a standby or slow-tick regression cannot hang CI for hours.
+const TOTAL_LIMIT: Duration = Duration::from_secs(180);
 /// The panic handler never pauses for this long, and loops forever after its backtrace.
 const PANIC_PAUSE: Duration = Duration::from_secs(2);
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
@@ -79,8 +82,8 @@ const UNMODELLED: [Range<u32>; 5] = [
 const GPIO_OUT: u32 = GPIO + 0x04;
 const GPIO_ENABLE: u32 = GPIO + 0x20;
 const GPIO_IN: u32 = GPIO + 0x3C;
-const BOOST_PIN: u32 = 1 << 6;
-const BUTTON_PIN: u32 = 1 << 9;
+const BOOST_PIN: u32 = 1 << pins::BOOST_EN;
+const BUTTON_PIN: u32 = 1 << pins::BUTTON_SW1;
 
 const SPI_COMMAND: u32 = SPI2;
 const SPI_UPDATE: u32 = 1 << 23;
@@ -106,7 +109,7 @@ const ADC_INTERRUPTS: u32 = ADC + 0x44;
 /// ADC1 is selected, and the conversion starts.
 const ADC1_START: u32 = 1 << 31 | 1 << 29;
 const ADC1_DONE: u32 = 1 << 31;
-const BATTERY_CHANNEL: u32 = 4;
+const BATTERY_CHANNEL: u32 = pins::VBATT_ADC as u32;
 /// A cell at 4 V behind the divider, with the calibration in QEMU's eFuses.
 const BATTERY_CODE: u32 = 2_950;
 
@@ -247,7 +250,11 @@ impl Board {
         // Zeros hold the data line low while the LED supply starts or stops.
         if data.iter().any(|&byte| byte != 0) {
             let clock = self.read(SPI_CLOCK);
-            let divider = ((clock >> 18 & 0xF) + 1) * ((clock >> 12 & 0x3F) + 1);
+            let divider = if clock >> 31 != 0 {
+                1
+            } else {
+                ((clock >> 18 & 0xF) + 1) * ((clock >> 12 & 0x3F) + 1)
+            };
             let sent = decode_and_verify_spi_waveform(&data, APB_HZ / divider)
                 .map_err(|err| format!("the LEDs would reject a frame: {err:?}"))?;
             let lit = self.boost_on() && sent.leds != [Rgbw::BLACK; LED_COUNT];
@@ -498,20 +505,22 @@ impl Emulator {
     fn receive(&mut self, limit: Duration) -> Result<Option<String>, String> {
         let deadline = Instant::now() + limit;
         loop {
-            let position = |byte| self.received.iter().position(|&b| b == byte);
-            if let (Some(start), Some(end)) = (position(b'$'), position(b'#')) {
-                if self.received.len() >= end + 3 {
-                    let packet = String::from_utf8_lossy(&self.received[start + 1..end]);
-                    let packet = packet.into_owned();
-                    self.received.drain(..end + 3);
-                    if self.unconfirmed == 0 {
-                        return Ok(Some(packet));
+            if let Some(start) = self.received.iter().position(|&b| b == b'$') {
+                if let Some(rel_end) = self.received[start + 1..].iter().position(|&b| b == b'#') {
+                    let end = start + 1 + rel_end;
+                    if self.received.len() >= end + 3 {
+                        let packet = String::from_utf8_lossy(&self.received[start + 1..end]);
+                        let packet = packet.into_owned();
+                        self.received.drain(..end + 3);
+                        if self.unconfirmed == 0 {
+                            return Ok(Some(packet));
+                        }
+                        self.unconfirmed -= 1;
+                        if packet != "OK" {
+                            return Err(format!("QEMU refused a command: {packet:?}"));
+                        }
+                        continue;
                     }
-                    self.unconfirmed -= 1;
-                    if packet != "OK" {
-                        return Err(format!("QEMU refused a command: {packet:?}"));
-                    }
-                    continue;
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -539,6 +548,13 @@ impl Emulator {
     fn registers(&mut self) -> Result<Registers, String> {
         let bytes = parse_hex(&self.request("g")?)?;
         let mut registers = [0; 33];
+        if bytes.len() < registers.len() * 4 {
+            return Err(format!(
+                "QEMU returned {} register bytes, expected at least {}",
+                bytes.len(),
+                registers.len() * 4
+            ));
+        }
         for (register, word) in registers.iter_mut().zip(bytes.as_chunks().0) {
             *register = u32::from_le_bytes(*word);
         }
@@ -712,6 +728,7 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
     let mut board = Board::new();
     let mut last_read = None;
     let mut stops = 0;
+    let overall_deadline = Instant::now() + TOTAL_LIMIT;
     let (problem, registers) = loop {
         if board.running() {
             break (None, [0; 33]);
@@ -720,19 +737,35 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
             let problem = format!("it was not up and running after {stops} register accesses");
             break (Some(problem), qemu.registers()?);
         }
+        let remaining = overall_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let problem = format!(
+                "it did not reach the main loop within {} s",
+                TOTAL_LIMIT.as_secs()
+            );
+            break (Some(problem), qemu.registers()?);
+        }
         stops += 1;
         qemu.send("c")?;
-        let limit = if board.panicked() {
+        let step_limit = if board.panicked() {
             PANIC_PAUSE
         } else {
             QUIET_LIMIT
         };
+        let limit = step_limit.min(remaining);
         let Some(stop) = qemu.receive(limit)? else {
             // Only ever interrupt QEMU to give up. If the firmware reaches a watched register at
             // the same moment, QEMU 9.2 aborts when it is told to go on.
             qemu.write(&[0x03])?;
             qemu.receive(REPLY_LIMIT)?.ok_or("QEMU did not stop")?;
-            let problem = format!("it hung for {} s", QUIET_LIMIT.as_secs());
+            let problem = if Instant::now() >= overall_deadline {
+                format!(
+                    "it did not reach the main loop within {} s",
+                    TOTAL_LIMIT.as_secs()
+                )
+            } else {
+                format!("it hung for {} s", step_limit.as_secs())
+            };
             break (Some(problem), qemu.registers()?);
         };
         let registers = qemu.registers()?;

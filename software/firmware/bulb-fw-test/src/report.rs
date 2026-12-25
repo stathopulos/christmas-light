@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Outcome of one individual test check.
@@ -47,7 +47,7 @@ impl TestReport {
             suite: suite.into(),
             target: target.into(),
             build_id: None,
-            timestamp_utc: Utc::now().to_rfc3339(),
+            timestamp_utc: Timestamp::now().to_string(),
             passed: failed_cases == 0,
             total_cases,
             passed_cases,

@@ -46,10 +46,11 @@ jobs:
         with:
           dependency-hash: >-
             ${{ hashFiles('software/Cargo.lock', 'software/crates/*/Cargo.toml', 'software/xtask/Cargo.toml',
-            'software/firmware/**/Cargo.toml', 'software/firmware/**/Cargo.lock', 'software/nix/esp-qemu.nix', 'software/nix/flasher.nix') }}
+            'software/firmware/**/Cargo.toml', 'software/firmware/**/Cargo.lock', 'software/nix/esp-qemu.nix',
+            'software/nix/flasher.nix', 'software/nix/flasher/package-lock.json') }}
       - name: Check the WASM target and build the site
         run: |
-          nix build -L --no-link .#checks.x86_64-linux.web .#smoke-web .#esp-qemu .#verify-firmware
+          nix build -L --no-link .#checks.x86_64-linux.web .#checks.x86_64-linux.firmware .#smoke-web .#esp-qemu .#verify-firmware
           nix build -L .#site
           cp -R --no-preserve=mode result/. "$RUNNER_TEMP/web"
       - name: Audit and boot the firmware that the installer offers
@@ -65,7 +66,7 @@ jobs:
           qemu=$(nix path-info .#esp-qemu)
           nix run -L .#smoke-web -- "$RUNNER_TEMP/web" "$qemu/bin/qemu-system-riscv32"
       - id: tested
-        run: echo "firmware=$(sha256sum < "$RUNNER_TEMP/web/flash/firmware.bin")" >> "$GITHUB_OUTPUT"
+        run: echo "firmware=$(sha256sum < "$RUNNER_TEMP/web/flash/firmware.bin" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bulb-web
@@ -95,15 +96,17 @@ jobs:
       - name: Check that the site serves the firmware that was tested
         working-directory: ${{ runner.temp }}
         env:
-          URL: ${{ steps.deployment.outputs.page_url }}flash/firmware.bin
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
           TESTED: ${{ needs.build.outputs.firmware }}
         run: |
           # The CDN can keep the previous file for 10 minutes, whatever the query string.
+          url="${PAGE_URL%/}/flash/firmware.bin"
           for _ in {1..45}; do
-            live=$(curl -fsS --max-time 60 "$URL" | sha256sum)
-            echo "$live"
-            if [[ "$live" == "$TESTED" ]]; then exit; fi
+            if live=$(curl -fsS --max-time 60 "$url" | sha256sum | cut -d ' ' -f 1); then
+              echo "$live"
+              if [[ "$live" == "$TESTED" ]]; then exit 0; fi
+            fi
             sleep 20
           done
-          echo "::error::$URL is not the firmware that was tested"
+          echo "::error::$url is not the firmware that was tested"
           exit 1

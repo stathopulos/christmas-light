@@ -1,32 +1,38 @@
 # The browser installer, its pinned libraries and the firmware it writes.
 {
+  lib,
   runCommand,
   fetchurl,
   firmware,
 }:
 let
+  # The versions and hashes are in npm's own lockfile so that vulnerability scanners can read them.
+  inherit (lib.importJSON ./flasher/package-lock.json) packages;
   npm =
-    name: version: hash:
+    name:
+    let
+      package = packages."node_modules/${name}";
+    in
     fetchurl {
-      url = "https://registry.npmjs.org/${name}/-/${name}-${version}.tgz";
-      inherit hash;
+      url = package.resolved;
+      hash = package.integrity;
     };
-  esptool =
-    npm "esptool-js" "0.7.1"
-      "sha512-vw1isT5ROHgpRmMG3y6B81dceeZ7O1WhF1x05qFbAlH8N0N/pOQqODzJLA+36lCbOXCw06iA4CWctyrQQ7VeSA==";
-  md5 =
-    npm "js-md5" "0.11.0"
-      "sha512-/H/cS7fFxJvOy/oIlkEdfWBOxggi8MQ24rZWUFCOfNYV0Y5E3hepUacQ0kbpdmsItul7l9gfiHa04hZnZR+osA==";
-  # Bundled into esptool-js, which leaves out its licenses.
-  pako =
-    npm "pako" "2.1.0"
-      "sha512-w+eufiZ1WuJYgPXbV/PO3NCMEc3xqylkKHzp8bxp1uW4qaSNQUkwmLLEc3kKsfz8lpV1F8Ht3U1Cm+9Srog2ug==";
+  esptool = npm "esptool-js";
+  md5 = npm "js-md5";
+  # Bundled into esptool-js, which leaves out its licenses. Updating pako alone only updates
+  # LICENSES.txt; upgrade esptool-js so its bundle ships the same version.
+  pako = npm "pako";
+  pakoVersion = packages."node_modules/pako".version;
 in
 runCommand "bulb-flasher" { } ''
   mkdir -p "$out" esptool md5 pako
   tar -xzf ${esptool} -C esptool --strip-components=1
   tar -xzf ${md5} -C md5 --strip-components=1
   tar -xzf ${pako} -C pako --strip-components=1
+  grep -Fq "/*! pako ${pakoVersion} " esptool/bundle.js || {
+    echo "esptool/bundle.js does not bundle pako ${pakoVersion}; update esptool-js alongside pako" >&2
+    exit 1
+  }
   cp ${../apps/flasher}/* "$out/"
   cp ${../crates/bulb-web/icon.svg} "$out/icon.svg"
   cp esptool/bundle.js "$out/esptool.js"

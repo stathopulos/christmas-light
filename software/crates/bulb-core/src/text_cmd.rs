@@ -332,6 +332,7 @@ pub fn format_mode_brief(mode: &LightMode) -> String {
                 format!("custom:paint3x3({},spd={})", motion.slug(), speed)
             }
         },
+        LightMode::Unknown => "newer pattern".to_string(),
     }
 }
 

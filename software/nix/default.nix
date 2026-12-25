@@ -121,6 +121,7 @@ in
       }
     );
     web-bundle = web;
+    inherit (firmware) pcb;
   }
   // lib.optionalAttrs canonical {
     inherit site;
@@ -135,6 +136,7 @@ in
         pkgs.pkg-config
         pkgs.cargo-nextest
         pkgs.cargo-llvm-cov
+        pkgs.cargo-mutants
       ];
       buildInputs = bluetooth;
     };

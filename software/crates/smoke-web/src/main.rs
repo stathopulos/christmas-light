@@ -1,8 +1,15 @@
 //! Validate a built bundle and load it in a real browser.
 use axum::{
+    body::Bytes,
+    extract::{self, State},
+    http::StatusCode,
     response::Html,
     routing::{get, post},
     Router,
+};
+use bulb_core::{
+    text_cmd::execute_text_on_sim, VirtualBulb, CHAR_COMMAND_UUID, CHAR_FRAME_UUID,
+    CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, MAX_PACKET_LEN, SERVICE_UUID,
 };
 use std::{
     env,
@@ -11,6 +18,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{net::TcpListener, process::Command, sync::mpsc, time::timeout};
@@ -37,6 +45,7 @@ async fn main() -> Result {
         check_size(&installer, "firmware.bin", MAX_INSTALLER_BYTES)?;
     }
     controls(&dist).await?;
+    bluetooth(&dist).await?;
     if let Some(qemu) = args.next() {
         install(&installer, &qemu).await?;
     }
@@ -77,30 +86,67 @@ async fn controls(dist: &Path) -> Result {
     if fs::metadata(dist.join("icon.svg"))?.len() == 0 {
         return Err("empty icon.svg".into());
     }
-    // Register before Trunk's deferred module runs.
-    let url = serve(dist, include_str!("controls.js"), Router::new()).await?;
-    let profile = tempfile::tempdir()?;
-    let mut cmd = chrome(profile.path());
-    cmd.args([
-        "--window-size=1280,860",
-        "--virtual-time-budget=5000",
-        "--dump-dom",
-        &url,
-    ]);
-    let output = timeout(Duration::from_secs(60), cmd.output()).await??;
-    let dom = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success()
-        || !dom.contains(r#"<canvas id="bulb-canvas""#)
-        || !dom.contains(r#"data-smoke="passed""#)
-    {
-        return Err(format!(
-            "Chrome failed to exercise the bulb controls ({})\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+    // This runs after the listener in controls.js. An error in there is in the browser log.
+    let script = concat!(
+        include_str!("controls.js"),
+        r#"window.addEventListener("TrunkApplicationStarted", () =>
+            fetch("/result", { method: "POST", body: document.body.dataset.smoke ?? "failed" }));"#
+    );
+    let result = run_page(dist, script, Router::new(), Duration::from_secs(60)).await;
+    match result?.as_deref() {
+        Some("passed") => Ok(()),
+        other => Err(format!("the bulb controls: {}", other.unwrap_or_default()).into()),
     }
-    Ok(())
+}
+
+type Bulb = State<Arc<Mutex<VirtualBulb>>>;
+
+/// Control a bulb over Web Bluetooth. The page gets a fake radio that passes every read and
+/// write to a simulated bulb here, which answers with the code the firmware uses.
+async fn bluetooth(dist: &Path) -> Result {
+    async fn read(
+        State(bulb): Bulb,
+        extract::Path(name): extract::Path<String>,
+    ) -> std::result::Result<Vec<u8>, StatusCode> {
+        let bulb = bulb.lock().unwrap();
+        let mut packet = vec![0; MAX_PACKET_LEN];
+        let len = match name.as_str() {
+            "state" => bulb.read_state_gatt(&mut packet),
+            "telemetry" => bulb.read_telemetry_gatt(&mut packet),
+            "frame" => bulb.read_frame_gatt(&mut packet),
+            _ => return Err(StatusCode::NOT_FOUND),
+        };
+        packet.truncate(len.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+        Ok(packet)
+    }
+    async fn write(State(bulb): Bulb, packet: Bytes) -> StatusCode {
+        match bulb.lock().unwrap().handle_gatt_write(&packet) {
+            Ok(_) => StatusCode::OK,
+            Err(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+    async fn console(State(bulb): Bulb, line: String) -> std::result::Result<String, String> {
+        let reply = execute_text_on_sim(&mut bulb.lock().unwrap(), &line)?;
+        serde_json::to_string(&reply).map_err(|err| err.to_string())
+    }
+    let routes = Router::new()
+        .route("/gatt/command", post(write))
+        .route("/gatt/{name}", get(read))
+        .route("/console", post(console))
+        .with_state(Arc::new(Mutex::new(VirtualBulb::new("Mantel"))));
+    let uuids = serde_json::json!({
+        "service": SERVICE_UUID,
+        "command": CHAR_COMMAND_UUID,
+        "state": CHAR_STATE_UUID,
+        "telemetry": CHAR_TELEMETRY_UUID,
+        "frame": CHAR_FRAME_UUID,
+    });
+    let script = format!("const GATT = {uuids};{}", include_str!("bluetooth.js"));
+    let result = run_page(dist, &script, routes, Duration::from_secs(60)).await;
+    match result?.as_deref() {
+        Some("passed") => Ok(()),
+        other => Err(format!("Web Bluetooth: {}", other.unwrap_or_default()).into()),
+    }
 }
 
 /// Install the bundled firmware through the page onto an emulated ESP32-C3 running its real ROM.
@@ -142,19 +188,11 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     })
     .await?;
 
-    let (send, mut result) = mpsc::unbounded_channel::<String>();
-    let results = post(move |body: String| async move { drop(send.send(body)) });
     let script = format!(
         "const SERIAL_URL = \"ws://{serial}\";{}",
         include_str!("install.js")
     );
-    let url = serve(dist, &script, Router::new().route("/result", results)).await?;
-    let mut browser = chrome(dir.path())
-        .args(["--remote-debugging-port=0", &url])
-        .stdout(Stdio::null())
-        .spawn()?;
-    let result = timeout(Duration::from_secs(180), result.recv()).await;
-    browser.kill().await?;
+    let result = run_page(dist, &script, Router::new(), Duration::from_secs(180)).await;
     chip.kill().await?;
     let result = result?.unwrap_or_default();
     let Some(shown) = result.strip_prefix("installed ") else {
@@ -183,9 +221,48 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     Ok(())
 }
 
+/// Load a bundle with a test script and wait for the script to post its result.
+async fn run_page(
+    dist: &Path,
+    script: &str,
+    routes: Router,
+    limit: Duration,
+) -> Result<Option<String>> {
+    let (send, mut result) = mpsc::unbounded_channel::<String>();
+    let results = post(move |body: String| async move { drop(send.send(body)) });
+    let url = serve(dist, script, routes.route("/result", results)).await?;
+    let profile = tempfile::tempdir()?;
+    let mut browser = Command::new(env::var_os("CHROME").unwrap_or_else(|| "google-chrome".into()))
+        .kill_on_drop(true)
+        .stdout(Stdio::null())
+        .arg(format!("--user-data-dir={}", profile.path().display()))
+        .args([
+            "--headless",
+            "--enable-logging=stderr",
+            "--use-mock-keychain",
+            "--window-size=1280,860",
+            "--remote-debugging-port=0",
+            &url,
+        ])
+        .spawn()?;
+    let outcome: std::result::Result<Result<Option<String>>, _> = timeout(limit, async {
+        tokio::select! {
+            msg = result.recv() => Ok(msg),
+            status = browser.wait() => Err(format!(
+                "browser exited before reporting a result: {}",
+                status?
+            ).into()),
+        }
+    })
+    .await;
+    let _ = browser.kill().await;
+    outcome?
+}
+
 /// Serve a bundle with a test script added to its page. Leave the bundle itself untouched.
 async fn serve(dist: &Path, script: &str, routes: Router) -> Result<String> {
     let index = dist.join("index.html");
+    // The script registers before Trunk's deferred module runs.
     let mut page =
         fs::read_to_string(&index).map_err(|err| format!("{}: {err}", index.display()))?;
     page.push_str(&format!("<script>{script}</script>"));
@@ -196,16 +273,4 @@ async fn serve(dist: &Path, script: &str, routes: Router) -> Result<String> {
     let url = format!("http://{}/", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });
     Ok(url)
-}
-
-fn chrome(profile: &Path) -> Command {
-    let mut cmd = Command::new(env::var_os("CHROME").unwrap_or_else(|| "google-chrome".into()));
-    cmd.kill_on_drop(true)
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .args([
-            "--headless",
-            "--enable-logging=stderr",
-            "--use-mock-keychain",
-        ]);
-    cmd
 }
