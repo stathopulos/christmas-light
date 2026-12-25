@@ -253,7 +253,7 @@
       click("btn-timer");
       await drag("sl-fade", [100, 200, 300, 400, 500], state => state.sleep.fade_out_secs);
       click("btn-settings");
-      await drag("sl-power-cap", [440, 430, 420, 410, 400], state => state.power_limit_ma);
+      await drag("sl-power-cap", [340, 330, 320, 310, 300], state => state.power_limit_ma);
       document.querySelector("dialog[open]").close();
     },
 
