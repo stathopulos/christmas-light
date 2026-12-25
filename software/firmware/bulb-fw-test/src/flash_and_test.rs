@@ -144,14 +144,14 @@ pub async fn run_flash_and_test(
             Some(&opts.report_dir.join(format!("usb-test-{stamp}.md"))),
         )?;
         all_passed &= usb_report.passed;
-        if !usb_identity_confirmed(&usb_report, expected_build.as_deref()) {
+        if !usb_identity_confirmed(Some(&usb_report), expected_build.as_deref()) {
             return Ok(false);
         }
     } else {
         println!(
             "warn: no ESP32-C3 USB Serial/JTAG port auto-detected; run `bulb-fw-test ports` and `bulb-fw-test usb --port <PORT>`"
         );
-        all_passed = false;
+        return Ok(false);
     }
 
     if opts.run_ble {
@@ -172,9 +172,12 @@ pub async fn run_flash_and_test(
 }
 
 fn usb_identity_confirmed(
-    report: &crate::report::TestReport,
+    report: Option<&crate::report::TestReport>,
     expected_build: Option<&str>,
 ) -> bool {
+    let Some(report) = report else {
+        return false;
+    };
     report.identity_verified
         && (expected_build.is_none() || report.build_id.as_deref() == expected_build)
 }
@@ -269,14 +272,20 @@ mod tests {
     #[test]
     fn ble_is_blocked_when_usb_identity_was_not_verified() {
         let id = "a".repeat(64);
+        assert!(!usb_identity_confirmed(None, Some(&id)));
+        assert!(!usb_identity_confirmed(None, None));
+
         let unverified = crate::report::TestReport::from_cases("usb", "/dev/tty", vec![])
             .with_build_id(Some(id.clone()));
-        assert!(!usb_identity_confirmed(&unverified, Some(&id)));
-        assert!(!usb_identity_confirmed(&unverified, None));
+        assert!(!usb_identity_confirmed(Some(&unverified), Some(&id)));
+        assert!(!usb_identity_confirmed(Some(&unverified), None));
 
         let verified = unverified.with_identity_verified(true);
-        assert!(usb_identity_confirmed(&verified, Some(&id)));
-        assert!(usb_identity_confirmed(&verified, None));
-        assert!(!usb_identity_confirmed(&verified, Some(&"b".repeat(64))));
+        assert!(usb_identity_confirmed(Some(&verified), Some(&id)));
+        assert!(usb_identity_confirmed(Some(&verified), None));
+        assert!(!usb_identity_confirmed(
+            Some(&verified),
+            Some(&"b".repeat(64))
+        ));
     }
 }
