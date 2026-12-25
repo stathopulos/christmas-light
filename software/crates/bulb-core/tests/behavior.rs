@@ -172,8 +172,11 @@ proptest! {
                 let mut damaged = buf;
                 damaged[at] = value;
                 if let Ok(read) = decode_state(&damaged[..n]) {
-                    let len = encode_state(&read, &mut again).unwrap();
-                    prop_assert_eq!(decode_state(&again[..len]), Ok(read));
+                    match encode_state(&read, &mut again) {
+                        Ok(len) => prop_assert_eq!(decode_state(&again[..len]), Ok(read)),
+                        // An app can show a pattern that it doesn't know, but not send it back.
+                        Err(_) => prop_assert_eq!(read.mode, LightMode::Unknown),
+                    }
                 }
             }
         }

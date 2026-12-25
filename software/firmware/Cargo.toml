@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "bulb-fw-core",
+    "bulb-fw-pcb",
     "bulb-fw-sim",
     "bulb-fw-test",
 ]
@@ -21,7 +22,7 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-chrono = { version = "0.4", features = ["clock"] }
+jiff = "1"
 serialport = "4"
 addr2line = { version = "0.27", default-features = false, features = ["rustc-demangle"] }
 object = { version = "0.40", default-features = false, features = ["elf", "read_core"] }

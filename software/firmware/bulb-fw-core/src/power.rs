@@ -188,10 +188,33 @@ pub fn select_sleep_mode(
     }
 
     // Rev A: SW1 is on GPIO9 (non-RTC pad), so only Light Sleep notices the button. Waking from Deep
-    // Sleep is also a restart, which can flash the LEDs.
+    // Sleep is also a restart, which can flash the LEDs. Report the effective 10-minute standby cap.
+    let next = compute_next_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms);
+    let max_ms = crate::standby::MAX_WAKE_INTERVAL_MS;
     SleepMode::Light {
-        wake_after_ms: compute_next_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms),
+        wake_after_ms: Some(next.map_or(max_ms, |ms| ms.min(max_ms))),
     }
+}
+
+/// Compute the RTC timer wake interval (ms) until the next enabled daily schedule `on_minute`.
+pub fn compute_schedule_wake_ms(
+    cfg: &SleepConfig,
+    clock_synced: bool,
+    local_minute_of_day: u16,
+    sub_minute_ms: u16,
+) -> Option<u64> {
+    if !(clock_synced && cfg.schedule.enabled) {
+        return None;
+    }
+    let now = local_minute_of_day % 1440;
+    let target = cfg.schedule.on_minute % 1440;
+    let delta_mins = if target > now {
+        (target - now) as u64
+    } else {
+        (1440 - now + target) as u64
+    };
+    let sub_ms = (sub_minute_ms as u64) % 60_000;
+    Some((delta_mins * 60_000).saturating_sub(sub_ms))
 }
 
 /// Compute the earliest RTC timer wake interval (ms) from daily schedule + periodic BLE wake window.
@@ -201,30 +224,13 @@ pub fn compute_next_wake_ms(
     local_minute_of_day: u16,
     sub_minute_ms: u16,
 ) -> Option<u64> {
-    let mut earliest: Option<u64> = None;
-
-    if cfg.ble_wake_interval_secs > 0 {
-        let ms = (cfg.ble_wake_interval_secs as u64) * 1000;
-        earliest = Some(ms);
+    let ble_ms =
+        (cfg.ble_wake_interval_secs > 0).then(|| u64::from(cfg.ble_wake_interval_secs) * 1000);
+    let sched_ms = compute_schedule_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms);
+    match (ble_ms, sched_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
-
-    if clock_synced && cfg.schedule.enabled {
-        let now = local_minute_of_day % 1440;
-        let target = cfg.schedule.on_minute % 1440;
-        let delta_mins = if target > now {
-            (target - now) as u64
-        } else {
-            (1440 - now + target) as u64
-        };
-        let sub_ms = (sub_minute_ms as u64) % 60_000;
-        let sched_ms = (delta_mins * 60_000).saturating_sub(sub_ms);
-        earliest = Some(match earliest {
-            Some(cur) => cur.min(sched_ms),
-            None => sched_ms,
-        });
-    }
-
-    earliest
 }
 
 #[cfg(test)]
@@ -278,7 +284,7 @@ mod tests {
             }
         ));
 
-        // Schedule wake wraps cleanly across midnight
+        // Schedule wake wraps cleanly across midnight, while Light Sleep reports the 10-minute cap.
         cfg.wake_on_button = false;
         cfg.ble_wake_interval_secs = 0;
         cfg.schedule = DailySchedule {
@@ -286,13 +292,26 @@ mod tests {
             on_minute: 7 * 60, // 07:00
             off_minute: 23 * 60,
         };
+        assert_eq!(
+            compute_next_wake_ms(&cfg, true, 23 * 60 + 30, 0),
+            Some((7 * 60 + 30) * 60_000)
+        );
         let mode_sched = select_sleep_mode(&cfg, true, 23 * 60 + 30, 0, false);
         assert_eq!(
             mode_sched,
             SleepMode::Light {
-                wake_after_ms: Some((7 * 60 + 30) * 60_000),
+                wake_after_ms: Some(crate::standby::MAX_WAKE_INTERVAL_MS),
             }
         );
+        // Without a schedule or BLE wake interval, Light Sleep still caps at 10 minutes.
+        cfg.schedule.enabled = false;
+        assert_eq!(
+            select_sleep_mode(&cfg, false, 0, 0, false),
+            SleepMode::Light {
+                wake_after_ms: Some(crate::standby::MAX_WAKE_INTERVAL_MS),
+            }
+        );
+        cfg.schedule.enabled = true;
 
         // Sub-minute remainder is subtracted so sleeping at 16:59:55 for 17:00 wakes in 5 s.
         cfg.schedule.on_minute = 17 * 60;

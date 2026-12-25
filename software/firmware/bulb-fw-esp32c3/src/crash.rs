@@ -18,11 +18,13 @@ use bulb_fw_core::crash::{crate_path, walk_stack, CrashText, PressWatch, RESTART
 use bulb_fw_core::{CrashKind, CrashRecord, ResetReason, CRASH_RECORD_BYTES};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::interrupt::{InterruptConfigurable, InterruptHandler, Priority};
-use esp_hal::peripherals::{GPIO, GPIO6, GPIO9, TIMG1};
+use esp_hal::peripherals::{GPIO, TIMG1};
 use esp_hal::time::Duration;
 use esp_hal::timer::systimer::{SystemTimer, Unit};
 use esp_hal::timer::timg::{MwdtStage, MwdtStageAction, Wdt};
 use esp_rtos::CurrentThreadHandle;
+
+use crate::pads::Io;
 
 /// The main loop feeds the watchdog at about 60 Hz. After this long it counts as hung.
 pub const HANG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -159,8 +161,9 @@ struct Cause<'a> {
 
 /// Turn interrupts off and go on in [`record_and_restart`] on its own stack.
 fn crash(cause: &Cause) -> ! {
-    // SAFETY: Never returns, so nothing misses the old stack. `cause` and what it points to stay
-    // intact on it. If this is a second crash, it only takes the stack from the first.
+    // SAFETY: Never returns, so nothing misses the old stack. On the first crash, `cause` and
+    // what it points to stay intact on the pre-crash stack. On a second crash, `record_and_restart`
+    // sees `CRASHING != 0` and never dereferences `cause` (which may live on `STACK`).
     unsafe {
         asm!(
             "csrci mstatus, 8",
@@ -168,7 +171,7 @@ fn crash(cause: &Cause) -> ! {
             "call {handler}",
             stack = in(reg) addr_of!(STACK).wrapping_add(1),
             handler = sym record_and_restart,
-            in("a0") cause,
+            in("a0") addr_of!(*cause),
             options(noreturn),
         )
     }
@@ -218,7 +221,7 @@ impl Write for FirstLine<'_> {
     }
 }
 
-extern "C" fn record_and_restart(cause: &Cause) -> ! {
+extern "C" fn record_and_restart(cause: *const Cause) -> ! {
     // SAFETY: Clears one output bit. No other code runs until the reset.
     GPIO::regs()
         .out_w1tc()
@@ -226,10 +229,16 @@ extern "C" fn record_and_restart(cause: &Cause) -> ! {
 
     if get(CRASHING) == 0 {
         set(CRASHING, 1);
+        // SAFETY: First crash, so `cause` lives on the pre-crash stack and is never aliased by
+        // `STACK`.
+        let cause = unsafe { &*cause };
         let kind = cause.kind;
         let now = clock_ms();
-        let mut record = CrashRecord::new(kind, now - get(BOOTED_AT), build_id());
-        record.follow(get(CRASHES_BEFORE) as u8, now - get(STARTED_AT));
+        let mut record = CrashRecord::new(kind, now.saturating_sub(get(BOOTED_AT)), build_id());
+        record.follow(
+            get(CRASHES_BEFORE) as u8,
+            now.saturating_sub(get(STARTED_AT)),
+        );
         let _ = record.text.write_str("(saving the rest crashed too)");
         store(&record.encode());
 
@@ -259,6 +268,11 @@ extern "C" fn record_and_restart(cause: &Cause) -> ! {
             CrashKind::Panic | CrashKind::Hang => write!(record.text, "{message}"),
         };
         store(&record.encode());
+    }
+    // Wait for the 5 V rail to discharge even after a second crash during recording, while
+    // guarding against a fault inside the delay itself.
+    if get(CRASHING) < 2 {
+        set(CRASHING, 2);
         esp_hal::rom::ets_delay_us(LEDS_OFF_US);
     }
     // `esp_hal::system::software_reset` takes a lock first.
@@ -319,11 +333,16 @@ pub fn wait_after_repeated_crashes() {
         esp_println::println!("waiting {secs} s before the next try, or until SW1 is pressed");
         // SAFETY: The board takes both pins over later. A reset leaves `IO6` with a pull-up that is
         // stronger than the pull-down on the board, which would turn the LED power on.
-        let (led_power, sw1) = unsafe { (GPIO6::steal(), GPIO9::steal()) };
+        let (led_power, sw1) = unsafe {
+            (
+                Io::<{ pins::BOOST_EN }>::steal(),
+                Io::<{ pins::BUTTON_SW1 }>::steal(),
+            )
+        };
         let _off = Output::new(led_power, Level::Low, OutputConfig::default());
         let sw1 = Input::new(sw1, InputConfig::default().with_pull(Pull::Up));
         let mut press = PressWatch::default();
-        let end = clock_ms() + u64::from(secs) * 1_000;
+        let end = clock_ms().saturating_add(u64::from(secs) * 1_000);
         while clock_ms() < end && !press.poll(sw1.is_low()) {
             CurrentThreadHandle::get().delay(BUTTON_POLL);
         }
@@ -345,7 +364,7 @@ pub fn arm_watchdog(wdt: &mut Wdt<TIMG1<'_>>) {
 
 /// Remember when the main loop last ran, in case the watchdog cannot save a record.
 pub fn note_fed() {
-    let secs = ((clock_ms() - get(STARTED_AT)) / 1_000) as u32;
+    let secs = (clock_ms().saturating_sub(get(STARTED_AT)) / 1_000) as u32;
     let crashes = get(CRASHES_BEFORE) as u32;
     // SAFETY: Only read by `check_last_run`, before the main loop starts.
     unsafe { addr_of_mut!(HEARTBEAT).write_volatile([secs, crashes, !(secs ^ crashes)]) };

@@ -70,6 +70,9 @@ pub const fn scaled_time(time_ms: u64, speed: u8) -> u64 {
     (time_ms.wrapping_mul(mult)) >> 8
 }
 
+/// Preview of a mode that only a newer version can render. An even light that no swatch has.
+const UNKNOWN_MODE: Rgbw = Rgbw::rgb(128, 128, 128);
+
 /// Pure, stateless, deterministic pattern renderer for the 9-LED Christmas Bulb.
 pub struct PatternEngine;
 
@@ -105,6 +108,7 @@ impl PatternEngine {
             LightMode::Solid { color } => [color; LED_COUNT],
             LightMode::Builtin { pattern, params } => render_builtin(pattern, &params, time_ms),
             LightMode::Custom { custom } => render_custom(&custom, time_ms),
+            LightMode::Unknown => [UNKNOWN_MODE; LED_COUNT],
         };
 
         // Perceptual brightness * fade-out scalar

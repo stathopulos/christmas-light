@@ -236,9 +236,9 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
     hub.connected_clients.fetch_add(1, Ordering::AcqRel);
     {
         let mut guard = hub.board.write().await;
-        // A WebSocket client does not have to wait for the next wake window.
-        guard.step_now();
+        // Mark connected before stepping so `step_now()` wakes standby instead of re-sleeping.
         guard.app.set_ble_connection_state(true, false);
+        guard.step_now();
         send_direct(&WsServerMessage::Devices {
             devices: vec![FirmwareSimServer::snapshot_from_board(&guard)],
         });
@@ -393,5 +393,143 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
     let mut guard = hub.board.write().await;
     if hub.connected_clients.load(Ordering::Acquire) == 0 {
         guard.app.set_ble_connection_state(false, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> String {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let opcode = hdr[0] & 0x0F;
+        assert_eq!(opcode, 0x1, "expected text frame, got opcode {opcode:#x}");
+        let len_code = hdr[1] & 0x7F;
+        let len = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.unwrap();
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.unwrap();
+                u64::from_be_bytes(ext) as usize
+            }
+            _ => unreachable!(),
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        String::from_utf8(payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn readonly_ws_client_wakes_sleeping_board_and_receives_telemetry() {
+        let server = FirmwareSimServer::new();
+        {
+            let mut board = server.board.write().await;
+            board.advance(1_000, 16);
+            board
+                .send_ble_command(&bulb_core::Command::SleepNow { fade_out_secs: 0 })
+                .unwrap();
+            // Advance until the board enters light sleep with drivers off.
+            for _ in 0..2_000 {
+                if board.is_light_sleeping() {
+                    break;
+                }
+                board.advance(20, 20);
+            }
+            assert!(
+                board.is_light_sleeping(),
+                "board should start in light sleep"
+            );
+        }
+
+        let ticker_hub = Arc::clone(&server);
+        let ticker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            let mut ticks = 0u32;
+            loop {
+                interval.tick().await;
+                ticks = ticks.wrapping_add(1);
+                {
+                    let mut guard = ticker_hub.board.write().await;
+                    guard.advance(50, 25);
+                }
+                if ticks.is_multiple_of(5) {
+                    ticker_hub.broadcast_updates().await;
+                }
+            }
+        });
+        let app = build_router(Arc::clone(&server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        // Read HTTP 101 Switching Protocols response headers.
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            resp.push(byte[0]);
+        }
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 101"), "{resp_str}");
+
+        // Initial snapshot arrives and the board must remain awake (not re-enter light sleep).
+        let first = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut stream))
+            .await
+            .unwrap();
+        assert!(first.contains("\"type\":\"devices\""), "{first}");
+        let initial_uptime = {
+            let guard = server.board.read().await;
+            assert!(
+                !guard.is_light_sleeping(),
+                "read-only WebSocket connection must keep the board awake"
+            );
+            assert!(guard.app.ble_stats().connected);
+            guard.app.telemetry().uptime_secs
+        };
+
+        // Wait for telemetry to progress while the read-only client stays connected and awake.
+        let mut saw_telemetry = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(txt) =
+                tokio::time::timeout(Duration::from_millis(500), read_ws_text_frame(&mut stream))
+                    .await
+            {
+                if txt.contains("\"char\":\"telemetry\"") {
+                    let guard = server.board.read().await;
+                    assert!(
+                        !guard.is_light_sleeping(),
+                        "board re-entered sleep while read-only WS client stayed connected"
+                    );
+                    if guard.app.telemetry().uptime_secs > initial_uptime {
+                        saw_telemetry = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_telemetry,
+            "expected telemetry uptime progression on read-only WS client"
+        );
+
+        drop(stream);
+        ticker.abort();
+        http.abort();
     }
 }

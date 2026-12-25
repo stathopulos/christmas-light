@@ -95,10 +95,18 @@ fn only_losing_power_loses_the_time() {
 #[test]
 fn a_new_time_or_a_switched_light_counts_at_once() {
     let mut board = board(at(12, 0, 0), SleepConfig::default());
-    set_clock(&mut board, at(13, 0, 0));
+    // Immediate reboot after SyncClock or SetPower (without waiting for the next `step()`)
+    // preserves both the updated time and the new power state.
+    board
+        .send_ble_command(&Command::SyncClock {
+            local_minute_of_day: (at(13, 0, 0) / 60_000) as u16,
+            unix_secs: u64::from(at(13, 0, 0) / 1000),
+        })
+        .unwrap();
+    board = board.reboot(ResetReason::Software);
+    assert_clock(&board, at(13, 0, 0), 4);
     for on in [false, true] {
         switch(&mut board, on);
-        board.step_now();
         board = board.reboot(ResetReason::Software);
         assert_eq!(is_lit(&mut board), on);
     }
@@ -244,6 +252,27 @@ fn a_new_measurement_only_applies_to_the_restart() {
     let (kept, ms) = note.read(ten_days + 136_000, PERIOD * 1001 / 1000).unwrap();
     assert_eq!(kept, clock);
     assert!((1000..=1001).contains(&ms), "{ms} ms");
+}
+
+#[test]
+fn invalid_period_or_time_of_day_is_rejected() {
+    let valid = ClockNote::new(
+        KeptClock {
+            ms_of_day: at(12, 0, 0),
+            lit: true,
+        },
+        1_000,
+    );
+    assert_eq!(valid.read(2_000, 0), None);
+
+    let out_of_range = ClockNote::new(
+        KeptClock {
+            ms_of_day: at(24, 0, 0),
+            lit: false,
+        },
+        1_000,
+    );
+    assert_eq!(out_of_range.read(2_000, PERIOD), None);
 }
 
 proptest! {

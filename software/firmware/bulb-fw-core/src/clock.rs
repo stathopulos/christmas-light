@@ -21,6 +21,8 @@ pub const LONGEST_RESTART_MS: u64 = 60 * 60_000;
 
 /// Fractional bits in the period of the slow clock, as in `esp-hal` and ESP-IDF.
 const PERIOD_FRACTION_BITS: u32 = 19;
+/// Milliseconds in one 24-hour day.
+const MS_PER_DAY: u32 = 24 * 60 * 60 * 1_000;
 /// The next firmware version reads what this one wrote, so change this with the format.
 const FORMAT: u16 = 0xC10C;
 const LIT: u32 = 1 << 31;
@@ -90,6 +92,9 @@ impl ClockNote {
             ms_of_day: time & !LIT,
             lit: time & LIT != 0,
         };
+        if period == 0 || clock.ms_of_day >= MS_PER_DAY {
+            return None;
+        }
         let noted_at = (u64::from(high & 0xFFFF) << 32) | u64::from(low);
         // Not converted to a time before subtracting. Every start measures the period anew, and a
         // small difference times all the ticks since power-on would be minutes.

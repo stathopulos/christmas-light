@@ -148,6 +148,7 @@ fn setup(state: &BulbState) -> Vec<Command> {
         LightMode::Solid { color } => Command::SetSolidColor { color },
         LightMode::Builtin { pattern, params } => Command::SetBuiltinPattern { pattern, params },
         LightMode::Custom { custom } => Command::SetCustomPattern { custom },
+        LightMode::Unknown => unreachable!("no command sets it"),
     };
     vec![mode, Command::SetSleepConfig { sleep: state.sleep }]
 }
