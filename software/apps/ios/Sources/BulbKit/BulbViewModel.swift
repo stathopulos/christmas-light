@@ -134,7 +134,7 @@ public final class BulbViewModel: ObservableObject {
     private var confirmedBle = BulbSnapshot()
     private var bleAwaitsUnknownPreset = false
     private var nextBleWriteTag: UInt64 = 0
-    private var bleWriteCommands: [UInt64: (command: BulbCommand, atMs: UInt64)] = [:]
+    private var bleWriteCommands: [UInt64: (command: BulbCommand, atMs: UInt64, unknownAtIssue: Bool)] = [:]
     private var lastStateRequest = Date.distantPast
     var debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
 
@@ -229,7 +229,8 @@ public final class BulbViewModel: ObservableObject {
             case let .recallPreset(slot) where self.confirmedBle.presets.indices.contains(Int(slot)):
                 self.bleAwaitsUnknownPreset = !self.confirmedBle.presets[Int(slot)].occupied
             case let .savePreset(slot)
-                where self.bleAwaitsUnknownPreset && self.confirmedBle.presets.indices.contains(Int(slot)):
+                where (entry.unknownAtIssue || self.bleAwaitsUnknownPreset)
+                    && self.confirmedBle.presets.indices.contains(Int(slot)):
                 self.confirmedBle.presets[Int(slot)] = PresetSlot()
             default:
                 break
@@ -240,8 +241,11 @@ public final class BulbViewModel: ObservableObject {
             if let tag {
                 self.bleWriteCommands.removeValue(forKey: tag)
             }
+            guard self.bleTransport.isConnected,
+                  let currentId = self.bleTransport.activeDeviceId,
+                  self.bleSessionDeviceId == currentId else { return }
             self.bleAwaitsUnknownPreset = true
-            guard self.activeTransportKind == .ble else { return }
+            guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             // Roll back only unconfirmed effects while preserving previously confirmed fades,
             // identify timing, and presets.
             self.sent = self.rebuiltBleSnapshot()
@@ -376,7 +380,8 @@ public final class BulbViewModel: ObservableObject {
             switch entry.command {
             case let .recallPreset(slot) where snapshot.presets.indices.contains(Int(slot)):
                 unknown = !snapshot.presets[Int(slot)].occupied
-            case let .savePreset(slot) where unknown && snapshot.presets.indices.contains(Int(slot)):
+            case let .savePreset(slot)
+                where (unknown || entry.unknownAtIssue) && snapshot.presets.indices.contains(Int(slot)):
                 snapshot.presets[Int(slot)] = PresetSlot()
             default:
                 break
@@ -544,12 +549,13 @@ public final class BulbViewModel: ObservableObject {
         let atMs = nowMs
         for command in writes {
             let previous = sent
+            let wasUnknown = awaitsUnknownPreset
             sent = apply(command, to: sent, atMs: atMs)
             if sent != previous { lastPrediction = now() }
             switch command {
             case let .recallPreset(slot) where sent.presets.indices.contains(Int(slot)):
                 awaitsUnknownPreset = !sent.presets[Int(slot)].occupied
-            case let .savePreset(slot) where awaitsUnknownPreset && sent.presets.indices.contains(Int(slot)):
+            case let .savePreset(slot) where wasUnknown && sent.presets.indices.contains(Int(slot)):
                 sent.presets[Int(slot)] = PresetSlot() // It saves what the app hasn't seen yet.
             default: break
             }
@@ -564,7 +570,7 @@ public final class BulbViewModel: ObservableObject {
             if activeTransportKind == .ble {
                 nextBleWriteTag &+= 1
                 let assigned = nextBleWriteTag
-                bleWriteCommands[assigned] = (command, atMs)
+                bleWriteCommands[assigned] = (command, atMs, wasUnknown)
                 tag = assigned
             } else {
                 tag = nil
@@ -913,6 +919,7 @@ public final class BulbViewModel: ObservableObject {
         case .ble:
             return bleTransport.isConnected
                 && bleTransport.activeDeviceId == activeDeviceId
+                && bleSessionDeviceId == activeDeviceId
                 && bleTransport.cachedState() != nil
                 && bleTransport.cachedTelemetry() != nil
         case .wsHub: return wsTransport.isConnected && wsTransport.activeDeviceId == activeDeviceId && wsTransport.cachedState(for: activeDeviceId) != nil
@@ -934,7 +941,6 @@ public final class BulbViewModel: ObservableObject {
             if bleSessionDeviceId == id && bleTransport.isConnected {
                 sent = rebuiltBleSnapshot()
                 awaitsUnknownPreset = bleAwaitsUnknownPreset || bleTransport.hasPendingWrites
-                bleAwaitsUnknownPreset = awaitsUnknownPreset
             } else {
                 resetBleSession()
                 bleSessionDeviceId = id
@@ -943,7 +949,6 @@ public final class BulbViewModel: ObservableObject {
                 confirmedBle.telemetry = bleTransport.cachedTelemetry() ?? DeviceTelemetry()
                 sent = confirmedBle
                 awaitsUnknownPreset = bleTransport.hasPendingWrites
-                bleAwaitsUnknownPreset = awaitsUnknownPreset
             }
         } else {
             sent = BulbSnapshot()

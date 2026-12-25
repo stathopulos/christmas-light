@@ -831,8 +831,12 @@ final class BluetoothTests: XCTestCase {
         pick(mantel)
         try await until("Back on Bluetooth after ack") { vm.transportLabel == "Bluetooth" }
         XCTAssertEqual(vm.state.brightness, 160, "Re-selecting after ack must not revert to stale pre-write state")
+        let beforeSave = mantel.accepted.count
         vm.savePreset(0)
         XCTAssertFalse(vm.presets[0].occupied, "Must not cache preset before post-write state notification arrives")
+        try await until("Withheld save should be received before switching away") {
+            mantel.accepted.count == beforeSave + 1
+        }
         // Withheld preset must not reappear from confirmedBle on another transport roundtrip either.
         vm.selectSimDevice("sim-1")
         pick(mantel)
@@ -842,12 +846,27 @@ final class BluetoothTests: XCTestCase {
         try await shows(mantel)
         XCTAssertEqual(vm.state.brightness, 160)
 
-        // Save preset 0 normally (now cached), then overwrite via remote console while switching away:
-        // confirmedBle must still be invalidated when returning to the still-connected bulb.
+        // Holding a normal preset save from a known state across a re-selection must keep the
+        // valid preview once the save completes and across later re-selections.
+        let holdKnownSave = mantel.hold("write")
         vm.savePreset(0)
         XCTAssertTrue(vm.presets[0].occupied)
         XCTAssertEqual(vm.presets[0].brightness, 160)
-        try await until("Save write completes") { !vm.bleTransport.hasPendingWrites }
+        try await isBusy(mantel)
+        vm.selectSimDevice("sim-1")
+        pick(mantel)
+        try await until("Back on Bluetooth while known save is still pending") { vm.transportLabel == "Bluetooth" }
+        XCTAssertTrue(vm.presets[0].occupied, "Pending known save should still preview on re-selection")
+        holdKnownSave()
+        try await until("Known save write completes") { !vm.bleTransport.hasPendingWrites }
+        vm.selectSimDevice("sim-1")
+        pick(mantel)
+        try await until("Back on Bluetooth after known save completed") { vm.transportLabel == "Bluetooth" }
+        XCTAssertTrue(vm.presets[0].occupied, "Completed known save must stay cached across re-selection")
+        XCTAssertEqual(vm.presets[0].brightness, 160)
+
+        // Overwrite via remote console while switching away: confirmedBle must still be invalidated
+        // when returning to the still-connected bulb.
         let holdConsoleSave = mantel.hold("write")
         let consoleTask = Task { await vm.runTextCommand("preset save 1") }
         try await isBusy(mantel)
@@ -890,6 +909,28 @@ final class BluetoothTests: XCTestCase {
         try await isFree(porch)
         XCTAssertEqual(vm.activeDeviceId, mantelId)
         XCTAssertEqual(vm.state.name, "Mantel", "Incomplete setup for Porch must not leak onto Mantel")
+
+        // A rejected setup write (such as the automatic clock sync) on a failing second bulb must
+        // not overwrite Mantel's displayed state with the empty reset confirmedBle snapshot.
+        let readError = NSError(domain: CBATTErrorDomain, code: 2, userInfo: [NSLocalizedDescriptionKey: "Read failed."])
+        let writeError = NSError(domain: CBATTErrorDomain, code: 19, userInfo: [NSLocalizedDescriptionKey: "Clock write rejected."])
+        func failStateRead() {
+            porch.before["read state"] = { proceed in
+                failStateRead()
+                proceed(readError)
+            }
+        }
+        failStateRead()
+        porch.fail("write", writeError)
+        pick(porch)
+        try await until("Failed second bulb setup with write rejection should finish") {
+            !vm.isConnectingRemote && radio.waitingEvents == 0
+        }
+        porch.before.removeValue(forKey: "read state")
+        said("Read failed.")
+        try await isFree(porch)
+        XCTAssertEqual(vm.activeDeviceId, mantelId)
+        XCTAssertEqual(vm.state.name, "Mantel", "Rejected setup write on Porch must not overwrite Mantel")
     }
 
     func testOverlappingBleConnectThenDisconnectCancelsSecondAttemptCleanly() async throws {
