@@ -23,7 +23,8 @@ use std::{
 
 use bulb_core::hardware::pins;
 use bulb_core::{Rgbw, LED_COUNT};
-use bulb_fw_core::decode_and_verify_spi_waveform;
+use bulb_fw_core::{decode_and_verify_spi_waveform, NorFlash, StorageManager};
+use bulb_fw_sim::VirtualNorFlash;
 
 use crate::elf_audit;
 use crate::qemu_suite::{prepare_4mb_flash_image, validate_bootloader_log, TempFileGuard};
@@ -88,8 +89,14 @@ const BUTTON_PIN: u32 = 1 << pins::BUTTON_SW1;
 const SPI_COMMAND: u32 = SPI2;
 const SPI_UPDATE: u32 = 1 << 23;
 const SPI_START: u32 = 1 << 24;
+const SPI_CTRL: u32 = SPI2 + 0x08;
+const SPI_WR_BIT_ORDER: u32 = 1 << 26;
 const SPI_CLOCK: u32 = SPI2 + 0x0C;
+const SPI_USER: u32 = SPI2 + 0x10;
+const SPI_USR_MOSI: u32 = 1 << 27;
 const SPI_DATA_BITS: u32 = SPI2 + 0x1C;
+const SPI_DMA_CONF: u32 = SPI2 + 0x30;
+const SPI_DMA_TX_ENA: u32 = 1 << 28;
 const APB_HZ: u32 = 80_000_000;
 
 /// Out-link and peripheral select registers of each channel.
@@ -218,6 +225,17 @@ impl Board {
         &mut self,
         memory: &mut dyn FnMut(u32, u32) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
+        if self.read(SPI_DMA_CONF) & SPI_DMA_TX_ENA == 0 {
+            return Err("SPI2 started a transfer without TX DMA enabled (DMA_CONF[28])".into());
+        }
+        if self.read(SPI_USER) & SPI_USR_MOSI == 0 {
+            return Err("SPI2 started a transfer without MOSI enabled (USER[27])".into());
+        }
+        if self.read(SPI_CTRL) & SPI_WR_BIT_ORDER != 0 {
+            return Err(
+                "SPI2 is configured for LSB-first order instead of MSB-first (CTRL[26])".into(),
+            );
+        }
         let bytes = ((self.read(SPI_DATA_BITS) & 0x3_FFFF) + 1) / 8;
         let channel = DMA_CHANNELS.iter().position(|&(link, peripheral)| {
             self.read(peripheral) & 0x3F == DMA_SPI2 && self.read(link) & DMA_LINK_START != 0
@@ -806,13 +824,49 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
              at {calls}"
         ));
     }
-    if read_all(&mut qemu.flash)?[SETTINGS]
-        .iter()
-        .all(|&byte| byte == 0xFF)
-    {
-        return Err("the main loop ran but did not save the boot count to flash".into());
-    }
+    validate_saved_settings(&read_all(&mut qemu.flash)?[SETTINGS])?;
     Ok(format!("{}, settings saved", board.progress()))
+}
+
+/// Verify that the production boot saved a valid CRC-checked `boot_count == 1` record inside the
+/// two A/B storage sectors, with no corrupt records or writes outside those sectors.
+fn validate_saved_settings(partition: &[u8]) -> Result<(), String> {
+    let sector_size = VirtualNorFlash::SECTOR_SIZE;
+    if partition.len() < 2 * sector_size || !partition.len().is_multiple_of(sector_size) {
+        return Err(format!(
+            "unexpected bulb_cfg partition size: {} bytes",
+            partition.len()
+        ));
+    }
+    if partition[2 * sector_size..]
+        .iter()
+        .any(|&byte| byte != 0xFF)
+    {
+        return Err("the firmware wrote outside the two A/B storage sectors".into());
+    }
+    let mut flash = VirtualNorFlash::new(partition.len() / sector_size);
+    flash.raw_bytes_mut().copy_from_slice(partition);
+    let mut storage = StorageManager::new();
+    let cfg = storage
+        .load(&mut flash)
+        .map_err(|err| format!("failed to scan saved settings: {err:?}"))?;
+    let stats = storage.stats();
+    if stats.corrupt_records_found > 0 {
+        return Err(format!(
+            "flash contains {} corrupt settings record(s)",
+            stats.corrupt_records_found
+        ));
+    }
+    let Some(cfg) = cfg else {
+        return Err("the main loop ran but did not save a valid settings record to flash".into());
+    };
+    if cfg.boot_count != 1 {
+        return Err(format!(
+            "expected saved boot_count=1 after first boot, got {}",
+            cfg.boot_count
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -860,6 +914,8 @@ mod tests {
             (GPIO_ENABLE + 4, BOOST_PIN),
             (GPIO_OUT + 4, BOOST_PIN),
             (DMA_CHANNELS[0].1, DMA_SPI2),
+            (SPI_DMA_CONF, SPI_DMA_TX_ENA),
+            (SPI_USER, SPI_USR_MOSI),
         ] {
             board.write(address, value, &mut no_memory).unwrap();
         }
@@ -911,6 +967,54 @@ mod tests {
         assert_eq!(board.lit_frames, 1);
         // Nothing assigned a DMA channel to SPI2.
         assert!(send_frame(&mut Board::new(), DIVIDE_BY_25, FRAME_DESCRIPTOR).is_err());
+
+        // Missing TX DMA enable, missing MOSI enable, or LSB-first bit order must all fail.
+        for (reg, bad_val) in [
+            (SPI_DMA_CONF, 0),
+            (SPI_USER, 0),
+            (SPI_CTRL, SPI_WR_BIT_ORDER),
+        ] {
+            let mut bad = ready_board();
+            bad.write(reg, bad_val, &mut no_memory).unwrap();
+            assert!(send_frame(&mut bad, DIVIDE_BY_25, FRAME_DESCRIPTOR).is_err());
+        }
+    }
+
+    #[test]
+    fn saved_settings_validation_rejects_corrupt_or_stray_writes() {
+        use bulb_fw_core::PersistedConfig;
+
+        let empty = vec![0xFF; SETTINGS.len()];
+        assert!(validate_saved_settings(&empty).is_err());
+
+        // Stray non-0xFF byte anywhere in the partition must not pass.
+        let mut stray = empty.clone();
+        stray[123] = 0x00;
+        assert!(validate_saved_settings(&stray).is_err());
+
+        // Valid CRC-checked record with boot_count = 1 passes.
+        let mut flash = VirtualNorFlash::new(SETTINGS.len() / VirtualNorFlash::SECTOR_SIZE);
+        let mut mgr = StorageManager::new();
+        assert!(mgr.load(&mut flash).unwrap().is_none());
+        let mut cfg = PersistedConfig {
+            boot_count: 1,
+            ..PersistedConfig::default()
+        };
+        mgr.save(&mut flash, &cfg).unwrap();
+        assert!(validate_saved_settings(flash.raw_bytes()).is_ok());
+
+        // Stray write outside sectors 0..2 fails.
+        let mut outside = flash.raw_bytes().to_vec();
+        outside[2 * VirtualNorFlash::SECTOR_SIZE] = 0x00;
+        assert!(validate_saved_settings(&outside).is_err());
+
+        // Wrong boot_count fails.
+        let mut flash2 = VirtualNorFlash::new(SETTINGS.len() / VirtualNorFlash::SECTOR_SIZE);
+        let mut mgr2 = StorageManager::new();
+        assert!(mgr2.load(&mut flash2).unwrap().is_none());
+        cfg.boot_count = 2;
+        mgr2.save(&mut flash2, &cfg).unwrap();
+        assert!(validate_saved_settings(flash2.raw_bytes()).is_err());
     }
 
     #[test]

@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       firmware: ${{ steps.tested.outputs.firmware }}
+      build_id: ${{ steps.tested.outputs.build_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-nix
@@ -66,7 +67,25 @@ jobs:
           qemu=$(nix path-info .#esp-qemu)
           nix run -L .#smoke-web -- "$RUNNER_TEMP/web" "$qemu/bin/qemu-system-riscv32"
       - id: tested
-        run: echo "firmware=$(sha256sum < "$RUNNER_TEMP/web/flash/firmware.bin" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "firmware=$(sha256sum < "$RUNNER_TEMP/web/flash/firmware.bin" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          build_id=$(python3 -c '
+          import struct, sys
+          b = open(sys.argv[1], "rb").read()
+          for off in range(0x8000, len(b), 32):
+            if struct.unpack_from("<H", b, off)[0] != 0x50aa:
+              break
+            if b[off + 2] == 0:
+              app = struct.unpack_from("<I", b, off + 4)[0]
+              print(b[app + 176:app + 208].hex())
+              sys.exit(0)
+          sys.exit(1)
+          ' "$RUNNER_TEMP/web/flash/firmware.bin")
+          if [[ ! "$build_id" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid embedded build ID: $build_id"
+            exit 1
+          fi
+          echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bulb-web
@@ -84,12 +103,35 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Wait until the build ID is listed on the builds branch
+        working-directory: ${{ runner.temp }}
+        env:
+          BUILD_ID: ${{ needs.build.outputs.build_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$BUILD_ID" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid embedded build ID: $BUILD_ID"
+            exit 1
+          fi
+          # Wait up to 30 minutes for Firmware CI to verify all platforms and append the ID to
+          # builds.txt. Web-only changes match an already-listed ID on the first try.
+          for _ in {1..90}; do
+            if gh api "repos/${GITHUB_REPOSITORY}/contents/builds.txt?ref=builds" \
+              -H "Accept: application/vnd.github.raw+json" 2>/dev/null | grep -q "^${BUILD_ID} "; then
+              echo "Build ${BUILD_ID} is listed in builds.txt"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::build ${BUILD_ID} was not published in builds.txt on the builds branch"
+          exit 1
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

@@ -145,20 +145,22 @@ pub fn run_usb_tests(
         }
         other => Err(format!("unexpected response: {other:?}")),
     };
+    let identity_ok = identity.is_ok();
     cases.push(TestCaseResult {
         id: "USB-01".into(),
         name: "USB Serial/JTAG identity & build".into(),
-        passed: identity.is_ok(),
+        passed: identity_ok,
         duration_ms: t0.elapsed().as_millis() as u64,
         detail: identity.unwrap_or_else(|err| err),
         metrics: None,
     });
-    if expected_build.is_some() && build.as_deref() != expected_build {
+    if !identity_ok {
         return Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build));
     }
 
     // 2. Built-in firmware selfcheck
     let t0 = Instant::now();
+    let mut selfcheck_identity_ok = true;
     match console.exec("diag selfcheck", 1_500) {
         Ok(resp) => {
             let parsed = resp
@@ -169,23 +171,33 @@ pub fn run_usb_tests(
                         .ok()
                 });
             match parsed {
-                Some(val) if val["pass"] == true => cases.push(TestCaseResult {
-                    id: "USB-02".into(),
-                    name: "Firmware built-in selfcheck".into(),
-                    passed: true,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                    detail: format!(
-                        "all checks passed (batt={}mV adc={}mV)",
-                        val["battery_mv"], val["adc_mv"]
-                    ),
-                    metrics: Some(val),
-                }),
-                other => cases.push(TestCaseResult {
+                Some(val) => match validate_selfcheck(&val, build.as_deref()) {
+                    Ok(detail) => cases.push(TestCaseResult {
+                        id: "USB-02".into(),
+                        name: "Firmware built-in selfcheck".into(),
+                        passed: true,
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                        detail,
+                        metrics: Some(val),
+                    }),
+                    Err((detail, identity_mismatch)) => {
+                        selfcheck_identity_ok = !identity_mismatch;
+                        cases.push(TestCaseResult {
+                            id: "USB-02".into(),
+                            name: "Firmware built-in selfcheck".into(),
+                            passed: false,
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                            detail,
+                            metrics: Some(val),
+                        });
+                    }
+                },
+                None => cases.push(TestCaseResult {
                     id: "USB-02".into(),
                     name: "Firmware built-in selfcheck".into(),
                     passed: false,
                     duration_ms: t0.elapsed().as_millis() as u64,
-                    detail: format!("selfcheck failed or malformed: {other:?}"),
+                    detail: format!("selfcheck failed or malformed: {resp:?}"),
                     metrics: None,
                 }),
             }
@@ -198,6 +210,9 @@ pub fn run_usb_tests(
             detail: e,
             metrics: None,
         }),
+    }
+    if !selfcheck_identity_ok {
+        return Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build));
     }
 
     // 3. TPS61023 5V boost enable toggle (+ optional DMM check at J3)
@@ -438,9 +453,57 @@ pub fn run_usb_tests(
     Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build))
 }
 
+fn validate_selfcheck(
+    val: &serde_json::Value,
+    expected_build: Option<&str>,
+) -> Result<String, (String, bool)> {
+    let reported = val["build_id"]
+        .as_str()
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Err(err) = build_id::check(reported, expected_build) {
+        return Err((format!("selfcheck build_id mismatch: {err}"), true));
+    }
+    if val["pass"] == true {
+        Ok(format!(
+            "all checks passed (batt={}mV adc={}mV)",
+            val["battery_mv"], val["adc_mv"]
+        ))
+    } else {
+        Err((format!("selfcheck failed or malformed: {val}"), false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selfcheck_requires_matching_build_id() {
+        let id = "a".repeat(64);
+        let other = "b".repeat(64);
+        let ok =
+            serde_json::json!({"pass": true, "build_id": id, "battery_mv": 4000, "adc_mv": 2000});
+        assert!(validate_selfcheck(&ok, Some(&id)).is_ok());
+
+        let mismatch = serde_json::json!({"pass": true, "build_id": other, "battery_mv": 4000, "adc_mv": 2000});
+        assert!(matches!(
+            validate_selfcheck(&mismatch, Some(&id)),
+            Err((_, true))
+        ));
+
+        let none = serde_json::json!({"pass": true, "build_id": "none", "battery_mv": 4000, "adc_mv": 2000});
+        assert!(matches!(
+            validate_selfcheck(&none, Some(&id)),
+            Err((_, true))
+        ));
+
+        let failed =
+            serde_json::json!({"pass": false, "build_id": id, "battery_mv": 4000, "adc_mv": 2000});
+        assert!(matches!(
+            validate_selfcheck(&failed, Some(&id)),
+            Err((_, false))
+        ));
+    }
 
     #[test]
     fn parses_hw_button_response_fields() {

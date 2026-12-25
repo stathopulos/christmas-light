@@ -75,7 +75,7 @@ Apple silicon Macs, ARM Linux and x86-64 Linux all produce the same bytes.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
-(cd result && sha256sum --check SHA256SUMS)
+(cd result && sha256sum --check SHA256SUMS)   # on macOS: shasum -a 256 -c SHA256SUMS
 ```
 
 The `result` link points to an immutable directory. It contains `firmware.elf`
@@ -95,7 +95,8 @@ the SHA-256 of its `firmware.elf`.
 2. Find it in [builds.txt](https://github.com/stathopulos/christmas-light/blob/builds/builds.txt).
    Each line has a build ID, its commit and the date of that commit.
 3. To check the list, build that commit [on any computer](#reproduce-a-ci-build).
-   `sha256sum result/firmware.elf` must print the same ID.
+   `sha256sum result/firmware.elf` (on macOS: `shasum -a 256 result/firmware.elf`)
+   must print the same ID.
 
 Firmware CI adds a line for each new build of `main` that passes. Commits that
 don't change the firmware build the same ID, so only the first one is listed. An

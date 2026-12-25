@@ -147,9 +147,18 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       - name: Compare each build with the published one
         run: |
+          if [[ ! -f bulb-fw-esp32c3/BUILDINFO ]]; then
+            echo "::error::missing bulb-fw-esp32c3/BUILDINFO"
+            exit 1
+          fi
           hash=$(tail -n 1 bulb-fw-esp32c3/BUILDINFO)
           status=0
-          for build in firmware-from-*; do
+          for build in firmware-from-macos-arm64 firmware-from-linux-arm64; do
+            if [[ ! -f "$build/BUILDINFO" ]]; then
+              echo "::error::missing $build/BUILDINFO"
+              status=1
+              continue
+            fi
             echo "$build $(cat "$build/BUILDINFO")"
             if [[ "$(cat "$build/BUILDINFO")" != "$hash" ]]; then
               echo "::error::$build differs from the published x86-64 Linux build"
