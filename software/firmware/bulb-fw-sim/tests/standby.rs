@@ -360,10 +360,22 @@ fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     assert!(ok && reply.contains("sleep_scheduled=light"), "{reply}");
     let asleep = asleep_percent(&mut board, 590_000);
     assert!(asleep > 80, "{asleep}%");
-    let (_, status) = board.console_cmd("hw sleep status");
-    assert!(status.contains("light_sleeps=16 asleep_s=4"), "{status}");
-    // Afterwards the computer keeps the bulb awake again.
+    // Wait for the 600 s window to expire naturally so USB wakes without forced console wake.
     advance_until(&mut board, 10_000 + CYCLE_MS, |b| b.app.is_usb_connected());
+    let (_, status) = board.console_cmd("hw sleep status");
+    let parse_u64 = |key: &str| -> u64 {
+        status
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {status}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("bad {key} in {status}: {e}"))
+    };
+    let light_sleeps = parse_u64("light_sleeps=");
+    let asleep_s = parse_u64("asleep_s=");
+    assert!(light_sleeps >= 16, "light_sleeps={light_sleeps} ({status})");
+    assert!(asleep_s >= 480, "asleep_s={asleep_s} ({status})");
+    // Afterwards the computer keeps the bulb awake again.
     assert_eq!(asleep_percent(&mut board, 10 * MINUTE_MS), 0);
 
     // Even a short `hw sleep light 5` enters light sleep right after the USB flush grace.
@@ -376,6 +388,111 @@ fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     assert!(
         short_board.is_light_sleeping() || short_board.app.light_sleep_stats().0 > 0,
         "hw sleep light 5 never entered light sleep"
+    );
+}
+
+#[test]
+fn pending_deep_sleep_test_does_not_override_low_battery_cutoff() {
+    let mut board = VirtualBoard::new();
+    board.advance(1_000, 16);
+    // Keep the deep sleep test pending via a held SW1 while battery drops into low-battery cutoff.
+    board.app.hal_mut().button_pressed = true;
+    let (ok, _) = board.console_cmd("hw sleep deep 60");
+    assert!(ok);
+    board.app.hal_mut().set_battery_ocv_mv(3_100);
+    advance_until(&mut board, 15_000, |b| {
+        b.app.hal().sleep_log.iter().any(|s| {
+            matches!(
+                s.mode,
+                SleepMode::Deep {
+                    low_battery_cutoff: true,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(!board.app.boost_enabled());
+
+    // Across reboot from DeepSleepWakeTimer with the cell still depleted, cutoff remains latched.
+    let mut rebooted = board.reboot(ResetReason::DeepSleepWakeTimer);
+    rebooted.advance(2_000, 20);
+    assert!(!rebooted.app.boost_enabled());
+    assert!(rebooted.app.hal().sleep_log.iter().any(|s| {
+        matches!(
+            s.mode,
+            SleepMode::Deep {
+                low_battery_cutoff: true,
+                ..
+            }
+        )
+    }));
+}
+
+#[test]
+fn sw1_press_just_before_wake_window_defers_driver_startup() {
+    for lead_ms in [10u64, 30] {
+        let mut board = idle(ASLEEP, |sleep| sleep.wake_on_button = false);
+        let rem = board
+            .app
+            .hal()
+            .light_sleep_remaining_ms()
+            .expect("bulb should be in light sleep");
+        // Advance to `lead_ms` before the next scheduled wake window, then press SW1.
+        board.advance(rem.saturating_sub(lead_ms), 16);
+        assert!(!board.app.drivers_wanted());
+        board.app.hal_mut().button_pressed = true;
+        // Cross the scheduled wake deadline while SW1 is still being sampled/debounced.
+        board.advance(lead_ms + 20, 10);
+        assert!(
+            !board.app.drivers_wanted(),
+            "drivers started during SW1 press at wake boundary (lead={lead_ms} ms)"
+        );
+        // Once the ignored press is released, the deferred wake window starts cleanly.
+        board.app.hal_mut().button_pressed = false;
+        board.advance(100, 16);
+        assert!(
+            board.app.drivers_wanted(),
+            "deferred wake window never resumed after release (lead={lead_ms} ms)"
+        );
+    }
+}
+
+#[test]
+fn light_sleep_uses_250ua_and_consistent_terminal_voltage() {
+    use bulb_core::{CONTROLLER_LIGHT_SLEEP_UA, CONTROLLER_SLEEP_UA};
+
+    let mut light_board = idle(ASLEEP, |sleep| sleep.ble_wake_interval_secs = 0);
+    assert!(light_board.is_light_sleeping());
+    let ocv_mv = light_board.app.hal().snapshot().battery_ocv_mv;
+    let term_mv = light_board.app.hal().battery_terminal_mv();
+    // At 250 uA across 100 mOhm internal resistance, sag is < 1 mV (unlike 35 mA active draw).
+    assert!(
+        ocv_mv.abs_diff(term_mv) <= 1,
+        "terminal voltage during light sleep sagged unexpectedly: ocv={ocv_mv} term={term_mv}"
+    );
+    assert_eq!(CONTROLLER_LIGHT_SLEEP_UA, 250);
+    assert_eq!(CONTROLLER_SLEEP_UA, 50);
+
+    // Light sleep discharges faster than deep sleep (250 uA vs 50 uA) over the same duration.
+    let start_uv = light_board.app.hal().battery_ocv_uv;
+    light_board.app.hal_mut().advance_model(60 * MINUTE_MS);
+    let light_drop = start_uv - light_board.app.hal().battery_ocv_uv;
+
+    let mut deep_hal = bulb_fw_sim::VirtualPcbHal::new(bulb_fw_sim::VirtualNorFlash::new(4));
+    deep_hal.set_battery_ocv_mv((start_uv / 1000) as u16);
+    bulb_fw_core::BoardHal::enter_sleep(
+        &mut deep_hal,
+        SleepMode::Deep {
+            wake_after_ms: Some(60 * MINUTE_MS),
+            low_battery_cutoff: false,
+        },
+    );
+    let deep_start_uv = deep_hal.battery_ocv_uv;
+    deep_hal.advance_model(60 * MINUTE_MS);
+    let deep_drop = deep_start_uv - deep_hal.battery_ocv_uv;
+    assert!(
+        light_drop > deep_drop * 3 && light_drop < deep_drop * 7,
+        "expected ~5x discharge ratio (light={light_drop} uV, deep={deep_drop} uV)"
     );
 }
 

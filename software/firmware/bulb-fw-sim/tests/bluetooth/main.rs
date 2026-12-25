@@ -1097,3 +1097,63 @@ fn the_radio_starts_again_for_every_wake_window() {
         assert!(sleeps > 90 && sim.radio.starts() > 90);
     });
 }
+
+#[test]
+fn unrelated_events_and_delayed_adv_stop_do_not_drop_controller_early() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        assert!(phone.scan(SECOND).await.is_some());
+
+        // Inject 3 unrelated HCI events and delay CommandComplete(0x200A) past the initial
+        // 250 ms shutdown wait (350 ms) so shutdown must wait for the real matching completion.
+        sim.radio.inject_unrelated_events_before_adv_stop(3);
+        sim.radio.delay_adv_stop(Duration::from_millis(350));
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+
+        // Wait until linger expires and advertising stop is in progress (unrelated events already
+        // arrived, real CommandComplete(0x200A) still ~200 ms away).
+        Timer::after(Duration::from_millis(5_150)).await;
+        assert!(
+            sim.radio.is_on(),
+            "controller dropped early on unrelated events before CommandComplete(0x200A)"
+        );
+        assert!(!sim.radio.was_cut_off());
+
+        // Once the delayed CommandComplete arrives, the controller shuts down cleanly without reboot.
+        Timer::after(Duration::from_millis(350)).await;
+        assert!(!sim.radio.is_on());
+        assert!(!sim.radio.was_cut_off());
+        assert_eq!(sim.firmware(|app| app.hal().reboot_count).await, 0);
+
+        // Next wake window starts and serves clients normally.
+        assert!(phone.scan(SECOND * 35).await.is_some());
+    });
+}
+
+#[test]
+fn stalled_adv_stop_write_triggers_controlled_restart_without_dropping_controller() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        assert!(phone.scan(SECOND).await.is_some());
+
+        sim.apply(name("Before Stall")).await;
+        sim.radio.stall_adv_stop_write();
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+
+        // Wait past linger (5 s) + shutdown wait (250 ms) + recovery timeout (3 s).
+        Timer::after(Duration::from_millis(8_600)).await;
+        assert!(
+            sim.radio.is_on(),
+            "controller must never be dropped while an HCI write is stalled"
+        );
+        assert!(!sim.radio.was_cut_off());
+        assert!(
+            sim.firmware(|app| app.hal().reboot_count).await > 0,
+            "stalled controller shutdown must request controlled restart"
+        );
+        assert!(
+            !sim.firmware(|app| app.storage_stats().dirty).await,
+            "controlled restart must flush dirty settings before reboot"
+        );
+    });
+}

@@ -855,7 +855,7 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         // Account for the charge used since the last step, before anything changes the load.
         if core::mem::take(&mut self.light_slept) {
-            self.battery.record_sleep(delta_ms);
+            self.battery.record_light_sleep(delta_ms);
             self.light_sleeps = self.light_sleeps.saturating_add(1);
             self.light_sleep_ms = self.light_sleep_ms.saturating_add(delta_ms);
         } else {
@@ -989,22 +989,33 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
 
         // 8. Sleep if the LED rail is off and nobody uses the bulb.
-        let planned = match self.deep_sleep_test {
-            Some((mode, at_ms)) if now_ms >= at_ms => mode,
-            _ => self.planned_sleep_mode(),
+        // Emergency low-battery cutoff always overrides any pending sleep test.
+        let low_batt = self.battery_reading().low_battery_cutoff;
+        if low_batt {
+            self.deep_sleep_test = None;
+            self.light_sleep_test_pending = false;
+        }
+        let planned = if low_batt {
+            self.planned_sleep_mode()
+        } else {
+            match self.deep_sleep_test {
+                Some((mode, at_ms)) if now_ms >= at_ms => mode,
+                _ => self.planned_sleep_mode(),
+            }
         };
         let button_busy = raw_btn || self.button.is_pressed();
         let mode = match planned {
             SleepMode::Deep { .. } => Some(planned),
             SleepMode::Light { .. } => {
                 // Keep BLE/USB drivers off while SW1 is still debouncing/held (so BleConnector
-                // init never stalls a short press from sleep, and ignored presses under
-                // `sleep button off` never spin up drivers). `button_busy` below keeps the chip
-                // out of sleep until press and release debounce finish.
+                // init never stalls a short press from sleep, even across a scheduled window
+                // boundary, and ignored presses under `sleep button off` never spin up drivers).
+                // `button_busy` below keeps the chip out of sleep until press and release finish.
                 let in_use = !self.power.is_rail_off()
                     || outcome.state_changed
                     || self.ble_stats.connected
                     || (self.hal.is_usb_connected() && now_ms >= self.ignore_usb_until_ms);
+                let defer_wake = button_busy && !in_use;
                 let (linger_ms, interval_ms) = self.standby_times(now_ms);
                 let sched_ms = compute_schedule_wake_ms(
                     &self.bulb.state.sleep,
@@ -1013,7 +1024,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                     self.clock_sub_minute_ms,
                 );
                 self.standby
-                    .step(now_ms, in_use, linger_ms, interval_ms)
+                    .step(now_ms, in_use, defer_wake, linger_ms, interval_ms)
                     .map(|ms| SleepMode::Light {
                         wake_after_ms: Some(sched_ms.map_or(ms, |schedule| schedule.min(ms))),
                     })
@@ -1077,6 +1088,17 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Nobody can reach a bulb whose radio should advertise and doesn't. This runs before the rest of
     /// a step, so `delta_ms` is not time spent asleep.
+    /// Save any dirty settings and request a controlled chip reset when the BLE controller is
+    /// wedged (for example if an HCI shutdown command never completes so dropping `BleConnector`
+    /// would leave `esp-radio`'s `PACKET_IN_FLIGHT` stuck).
+    pub fn request_radio_restart(&mut self) {
+        self.radio_silent_ms = 0;
+        if self.storage.is_initialized() && self.storage.stats().dirty {
+            let _ = self.flush_storage_now(false);
+        }
+        self.hal.request_reboot();
+    }
+
     fn restart_if_radio_is_silent(&mut self, delta_ms: u64) {
         let silent = self.radio_seen
             && self.should_ble_advertise()
@@ -1088,11 +1110,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             0
         };
         if self.radio_silent_ms >= RADIO_START_TIMEOUT_MS {
-            self.radio_silent_ms = 0;
-            if self.storage.is_initialized() && self.storage.stats().dirty {
-                let _ = self.flush_storage_now(false);
-            }
-            self.hal.request_reboot();
+            self.request_radio_restart();
         }
     }
 

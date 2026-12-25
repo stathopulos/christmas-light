@@ -28,7 +28,8 @@ pub use hardware::{
     adc_mv_to_battery_mv, apply_power_limit, battery_mv_to_percent, estimate_led_current_ma,
     estimate_runtime_mins, estimate_total_current_ma, index_to_designator, index_to_xy,
     xy_to_index, CHARGE_CURRENT_MA, CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA,
-    CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH, GRID_HEIGHT, GRID_WIDTH, LED_COORDS,
+    CONTROLLER_LIGHT_SLEEP_UA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH, GRID_HEIGHT,
+    GRID_WIDTH, LED_COORDS,
     LED_COUNT,
 };
 pub use pattern::PatternEngine;

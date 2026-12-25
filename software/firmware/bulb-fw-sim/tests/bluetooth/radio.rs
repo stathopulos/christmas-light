@@ -97,6 +97,9 @@ struct State {
     links: Vec<Link>,
     advertising_requests: VecDeque<bool>,
     last_moment_client: Option<Address>,
+    adv_stop_delay: Option<Duration>,
+    adv_stop_unrelated_events: u8,
+    stall_adv_stop_write: bool,
     to_host: VecDeque<Vec<u8>>,
     /// The bulb is only woken for its own packets, because extra wakes could hide a missing one.
     host: Option<Waker>,
@@ -119,6 +122,22 @@ impl Radio {
         self.state().starts
     }
 
+    pub fn was_cut_off(&self) -> bool {
+        self.state().cut_off
+    }
+
+    pub fn delay_adv_stop(&self, delay: Duration) {
+        self.state().adv_stop_delay = Some(delay);
+    }
+
+    pub fn inject_unrelated_events_before_adv_stop(&self, count: u8) {
+        self.state().adv_stop_unrelated_events = count;
+    }
+
+    pub fn stall_adv_stop_write(&self) {
+        self.state().stall_adv_stop_write = true;
+    }
+
     /// Carry data between the bulb and its clients.
     pub async fn run_links(&self) {
         loop {
@@ -132,7 +151,28 @@ impl Radio {
         loop {
             let request = self.when(|state| state.advertising_requests.pop_front());
             let on = request.await;
-            Timer::after(ADVERTISING_SWITCH_TIME).await;
+            let (delay, unrelated) = if !on {
+                let mut state = self.state();
+                (
+                    state
+                        .adv_stop_delay
+                        .take()
+                        .unwrap_or(ADVERTISING_SWITCH_TIME),
+                    std::mem::take(&mut state.adv_stop_unrelated_events),
+                )
+            } else {
+                (ADVERTISING_SWITCH_TIME, 0)
+            };
+            if unrelated > 0 {
+                // Emit unrelated NumberOfCompletedPackets and NOP CommandComplete events before
+                // the real CommandComplete(0x200A) arrives.
+                let mut state = self.state();
+                for _ in 0..unrelated {
+                    state.event(0x13, &[1, 0x00, 0x00, 1, 0]);
+                    state.event(0x0E, &[1, 0x00, 0x00]);
+                }
+            }
+            Timer::after(delay).await;
             let mut state = self.state();
             if !state.on {
                 continue;
@@ -560,6 +600,13 @@ impl Transport for Controller {
             .write_hci(&mut bytes[..])
             .expect("the buffer has the size of the packet");
         let head = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if P::KIND == PacketKind::Cmd
+            && head == SET_ADVERTISING_ENABLE
+            && bytes.get(3) == Some(&0)
+            && self.0.state().stall_adv_stop_write
+        {
+            core::future::pending::<()>().await;
+        }
         match P::KIND {
             PacketKind::Cmd => self.0.state().command(head, &bytes[3..]),
             PacketKind::AclData => self.0.state().data(head & 0x0FFF, &bytes[4..]),
