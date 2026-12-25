@@ -306,7 +306,6 @@ fn time_to_full_is_close_once_the_pack_is_known() {
     }
     errors.sort_by(f64::total_cmp);
     let share = |part: usize| 100.0 * errors[errors.len() * part / 10];
-    eprintln!("time to full {errors:.2?}");
     assert!(share(5) < 45.0, "off by {:.0}% (median)", share(5));
     assert!(share(9) < 110.0, "off by {:.0}% (9 of 10)", share(9));
 }

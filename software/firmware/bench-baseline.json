@@ -1,8 +1,8 @@
 {
   "battery_sample": {
     "heap_bytes": 0,
-    "instructions": 213894,
-    "stack_bytes": 1564
+    "instructions": 238414,
+    "stack_bytes": 2060
   },
   "ble_command": {
     "heap_bytes": 0,
@@ -90,13 +90,13 @@
   },
   "minute/lit": {
     "heap_bytes": 0,
-    "instructions": 41999912,
-    "stack_bytes": 1564
+    "instructions": 43251137,
+    "stack_bytes": 2060
   },
   "minute/standby": {
     "heap_bytes": 0,
-    "instructions": 19677702,
-    "stack_bytes": 1564
+    "instructions": 20801732,
+    "stack_bytes": 2060
   },
   "save": {
     "heap_bytes": 0,
