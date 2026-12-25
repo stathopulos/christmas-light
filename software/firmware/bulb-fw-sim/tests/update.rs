@@ -421,6 +421,12 @@ async fn firmware_on_trial_leaves_settings_alone_and_stays_awake() {
     });
     // No other update can start, because the way back is still needed.
     assert_eq!(bulb.offer(image(2).info(), &owner), Err(UpdateError::Busy));
+    // A radio-recovery restart during trial must not flush dirty settings to flash either.
+    bulb.with(|board| {
+        board.app.request_radio_restart();
+        assert_eq!(board.app.hal().reboot_count, 1);
+        assert!(board.app.hal().flash_ref().raw_bytes() == saved);
+    });
 
     bulb.confirm_signed(&owner).unwrap();
     bulb.wait(10_000);

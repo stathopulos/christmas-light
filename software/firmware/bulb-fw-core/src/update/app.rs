@@ -50,7 +50,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     }
 
     pub(crate) fn tick_update(&mut self, now_ms: u64) {
-        if self.update.tick(self.hal.update_hal(), now_ms) == UpdateAction::Restart {
+        if self.update.tick(now_ms) == UpdateAction::Restart {
             if !self.update.on_trial() {
                 let _ = self.flush_storage_now(true);
             }

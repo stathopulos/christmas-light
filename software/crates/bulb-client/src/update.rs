@@ -1,7 +1,7 @@
 //! Sending a firmware update to a bulb. `docs/protocol.md` describes the exchange.
 //!
 //! The private key stays with the caller, who only gets asked to sign the bytes from
-//! [`ImageInfo::signed_bytes`].
+//! [`ImageInfo::signed_bytes`] and [`bulb_core::update::confirm_signed_bytes`].
 
 use std::time::Duration;
 

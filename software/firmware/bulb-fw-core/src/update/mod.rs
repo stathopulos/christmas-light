@@ -292,7 +292,7 @@ impl Updater {
     }
 
     /// Run timeouts. Call this from the main loop.
-    pub fn tick(&mut self, _hal: Option<&mut dyn UpdateHal>, now_ms: u64) -> UpdateAction {
+    pub fn tick(&mut self, now_ms: u64) -> UpdateAction {
         let since = |then: u64| now_ms.saturating_sub(then);
         if self
             .transfer

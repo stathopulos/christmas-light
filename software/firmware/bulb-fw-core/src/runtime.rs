@@ -1154,7 +1154,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// would leave `esp-radio`'s `PACKET_IN_FLIGHT` stuck).
     pub fn request_radio_restart(&mut self) {
         self.radio_silent_ms = 0;
-        if self.storage.is_initialized() && self.storage.stats().dirty {
+        if !self.update.on_trial() && self.storage.is_initialized() && self.storage.stats().dirty {
             let _ = self.flush_storage_now(false);
         }
         self.hal.request_reboot();
