@@ -490,12 +490,25 @@ fn a_long_read_is_not_a_mix_of_two_states() {
             buf[..len].to_vec()
         };
         let mut blob = client.read_more(&bulb.state, 2).await.unwrap();
-        sim.apply(Command::SetBrightness { brightness: 200 }).await;
+        // Change the name (late bytes in the state packet) so any accidental refresh during the
+        // remaining chunks would be detected.
+        sim.apply(name("Fourth name mid-blob")).await;
         Timer::after(SOON).await;
         while 2 + blob.len() < expected_live.len() {
             blob.extend(client.read_more(&bulb.state, 2 + blob.len()).await.unwrap());
         }
         assert_eq!(blob, expected_live[2..]);
+
+        // A short read (fewer bytes than ATT_MTU - 1) must retire its continuation so growing the
+        // characteristic later and issuing a standalone ReadBlob(22) refreshes live state instead
+        // of returning INVALID_OFFSET against the old short value.
+        let services = client.discover().await;
+        let device_name = &services[0].characteristics[0];
+        assert_eq!(device_name.uuid, "2a00");
+        sim.apply(name("Christmas Bulb")).await;
+        assert_eq!(client.read(device_name).await.unwrap(), b"Christmas Bulb");
+        sim.apply(name("Longer name for the bulb")).await;
+        assert_eq!(client.read_more(device_name, 22).await.unwrap(), b"lb");
     });
 }
 
@@ -528,28 +541,32 @@ fn continuous_writes_do_not_starve_telemetry_and_frames() {
             // Warm up well past the 12 controller buffers and host queue so the outbound path is
             // actually saturated before we measure fairness.
             Timer::after(Duration::from_millis(600)).await;
-            let _ = phone
-                .notifications(&bulb.telemetry, Duration::from_millis(1))
+            let before = sim
+                .firmware(|app| {
+                    let s = app.ble_stats();
+                    (s.telemetry_notifications, s.frame_notifications)
+                })
                 .await;
-            let _ = phone
-                .notifications(&bulb.frame, Duration::from_millis(1))
+            Timer::after(SECOND * 2).await;
+            let after = sim
+                .firmware(|app| {
+                    let s = app.ble_stats();
+                    (s.telemetry_notifications, s.frame_notifications)
+                })
                 .await;
-
-            let telemetry = phone.notification(&bulb.telemetry, SECOND * 2).await;
-            let frame = phone.notification(&bulb.frame, SECOND * 2).await;
-            (telemetry, frame)
+            (before, after)
         };
-        let (telemetry, frame) = match embassy_futures::select::select(observe, writes).await {
-            Either::First(pair) => pair,
+        let (before, after) = match embassy_futures::select::select(observe, writes).await {
+            Either::First(counts) => counts,
             Either::Second(()) => unreachable!(),
         };
         assert!(
-            telemetry.is_some(),
-            "telemetry starved during saturated continuous writes"
+            after.0 > before.0,
+            "telemetry starved during saturated continuous writes ({before:?} -> {after:?})"
         );
         assert!(
-            frame.is_some(),
-            "frames starved during saturated continuous writes"
+            after.1 > before.1,
+            "frames starved during saturated continuous writes ({before:?} -> {after:?})"
         );
     });
 }

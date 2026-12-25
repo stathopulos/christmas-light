@@ -322,11 +322,13 @@ async fn sync_device_name<H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     app: &SharedApp<H>,
-) {
+) -> usize {
     let guard = app.lock().await;
     let mut nv = Vec::<u8, MAX_NAME_LEN>::new();
     let _ = nv.extend_from_slice(guard.state().name.as_bytes());
+    let len = nv.len();
     let _ = server.set(device_name_char, &nv);
+    len
 }
 
 async fn sync_server_attributes<H: BoardHal>(
@@ -352,17 +354,24 @@ fn set_values(server: &BulbGattServer<'_>, g: &BleGattSnapshot) {
     let _ = server.set(&server.bulb.frame, &fv);
 }
 
-fn set_single_value(server: &BulbGattServer<'_>, handle: u16, g: &BleGattSnapshot) {
+fn set_single_value(server: &BulbGattServer<'_>, handle: u16, g: &BleGattSnapshot) -> usize {
     if handle == server.bulb.state.handle {
         let mut sv = Vec::<u8, MAX_PACKET_LEN>::new();
         let _ = sv.extend_from_slice(g.state_bytes());
+        let len = sv.len();
         let _ = server.set(&server.bulb.state, &sv);
+        len
     } else if handle == server.bulb.telemetry.handle {
         let _ = server.set(&server.bulb.telemetry, &g.telemetry_buf);
+        g.telemetry_buf.len()
     } else if handle == server.bulb.frame.handle {
         let mut fv = Vec::<u8, 36>::new();
         let _ = fv.extend_from_slice(&g.frame_buf);
+        let len = fv.len();
         let _ = server.set(&server.bulb.frame, &fv);
+        len
+    } else {
+        0
     }
 }
 
@@ -383,25 +392,28 @@ async fn sync_single_attribute<H: BoardHal>(
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     handle: u16,
     app: &SharedApp<H>,
-) {
+) -> usize {
     if handle == device_name_char.handle {
-        sync_device_name(server, device_name_char, app).await;
+        sync_device_name(server, device_name_char, app).await
     } else if handle == server.bulb.state.handle
         || handle == server.bulb.telemetry.handle
         || handle == server.bulb.frame.handle
     {
         let snapshot = app.lock().await.gatt_snapshot().clone();
-        set_single_value(server, handle, &snapshot);
+        set_single_value(server, handle, &snapshot)
+    } else {
+        0
     }
 }
 
-/// Per-characteristic expected next `ReadBlob` offset for an in-progress long read.
+/// Per-characteristic expected next `ReadBlob` offset and total snapshot length for an
+/// in-progress long read. Retired whenever a response has fewer bytes remaining than capacity.
 #[derive(Default)]
 struct ReadContinuations {
-    state: Option<u16>,
-    telemetry: Option<u16>,
-    frame: Option<u16>,
-    device_name: Option<u16>,
+    state: Option<(u16, usize)>,
+    telemetry: Option<(u16, usize)>,
+    frame: Option<(u16, usize)>,
+    device_name: Option<(u16, usize)>,
 }
 
 impl ReadContinuations {
@@ -410,7 +422,7 @@ impl ReadContinuations {
         server: &BulbGattServer<'_>,
         device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
         handle: u16,
-    ) -> Option<&mut Option<u16>> {
+    ) -> Option<&mut Option<(u16, usize)>> {
         if handle == server.bulb.state.handle {
             Some(&mut self.state)
         } else if handle == server.bulb.telemetry.handle {
@@ -424,25 +436,39 @@ impl ReadContinuations {
         }
     }
 
-    fn get(
+    fn take_if(
         &mut self,
         server: &BulbGattServer<'_>,
         device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
         handle: u16,
-    ) -> Option<u16> {
-        self.slot_mut(server, device_name_char, handle)
-            .and_then(|slot| *slot)
+        offset: u16,
+    ) -> Option<usize> {
+        let slot = self.slot_mut(server, device_name_char, handle)?;
+        if let Some((expected, len)) = *slot {
+            if expected == offset {
+                *slot = None;
+                return Some(len);
+            }
+        }
+        None
     }
 
-    fn set(
+    fn record(
         &mut self,
         server: &BulbGattServer<'_>,
         device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
         handle: u16,
-        offset: Option<u16>,
+        offset: u16,
+        capacity: u16,
+        len: usize,
     ) {
         if let Some(slot) = self.slot_mut(server, device_name_char, handle) {
-            *slot = offset;
+            let remaining = len.saturating_sub(usize::from(offset));
+            *slot = if remaining >= usize::from(capacity) && capacity > 0 {
+                Some((offset.saturating_add(capacity), len))
+            } else {
+                None
+            };
         }
     }
 }
@@ -546,38 +572,48 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         };
                         let part_len = conn.raw().att_mtu() - 1;
                         if offset == 0 {
-                            sync_single_attribute(server, device_name_char, handle, app).await;
+                            let len =
+                                sync_single_attribute(server, device_name_char, handle, app).await;
                             notified.borrow_mut().clear_continuation(server, handle);
-                            read_cont.set(server, device_name_char, handle, Some(part_len));
-                        } else if read_cont.get(server, device_name_char, handle) == Some(offset) {
-                            read_cont.set(
+                            read_cont.record(server, device_name_char, handle, 0, part_len, len);
+                        } else if let Some(len) =
+                            read_cont.take_if(server, device_name_char, handle, offset)
+                        {
+                            read_cont.record(
                                 server,
                                 device_name_char,
                                 handle,
-                                Some(offset.saturating_add(part_len)),
+                                offset,
+                                part_len,
+                                len,
                             );
                         } else if notified
                             .borrow_mut()
                             .take_continuation_if(server, handle, offset)
                         {
                             // Genuine continuation of a notification that was cut to `ATT_MTU - 3`.
-                            set_single_value(server, handle, &notified.borrow().snapshot);
-                            read_cont.set(
+                            let len = set_single_value(server, handle, &notified.borrow().snapshot);
+                            read_cont.record(
                                 server,
                                 device_name_char,
                                 handle,
-                                Some(offset.saturating_add(part_len)),
+                                offset,
+                                part_len,
+                                len,
                             );
                         } else {
                             // Unmatched ReadBlob: refresh this characteristic from live state so
                             // notifications sent with `store = false` cannot leave stale bytes.
-                            sync_single_attribute(server, device_name_char, handle, app).await;
+                            let len =
+                                sync_single_attribute(server, device_name_char, handle, app).await;
                             notified.borrow_mut().clear_continuation(server, handle);
-                            read_cont.set(
+                            read_cont.record(
                                 server,
                                 device_name_char,
                                 handle,
-                                Some(offset.saturating_add(part_len)),
+                                offset,
+                                part_len,
+                                len,
                             );
                         }
                         if let Ok(reply) = read_ev.accept() {
@@ -622,33 +658,43 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             attribute_type,
                         }) = incoming
                         {
+                            let by_type_cap = conn.raw().att_mtu().saturating_sub(4);
                             if attribute_type == Uuid::from(characteristic::DEVICE_NAME) {
                                 // Android reads the device name by its type.
                                 if start <= device_name_char.handle
                                     && device_name_char.handle <= end
                                 {
-                                    sync_device_name(server, device_name_char, app).await;
-                                    read_cont.set(
+                                    let len = sync_device_name(server, device_name_char, app).await;
+                                    read_cont.record(
                                         server,
                                         device_name_char,
                                         device_name_char.handle,
-                                        Some(conn.raw().att_mtu().saturating_sub(4)),
+                                        0,
+                                        by_type_cap,
+                                        len,
                                     );
                                 }
                             } else if let Some(handle) =
                                 value_handle_for_uuid(server, attribute_type)
                             {
                                 if start <= handle && handle <= end {
-                                    sync_single_attribute(server, device_name_char, handle, app)
-                                        .await;
-                                    notified.borrow_mut().clear_continuation(server, handle);
-                                    // ATT Read By Type Response uses 4 bytes of header + handle
-                                    // before the value, so a long value continues at `ATT_MTU - 4`.
-                                    read_cont.set(
+                                    let len = sync_single_attribute(
                                         server,
                                         device_name_char,
                                         handle,
-                                        Some(conn.raw().att_mtu().saturating_sub(4)),
+                                        app,
+                                    )
+                                    .await;
+                                    notified.borrow_mut().clear_continuation(server, handle);
+                                    // ATT Read By Type Response uses 4 bytes of header + handle
+                                    // before the value, so a long value continues at `ATT_MTU - 4`.
+                                    read_cont.record(
+                                        server,
+                                        device_name_char,
+                                        handle,
+                                        0,
+                                        by_type_cap,
+                                        len,
                                     );
                                 }
                             }
