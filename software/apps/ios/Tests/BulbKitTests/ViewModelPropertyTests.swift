@@ -354,7 +354,14 @@ private final class Hub {
         var devices: [Device]?
         var char: String?
         var hex: String?
+        var req_id: UInt64?
         var result: TextResult?
+    }
+
+    private struct Incoming: Decodable {
+        let hex: String?
+        let line: String?
+        let req_id: UInt64?
     }
 
     init() throws {
@@ -403,13 +410,13 @@ private final class Hub {
     }
 
     private func handle(_ data: Data) throws {
-        let message = try JSONDecoder().decode([String: String].self, from: data)
-        if let command = message["hex"].flatMap(BulbCoreBridge.hexToData) {
+        let message = try JSONDecoder().decode(Incoming.self, from: data)
+        if let command = message.hex.flatMap(BulbCoreBridge.hexToData) {
             writes += 1
             try bulb.writeGatt(command)
-            send(Message(type: "gatt_notify", char: "state", hex: BulbCoreBridge.dataToHex(try bulb.readStateGatt())))
-            send(Message(type: "gatt_notify", char: "telemetry", hex: BulbCoreBridge.dataToHex(try bulb.readTelemetryGatt())))
-        } else if let line = message["line"] {
+            send(Message(type: "gatt_notify", char: "state", hex: BulbCoreBridge.dataToHex(try bulb.readStateGatt()), req_id: message.req_id))
+            send(Message(type: "gatt_notify", char: "telemetry", hex: BulbCoreBridge.dataToHex(try bulb.readTelemetryGatt()), req_id: message.req_id))
+        } else if let line = message.line {
             send(Message(type: "text_result", result: try bulb.execTextCommand(line)))
         }
     }

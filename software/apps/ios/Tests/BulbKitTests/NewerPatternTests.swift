@@ -139,12 +139,18 @@ private final class NewerHub {
         return "ws://127.0.0.1:\(listener.port!.rawValue)/ws"
     }
 
-    func sendState() {
+    func sendState(reqId: UInt64? = nil) {
         guard var packet = try? bulb.readStateGatt() else { return }
         // The mode follows the version, power and brightness. The simulator's own is a solid color.
         if playsNewerMode { packet.replaceSubrange(3..<8, with: bytes) }
         let hex = BulbCoreBridge.dataToHex(packet)
-        send(#"{"type":"gatt_notify","device_id":"b1","char":"state","hex":"\#(hex)"}"#)
+        let reqField = reqId.map { #","req_id":\#($0)"# } ?? ""
+        send(#"{"type":"gatt_notify","device_id":"b1","char":"state","hex":"\#(hex)"\#(reqField)}"#)
+    }
+
+    private struct Incoming: Decodable {
+        let hex: String?
+        let req_id: UInt64?
     }
 
     private func accept(_ connection: NWConnection) {
@@ -171,13 +177,13 @@ private final class NewerHub {
         connection.receiveMessage { [weak self] data, _, _, error in
             MainActor.assumeIsolated {
                 guard let self, let data, error == nil else { return }
-                let message = (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
-                if let packet = message["hex"].flatMap(BulbCoreBridge.hexToData) {
+                if let message = try? JSONDecoder().decode(Incoming.self, from: data),
+                   let packet = message.hex.flatMap(BulbCoreBridge.hexToData) {
                     self.received.append(packet)
                     try? self.bulb.writeGatt(packet)
                     // Opcodes that set a color, a pattern or a custom pattern.
                     if [3, 4, 5].contains(packet[1]) { self.playsNewerMode = false }
-                    self.sendState()
+                    self.sendState(reqId: message.req_id)
                 }
                 self.receive(from: connection)
             }

@@ -38,6 +38,7 @@ protocol BluetoothCentralDelegate: AnyObject {
     func didDisconnect(_ peripheral: any BluetoothPeripheral, error: Error?)
     func didDiscoverServices(_ peripheral: any BluetoothPeripheral, error: Error?)
     func didDiscoverCharacteristics(_ peripheral: any BluetoothPeripheral, for service: CBService, error: Error?)
+    func didUpdateNotificationState(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?)
     func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?)
     func didWriteValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?)
 }
@@ -115,6 +116,10 @@ extension SystemBluetoothCentral: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         forward { $0.didDiscoverCharacteristics(peripheral, for: service, error: error) }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        forward { $0.didUpdateNotificationState(peripheral, for: characteristic, error: error) }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {

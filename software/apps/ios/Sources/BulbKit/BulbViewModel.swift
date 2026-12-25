@@ -120,6 +120,8 @@ public final class BulbViewModel: ObservableObject {
     private var lastPrediction = Date.distantPast
     /// Commands that haven't reached the transport yet.
     private var sending = 0
+    /// Incremented whenever the active transport or device changes so stale sends don't skew `sending`.
+    private var transportSession: UInt64 = 0
     /// The bulb was told to recall a preset that this app hasn't seen.
     private var awaitsUnknownPreset = false
     private var lastStateRequest = Date.distantPast
@@ -183,8 +185,11 @@ public final class BulbViewModel: ObservableObject {
         }
         bleTransport.onWriteFailed = { [weak self] error in
             guard let self, self.activeTransportKind == .ble else { return }
-            // The bulb's real state follows. A lost preset would go unnoticed, so forget them all.
+            // The bulb's real state follows. Clear optimistic timers/presets so stale previews don't linger.
+            self.sent.clearFade()
+            self.sent.identifyUntilMs = 0
             self.sent.presets = BulbSnapshot().presets
+            self.showPendingEdits()
             self.lastError = error.localizedDescription
         }
 
@@ -274,7 +279,10 @@ public final class BulbViewModel: ObservableObject {
         } else {
             unconfirmed = [next]
         }
-        awaitsUnknownPreset = false
+        if !(activeTransportKind == .wsHub && wsTransport.hasPendingWrite)
+            && !(activeTransportKind == .ble && bleTransport.hasPendingWrites) {
+            awaitsUnknownPreset = false
+        }
         let previous = state.mode
         sent.state = next
         showPendingEdits()
@@ -403,6 +411,7 @@ public final class BulbViewModel: ObservableObject {
         let writes = orderedWrites(for: command)
         let kind = activeTransportKind
         let id = activeDeviceId
+        let session = transportSession
         if let key = debounceKey {
             pendingWrites.removeValue(forKey: key)?.task.cancel()
         }
@@ -410,11 +419,11 @@ public final class BulbViewModel: ObservableObject {
         let task = Task { [weak self] in
             if let key = debounceKey {
                 try? await Task.sleep(nanoseconds: self?.debounceNanoseconds ?? 55_000_000)
-                guard !Task.isCancelled else { return }
-                self?.pendingWrites[key] = nil
-                self?.markSent(writes)
+                guard !Task.isCancelled, let self, self.transportSession == session else { return }
+                self.pendingWrites[key] = nil
+                self.markSent(writes)
             }
-            await self?.dispatchGatt(writes, kind: kind, id: id)
+            await self?.dispatchGatt(writes, kind: kind, id: id, session: session)
         }
         if let key = debounceKey {
             pendingWrites[key] = (command, task)
@@ -426,8 +435,9 @@ public final class BulbViewModel: ObservableObject {
     /// The screen follows the bulb's answer.
     public func sendCommandNow(_ command: BulbCommand) async {
         let writes = orderedWrites(for: command)
+        let session = transportSession
         markSent(writes)
-        await dispatchGatt(writes, kind: activeTransportKind, id: activeDeviceId)
+        await dispatchGatt(writes, kind: activeTransportKind, id: activeDeviceId, session: session)
     }
 
     /// Expect these commands to take effect, and the bulb to echo each new state. `dispatchGatt`
@@ -452,13 +462,28 @@ public final class BulbViewModel: ObservableObject {
         }
     }
 
-    private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String) async {
-        defer { sending -= 1 }
+    private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String, session: UInt64) async {
+        var decremented = false
+        func finishSending() {
+            guard !decremented else { return }
+            decremented = true
+            if transportSession == session {
+                sending = max(0, sending - 1)
+            }
+        }
+        defer { finishSending() }
         do {
-            for command in writes {
-                guard activeTransportKind == kind, activeDeviceId == id,
+            for (index, command) in writes.enumerated() {
+                guard transportSession == session, activeTransportKind == kind, activeDeviceId == id,
                       activeTransport.activeDeviceId == id else { return }
-                try await activeTransport.writeGattCommand(BulbCoreBridge.encodeCommand(command))
+                let bytes = try BulbCoreBridge.encodeCommand(command)
+                if kind == .simulator, index == writes.count - 1 {
+                    // SimBulbTransport emits state and telemetry synchronously inside writeGattCommand.
+                    // Release this batch's sending count right before its final write so telemetry
+                    // lands immediately unless another send batch is still queued behind it.
+                    finishSending()
+                }
+                try await activeTransport.writeGattCommand(bytes)
             }
             lastError = nil
         } catch {
@@ -723,6 +748,10 @@ public final class BulbViewModel: ObservableObject {
         guard let bulb = simTransport.bulb(for: id) else { return }
         cancelConnection()
         cancelPendingWrites()
+        if activeTransportKind != .simulator || activeDeviceId != id {
+            transportSession &+= 1
+            sending = 0
+        }
         consoleHistory.removeAll()
         activeTransportKind = .simulator
         activeDeviceId = id
@@ -748,13 +777,21 @@ public final class BulbViewModel: ObservableObject {
     var readyForCommands: Bool {
         switch activeTransportKind {
         case .simulator: return true
-        case .ble: return bleTransport.isConnected && bleTransport.activeDeviceId == activeDeviceId && bleTransport.cachedState() != nil
+        case .ble:
+            return bleTransport.isConnected
+                && bleTransport.activeDeviceId == activeDeviceId
+                && bleTransport.cachedState() != nil
+                && bleTransport.cachedTelemetry() != nil
         case .wsHub: return wsTransport.isConnected && wsTransport.activeDeviceId == activeDeviceId && wsTransport.cachedState(for: activeDeviceId) != nil
         }
     }
 
     private func activateRemote(_ kind: BulbDeviceKind, id: String) {
         cancelPendingWrites()
+        if activeTransportKind != kind || activeDeviceId != id {
+            transportSession &+= 1
+            sending = 0
+        }
         consoleHistory.removeAll()
         activeTransportKind = kind
         activeDeviceId = id
@@ -771,7 +808,8 @@ public final class BulbViewModel: ObservableObject {
         showPendingEdits()
         unconfirmed = [state]
         lastPrediction = .distantPast
-        awaitsUnknownPreset = false
+        awaitsUnknownPreset = (kind == .ble && bleTransport.hasPendingWrites)
+            || (kind == .wsHub && wsTransport.hasPendingWrite)
         openActiveMode()
         lastError = nil
     }
@@ -821,11 +859,13 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func disconnectBLEDevice() {
+        cancelConnection()
         bleTransport.disconnect()
         if activeTransportKind == .ble { selectSimDevice("sim-1") }
     }
 
     public func disconnectWSHub() {
+        cancelConnection()
         wsTransport.disconnect()
         if activeTransportKind == .wsHub { selectSimDevice("sim-1") }
     }
@@ -837,8 +877,23 @@ public final class BulbViewModel: ObservableObject {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let kind = activeTransportKind
         let id = activeDeviceId
+        let gattBefore = kind != .simulator
+            ? BulbCoreBridge.parseTextCommandToGatt(trimmed, state: state)
+            : nil
         let result = await activeTransport.execTextCommand(trimmed, currentState: state)
         guard activeTransportKind == kind, activeDeviceId == id else { return result }
+
+        if result.ok, kind != .simulator {
+            let bytes = result.gattHex.flatMap(BulbCoreBridge.hexToData) ?? gattBefore
+            // Protocol v1 opcode 0x0B = SavePreset { slot }
+            if let bytes, bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
+                let slot = Int(bytes[2])
+                if sent.presets.indices.contains(slot) {
+                    sent.presets[slot] = PresetSlot()
+                    showPendingEdits()
+                }
+            }
+        }
 
         consoleHistory.append(
             ConsoleEntry(

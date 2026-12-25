@@ -730,6 +730,102 @@ final class BluetoothTests: XCTestCase {
 
     // MARK: - The layer above CoreBluetooth
 
+    func testFailedSubscribeOrMissingInitialStateReleasesBulb() async throws {
+        try await find()
+        mantel.fail("subscribe state")
+        pick(mantel)
+        try await until("Failed subscription should release the bulb") { mantel.before.isEmpty && vm.transportLabel == "Disconnected" }
+        try await showsNothing(of: mantel)
+
+        // If subscriptions succeed but initial state never arrives, time out and release the bulb.
+        vm.bleTransport.initialReadTimeout = .milliseconds(50)
+        let releaseRead = mantel.hold("read state")
+        pick(mantel)
+        try await until("Initial read should start") { mantel.before.isEmpty }
+        try await until("Missing initial state should time out and release the bulb") { vm.transportLabel == "Disconnected" }
+        releaseRead()
+        try await showsNothing(of: mantel)
+    }
+
+    func testFailedRecoveryReadRetriesOnceThenDisconnects() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let error = NSError(domain: CBATTErrorDomain, code: 14, userInfo: [NSLocalizedDescriptionKey: "Unlikely error."])
+
+        // First recovery read fails, retry succeeds -> real state restored.
+        mantel.fail("write", error)
+        mantel.fail("read state", error)
+        vm.setBrightness(220, debounced: false)
+        try await until("Write failure should be reported") { !errors.isEmpty }
+        said("Unlikely error.")
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.brightness, 40)
+
+        // Both recovery read and retry fail -> disconnects cleanly instead of leaving 220 on screen.
+        mantel.fail("write", error)
+        mantel.before["read state"] = { [mantel] proceed in
+            mantel?.fail("read state", error)
+            proceed(error)
+        }
+        vm.setBrightness(220, debounced: false)
+        try await until("Unrecoverable read should disconnect") { vm.transportLabel == "Disconnected" }
+        said("Unlikely error.")
+        try await showsNothing(of: mantel)
+    }
+
+    func testReselectWithPendingWriteAndRemoteConsoleSaveDoNotCacheStalePreset() async throws {
+        try await find()
+        try await connected(to: mantel)
+
+        // Hold brightness 200, switch away and back, save preset 0 -> must not cache stale 40.
+        let written = mantel.hold("write")
+        vm.setBrightness(200, debounced: false)
+        try await isBusy(mantel)
+        vm.selectSimDevice("sim-1")
+        pick(mantel)
+        try await until("Back on Bluetooth") { vm.transportLabel == "Bluetooth" }
+        vm.savePreset(0)
+        XCTAssertFalse(vm.presets[0].occupied, "Must not cache pre-write brightness as preset preview")
+        written()
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.brightness, 200)
+
+        // Save preset 0 normally (now cached), then overwrite via remote console -> cache cleared.
+        vm.savePreset(0)
+        XCTAssertTrue(vm.presets[0].occupied)
+        let res = try await type("preset save 1")
+        XCTAssertTrue(res.ok)
+        XCTAssertFalse(vm.presets[0].occupied)
+        try await shows(mantel)
+    }
+
+    func testBluetoothResetAfterCancelDoesNotSwallowNextFailure() async throws {
+        try await find()
+        _ = mantel.hold("find service")
+        pick(mantel)
+        try await isBusy(mantel)
+        vm.cancelConnection()
+        radio.change(to: .resetting)
+        try await until("Bluetooth resetting") { vm.bleStatus == .unavailable("Bluetooth is resetting") }
+        radio.change(to: .poweredOn)
+        try await until("Bluetooth back") { vm.bleStatus == .disconnected }
+        try await find()
+
+        let error = NSError(domain: CBErrorDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "Connect failed."])
+        mantel.fail("connect", error)
+        pick(mantel)
+        try await until("Real connect failure must not be swallowed") { !errors.isEmpty }
+        said("Connect failed.")
+        try await isFree(mantel)
+    }
+
+    func testSimulatorTelemetryUpdatesImmediatelyAfterSendCommandNow() async throws {
+        let initialMa = vm.telemetry.estimatedMa
+        await vm.sendCommandNow(.setPower(on: false))
+        XCTAssertFalse(vm.state.power)
+        XCTAssertLessThan(vm.telemetry.estimatedMa, initialMa)
+    }
+
     /// Nothing else tests this layer. iOS skips a callback with a misspelled name without a word.
     func testCallbacksHaveTheNamesThatIOSCalls() {
         for name in [
@@ -740,6 +836,7 @@ final class BluetoothTests: XCTestCase {
             "centralManager:didDisconnectPeripheral:error:",
             "peripheral:didDiscoverServices:",
             "peripheral:didDiscoverCharacteristicsForService:error:",
+            "peripheral:didUpdateNotificationStateForCharacteristic:error:",
             "peripheral:didUpdateValueForCharacteristic:error:",
             "peripheral:didWriteValueForCharacteristic:error:",
         ] {

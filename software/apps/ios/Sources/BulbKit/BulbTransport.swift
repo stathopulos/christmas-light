@@ -292,10 +292,11 @@ public final class CoreBluetoothTransport: BulbTransport {
     private let commandCBUUID = CBUUID(string: BulbCoreBridge.commandUUID)
     private let stateCBUUID = CBUUID(string: BulbCoreBridge.stateUUID)
     private let telemetryCBUUID = CBUUID(string: BulbCoreBridge.telemetryUUID)
-    private let frameCBUUID = CBUUID(string: BulbCoreBridge.frameUUID)
 
     /// Tests put a fake bulb here. It must be set before scanning.
     var makeCentral: (any BluetoothCentralDelegate) -> any BluetoothCentral = SystemBluetoothCentral.init
+    /// Bounded wait for initial state and telemetry after service discovery.
+    var initialReadTimeout: Duration = .seconds(5)
     private var central: (any BluetoothCentral)?
     private var peripheralsById: [String: any BluetoothPeripheral] = [:]
     private var rssiById: [String: Int] = [:]
@@ -307,10 +308,11 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var commandChar: CBCharacteristic?
     private var stateChar: CBCharacteristic?
     private var telemetryChar: CBCharacteristic?
-    private var frameChar: CBCharacteristic?
 
     private var wantScanWhenPoweredOn = false
     private var connectContinuation: CheckedContinuation<Void, Error>?
+    private var connectGeneration: UInt64 = 0
+    private var initialReadTask: Task<Void, Never>?
 
     private struct Write {
         let bytes: Data
@@ -324,6 +326,9 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var writes: [Write] = []
     /// Whether one was lost, so that the app has to read the bulb's state after the last one.
     private var readAgain = false
+    private var recoveringState = false
+    private var recoveringTelemetry = false
+    private var recoveryRetriesRemaining = 0
 
     /// What the sliders send: SetBrightness, SetSolidColor, SetBuiltinPattern, SetCustomPattern,
     /// SetSleepConfig and SetPowerLimit. Each one replaces the last. The web app has the same list.
@@ -333,12 +338,14 @@ public final class CoreBluetoothTransport: BulbTransport {
     private var latestTelemetry = DeviceTelemetry()
     private var hasReceivedState = false
     private var hasReceivedTelemetry = false
-    private var latestFrame: [Rgbw]?
 
     public var activeDeviceId: String? { peripheral?.identifier.uuidString }
     public private(set) var status: BulbConnectionStatus = .disconnected
     public var isConnected: Bool {
         peripheral?.state == .connected && commandChar != nil
+    }
+    public var hasPendingWrites: Bool {
+        !writes.isEmpty || readAgain || recoveringState || recoveringTelemetry
     }
 
     public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
@@ -421,6 +428,8 @@ public final class CoreBluetoothTransport: BulbTransport {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
 
+        connectGeneration &+= 1
+        let generation = connectGeneration
         if isConnected, activeDeviceId == deviceId {
             // Another bulb was on screen. Setting this one up again would drop its waiting commands.
             stopScanning()
@@ -435,7 +444,7 @@ public final class CoreBluetoothTransport: BulbTransport {
             self.connectContinuation = cont
             central.connect(peripheral)
         }
-        if Task.isCancelled, activeDeviceId == deviceId {
+        if Task.isCancelled, connectGeneration == generation {
             // The user moved on just as the bulb connected.
             disconnect()
             throw CancellationError()
@@ -475,9 +484,17 @@ public final class CoreBluetoothTransport: BulbTransport {
         guard let peripheral, let commandChar else { return }
         if let next = writes.first {
             peripheral.writeValue(next.bytes, for: commandChar, type: .withResponse)
-        } else if readAgain, let stateChar {
+        } else if readAgain {
             readAgain = false
-            peripheral.readValue(for: stateChar)
+            recoveryRetriesRemaining = 1
+            if let stateChar {
+                recoveringState = true
+                peripheral.readValue(for: stateChar)
+            }
+            if let telemetryChar {
+                recoveringTelemetry = true
+                peripheral.readValue(for: telemetryChar)
+            }
         }
     }
 
@@ -505,7 +522,6 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     public func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw] {
         (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
-            ?? latestFrame
             ?? Array(repeating: .black, count: BulbHardware.ledCount)
     }
 
@@ -572,16 +588,20 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     /// The disconnect is on the screen, so lost commands aren't reported one by one.
     private func connectionEnded(_ error: Error) {
+        initialReadTask?.cancel()
+        initialReadTask = nil
         peripheral = nil
         commandChar = nil
         stateChar = nil
         telemetryChar = nil
-        frameChar = nil
         hasReceivedState = false
         hasReceivedTelemetry = false
         let unanswered = writes
         writes = []
         readAgain = false
+        recoveringState = false
+        recoveringTelemetry = false
+        recoveryRetriesRemaining = 0
         for write in unanswered { write.answer?.resume(throwing: error) }
         if let cont = connectContinuation {
             connectContinuation = nil
@@ -639,6 +659,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 rssiById.removeAll()
                 onDevicesChanged?([])
             }
+            hangingUp.removeAll()
             connectionEnded(BulbTransportError.bluetoothUnavailable(reason))
             updateStatus(wantScanWhenPoweredOn ? .scanning : .unavailable(reason))
         }
@@ -652,21 +673,26 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
     }
 
     func didConnect(_ peripheral: any BluetoothPeripheral) {
+        guard peripheral.state == .connected else { return }
         guard peripheral.identifier == self.peripheral?.identifier else {
             central?.cancelPeripheralConnection(peripheral)
             return
         }
+        hangingUp.remove(peripheral.identifier)
         peripheral.discoverServices([serviceCBUUID])
     }
 
     func didFailToConnect(_ peripheral: any BluetoothPeripheral, error: Error?) {
-        didDisconnect(peripheral, error: error)
+        hangingUp.remove(peripheral.identifier)
+        guard peripheral.identifier == self.peripheral?.identifier else { return }
+        connectionEnded(error ?? BulbTransportError.notConnected)
+        showDisconnected()
     }
 
     func didDisconnect(_ peripheral: any BluetoothPeripheral, error: Error?) {
         let wasHangingUp = hangingUp.remove(peripheral.identifier) != nil
         guard peripheral.identifier == self.peripheral?.identifier else { return }
-        if wasHangingUp {
+        if wasHangingUp, error == nil {
             // The user chose the same bulb again before its last connection was over. iOS may have
             // dropped the new request along with it, and asking twice does no harm.
             central?.connect(peripheral)
@@ -687,7 +713,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             return
         }
         peripheral.discoverCharacteristics(
-            [commandCBUUID, stateCBUUID, telemetryCBUUID, frameCBUUID],
+            [commandCBUUID, stateCBUUID, telemetryCBUUID],
             for: service
         )
     }
@@ -713,7 +739,6 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         commandChar = command
         stateChar = state
         telemetryChar = telemetry
-        frameChar = find(frameCBUUID)
         for characteristic in [state, telemetry] {
             peripheral.setNotifyValue(true, for: characteristic)
             peripheral.readValue(for: characteristic)
@@ -722,6 +747,15 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         // iOS has nothing left to report about an earlier connection.
         hangingUp.remove(peripheral.identifier)
         updateStatus(.connected)
+        let generation = connectGeneration
+        initialReadTask?.cancel()
+        initialReadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: self?.initialReadTimeout ?? .seconds(5))
+            guard !Task.isCancelled, let self, self.connectGeneration == generation,
+                  self.isConnected, (!self.hasReceivedState || !self.hasReceivedTelemetry)
+            else { return }
+            self.failConnecting(BulbTransportError.notConnected)
+        }
         syncLocalClockOnConnect()
 
         if let cont = connectContinuation {
@@ -730,9 +764,35 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         }
     }
 
-    func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, let data = characteristic.value else { return }
+    func didUpdateNotificationState(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard isCurrent(peripheral) else { return }
+        if let error {
+            failConnecting(error)
+        }
+    }
+
+    private func handleRecoveryFailure(_ peripheral: any BluetoothPeripheral, characteristic: CBCharacteristic, error: Error) {
+        if recoveryRetriesRemaining > 0 {
+            recoveryRetriesRemaining -= 1
+            peripheral.readValue(for: characteristic)
+        } else {
+            failConnecting(error)
+        }
+    }
+
+    func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
+        guard isCurrent(peripheral) else { return }
+        let isRecovering = writes.isEmpty && (
+            (characteristic.uuid == stateCBUUID && recoveringState)
+                || (characteristic.uuid == telemetryCBUUID && recoveringTelemetry)
+        )
+        if let error {
+            if isRecovering {
+                handleRecoveryFailure(peripheral, characteristic: characteristic, error: error)
+            }
+            return
+        }
+        guard let data = characteristic.value else { return }
         if !writes.isEmpty, characteristic.uuid == stateCBUUID ? hasReceivedState : hasReceivedTelemetry {
             // This can be from before those commands, and would undo them on the screen. The bulb
             // reports again after each one.
@@ -743,23 +803,27 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             if let state = try? BulbCoreBridge.decodeState(data) {
                 latestState = state
                 hasReceivedState = true
+                recoveringState = false
+                if hasReceivedTelemetry {
+                    initialReadTask?.cancel()
+                    initialReadTask = nil
+                }
                 onStateUpdate?(state)
+            } else if isRecovering {
+                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
             }
         case telemetryCBUUID:
             if let telemetry = try? BulbCoreBridge.decodeTelemetry(data) {
                 latestTelemetry = telemetry
                 hasReceivedTelemetry = true
-                onTelemetryUpdate?(telemetry)
-            }
-        case frameCBUUID:
-            if data.count == BulbHardware.ledCount * 4 {
-                var pixels = [Rgbw]()
-                pixels.reserveCapacity(BulbHardware.ledCount)
-                for i in 0..<BulbHardware.ledCount {
-                    let base = i * 4
-                    pixels.append(Rgbw(r: data[base], g: data[base + 1], b: data[base + 2], w: data[base + 3]))
+                recoveringTelemetry = false
+                if hasReceivedState {
+                    initialReadTask?.cancel()
+                    initialReadTask = nil
                 }
-                latestFrame = pixels
+                onTelemetryUpdate?(telemetry)
+            } else if isRecovering {
+                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
             }
         default:
             break
@@ -803,10 +867,10 @@ struct WsDeviceSnapshotWire: Decodable {
 
 enum WsServerMessageWire: Decodable {
     case devices([WsDeviceSnapshotWire])
-    case gattNotify(deviceId: String, charName: String, hex: String)
+    case gattNotify(deviceId: String, charName: String, hex: String, reqId: UInt64?)
     case textResult(deviceId: String, result: TextResult)
     case pong
-    case error(deviceId: String?, message: String)
+    case error(deviceId: String?, message: String, reqId: UInt64?)
     /// Sent by a hub newer than this app.
     case unknown
 
@@ -818,6 +882,7 @@ enum WsServerMessageWire: Decodable {
         case hex
         case result
         case message
+        case reqId = "req_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -830,7 +895,8 @@ enum WsServerMessageWire: Decodable {
             self = .gattNotify(
                 deviceId: try c.decode(String.self, forKey: .deviceId),
                 charName: try c.decode(String.self, forKey: .charName),
-                hex: try c.decode(String.self, forKey: .hex)
+                hex: try c.decode(String.self, forKey: .hex),
+                reqId: try c.decodeIfPresent(UInt64.self, forKey: .reqId)
             )
         case "text_result":
             self = .textResult(
@@ -842,7 +908,8 @@ enum WsServerMessageWire: Decodable {
         case "error":
             self = .error(
                 deviceId: try c.decodeIfPresent(String.self, forKey: .deviceId),
-                message: try c.decode(String.self, forKey: .message)
+                message: try c.decode(String.self, forKey: .message),
+                reqId: try c.decodeIfPresent(UInt64.self, forKey: .reqId)
             )
         default:
             self = .unknown
@@ -871,11 +938,14 @@ public final class WsSimTransport: BulbTransport {
     private var latestStates: [String: BulbState] = [:]
     private var latestTelemetry: [String: DeviceTelemetry] = [:]
     private var pendingTextRequest: PendingTextRequest?
+    private var nextWriteReqId: UInt64 = 0
+    private var pendingWriteReqId: UInt64?
 
     public private(set) var urlString: String
     public private(set) var activeDeviceId: String?
     public private(set) var status: BulbConnectionStatus = .disconnected
     public var isConnected: Bool { status == .connected && socketTask != nil }
+    public var hasPendingWrite: Bool { pendingWriteReqId != nil }
 
     public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
     public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
@@ -940,6 +1010,7 @@ public final class WsSimTransport: BulbTransport {
             try await connectHub()
         }
         activeDeviceId = deviceId
+        pendingWriteReqId = nil
         try await sendJSON(["type": "select", "device_id": deviceId])
         if let st = latestStates[deviceId] {
             onStateUpdate?(st)
@@ -954,6 +1025,7 @@ public final class WsSimTransport: BulbTransport {
         receiveTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
+        pendingWriteReqId = nil
         failPendingTextRequest(message: "WebSocket disconnected")
         // Device IDs are scoped to one server. A new hub may reuse the same IDs.
         activeDeviceId = nil
@@ -980,10 +1052,14 @@ public final class WsSimTransport: BulbTransport {
         }
         let deviceId = activeDeviceId ?? devices.first?.id ?? "sim-1"
         activeDeviceId = deviceId
+        nextWriteReqId &+= 1
+        let reqId = nextWriteReqId
+        pendingWriteReqId = reqId
         let message = try Self.message([
             "type": "gatt_write",
             "device_id": deviceId,
             "hex": BulbCoreBridge.dataToHex(bytes),
+            "req_id": reqId,
         ])
         // Awaiting the send would let the next tap's write overtake this one.
         // The receive loop notices when the socket breaks.
@@ -1095,14 +1171,14 @@ public final class WsSimTransport: BulbTransport {
         ))
     }
 
-    private func sendJSON(_ payload: [String: String]) async throws {
+    private func sendJSON(_ payload: [String: Any]) async throws {
         guard let socketTask else {
             throw BulbTransportError.notConnected
         }
         try await socketTask.send(Self.message(payload))
     }
 
-    private static func message(_ payload: [String: String]) throws -> URLSessionWebSocketTask.Message {
+    private static func message(_ payload: [String: Any]) throws -> URLSessionWebSocketTask.Message {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
         guard let text = String(data: data, encoding: .utf8) else {
             throw BulbTransportError.webSocketError("UTF-8 encoding failed")
@@ -1167,9 +1243,12 @@ public final class WsSimTransport: BulbTransport {
                 }
             }
 
-        case let .gattNotify(deviceId, charName, hex):
+        case let .gattNotify(deviceId, charName, hex, reqId):
             guard let bytes = BulbCoreBridge.hexToData(hex) else { return }
             if charName == "state", let state = try? BulbCoreBridge.decodeState(bytes) {
+                if let reqId, reqId == pendingWriteReqId {
+                    pendingWriteReqId = nil
+                }
                 let renamed = latestStates[deviceId]?.name != state.name
                 latestStates[deviceId] = state
                 if renamed { onDevicesChanged?(devices) }
@@ -1195,7 +1274,10 @@ public final class WsSimTransport: BulbTransport {
         case .pong, .unknown:
             break
 
-        case let .error(deviceId, message):
+        case let .error(deviceId, message, reqId):
+            if let reqId, reqId == pendingWriteReqId {
+                pendingWriteReqId = nil
+            }
             failPendingTextRequest(message: message, deviceId: deviceId)
         }
     }

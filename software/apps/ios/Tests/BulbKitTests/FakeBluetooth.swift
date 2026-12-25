@@ -115,8 +115,6 @@ final class FakeBulb: BluetoothPeripheral {
     /// One connection. The app has to discover everything again in the next one.
     private final class Link {
         let requests = Line()
-        /// Commands without a response don't wait for the answers to requests.
-        let commands = Line()
         var characteristics: [CBMutableCharacteristic] = []
         var subscribed: [CBMutableCharacteristic] = []
     }
@@ -150,7 +148,7 @@ final class FakeBulb: BluetoothPeripheral {
     }
 
     var name: String? { try? bulb.state().name }
-    var isIdle: Bool { radio.waitingEvents == 0 && link?.requests.isBusy != true && link?.commands.isBusy != true }
+    var isIdle: Bool { radio.waitingEvents == 0 && link?.requests.isBusy != true }
 
     func fail(_ step: String, _ error: Error = CBATTError(.unlikelyError)) {
         before[step] = { $0(error) }
@@ -360,6 +358,7 @@ final class FakeBulb: BluetoothPeripheral {
     func setNotifyValue(_ enabled: Bool, for characteristic: CBCharacteristic) {
         send("subscribe \(name(characteristic))") { error in
             if error == nil, enabled { self.link?.subscribed.append(characteristic as! CBMutableCharacteristic) }
+            self.tell { $0.didUpdateNotificationState(self, for: characteristic, error: error) }
         }
     }
 
@@ -372,10 +371,7 @@ final class FakeBulb: BluetoothPeripheral {
                 if error == nil { self.report() }
             }
         } else {
-            // Nobody learns whether this one arrives.
-            send("write", over: \.commands) { error in
-                if error == nil, self.accept(data) == nil { self.report() }
-            }
+            radio.misuse.append("write without response")
         }
     }
 
