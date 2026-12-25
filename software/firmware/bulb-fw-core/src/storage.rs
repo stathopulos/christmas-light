@@ -305,7 +305,7 @@ impl StorageManager {
         } else {
             let peer = 1 - self.stats.active_sector;
             let mut peer_slot: Option<usize> = None;
-            if self.peer_next_slot > 0 && self.peer_next_slot < SLOTS_PER_SECTOR {
+            if self.peer_next_slot > 0 {
                 while self.peer_next_slot < SLOTS_PER_SECTOR {
                     let slot = self.peer_next_slot;
                     let offset = peer * F::SECTOR_SIZE + slot * RECORD_SIZE;
@@ -825,13 +825,13 @@ mod tests {
 
     #[test]
     fn skips_permanently_broken_slots_in_both_sectors() {
-        // Break sector 0 slot 1 (stuck high, bit 0 of header byte 19 can't be cleared),
-        // sector 1 slot 0 (stuck high at byte 19 -> fails first peer write after erase), and
-        // sector 1 slot 1 (stuck low -> fails erased check after erase).
+        // Break sector 0 slot 1 (stuck high -> fails read-back), sector 0 slot 2 (stuck low ->
+        // fails active-sector erased check), sector 1 slot 0 (stuck high -> fails first peer write
+        // after erase), and sector 1 slot 1 (stuck low -> fails peer erased check after erase).
         const SECTOR1: usize = 4096;
         let mut flash = MemNorFlash::new();
         flash.stuck_high = &[RECORD_SIZE + 19, SECTOR1 + 19];
-        flash.stuck_low = &[SECTOR1 + RECORD_SIZE + 4];
+        flash.stuck_low = &[2 * RECORD_SIZE + 4, SECTOR1 + RECORD_SIZE + 4];
         flash.apply_stuck_cells();
 
         let mut mgr = StorageManager::new();
