@@ -230,7 +230,7 @@ impl BootEntry {
     }
 
     fn selectable(&self) -> bool {
-        self.seq() != u32::MAX && self.state != INVALID && self.state != ABORTED
+        self.seq() != 0 && self.seq() != u32::MAX && self.state != INVALID && self.state != ABORTED
     }
 
     fn expected_crc(&self) -> u32 {

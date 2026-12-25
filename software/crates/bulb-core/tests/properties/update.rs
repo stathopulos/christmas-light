@@ -28,13 +28,14 @@ proptest! {
     ) {
         let signature = signature.as_slice().try_into().unwrap();
         prop_assert_eq!(encode(&UpdateRequest::Begin { image, signature }).len(), BEGIN_LEN);
+        prop_assert_eq!(encode(&UpdateRequest::Confirm { signature }).len(), CONFIRM_LEN);
         let mut seen = Vec::new();
         for request in [
             UpdateRequest::Challenge,
             UpdateRequest::Begin { image, signature },
             UpdateRequest::Data { offset, bytes: &bytes },
             UpdateRequest::Install,
-            UpdateRequest::Confirm,
+            UpdateRequest::Confirm { signature },
             UpdateRequest::Cancel,
         ] {
             let packet = encode(&request);
@@ -91,5 +92,24 @@ proptest! {
             _ => other.digest[at - 20] ^= flip,
         }
         prop_assert_ne!(image.signed_bytes(&nonce), other.signed_bytes(&other_nonce));
+    }
+
+    #[test]
+    fn confirm_signatures_cover_the_nonce_and_image_id(
+        image in image(),
+        nonce: [u8; NONCE_LEN],
+        at in 0..NONCE_LEN + IMAGE_ID_LEN,
+        flip in 1..=255u8,
+    ) {
+        let mut other_id = image.id();
+        let mut other_nonce = nonce;
+        match at {
+            0..NONCE_LEN => other_nonce[at] ^= flip,
+            _ => other_id[at - NONCE_LEN] ^= flip,
+        }
+        prop_assert_ne!(
+            confirm_signed_bytes(&nonce, &image.id()),
+            confirm_signed_bytes(&other_nonce, &other_id)
+        );
     }
 }

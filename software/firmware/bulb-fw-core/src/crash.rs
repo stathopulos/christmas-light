@@ -290,18 +290,24 @@ pub fn walk_stack(
 }
 
 /// Waits for a button to be pressed and let go. One that is held or stuck from the start does not
-/// count until it was released once.
+/// count until it was released once, and release must hold for two samples so contact bounce during
+/// a press does not end the wait early.
 #[derive(Debug, Default)]
 pub struct PressWatch(u8);
 
 impl PressWatch {
     /// Returns `true` once a whole press is over.
     pub fn poll(&mut self, pressed: bool) -> bool {
-        // Released, pressed, released.
-        if pressed == (self.0 == 1) {
-            self.0 += 1;
-        }
-        self.0 >= 3
+        // Released, pressed, released twice consecutively.
+        self.0 = match (self.0, pressed) {
+            (0, false) => 1,
+            (1, true) => 2,
+            (2, false) => 3,
+            (3, false) => 4,
+            (3, true) => 2,
+            (state, _) => state,
+        };
+        self.0 >= 4
     }
 }
 
@@ -439,15 +445,29 @@ mod tests {
                 .collect::<std::vec::Vec<_>>()
         };
         assert_eq!(
-            presses(&[false, false, true, true, false, false]),
-            [false, false, false, false, true, true]
+            presses(&[false, false, true, true, false, false, false]),
+            [false, false, false, false, false, true, true]
+        );
+        // Contact bounce while still held does not finish early.
+        assert_eq!(
+            presses(&[false, true, false, true, false, false]),
+            [false, false, false, false, false, true]
         );
         // Held or stuck since before the wait, then a real press.
         assert_eq!(presses(&[true; 5]), [false; 5]);
         assert_eq!(
-            presses(&[true, false, true, false]),
-            [false, false, false, true]
+            presses(&[true, false, true, false, false]),
+            [false, false, false, false, true]
         );
+        // Repeated polling after completion never overflows `u8` or flips back to `false`.
+        let mut watch = PressWatch::default();
+        for &pressed in &[false, true, false, false] {
+            watch.poll(pressed);
+        }
+        for _ in 0..300 {
+            assert!(watch.poll(false));
+            assert!(watch.poll(true));
+        }
     }
 
     #[test]

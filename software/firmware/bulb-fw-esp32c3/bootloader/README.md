@@ -8,7 +8,11 @@ Without it, the bulb would start the broken firmware for ever.
 
 `./build.sh` builds it from source and compares the result with this file.
 [CI](../../../../.github/workflows/bootloader.yml) does the same when anything here changes. To move
-to another ESP-IDF release, change the version in `build.sh` and run `./build.sh --update`.
+to another ESP-IDF release, change the version in `build.sh`, run `./build.sh --update`, and append
+the new `(hashed_len, sha256)` entry to `KNOWN_GOOD_BOOTLOADERS` in
+`software/firmware/bulb-fw-esp32c3/src/update_flash.rs`.
 
-The firmware refuses Bluetooth updates unless exactly this bootloader is installed. Updates never
-replace it. Only a USB install does.
+The firmware refuses Bluetooth updates unless the installed bootloader matches an entry in
+`KNOWN_GOOD_BOOTLOADERS`. Updates never replace the bootloader (only a USB install does), so never
+remove an older rollback-capable bootloader hash from `KNOWN_GOOD_BOOTLOADERS` — doing so would
+permanently block Bluetooth updates on bulbs already in the field.

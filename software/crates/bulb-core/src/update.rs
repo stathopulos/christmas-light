@@ -26,13 +26,17 @@ pub const MAX_UPDATE_LEN: usize = 244;
 pub const DATA_HEADER_LEN: usize = 6;
 /// Encoded size of [`UpdateRequest::Begin`], the longest message that cannot be split.
 pub const BEGIN_LEN: usize = 2 + IMAGE_INFO_LEN + SIGNATURE_LEN;
+/// Encoded size of [`UpdateRequest::Confirm`].
+pub const CONFIRM_LEN: usize = 2 + SIGNATURE_LEN;
 /// Encoded size of [`UpdateStatus`].
 pub const UPDATE_STATUS_LEN: usize = 52;
 
 const SIGNED_CONTEXT: &[u8; 24] = b"christmas-bulb/update/v1";
+const CONFIRM_CONTEXT: &[u8; 25] = b"christmas-bulb/confirm/v1";
 /// Encoded size of [`ImageInfo`].
 const IMAGE_INFO_LEN: usize = 4 + DIGEST_LEN;
 pub const SIGNED_LEN: usize = SIGNED_CONTEXT.len() + NONCE_LEN + IMAGE_INFO_LEN;
+pub const CONFIRM_SIGNED_LEN: usize = CONFIRM_CONTEXT.len() + NONCE_LEN + IMAGE_ID_LEN;
 
 /// The firmware image that a sender offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,25 @@ impl ImageInfo {
         rest[NONCE_LEN..].copy_from_slice(&self.encode());
         out
     }
+
+    /// The bytes that the owner signs to confirm this image on trial.
+    pub fn confirm_signed_bytes(&self, nonce: &[u8; NONCE_LEN]) -> [u8; CONFIRM_SIGNED_LEN] {
+        confirm_signed_bytes(nonce, &self.id())
+    }
+}
+
+/// The bytes that the owner signs to confirm a trial image. `nonce` comes from the bulb and works
+/// once, proving the new firmware can still verify the owner's key before committing the slot.
+pub fn confirm_signed_bytes(
+    nonce: &[u8; NONCE_LEN],
+    image_id: &[u8; IMAGE_ID_LEN],
+) -> [u8; CONFIRM_SIGNED_LEN] {
+    let mut out = [0; CONFIRM_SIGNED_LEN];
+    let (context, rest) = out.split_at_mut(CONFIRM_CONTEXT.len());
+    context.copy_from_slice(CONFIRM_CONTEXT);
+    rest[..NONCE_LEN].copy_from_slice(nonce);
+    rest[NONCE_LEN..].copy_from_slice(image_id);
+    out
 }
 
 /// What a sender writes to the bulb.
@@ -82,8 +105,8 @@ pub enum UpdateRequest<'a> {
     Data { offset: u32, bytes: &'a [u8] },
     /// Check the complete image, then restart into it.
     Install,
-    /// The new firmware works, so keep it.
-    Confirm,
+    /// The new firmware works, so keep it. Signed by the owner over [`confirm_signed_bytes`].
+    Confirm { signature: &'a [u8; SIGNATURE_LEN] },
     /// Drop the transfer.
     Cancel,
 }
@@ -110,7 +133,10 @@ impl<'a> UpdateRequest<'a> {
                 put(bytes)?;
             }
             Self::Install => put(&[UPDATE_VERSION, 4])?,
-            Self::Confirm => put(&[UPDATE_VERSION, 5])?,
+            Self::Confirm { signature } => {
+                put(&[UPDATE_VERSION, 5])?;
+                put(signature.as_slice())?;
+            }
             Self::Cancel => put(&[UPDATE_VERSION, 6])?,
         }
         Some(len)
@@ -141,7 +167,9 @@ impl<'a> UpdateRequest<'a> {
                 }
             }
             (4, []) => Self::Install,
-            (5, []) => Self::Confirm,
+            (5, _) => Self::Confirm {
+                signature: body.try_into().ok()?,
+            },
             (6, []) => Self::Cancel,
             _ => return None,
         })

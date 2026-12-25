@@ -30,7 +30,11 @@ impl Crash {
         let lines: Vec<_> = output.lines().map(str::trim).collect();
         let start = lines
             .iter()
-            .rposition(|line| line.contains("crash="))
+            .rposition(|line| {
+                line.strip_prefix("OK ")
+                    .unwrap_or(line)
+                    .starts_with("crash=")
+            })
             .ok_or(if output.trim().is_empty() {
                 "the bulb did not answer. After several crashes in a row it waits up to 10 minutes \
                  before it starts again. Press SW1 to start it now"
@@ -132,7 +136,7 @@ pub fn decode(crash: &Crash, elf: &Path) -> Result<Vec<Frame>, String> {
             // `ra` is the only trace of the caller while a function has no stack frame, like those
             // in ROM. Later it repeats the next call, or points back into the function itself.
             let inside = symbols.function_start(at);
-            let own = inside.is_some() && symbols.function_start(ra - ra.min(1)) == inside;
+            let own = inside.is_some() && symbols.function_start(ra.saturating_sub(1)) == inside;
             if ra != 0 && !own && calls.first() != Some(&ra) {
                 frames.extend(name(ra, ra - 1)?);
             }
@@ -141,17 +145,31 @@ pub fn decode(crash: &Crash, elf: &Path) -> Result<Vec<Frame>, String> {
         ref calls => calls,
     };
     // Return addresses can already belong to the next line.
-    let mut panicking = crash.kind == "panic";
+    extend_call_frames(&mut frames, calls, crash.kind == "panic", name)?;
+    Ok(frames)
+}
+
+/// Append resolved call frames, stripping leading `core::panicking::*` frames (including ones
+/// inlined into the crashing user function) without dropping the enclosing caller.
+fn extend_call_frames<F>(
+    frames: &mut Vec<Frame>,
+    calls: &[u64],
+    mut panicking: bool,
+    mut name: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64) -> Result<Vec<Frame>, String>,
+{
     for &address in calls {
-        let functions = name(address, address - 1)?;
-        panicking &= functions
-            .iter()
-            .any(|frame| frame.function.starts_with("core::panicking::"));
-        if !panicking {
-            frames.extend(functions);
+        for frame in name(address, address.saturating_sub(1))? {
+            if panicking && frame.function.starts_with("core::panicking::") {
+                continue;
+            }
+            panicking = false;
+            frames.push(frame);
         }
     }
-    Ok(frames)
+    Ok(())
 }
 
 /// Whether the processor was waiting for an interrupt.
@@ -180,10 +198,12 @@ impl<'a> Symbols<'a> {
             lines: addr2line::Context::from_dwarf(dwarf)?,
             names: SymbolMap::new(
                 elf.symbols()
-                    .filter(|symbol| symbol.kind() != SymbolKind::Section)
+                    .filter(|symbol| {
+                        !matches!(symbol.kind(), SymbolKind::Section | SymbolKind::Data)
+                    })
                     .filter_map(|symbol| {
                         let name = symbol.name().ok()?;
-                        (!name.is_empty() && !name.starts_with(".L"))
+                        (!name.is_empty() && !name.starts_with(".L") && !name.starts_with('$'))
                             .then(|| SymbolMapName::new(symbol.address(), symbol.size(), name))
                     })
                     .collect(),
@@ -298,6 +318,67 @@ mod tests {
         assert!(error("ERR unknown hw subcommand 'crash'").contains("too old"));
         assert!(error("\r\n").contains("Press SW1"));
         assert!(Crash::parse(printed.split_once("CRASH pc").unwrap().0).is_err());
+
+        // Panic text containing `crash=` must not be mistaken for the header line.
+        let with_text = format!(
+            "OK crash=panic uptime_ms=10 in_a_row=1 build_id={}\n\
+             CRASH text failed with crash=bad\n\
+             CRASH pc 0x42000010\n",
+            "1f".repeat(32)
+        );
+        let parsed = Crash::parse(&with_text).unwrap().unwrap();
+        assert_eq!(parsed.text, "failed with crash=bad");
+        assert_eq!(parsed.addresses, vec![0x4200_0010]);
+    }
+
+    #[test]
+    fn panic_filter_keeps_enclosing_function_and_handles_zero_pc() {
+        let mut frames = Vec::new();
+        let mut seen_probes = Vec::new();
+        extend_call_frames(
+            &mut frames,
+            &[0x4200_0100, 0x4200_0200, 0],
+            true,
+            |addr, probe| {
+                seen_probes.push((addr, probe));
+                Ok(match addr {
+                    0x4200_0100 => vec![Frame {
+                        address: addr,
+                        function: "core::panicking::panic_fmt".into(),
+                        place: None,
+                    }],
+                    0x4200_0200 => vec![
+                        Frame {
+                            address: addr,
+                            function: "core::panicking::panic_bounds_check".into(),
+                            place: None,
+                        },
+                        Frame {
+                            address: addr,
+                            function: "bulb_fw_core::runtime::step".into(),
+                            place: Some("bulb-fw-core/src/runtime.rs:42".into()),
+                        },
+                    ],
+                    _ => vec![Frame {
+                        address: addr,
+                        function: "(no code at this address)".into(),
+                        place: None,
+                    }],
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen_probes,
+            vec![
+                (0x4200_0100, 0x4200_00ff),
+                (0x4200_0200, 0x4200_01ff),
+                (0, 0)
+            ]
+        );
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].function, "bulb_fw_core::runtime::step");
+        assert_eq!(frames[1].address, 0);
     }
 
     #[test]

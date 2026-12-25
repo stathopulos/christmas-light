@@ -41,20 +41,25 @@ impl Standby {
     }
 
     /// Returns how long to sleep, if the bulb may. It stays awake for `linger_ms` after it was last
-    /// in use. The drivers stop in their own time, so the chip can refuse to sleep for a few steps.
+    /// in use. When `defer_wake` is true (e.g. SW1 is being debounced), periodic wake windows wait
+    /// so synchronous radio init cannot stall gesture sampling.
     pub fn step(
         &mut self,
         now_ms: u64,
         in_use: bool,
+        defer_wake: bool,
         linger_ms: u64,
         interval_ms: u64,
     ) -> Option<u64> {
         let linger_until_ms = now_ms.saturating_add(linger_ms);
         // A bulb that is told to sleep while it is off no longer has to wait for the longer time.
         self.awake_until_ms = self.awake_until_ms.min(linger_until_ms);
+        if !self.awake {
+            self.next_window_ms = self.next_window_ms.min(now_ms.saturating_add(interval_ms));
+        }
         if in_use {
             self.awake_until_ms = linger_until_ms;
-        } else if !self.awake && now_ms >= self.next_window_ms {
+        } else if !self.awake && !defer_wake && now_ms >= self.next_window_ms {
             self.awake_until_ms = now_ms.saturating_add(BLE_WAKE_WINDOW_MS);
         }
         let awake = now_ms < self.awake_until_ms;
@@ -62,7 +67,7 @@ impl Standby {
             self.next_window_ms = now_ms.saturating_add(interval_ms);
         }
         self.awake = awake;
-        (!awake).then(|| self.next_window_ms - now_ms)
+        (!awake).then(|| self.next_window_ms.saturating_sub(now_ms))
     }
 }
 

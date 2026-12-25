@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use bulb_client::update::{confirm, read_status, send};
 use bulb_client::{encode_hex, BulbError, Console, FirmwareImage, UpdateTransport};
 use bulb_core::update::{
-    UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest, UpdateStatus, MAX_UPDATE_LEN,
+    confirm_signed_bytes, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest, UpdateStatus,
+    MAX_UPDATE_LEN,
 };
 use bulb_fw_core::crash::RESTART_NOTICE;
 use ed25519_dalek::{Signer, SigningKey};
@@ -151,7 +152,12 @@ impl Bulb {
     async fn update(&mut self, image: &FirmwareImage) -> Result {
         self.send(image).await?;
         self.wait_for_boot(BOOT_TIMEOUT)?;
-        confirm(&self.console()?, image).await.map_err(text)
+        let owner = &self.owner;
+        confirm(&self.console()?, image, |bytes| {
+            Ok(owner.sign(bytes).to_bytes())
+        })
+        .await
+        .map_err(text)
     }
 
     async fn status(&self) -> Result<UpdateStatus> {
@@ -266,10 +272,22 @@ async fn cut_during_update(bulb: &mut Bulb, image: &FirmwareImage, cut: Cut) -> 
     let Cut(message, delay) = cut;
     let step = usize::from(bulb.status().await?.max_data);
     let data_messages = image.bytes().len().div_ceil(step);
+    let mut confirm_sig = [0u8; 64];
     if message == Message::Confirm {
         bulb.send(image).await?;
         bulb.wait_for_boot(BOOT_TIMEOUT)?;
         std::thread::sleep(Duration::from_secs(11));
+        let console = bulb.console()?;
+        let mut raw = [0; MAX_UPDATE_LEN];
+        let len = UpdateRequest::Challenge
+            .encode(&mut raw)
+            .ok_or("too long")?;
+        console.write_update(&raw[..len]).await.map_err(text)?;
+        let status = read_status(&console).await.map_err(text)?;
+        confirm_sig = bulb
+            .owner
+            .sign(&confirm_signed_bytes(&status.nonce, &image.info().id()))
+            .to_bytes();
     }
     // `Challenge` and `Begin` come before the data.
     let last = match message {
@@ -281,7 +299,11 @@ async fn cut_during_update(bulb: &mut Bulb, image: &FirmwareImage, cut: Cut) -> 
     let link = Link::new(bulb, Spoil::Last(last))?;
     let result = if message == Message::Confirm {
         let mut raw = [0; MAX_UPDATE_LEN];
-        let len = UpdateRequest::Confirm.encode(&mut raw).ok_or("too long")?;
+        let len = UpdateRequest::Confirm {
+            signature: &confirm_sig,
+        }
+        .encode(&mut raw)
+        .ok_or("too long")?;
         link.write_update(&raw[..len]).await
     } else {
         send_signed(&link, image, &bulb.owner).await
@@ -497,6 +519,12 @@ impl Suite {
                 return Err(at(format!("{after:?}")));
             }
             bulb.check(slot, after.outcome).await.map_err(at)?;
+        }
+        if untouched == 0 || (undone == 0 && kept == 0) {
+            return Err(format!(
+                "power cuts did not hit both pre-switch and post-switch windows: \
+                 {untouched} before the switch, {undone} went back, {kept} confirmed"
+            ));
         }
         Ok(format!(
             "{} cuts, and the bulb always started with its settings and owner: {untouched} before \

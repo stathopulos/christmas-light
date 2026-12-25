@@ -14,6 +14,7 @@ mod crash;
 #[cfg(feature = "qemu")]
 mod crash_test;
 mod flash_store;
+mod pads;
 #[cfg(feature = "qemu")]
 mod qemu_console;
 mod stack;
@@ -21,6 +22,8 @@ mod update_flash;
 #[cfg(not(feature = "qemu"))]
 mod usb_console;
 
+#[cfg(not(feature = "qemu"))]
+use bulb_core::hardware::pins;
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::ble_gatt::{run_ble_peripheral, signal_advertising, AdvertisingSignal, Radio};
 use bulb_fw_core::{FirmwareApp, WakeEvent};
@@ -41,6 +44,8 @@ use esp_radio::ble::controller::BleConnector;
 use static_cell::StaticCell;
 
 use crate::board::{start_watchdog, Esp32C3Board};
+#[cfg(not(feature = "qemu"))]
+use crate::pads::Io;
 
 // esp_app_desc! takes the version from this isolated package. Reject drift from telemetry.
 const _: () = {
@@ -139,12 +144,11 @@ async fn main(spawner: Spawner) -> ! {
     #[cfg(not(feature = "qemu"))]
     {
         // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for test
-        if let Ok(token) = usb_console::usb_console_task(
-            peripherals.USB_DEVICE,
-            peripherals.GPIO19,
-            peripherals.GPIO18,
-            app,
-        ) {
+        let usb_dp: Io<'_, { pins::USB_DP }> = peripherals.GPIO19;
+        let usb_dm: Io<'_, { pins::USB_DM }> = peripherals.GPIO18;
+        if let Ok(token) =
+            usb_console::usb_console_task(peripherals.USB_DEVICE, usb_dp, usb_dm, app)
+        {
             spawner.spawn(token);
         }
 
@@ -207,6 +211,9 @@ async fn firmware_loop_task(app: &'static SharedApp) -> ! {
             // The timer of the scheduler stood still during light sleep, and a new deadline only
             // replaces an earlier one. This one is earlier than any, so everything overdue runs now.
             Timer::at(Instant::MIN).await;
+            // Poll SW1 right away instead of sleeping an extra frame before starting debounce.
+            due = Instant::now();
+            continue;
         }
         due = Instant::now() + Duration::from_millis(interval_ms);
         Timer::at(due).await;

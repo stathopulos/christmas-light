@@ -12,7 +12,8 @@
 //! runtime and USB power detection come from the [`FuelGauge`], which sees every raw sample.
 
 use bulb_core::{
-    adc_mv_to_battery_mv, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH,
+    adc_mv_to_battery_mv, CONTROLLER_ACTIVE_MA, CONTROLLER_LIGHT_SLEEP_UA, CONTROLLER_SLEEP_UA,
+    DEFAULT_BATTERY_CAPACITY_MAH,
 };
 
 use crate::gauge::{FuelGauge, GaugeCheckpoint, GaugeSample};
@@ -33,8 +34,9 @@ pub const BATT_PLAUSIBLE_MAX_MV: u16 = 4_350;
 
 /// Battery-side efficiency of the `TPS61023` boost converter that feeds the LEDs.
 const BOOST_EFFICIENCY: f32 = 0.88;
-const LED_RAIL_V: f32 = 5.0;
+const LED_RAIL_V: f32 = bulb_core::hardware::LED_RAIL_MV as f32 / 1000.0;
 const ACTIVE_A: f32 = CONTROLLER_ACTIVE_MA as f32 / 1000.0;
+const LIGHT_SLEEP_A: f32 = CONTROLLER_LIGHT_SLEEP_UA as f32 / 1_000_000.0;
 const SLEEP_A: f32 = CONTROLLER_SLEEP_UA as f32 / 1_000_000.0;
 /// Time constant (ms) of `C15`, which averages the load seen by one ADC sample.
 const ADC_FILTER_MS: f32 = 50.0;
@@ -173,9 +175,14 @@ impl BatteryMonitor {
         self.record_current(ACTIVE_A + led_a, ms);
     }
 
-    /// Account for `ms` of hardware sleep.
+    /// Account for `ms` of hardware deep sleep.
     pub fn record_sleep(&mut self, ms: u64) {
         self.record_current(SLEEP_A, ms);
+    }
+
+    /// Account for `ms` of hardware light sleep.
+    pub fn record_light_sleep(&mut self, ms: u64) {
+        self.record_current(LIGHT_SLEEP_A, ms);
     }
 
     fn record_current(&mut self, amps: f32, ms: u64) {

@@ -57,7 +57,7 @@ impl Entry {
                 .map_or(u32::MAX, |b| u32::from_le_bytes(*b))
         };
         let seq = word(0);
-        if seq == u32::MAX || word(28) != seq_crc(seq) {
+        if seq == 0 || seq == u32::MAX || word(28) != seq_crc(seq) {
             return None;
         }
         Some(Self {
@@ -120,10 +120,18 @@ impl Table {
         id: [u8; IMAGE_ID_LEN],
         state: ImageState,
     ) -> Result<(), FlashError> {
-        let mut seq = self.newest(|_| true).map_or(0, |(_, entry)| entry.seq) + 1;
+        let mut seq = self
+            .newest(|_| true)
+            .map_or(0, |(_, entry)| entry.seq)
+            .checked_add(1)
+            .filter(|&s| s < u32::MAX)
+            .ok_or(FlashError::OutOfBounds)?;
         let mut entry = Entry { seq, id, state };
         if entry.slot() != slot {
-            seq += 1;
+            seq = seq
+                .checked_add(1)
+                .filter(|&s| s < u32::MAX)
+                .ok_or(FlashError::OutOfBounds)?;
             entry.seq = seq;
         }
         self.write(hal, sector, entry)
@@ -217,5 +225,12 @@ mod tests {
         assert_eq!(entry.encode(), raw);
         assert_eq!(Entry::decode(&[0xFF; ENTRY_LEN]), None);
         assert_eq!(Entry::decode(&[0; ENTRY_LEN]), None);
+
+        // ESP-IDF rejects seq == 0 even with a matching CRC.
+        let mut zero_seq = [0xFF; ENTRY_LEN];
+        zero_seq[..4].copy_from_slice(&0u32.to_le_bytes());
+        zero_seq[24..28].copy_from_slice(&(ImageState::Valid as u32).to_le_bytes());
+        zero_seq[28..].copy_from_slice(&seq_crc(0).to_le_bytes());
+        assert_eq!(Entry::decode(&zero_seq), None);
     }
 }

@@ -11,9 +11,10 @@ use std::cell::Cell;
 use bulb_client::BulbController;
 use bulb_core::update::CHAR_UPDATE_UUID;
 use bulb_core::*;
-use bulb_fw_core::parse_advertising_packets;
+use bulb_fw_core::{parse_advertising_packets, uuid_be_to_le};
 use client::*;
 use embassy_futures::join::join;
+use embassy_futures::select::Either;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_oneof, BoxedStrategy, Just, Strategy};
@@ -265,6 +266,25 @@ fn the_rest_of_a_cut_notification_belongs_to_it() {
         value.extend(client.read_more(&bulb.state, 42).await.unwrap());
         assert_eq!(decode_state(&value), Ok(expected));
 
+        // Once the notification's continuation offset has been consumed, a later standalone
+        // Read Blob at offset 20 must refresh live state instead of replaying the retired snapshot.
+        let expected_after = {
+            let mut buf = [0u8; protocol::MAX_PACKET_LEN];
+            let state = sim.state().await;
+            let len = protocol::encode_state(&state, &mut buf).unwrap();
+            buf[..len].to_vec()
+        };
+        let mut after_tail = client.read_more(&bulb.state, 20).await.unwrap();
+        while 20 + after_tail.len() < expected_after.len() {
+            after_tail.extend(
+                client
+                    .read_more(&bulb.state, 20 + after_tail.len())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(after_tail, expected_after[20..]);
+
         let state = client.read(&bulb.state).await.unwrap();
         assert_eq!(decode_state(&state), Ok(sim.state().await));
     });
@@ -422,15 +442,137 @@ fn a_long_read_is_not_a_mix_of_two_states() {
         }
         let before = client.read(&bulb.state).await.unwrap();
 
-        let mut value = client.read_start(&bulb.state).await.unwrap();
+        // Interleaving a Telemetry read by handle after brightness and name change must not
+        // overwrite State's in-progress snapshot or clear its continuation offset.
+        let mut interleaved = client.read_start(&bulb.state).await.unwrap();
+        sim.apply(Command::SetBrightness { brightness: 123 }).await;
         sim.apply(name("Another name of the bulb")).await;
+        assert!(client.read(&bulb.telemetry).await.is_ok());
+        // A rejected write or device-name Read By Type mid-read must not overwrite the snapshot.
+        // At the default 23-byte MTU, Read By Type returns at most 19 value bytes.
+        client.write_without_response(&bulb.state, &[1, 2, 3]);
+        assert_eq!(
+            client.read_by_uuid(0x2A00).await.unwrap(),
+            b"Another name of the"
+        );
         // Long enough for the server to notice the change.
         Timer::after(SOON).await;
-        while value.len() < before.len() {
-            value.extend(client.read_more(&bulb.state, value.len()).await.unwrap());
+        while interleaved.len() < before.len() {
+            interleaved.extend(
+                client
+                    .read_more(&bulb.state, interleaved.len())
+                    .await
+                    .unwrap(),
+            );
         }
-        assert_eq!(value, before);
-        assert_ne!(client.read(&bulb.state).await.unwrap(), before);
+        assert_eq!(interleaved, before);
+        let after = client.read(&bulb.state).await.unwrap();
+        assert_ne!(after, before);
+
+        // Read By Type on State at MTU 23 followed by Read Blob at offset 19 must continue the
+        // Read By Type snapshot instead of restoring an older notification snapshot.
+        let uuid_le = uuid_be_to_le(protocol::CHAR_STATE_UUID_BYTES);
+        let req = [&[0x08, 1, 0, 0xFF, 0xFF][..], &uuid_le].concat();
+        let resp = client.request(&req).await.unwrap();
+        let mut by_type = resp[3..].to_vec();
+        assert_eq!(by_type.len(), 19);
+        sim.apply(name("Third name after read")).await;
+        Timer::after(SOON).await;
+        while by_type.len() < after.len() {
+            by_type.extend(client.read_more(&bulb.state, by_type.len()).await.unwrap());
+        }
+        assert_eq!(by_type, after);
+
+        // Standalone unmatched Read Blob at offset 2 after a live state change must refresh from
+        // the current snapshot instead of returning stale bytes left in the attribute table, and
+        // subsequent chunks must continue from that refreshed snapshot.
+        sim.apply(Command::SetBrightness { brightness: 77 }).await;
+        Timer::after(SOON).await;
+        let expected_live = {
+            let mut buf = [0u8; protocol::MAX_PACKET_LEN];
+            let state = sim.state().await;
+            let len = protocol::encode_state(&state, &mut buf).unwrap();
+            buf[..len].to_vec()
+        };
+        let mut blob = client.read_more(&bulb.state, 2).await.unwrap();
+        // Change the name (late bytes in the state packet) so any accidental refresh during the
+        // remaining chunks would be detected.
+        sim.apply(name("Fourth name mid-blob")).await;
+        Timer::after(SOON).await;
+        while 2 + blob.len() < expected_live.len() {
+            blob.extend(client.read_more(&bulb.state, 2 + blob.len()).await.unwrap());
+        }
+        assert_eq!(blob, expected_live[2..]);
+
+        // A short read (fewer bytes than ATT_MTU - 1) must retire its continuation so growing the
+        // characteristic later and issuing a standalone ReadBlob(22) refreshes live state instead
+        // of returning INVALID_OFFSET against the old short value.
+        let services = client.discover().await;
+        let device_name = &services[0].characteristics[0];
+        assert_eq!(device_name.uuid, "2a00");
+        sim.apply(name("Christmas Bulb")).await;
+        assert_eq!(client.read(device_name).await.unwrap(), b"Christmas Bulb");
+        sim.apply(name("Longer name for the bulb")).await;
+        assert_eq!(client.read_more(device_name, 22).await.unwrap(), b"lb");
+    });
+}
+
+#[test]
+fn continuous_writes_do_not_starve_telemetry_and_frames() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        let pattern = BuiltinPattern::Rainbow;
+        phone
+            .command(
+                &bulb,
+                Command::SetBuiltinPattern {
+                    pattern,
+                    params: pattern.default_params(),
+                },
+            )
+            .await;
+        phone.notifications(&bulb.state, SOON).await;
+        phone.set_packets_per_event(1);
+        // Keep State dirty continuously while outbound bandwidth is capped to 1 packet per event.
+        let writes = async {
+            for brightness in (100..=255u8).cycle() {
+                let cmd = encoded(&Command::SetBrightness { brightness });
+                phone.write_without_response(&bulb.command, &cmd);
+                Timer::after(Duration::from_millis(15)).await;
+            }
+        };
+        let observe = async {
+            // Warm up well past the 12 controller buffers and host queue so the outbound path is
+            // actually saturated before we measure fairness.
+            Timer::after(Duration::from_millis(600)).await;
+            let before = sim
+                .firmware(|app| {
+                    let s = app.ble_stats();
+                    (s.telemetry_notifications, s.frame_notifications)
+                })
+                .await;
+            Timer::after(SECOND * 2).await;
+            let after = sim
+                .firmware(|app| {
+                    let s = app.ble_stats();
+                    (s.telemetry_notifications, s.frame_notifications)
+                })
+                .await;
+            (before, after)
+        };
+        let (before, after) = match embassy_futures::select::select(observe, writes).await {
+            Either::First(counts) => counts,
+            Either::Second(()) => unreachable!(),
+        };
+        assert!(
+            after.0 > before.0,
+            "telemetry starved during saturated continuous writes ({before:?} -> {after:?})"
+        );
+        assert!(
+            after.1 > before.1,
+            "frames starved during saturated continuous writes ({before:?} -> {after:?})"
+        );
     });
 }
 
@@ -956,5 +1098,65 @@ fn the_radio_starts_again_for_every_wake_window() {
             .await;
         assert_eq!(reboots, 0);
         assert!(sleeps > 90 && sim.radio.starts() > 90);
+    });
+}
+
+#[test]
+fn unrelated_events_and_delayed_adv_stop_do_not_drop_controller_early() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        assert!(phone.scan(SECOND).await.is_some());
+
+        // Inject 3 unrelated HCI events and delay CommandComplete(0x200A) past the initial
+        // 250 ms shutdown wait (350 ms) so shutdown must wait for the real matching completion.
+        sim.radio.inject_unrelated_events_before_adv_stop(3);
+        sim.radio.delay_adv_stop(Duration::from_millis(350));
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+
+        // Wait until linger expires and advertising stop is in progress (unrelated events already
+        // arrived, real CommandComplete(0x200A) still ~200 ms away).
+        Timer::after(Duration::from_millis(5_150)).await;
+        assert!(
+            sim.radio.is_on(),
+            "controller dropped early on unrelated events before CommandComplete(0x200A)"
+        );
+        assert!(!sim.radio.was_cut_off());
+
+        // Once the delayed CommandComplete arrives, the controller shuts down cleanly without reboot.
+        Timer::after(Duration::from_millis(350)).await;
+        assert!(!sim.radio.is_on());
+        assert!(!sim.radio.was_cut_off());
+        assert_eq!(sim.firmware(|app| app.hal().reboot_count).await, 0);
+
+        // Next wake window starts and serves clients normally.
+        assert!(phone.scan(SECOND * 35).await.is_some());
+    });
+}
+
+#[test]
+fn stalled_adv_stop_write_triggers_controlled_restart_without_dropping_controller() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        assert!(phone.scan(SECOND).await.is_some());
+
+        sim.apply(name("Before Stall")).await;
+        sim.radio.stall_adv_stop_write();
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+
+        // Wait past linger (5 s) + shutdown wait (250 ms) + recovery timeout (3 s).
+        Timer::after(Duration::from_millis(8_600)).await;
+        assert!(
+            sim.radio.is_on(),
+            "controller must never be dropped while an HCI write is stalled"
+        );
+        assert!(!sim.radio.was_cut_off());
+        assert!(
+            sim.firmware(|app| app.hal().reboot_count).await > 0,
+            "stalled controller shutdown must request controlled restart"
+        );
+        assert!(
+            !sim.firmware(|app| app.storage_stats().dirty).await,
+            "controlled restart must flush dirty settings before reboot"
+        );
     });
 }

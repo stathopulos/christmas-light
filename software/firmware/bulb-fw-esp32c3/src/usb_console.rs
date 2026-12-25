@@ -7,21 +7,23 @@
 //! The driver prevents light sleep, so a sleeping bulb disconnects it and looks for a computer from
 //! time to time. See `bulb_fw_core::standby`.
 
+use bulb_core::hardware::pins;
 use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
-use esp_hal::peripherals::{GPIO18, GPIO19, IO_MUX, USB_DEVICE};
+use esp_hal::peripherals::{IO_MUX, USB_DEVICE};
 use esp_hal::usb::usb_serial_jtag::{Config, UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx};
 use esp_hal::Async;
 
+use crate::pads::Io;
 use crate::{SharedApp, BLE_ADV_CTRL, CONSOLE_CTRL};
 
 /// Async Embassy task that runs the console over native USB Serial/JTAG whenever the firmware wants it.
 #[embassy_executor::task]
 pub async fn usb_console_task(
     mut usb: USB_DEVICE<'static>,
-    mut dp: GPIO19<'static>,
-    mut dm: GPIO18<'static>,
+    mut dp: Io<'static, { pins::USB_DP }>,
+    mut dm: Io<'static, { pins::USB_DM }>,
     app: &'static SharedApp,
 ) {
     let mut first = true;
@@ -69,9 +71,9 @@ fn disconnect() {
         w.dp_pullup().clear_bit();
         w.dm_pullup().clear_bit()
     });
-    for pad in [18, 19] {
+    for pad in [pins::USB_DM, pins::USB_DP] {
         IO_MUX::regs()
-            .gpio(pad)
+            .gpio(usize::from(pad))
             .modify(|_, w| w.fun_wpu().clear_bit());
     }
     conf0.modify(|_, w| w.usb_pad_enable().clear_bit());

@@ -16,9 +16,9 @@ bulb-client = { path = "../../crates/bulb-client" }
 bulb-core = { path = "../../crates/bulb-core", features = ["std", "serde"] }
 bulb-fw-core = { path = "../bulb-fw-core", features = ["std"] }
 bulb-fw-sim = { path = "../bulb-fw-sim" }
-chrono = { workspace = true }
 clap = { workspace = true }
 ed25519-dalek = "3"
+jiff = { workspace = true }
 object = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

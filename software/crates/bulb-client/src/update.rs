@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bulb_core::update::{
-    ImageInfo, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest, UpdateStatus, BEGIN_LEN,
-    DATA_HEADER_LEN, MAX_UPDATE_LEN, SIGNATURE_LEN,
+    confirm_signed_bytes, ImageInfo, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest,
+    UpdateStatus, BEGIN_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN, NONCE_LEN, SIGNATURE_LEN,
 };
 use sha2::{Digest, Sha256};
 
@@ -125,7 +125,7 @@ pub async fn send(
     if !status.claimed {
         return Err(BulbError::Update(UpdateError::Unclaimed));
     }
-    let step = usize::from(status.max_data);
+    let step = usize::from(status.max_data).min((MAX_UPDATE_LEN - DATA_HEADER_LEN) & !3) & !3;
     if step + DATA_HEADER_LEN < BEGIN_LEN {
         return Err(BulbError::Transport(
             "this connection's packets are too small for an update".into(),
@@ -165,30 +165,79 @@ pub async fn send(
     request(transport, UpdateRequest::Install).await
 }
 
-/// Ask a bulb that restarted into `image` to keep it.
+/// Ask a bulb that restarted into `image` to keep it, signing the trial confirmation nonce with
+/// the owner's key. Refuses to confirm if the new image does not report itself as claimed.
 pub async fn confirm(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,
+    mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
 ) -> Result<(), BulbError> {
-    let wait =
-        async {
-            loop {
-                let status = read_status(transport).await?;
-                let ours = status.image_id == image.info().id();
-                match (status.phase, status.outcome) {
-                    (UpdatePhase::Trial, _) if ours => {
-                        request(transport, UpdateRequest::Confirm).await?;
+    let image_id = image.info().id();
+    let mut cached_sig: Option<([u8; NONCE_LEN], [u8; SIGNATURE_LEN])> = None;
+    let wait = async {
+        loop {
+            let status = read_status(transport).await?;
+            let ours = status.image_id == image_id;
+            match (status.phase, status.outcome) {
+                (UpdatePhase::Trial, _) if ours => {
+                    if !status.claimed {
+                        return Err(BulbError::Update(UpdateError::Unclaimed));
                     }
-                    (UpdatePhase::Idle, UpdateOutcome::Kept) if ours => return Ok(()),
-                    (UpdatePhase::Restarting, _) if ours => {}
-                    _ => return Err(BulbError::Command(
+                    let signature = match cached_sig {
+                        Some((nonce, sig)) if status.nonce == nonce && nonce != [0; NONCE_LEN] => {
+                            sig
+                        }
+                        _ => {
+                            request(transport, UpdateRequest::Challenge).await?;
+                            let challenged = read_status(transport).await?;
+                            if !challenged.claimed {
+                                return Err(BulbError::Update(UpdateError::Unclaimed));
+                            }
+                            if challenged.phase == UpdatePhase::Idle
+                                && challenged.outcome == UpdateOutcome::Kept
+                                && challenged.image_id == image_id
+                            {
+                                return Ok(());
+                            }
+                            if challenged.phase != UpdatePhase::Trial
+                                || challenged.image_id != image_id
+                            {
+                                return Err(BulbError::Command(
+                                    "the new firmware didn't start, so the bulb went back to the \
+                                     previous one"
+                                        .into(),
+                                ));
+                            }
+                            let sig = sign(&confirm_signed_bytes(&challenged.nonce, &image_id))?;
+                            cached_sig = Some((challenged.nonce, sig));
+                            sig
+                        }
+                    };
+                    match request(
+                        transport,
+                        UpdateRequest::Confirm {
+                            signature: &signature,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(BulbError::Update(UpdateError::Busy)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                (UpdatePhase::Idle, UpdateOutcome::Kept) if ours => return Ok(()),
+                (UpdatePhase::Restarting, _) if ours => {}
+                _ => {
+                    return Err(BulbError::Command(
                         "the new firmware didn't start, so the bulb went back to the previous one"
                             .into(),
-                    )),
+                    ))
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-        };
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
     tokio::time::timeout(CONFIRM_TIMEOUT, wait)
         .await
         .unwrap_or_else(|_| {

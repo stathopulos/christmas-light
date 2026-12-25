@@ -256,22 +256,25 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             #[cfg(feature = "ble")]
             timeout,
         } => {
+            #[cfg(feature = "ble")]
+            let ble_seconds = timeout.or(cli.ble_timeout).unwrap_or(4);
             let devices = match cli.transport {
                 TransportArg::Sim => {
                     let path = resolve_state_file(cli.state_file.as_deref());
                     list_sim_devices(path.as_deref())?
                 }
                 #[cfg(feature = "ble")]
-                TransportArg::Ble => {
-                    let seconds = timeout.or(cli.ble_timeout).unwrap_or(4);
-                    scan_ble(Duration::from_secs(seconds)).await?
-                }
+                TransportArg::Ble => scan_ble(Duration::from_secs(ble_seconds)).await?,
                 TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
             };
             print_devices(&devices, cli.json)?;
             #[cfg(feature = "ble")]
             if matches!(cli.transport, TransportArg::Ble) && devices.is_empty() && !cli.json {
-                println!("{BLE_HINT} To wait that long, add --timeout {BLE_CONNECT_SECS}.");
+                if ble_seconds < BLE_CONNECT_SECS {
+                    println!("{BLE_HINT} To wait that long, add --timeout {BLE_CONNECT_SECS}.");
+                } else {
+                    println!("{BLE_HINT}");
+                }
             }
             return Ok(());
         }

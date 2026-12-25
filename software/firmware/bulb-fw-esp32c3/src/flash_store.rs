@@ -53,6 +53,15 @@ impl Region {
             .then_some(region)
     }
 
+    /// Whether two non-empty flash regions overlap.
+    pub fn overlaps(&self, other: Self) -> bool {
+        let a_start = self.offset as usize;
+        let a_end = a_start.saturating_add(self.len);
+        let b_start = other.offset as usize;
+        let b_end = b_start.saturating_add(other.len);
+        self.len > 0 && other.len > 0 && a_start < b_end && b_start < a_end
+    }
+
     /// Flash address of `offset`, if `len` bytes from there are aligned and inside the partition.
     fn address(&self, offset: usize, len: usize) -> Result<u32, FlashError> {
         if !offset.is_multiple_of(4) || !len.is_multiple_of(4) {
@@ -71,6 +80,7 @@ pub struct EspFlashStore<'d> {
     flash: Option<Flash<'d, Blocking>>,
     settings: Region,
     pub updates: Option<UpdateRegions>,
+    pub(crate) rollback_ok: bool,
 }
 
 impl<'d> EspFlashStore<'d> {
@@ -80,6 +90,7 @@ impl<'d> EspFlashStore<'d> {
             flash: Flash::new(flash_periph, FlashConfig::default()).ok(),
             settings: Region::default(),
             updates: None,
+            rollback_ok: false,
         };
         let Some(flash) = store.flash.as_mut() else {
             return store;
@@ -87,11 +98,21 @@ impl<'d> EspFlashStore<'d> {
         let chip_cap = flash.capacity();
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         if let Ok(table) = read_partition_table(flash, &mut pt_buf) {
+            let booted = table.booted_partition().ok().flatten().map(|entry| Region {
+                offset: entry.offset(),
+                len: entry.len() as usize,
+            });
             let kind = (PARTITION_TYPE_DATA, PARTITION_SUBTYPE_UNDEFINED);
             store.settings = Region::find(&table, chip_cap, "bulb_cfg", kind)
-                .filter(|region| region.len >= MIN_STORAGE_BYTES)
+                .filter(|region| {
+                    region.len >= MIN_STORAGE_BYTES
+                        && booted.is_none_or(|running| !region.overlaps(running))
+                })
                 .unwrap_or_default();
-            store.updates = UpdateRegions::find(&table, chip_cap);
+            store.updates = UpdateRegions::find(&table, chip_cap, store.settings);
+        }
+        if store.updates.is_some() {
+            store.rollback_ok = store.verify_rollback_bootloader(chip_cap);
         }
         if store.settings.len == 0 {
             log::warn!("bulb_cfg partition not verified; NOR flash persistence disabled");

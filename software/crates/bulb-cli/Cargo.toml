@@ -31,6 +31,7 @@ serialport = { version = "4", default-features = false }
 ssh-key = { version = "0.7", default-features = false, features = ["ed25519", "encryption", "std"] }
 
 [dev-dependencies]
+bulb-testkit = { workspace = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 sha2 = "0.11"
 tempfile = "3"

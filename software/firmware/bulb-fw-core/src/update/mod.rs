@@ -11,8 +11,8 @@ pub mod console;
 pub mod owner;
 
 use bulb_core::update::{
-    ImageInfo, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest, UpdateStatus, IMAGE_ID_LEN,
-    NONCE_LEN, SIGNATURE_LEN,
+    confirm_signed_bytes, ImageInfo, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest,
+    UpdateStatus, IMAGE_ID_LEN, NONCE_LEN, SIGNATURE_LEN,
 };
 use ed25519_dalek::Signature;
 use sha2::{Digest, Sha256};
@@ -84,14 +84,13 @@ struct Transfer {
 #[derive(Debug, Clone, Copy)]
 struct Trial {
     started_ms: u64,
-    confirmed: bool,
 }
 
 /// The receiving side of an update.
 #[derive(Default)]
 pub struct Updater {
     owner: OwnerState,
-    nonce: Option<[u8; NONCE_LEN]>,
+    nonce: Option<(UpdateLink, [u8; NONCE_LEN])>,
     transfer: Option<Transfer>,
     trial: Option<Trial>,
     restart_at_ms: Option<u64>,
@@ -110,10 +109,7 @@ impl Updater {
         match boot_select::last_update(hal) {
             Ok(LastUpdate::Trial(id)) => {
                 updater.image_id = id;
-                updater.trial = Some(Trial {
-                    started_ms: now_ms,
-                    confirmed: false,
-                });
+                updater.trial = Some(Trial { started_ms: now_ms });
             }
             Ok(LastUpdate::Kept(id)) => updater.finished(UpdateOutcome::Kept, id),
             Ok(LastUpdate::RolledBack(id)) => updater.finished(UpdateOutcome::RolledBack, id),
@@ -136,7 +132,8 @@ impl Updater {
         self.trial.is_some()
     }
 
-    /// Deep sleep would restart the chip and undo the update.
+    /// Keep standby light sleep from pausing Bluetooth and USB while an update is underway,
+    /// restarting, or on trial.
     pub fn keeps_awake(&self) -> bool {
         self.on_trial() || self.transfer.is_some() || self.restart_at_ms.is_some()
     }
@@ -179,14 +176,14 @@ impl Updater {
                 self.transfer = None;
                 let mut nonce = [0; NONCE_LEN];
                 hal.fill_random(&mut nonce);
-                self.nonce = Some(nonce);
+                self.nonce = Some((link, nonce));
             }
             UpdateRequest::Begin { image, signature } => {
                 self.transfer = None;
                 // Used up whether or not the signature turns out to be right.
-                let nonce = self.nonce.take().ok_or(UpdateError::OutOfOrder)?;
+                let nonce = self.take_nonce(link).ok_or(UpdateError::OutOfOrder)?;
+                self.check_signature(&image.signed_bytes(&nonce), signature)?;
                 self.check_offer(hal, &image, battery_ok)?;
-                self.check_signature(&image, &nonce, signature)?;
                 boot_select::keep_running_slot(hal).map_err(flash_error)?;
                 // Also stops the old image in this slot from starting again.
                 hal.erase_sector(UpdateArea::SpareSlot, 0)
@@ -215,8 +212,17 @@ impl Updater {
                 self.transfer = None;
                 self.restart_at_ms = Some(now_ms + RESTART_DELAY_MS);
             }
-            UpdateRequest::Confirm => match &mut self.trial {
-                Some(trial) => trial.confirmed = true,
+            UpdateRequest::Confirm { signature } => match self.trial {
+                Some(trial) => {
+                    if now_ms.saturating_sub(trial.started_ms) < TRIAL_MIN_MS {
+                        return Err(UpdateError::Busy);
+                    }
+                    let nonce = self.take_nonce(link).ok_or(UpdateError::OutOfOrder)?;
+                    self.check_signature(&confirm_signed_bytes(&nonce, &self.image_id), signature)?;
+                    boot_select::confirm_running_slot(hal).map_err(flash_error)?;
+                    self.trial = None;
+                    self.outcome = Some(UpdateOutcome::Kept);
+                }
                 // A sender that repeats itself can be a moment too late.
                 None if self.outcome == Some(UpdateOutcome::Kept) => {}
                 None => return Err(UpdateError::OutOfOrder),
@@ -224,6 +230,14 @@ impl Updater {
             UpdateRequest::Cancel => self.transfer = None,
         }
         Ok(())
+    }
+
+    fn take_nonce(&mut self, link: UpdateLink) -> Option<[u8; NONCE_LEN]> {
+        if self.nonce.is_some_and(|(nonce_link, _)| nonce_link == link) {
+            self.nonce.take().map(|(_, nonce)| nonce)
+        } else {
+            None
+        }
     }
 
     fn check_offer(
@@ -253,8 +267,7 @@ impl Updater {
 
     fn check_signature(
         &self,
-        image: &ImageInfo,
-        nonce: &[u8; NONCE_LEN],
+        signed: &[u8],
         signature: &[u8; SIGNATURE_LEN],
     ) -> Result<(), UpdateError> {
         let OwnerState::Key(key) = &self.owner else {
@@ -263,22 +276,23 @@ impl Updater {
         usable_key(key)
             .and_then(|key| {
                 let signature = Signature::from_bytes(signature);
-                key.verify_strict(&image.signed_bytes(nonce), &signature)
-                    .ok()
+                key.verify_strict(signed, &signature).ok()
             })
             .ok_or(UpdateError::BadSignature)
     }
 
-    /// The Bluetooth client left. It has to start over.
+    /// The client on `link` left. Only state belonging to that link is cleared.
     pub fn link_lost(&mut self, link: UpdateLink) {
-        self.nonce = None;
+        if self.nonce.is_some_and(|(nonce_link, _)| nonce_link == link) {
+            self.nonce = None;
+        }
         if self.transfer.as_ref().is_some_and(|t| t.link == link) {
             self.transfer = None;
         }
     }
 
     /// Run timeouts. Call this from the main loop.
-    pub fn tick(&mut self, hal: Option<&mut dyn UpdateHal>, now_ms: u64) -> UpdateAction {
+    pub fn tick(&mut self, _hal: Option<&mut dyn UpdateHal>, now_ms: u64) -> UpdateAction {
         let since = |then: u64| now_ms.saturating_sub(then);
         if self
             .transfer
@@ -287,19 +301,8 @@ impl Updater {
         {
             self.transfer = None;
         }
-        if let (Some(trial), Some(hal)) = (&mut self.trial, hal) {
-            let age_ms = since(trial.started_ms);
-            if trial.confirmed && age_ms >= TRIAL_MIN_MS {
-                // The sender has to ask again if this fails.
-                trial.confirmed = false;
-                match boot_select::confirm_running_slot(hal) {
-                    Ok(()) => {
-                        self.trial = None;
-                        self.outcome = Some(UpdateOutcome::Kept);
-                    }
-                    Err(err) => self.error = Some(flash_error(err)),
-                }
-            } else if age_ms >= TRIAL_MAX_MS {
+        if let Some(trial) = self.trial {
+            if since(trial.started_ms) >= TRIAL_MAX_MS {
                 return UpdateAction::Restart;
             }
         }
@@ -346,7 +349,7 @@ impl Updater {
             max_data: (max_data & !3) as u8,
             slot: running_slot,
             fw_version: [FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH],
-            nonce: self.nonce.unwrap_or_default(),
+            nonce: self.nonce.map_or([0; NONCE_LEN], |(_, nonce)| nonce),
             image_id: self.image_id,
         }
     }

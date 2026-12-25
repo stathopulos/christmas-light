@@ -77,7 +77,7 @@ impl Link {
 
 pub async fn run(args: &UpdateArgs, mut target: Target) -> Result<String, BulbError> {
     let image = load(&args.firmware)?;
-    let signer = Signer::unlock(&args.key.path())?;
+    let signer = Signer::unlock(&args.key.path()?)?;
 
     let link = target.connect().await?;
     let sent = send_image(link.transport(), &image, &signer, args.allow_older).await;
@@ -90,7 +90,8 @@ pub async fn run(args: &UpdateArgs, mut target: Target) -> Result<String, BulbEr
         tokio::time::sleep(RESTART).await;
         let result = match target.connect().await {
             Ok(link) => {
-                let result = confirm(link.transport(), &image).await;
+                let result =
+                    confirm(link.transport(), &image, |bytes| Ok(signer.sign(bytes))).await;
                 link.close().await;
                 result
             }
@@ -156,7 +157,22 @@ fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
 }
 
 fn parse_version(version: &str) -> Option<[u8; 3]> {
-    let mut parts = version.split('.').map(|part| part.parse().ok());
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|part| part.parse().ok());
     let version = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_release_and_prerelease_versions() {
+        assert_eq!(parse_version("0.2.0"), Some([0, 2, 0]));
+        assert_eq!(parse_version("0.2.0-rc.1"), Some([0, 2, 0]));
+        assert_eq!(parse_version("1.3.4+build.9"), Some([1, 3, 4]));
+        assert_eq!(parse_version("1.3.4-beta.2+abc"), Some([1, 3, 4]));
+        assert_eq!(parse_version("0.2"), None);
+    }
 }

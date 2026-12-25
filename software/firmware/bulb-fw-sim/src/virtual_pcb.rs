@@ -10,9 +10,11 @@
 //! - Light sleep, which stops the firmware until a timer or `SW1` ends it, and which the chip
 //!   refuses while the radio or the USB console holds a wake lock
 
+use bulb_core::hardware::LED_RAIL_MV;
 use bulb_core::{
     estimate_led_current_ma, estimate_total_current_ma, Rgbw, CHARGE_CURRENT_MA,
-    CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
+    CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_LIGHT_SLEEP_UA,
+    CONTROLLER_SLEEP_UA, LED_COUNT,
 };
 use bulb_fw_core::clock::{ClockNote, KeptClock};
 use bulb_fw_core::{
@@ -321,6 +323,10 @@ impl VirtualPcbHal {
     fn battery_current_ma(&self) -> f64 {
         if self.usb_vbus_present {
             -self.charger_current_ma()
+        } else if self.light_sleep_until_ms.is_some() {
+            f64::from(CONTROLLER_LIGHT_SLEEP_UA) / 1000.0
+        } else if self.asleep {
+            f64::from(CONTROLLER_SLEEP_UA) / 1000.0
         } else {
             f64::from(self.total_battery_current_ma())
         }
@@ -344,9 +350,9 @@ impl VirtualPcbHal {
             .map(|t| self.now_ms.saturating_sub(t))
             .unwrap_or(BOOST_SETTLE_MS);
         if elapsed >= BOOST_SETTLE_MS {
-            4_950 // R8=732k, R9=100k -> 0.595 * 8.32 = 4.95 V
+            LED_RAIL_MV
         } else {
-            ((4_950 * elapsed) / BOOST_SETTLE_MS) as u16
+            (u64::from(LED_RAIL_MV) * elapsed / BOOST_SETTLE_MS) as u16
         }
     }
 
@@ -393,15 +399,8 @@ impl VirtualPcbHal {
         if self.light_sleep_until_ms.is_some() {
             self.light_sleep_ms += delta_ms;
         }
-        // Deep sleep ends the program, so the model only skips to the next step.
-        let hardware_sleep =
-            self.light_sleep_until_ms.is_some() || std::mem::take(&mut self.asleep);
-        let asleep = hardware_sleep && !self.usb_vbus_present;
-        let current_ua = if asleep {
-            f64::from(CONTROLLER_SLEEP_UA)
-        } else {
-            self.battery_current_ma() * 1000.0
-        };
+        // Use the same mode-specific current for discharge, polarization, C15, and terminal V.
+        let current_ua = self.battery_current_ma() * 1000.0;
         let num = current_ua.abs() as u128 * (delta_ms as u128) * ocv_slope_uv(self.battery_ocv_uv)
             + self.battery_ocv_uv_rem as u128;
         let delta_uv = (num / den).min(u32::MAX as u128) as u32;
@@ -430,6 +429,8 @@ impl VirtualPcbHal {
                     battery_mv: term_mv,
                 });
         }
+        // Deep sleep ends the program, so the model only skips one step.
+        self.asleep = false;
     }
 
     /// Capture a structured snapshot of all simulated PCB rails, pins, and stats.

@@ -91,15 +91,16 @@ impl Bulb {
     async fn update(&self, image: &FirmwareImage, key: &SigningKey) -> Result<(), BulbError> {
         self.send(image, key).await?;
         self.wait(TRIAL_MIN_MS);
-        confirm_now(self);
-        confirm(self, image).await
+        confirm(self, image, |bytes| Ok(sign(key, bytes))).await
     }
-}
 
-/// `confirm` sleeps in real time between polls, so put the bulb a step ahead of it.
-fn confirm_now(bulb: &Bulb) {
-    if bulb.ble(UpdateRequest::Confirm).is_ok() {
-        bulb.wait(16);
+    fn confirm_signed(&self, key: &SigningKey) -> Result<(), UpdateError> {
+        self.ble(UpdateRequest::Challenge)?;
+        let status = self.status();
+        let signature = sign(key, &confirm_signed_bytes(&status.nonce, &status.image_id));
+        self.ble(UpdateRequest::Confirm {
+            signature: &signature,
+        })
     }
 }
 
@@ -341,7 +342,9 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
         assert_eq!(bulb.status().phase, UpdatePhase::Trial);
         bulb.restart(reason);
         went_back();
-        assert!(confirm(&bulb, &image).await.is_err());
+        assert!(confirm(&bulb, &image, |bytes| Ok(sign(&owner, bytes)))
+            .await
+            .is_err());
     }
 
     // It runs, but the sender never reaches it over Bluetooth.
@@ -353,13 +356,43 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
     bulb.restart(ResetReason::Software);
     went_back();
 
-    // A confirmation only counts once the firmware has run for a while.
+    // A confirmation before TRIAL_MIN_MS is refused (never latched) even if the client leaves
+    // and the bulb stays up past TRIAL_MIN_MS.
     bulb.send(&image, &owner).await.unwrap();
-    bulb.ble(UpdateRequest::Confirm).unwrap();
-    bulb.wait(TRIAL_MIN_MS - 100);
+    assert_eq!(bulb.confirm_signed(&owner), Err(UpdateError::Busy));
+    bulb.with(|board| board.app.set_ble_connection_state(false, true));
+    bulb.wait(TRIAL_MIN_MS + 1_000);
     assert_eq!(bulb.status().phase, UpdatePhase::Trial);
     bulb.restart(ResetReason::Watchdog);
     went_back();
+
+    // A stranger cannot confirm a trial image even after TRIAL_MIN_MS.
+    let stranger = key(2);
+    bulb.send(&image, &owner).await.unwrap();
+    bulb.wait(TRIAL_MIN_MS);
+    assert_eq!(
+        bulb.confirm_signed(&stranger),
+        Err(UpdateError::BadSignature)
+    );
+    assert_eq!(bulb.status().phase, UpdatePhase::Trial);
+    bulb.restart(ResetReason::Watchdog);
+    went_back();
+
+    // If the new firmware loses owner storage, both client and bulb refuse to confirm it.
+    bulb.send(&image, &owner).await.unwrap();
+    bulb.flash(|flash| flash.raw_mut(UpdateArea::Owner)[0] ^= 0x10);
+    bulb.with(|board| {
+        let hal = board.app.hal().clone();
+        *board = VirtualBoard::boot_with_hal(hal, board.now_ms());
+    });
+    bulb.wait(TRIAL_MIN_MS);
+    assert!(!bulb.status().claimed);
+    assert_eq!(
+        refused(confirm(&bulb, &image, |bytes| Ok(sign(&owner, bytes))).await),
+        UpdateError::Unclaimed
+    );
+    assert_eq!(bulb.confirm_signed(&owner), Err(UpdateError::Unclaimed));
+    assert_eq!(bulb.status().phase, UpdatePhase::Trial);
 }
 
 #[tokio::test]
@@ -389,12 +422,44 @@ async fn firmware_on_trial_leaves_settings_alone_and_stays_awake() {
     // No other update can start, because the way back is still needed.
     assert_eq!(bulb.offer(image(2).info(), &owner), Err(UpdateError::Busy));
 
-    bulb.ble(UpdateRequest::Confirm).unwrap();
+    bulb.confirm_signed(&owner).unwrap();
     bulb.wait(10_000);
     bulb.with(|board| {
         assert!(board.app.hal().flash_ref().raw_bytes() != saved);
         assert!(!board.app.hal().sleep_log.is_empty());
     });
+}
+
+#[test]
+fn ble_disconnect_does_not_wipe_console_challenge_nonce() {
+    let (owner, info) = (key(1), image(1).info());
+    let bulb = Bulb::claimed_by(&owner);
+    bulb.message(UpdateLink::Console, UpdateRequest::Challenge)
+        .unwrap();
+    let nonce = bulb.status().nonce;
+    let signature = sign(&owner, &info.signed_bytes(&nonce));
+    // A BLE peer connecting and disconnecting must not wipe the console's pending challenge.
+    bulb.with(|board| {
+        board.app.set_ble_connection_state(true, false);
+        board.app.set_ble_connection_state(false, true);
+    });
+    // BLE cannot consume the console's nonce either.
+    assert_eq!(
+        bulb.ble(UpdateRequest::Begin {
+            image: info,
+            signature: &signature,
+        }),
+        Err(UpdateError::OutOfOrder)
+    );
+    // The console can still use its own nonce.
+    bulb.message(
+        UpdateLink::Console,
+        UpdateRequest::Begin {
+            image: info,
+            signature: &signature,
+        },
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -473,8 +538,8 @@ async fn cut_power_everywhere(prepare: impl AsyncFn(&SigningKey) -> Bulb) {
                     hal.updates = flash;
                     *board = VirtualBoard::boot_with_hal(hal, board.now_ms());
                 });
-                confirm_now(&bulb);
                 bulb.wait(TRIAL_MIN_MS);
+                confirm(&bulb, &new, |bytes| Ok(sign(&owner, bytes))).await?;
                 Ok::<_, BulbError>(())
             }
             .await

@@ -4,9 +4,9 @@
 //! gets the public half.
 
 use std::fs::OpenOptions;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bulb_client::{encode_hex, BulbError, Console};
 use bulb_core::update::SIGNATURE_LEN;
@@ -32,12 +32,15 @@ pub struct KeyArg {
 }
 
 impl KeyArg {
-    pub fn path(&self) -> PathBuf {
-        self.key.clone().unwrap_or_else(|| {
-            std::env::home_dir()
-                .unwrap_or_default()
-                .join(".christmas-bulb-owner.key")
-        })
+    pub fn path(&self) -> Result<PathBuf, BulbError> {
+        match &self.key {
+            Some(path) => Ok(path.clone()),
+            None => std::env::home_dir()
+                .map(|home| home.join(".christmas-bulb-owner.key"))
+                .ok_or_else(|| {
+                    BulbError::Command("can't find your home directory; pass --key <FILE>".into())
+                }),
+        }
     }
 }
 
@@ -67,8 +70,8 @@ pub enum OwnerCommand {
 pub fn run(command: &OwnerCommand, port: Option<&str>) -> Result<String, BulbError> {
     let console = open_port(port)?;
     match command {
-        OwnerCommand::Claim { key, replace } => claim(&console, &key.path(), *replace),
-        OwnerCommand::Status { key } => status(&console, &key.path()),
+        OwnerCommand::Claim { key, replace } => claim(&console, &key.path()?, *replace),
+        OwnerCommand::Status { key } => status(&console, &key.path()?),
         OwnerCommand::Release => {
             console.release()?;
             Ok("Nobody owns this bulb now, so it refuses updates over Bluetooth.".into())
@@ -133,9 +136,27 @@ pub fn open_port(port: Option<&str>) -> Result<UsbConsole, BulbError> {
         .open()
         .map_err(failed)?;
     port.clear(ClearBuffer::Input).map_err(failed)?;
-    // End whatever was typed before.
+    // End whatever was typed before, then drain any reply until the port goes quiet.
     port.write_all(b"\n")?;
+    port.flush()?;
+    drain_quiet(&mut *port, Duration::from_millis(150))?;
     Ok(Console::new(port))
+}
+
+/// Discard unread bytes (for example an `ERR` triggered by flushing a partial prior line) until
+/// the serial port times out or `max_wait` elapses.
+fn drain_quiet(port: &mut dyn Read, max_wait: Duration) -> Result<(), BulbError> {
+    let deadline = Instant::now() + max_wait;
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline {
+        match port.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 fn find_port() -> Result<String, BulbError> {
@@ -170,10 +191,13 @@ fn read_key(path: &Path) -> Result<PrivateKey, BulbError> {
     PrivateKey::read_openssh_file(path).map_err(|err| key_error(path, err))
 }
 
-/// The public half, which needs no password.
+/// The public half of a password-protected Ed25519 key, which needs no password to read.
 fn public_key(path: &Path) -> Result<[u8; 32], BulbError> {
-    read_key(path)?
-        .public_key()
+    let key = read_key(path)?;
+    if !key.is_encrypted() {
+        return Err(key_error(path, "the key has no password"));
+    }
+    key.public_key()
         .key_data()
         .ed25519()
         .map(|key| key.0)
@@ -294,5 +318,49 @@ mod tests {
         // A second claim must never replace the key of the first.
         create_key(&path, "another one", 1).unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Unencrypted keys are rejected before claiming (not only later during `bulb update`).
+        let unencrypted_path = dir.path().join("plain.key");
+        let plain = PrivateKey::new(
+            KeypairData::from(Ed25519Keypair::from_seed(&[3u8; 32])),
+            "plain",
+        )
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+        std::fs::write(&unencrypted_path, plain.as_bytes()).unwrap();
+        let err = public_key(&unencrypted_path).unwrap_err().to_string();
+        assert!(err.contains("no password"), "{err}");
+    }
+
+    #[test]
+    fn drain_quiet_discards_pending_reply_and_stops_on_timeout() {
+        struct PendingThenQuiet {
+            chunks: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        }
+        impl Read for PendingThenQuiet {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.chunks.pop_front() {
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Err(io::Error::new(ErrorKind::TimedOut, "quiet")),
+                }
+            }
+        }
+        let mut port = PendingThenQuiet {
+            chunks: [
+                Ok(b"ERR unknown command\n".to_vec()),
+                Err(io::Error::new(ErrorKind::TimedOut, "quiet")),
+                Ok(b"OK owner=none\n".to_vec()),
+            ]
+            .into(),
+        };
+        drain_quiet(&mut port, Duration::from_millis(150)).unwrap();
+        // Stopped at the timeout, leaving subsequent replies intact.
+        assert_eq!(port.chunks.len(), 1);
     }
 }

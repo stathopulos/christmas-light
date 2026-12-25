@@ -117,3 +117,66 @@ fn a_client_with_tiny_packets_is_told_that_it_cannot_update() {
         assert_eq!(read_status(&link).await.unwrap().phase, UpdatePhase::Idle);
     });
 }
+
+#[test]
+fn a_long_read_of_update_status_is_not_torn_by_challenge() {
+    simulate(|sim| async move {
+        claimed(&sim).await;
+        // Default 23-byte ATT_MTU splits 52-byte UpdateStatus across 3 reads (0, 22, 44),
+        // straddling the 16-byte nonce at bytes 16..32.
+        let client = sim.client(1);
+        client.connect().await;
+        let bulb = client.find_bulb().await;
+
+        let mut challenge_raw = [0u8; MAX_UPDATE_LEN];
+        let challenge_len = UpdateRequest::Challenge.encode(&mut challenge_raw).unwrap();
+        let nonce1 = sim
+            .firmware(|app| {
+                app.handle_update(
+                    &challenge_raw[..challenge_len],
+                    bulb_fw_core::UpdateLink::Console,
+                    0,
+                )
+                .unwrap();
+                app.update_status(20).nonce
+            })
+            .await;
+
+        let mut raw = client.read_start(&bulb.update).await.unwrap();
+        assert_eq!(raw.len(), 22);
+
+        // Rotate the nonce mid-read via Console Challenge.
+        let nonce2 = sim
+            .firmware(|app| {
+                app.handle_update(
+                    &challenge_raw[..challenge_len],
+                    bulb_fw_core::UpdateLink::Console,
+                    16,
+                )
+                .unwrap();
+                app.update_status(20).nonce
+            })
+            .await;
+        assert_ne!(nonce1, nonce2);
+
+        while raw.len() < UPDATE_STATUS_LEN {
+            raw.extend(client.read_more(&bulb.update, raw.len()).await.unwrap());
+        }
+        let status = UpdateStatus::decode(&raw).unwrap();
+        assert_eq!(status.nonce, nonce1);
+
+        // A fresh read sees the rotated nonce.
+        let fresh = UpdateStatus::decode(&client.read(&bulb.update).await.unwrap()).unwrap();
+        assert_eq!(fresh.nonce, nonce2);
+
+        // An unmatched ReadBlob after a write refreshes live status instead of exposing written
+        // request bytes.
+        client
+            .write(&bulb.update, &challenge_raw[..challenge_len])
+            .await
+            .unwrap();
+        let expected = sim.firmware(|app| app.update_status(20).encode()).await;
+        let tail = client.read_more(&bulb.update, 22).await.unwrap();
+        assert_eq!(tail, expected[22..44]);
+    });
+}

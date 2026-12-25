@@ -5,7 +5,12 @@ set -euo pipefail
 
 version=v5.5.7
 here=$(cd "$(dirname "$0")" && pwd)
-work=${BOOTLOADER_WORK:-$(mktemp -d)}
+if [[ -n "${BOOTLOADER_WORK:-}" ]]; then
+  work="$BOOTLOADER_WORK"
+else
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+fi
 export IDF_PATH="$work/esp-idf" IDF_TOOLS_PATH="$work/tools"
 export IDF_SKIP_CHECK_SUBMODULES=1 IDF_COMPONENT_MANAGER=0
 
@@ -21,9 +26,13 @@ if [[ ! -d "$IDF_PATH" ]]; then
   python3 "$IDF_PATH/tools/idf_tools.py" --non-interactive install riscv32-esp-elf
   python3 "$IDF_PATH/tools/idf_tools.py" --non-interactive install-python-env --features core
 fi
-IDF_PYTHON_ENV_PATH=$(echo "$IDF_TOOLS_PATH"/python_env/*)
+shopt -s nullglob
+python_envs=("$IDF_TOOLS_PATH"/python_env/*)
+toolchains=("$IDF_TOOLS_PATH"/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin)
+shopt -u nullglob
+IDF_PYTHON_ENV_PATH="${python_envs[0]}"
 export IDF_PYTHON_ENV_PATH
-PATH="$IDF_PYTHON_ENV_PATH/bin:$(echo "$IDF_TOOLS_PATH"/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin):$PATH"
+PATH="$IDF_PYTHON_ENV_PATH/bin:${toolchains[0]}:$PATH"
 
 rm -rf "$work/project"
 mkdir "$work/project"
