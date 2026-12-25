@@ -26,6 +26,9 @@ pub struct TestReport {
     /// Build ID of the firmware that was tested, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_id: Option<String>,
+    /// True only when every identity check in the suite succeeded against the expected build.
+    #[serde(skip)]
+    pub identity_verified: bool,
     pub timestamp_utc: String,
     pub passed: bool,
     pub total_cases: usize,
@@ -47,6 +50,7 @@ impl TestReport {
             suite: suite.into(),
             target: target.into(),
             build_id: None,
+            identity_verified: false,
             timestamp_utc: Timestamp::now().to_string(),
             passed: failed_cases == 0,
             total_cases,
@@ -58,6 +62,13 @@ impl TestReport {
 
     pub fn with_build_id(self, build_id: Option<String>) -> Self {
         Self { build_id, ..self }
+    }
+
+    pub fn with_identity_verified(self, identity_verified: bool) -> Self {
+        Self {
+            identity_verified,
+            ..self
+        }
     }
 
     pub fn print_table(&self) {

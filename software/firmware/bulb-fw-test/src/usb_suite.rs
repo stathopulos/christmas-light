@@ -160,57 +160,12 @@ pub fn run_usb_tests(
 
     // 2. Built-in firmware selfcheck
     let t0 = Instant::now();
-    let mut selfcheck_identity_ok = true;
-    match console.exec("diag selfcheck", 1_500) {
-        Ok(resp) => {
-            let parsed = resp
-                .lines()
-                .find(|l| l.starts_with("DIAG_JSON "))
-                .and_then(|l| {
-                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DIAG_JSON "))
-                        .ok()
-                });
-            match parsed {
-                Some(val) => match validate_selfcheck(&val, build.as_deref()) {
-                    Ok(detail) => cases.push(TestCaseResult {
-                        id: "USB-02".into(),
-                        name: "Firmware built-in selfcheck".into(),
-                        passed: true,
-                        duration_ms: t0.elapsed().as_millis() as u64,
-                        detail,
-                        metrics: Some(val),
-                    }),
-                    Err((detail, identity_mismatch)) => {
-                        selfcheck_identity_ok = !identity_mismatch;
-                        cases.push(TestCaseResult {
-                            id: "USB-02".into(),
-                            name: "Firmware built-in selfcheck".into(),
-                            passed: false,
-                            duration_ms: t0.elapsed().as_millis() as u64,
-                            detail,
-                            metrics: Some(val),
-                        });
-                    }
-                },
-                None => cases.push(TestCaseResult {
-                    id: "USB-02".into(),
-                    name: "Firmware built-in selfcheck".into(),
-                    passed: false,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                    detail: format!("selfcheck failed or malformed: {resp:?}"),
-                    metrics: None,
-                }),
-            }
-        }
-        Err(e) => cases.push(TestCaseResult {
-            id: "USB-02".into(),
-            name: "Firmware built-in selfcheck".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-            metrics: None,
-        }),
-    }
+    let (selfcheck_case, selfcheck_identity_ok) = evaluate_selfcheck_response(
+        console.exec("diag selfcheck", 1_500),
+        build.as_deref(),
+        t0.elapsed().as_millis() as u64,
+    );
+    cases.push(selfcheck_case);
     if !selfcheck_identity_ok {
         return Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build));
     }
@@ -450,7 +405,75 @@ pub fn run_usb_tests(
     }
     cases.push(case);
 
-    Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build))
+    Ok(TestReport::from_cases(suite, port_path, cases)
+        .with_build_id(build)
+        .with_identity_verified(true))
+}
+
+fn evaluate_selfcheck_response(
+    response: Result<String, String>,
+    expected_build: Option<&str>,
+    duration_ms: u64,
+) -> (TestCaseResult, bool) {
+    match response {
+        Ok(resp) => {
+            let parsed = resp
+                .lines()
+                .find(|l| l.starts_with("DIAG_JSON "))
+                .and_then(|l| {
+                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DIAG_JSON "))
+                        .ok()
+                });
+            match parsed {
+                Some(val) => match validate_selfcheck(&val, expected_build) {
+                    Ok(detail) => (
+                        TestCaseResult {
+                            id: "USB-02".into(),
+                            name: "Firmware built-in selfcheck".into(),
+                            passed: true,
+                            duration_ms,
+                            detail,
+                            metrics: Some(val),
+                        },
+                        true,
+                    ),
+                    Err((detail, identity_mismatch)) => (
+                        TestCaseResult {
+                            id: "USB-02".into(),
+                            name: "Firmware built-in selfcheck".into(),
+                            passed: false,
+                            duration_ms,
+                            detail,
+                            metrics: Some(val),
+                        },
+                        !identity_mismatch,
+                    ),
+                },
+                None => (
+                    TestCaseResult {
+                        id: "USB-02".into(),
+                        name: "Firmware built-in selfcheck".into(),
+                        passed: false,
+                        duration_ms,
+                        detail: format!("selfcheck failed or malformed: {resp:?}"),
+                        metrics: None,
+                    },
+                    false,
+                ),
+            }
+        }
+        Err(e) => (
+            TestCaseResult {
+                id: "USB-02".into(),
+                name: "Firmware built-in selfcheck".into(),
+                passed: false,
+                duration_ms,
+                detail: e,
+                metrics: None,
+            },
+            false,
+        ),
+    }
 }
 
 fn validate_selfcheck(
@@ -503,6 +526,24 @@ mod tests {
             validate_selfcheck(&failed, Some(&id)),
             Err((_, false))
         ));
+
+        // Missing JSON, invalid JSON, and serial errors must fail closed on identity verification.
+        let (case, id_ok) = evaluate_selfcheck_response(Ok("OK\n".into()), Some(&id), 1);
+        assert!(!case.passed && !id_ok);
+        let (case, id_ok) =
+            evaluate_selfcheck_response(Ok("DIAG_JSON {not json}\n".into()), Some(&id), 1);
+        assert!(!case.passed && !id_ok);
+        let (case, id_ok) = evaluate_selfcheck_response(Err("timeout".into()), Some(&id), 1);
+        assert!(!case.passed && !id_ok);
+        let (case, id_ok) =
+            evaluate_selfcheck_response(Ok(format!("DIAG_JSON {mismatch}\n")), Some(&id), 1);
+        assert!(!case.passed && !id_ok);
+        let (case, id_ok) =
+            evaluate_selfcheck_response(Ok(format!("DIAG_JSON {failed}\n")), Some(&id), 1);
+        assert!(!case.passed && id_ok);
+        let (case, id_ok) =
+            evaluate_selfcheck_response(Ok(format!("DIAG_JSON {ok}\n")), Some(&id), 1);
+        assert!(case.passed && id_ok);
     }
 
     #[test]

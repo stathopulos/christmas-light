@@ -144,7 +144,7 @@ pub async fn run_flash_and_test(
             Some(&opts.report_dir.join(format!("usb-test-{stamp}.md"))),
         )?;
         all_passed &= usb_report.passed;
-        if expected_build.is_some() && usb_report.build_id != expected_build {
+        if !usb_identity_confirmed(&usb_report, expected_build.as_deref()) {
             return Ok(false);
         }
     } else {
@@ -169,6 +169,14 @@ pub async fn run_flash_and_test(
     }
 
     Ok(all_passed)
+}
+
+fn usb_identity_confirmed(
+    report: &crate::report::TestReport,
+    expected_build: Option<&str>,
+) -> bool {
+    report.identity_verified
+        && (expected_build.is_none() || report.build_id.as_deref() == expected_build)
 }
 
 #[cfg(test)]
@@ -256,5 +264,19 @@ mod tests {
                 "bulb-fw-esp32c3"
             ]
         );
+    }
+
+    #[test]
+    fn ble_is_blocked_when_usb_identity_was_not_verified() {
+        let id = "a".repeat(64);
+        let unverified = crate::report::TestReport::from_cases("usb", "/dev/tty", vec![])
+            .with_build_id(Some(id.clone()));
+        assert!(!usb_identity_confirmed(&unverified, Some(&id)));
+        assert!(!usb_identity_confirmed(&unverified, None));
+
+        let verified = unverified.with_identity_verified(true);
+        assert!(usb_identity_confirmed(&verified, Some(&id)));
+        assert!(usb_identity_confirmed(&verified, None));
+        assert!(!usb_identity_confirmed(&verified, Some(&"b".repeat(64))));
     }
 }

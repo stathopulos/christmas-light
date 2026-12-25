@@ -965,18 +965,29 @@ mod tests {
         let not_owned = FRAME_DESCRIPTOR & !(1 << 31);
         assert!(send_frame(&mut board, DIVIDE_BY_25, not_owned).is_err());
         assert_eq!(board.lit_frames, 1);
-        // Nothing assigned a DMA channel to SPI2.
-        assert!(send_frame(&mut Board::new(), DIVIDE_BY_25, FRAME_DESCRIPTOR).is_err());
+        // Nothing assigned a DMA channel to SPI2 (with TX DMA, MOSI, and boost otherwise ready).
+        let mut no_channel = Board::new();
+        for (address, value) in [
+            (GPIO_ENABLE + 4, BOOST_PIN),
+            (GPIO_OUT + 4, BOOST_PIN),
+            (SPI_DMA_CONF, SPI_DMA_TX_ENA),
+            (SPI_USER, SPI_USR_MOSI),
+        ] {
+            no_channel.write(address, value, &mut no_memory).unwrap();
+        }
+        let err = send_frame(&mut no_channel, DIVIDE_BY_25, FRAME_DESCRIPTOR).unwrap_err();
+        assert!(err.contains("without a DMA channel"), "{err}");
 
         // Missing TX DMA enable, missing MOSI enable, or LSB-first bit order must all fail.
-        for (reg, bad_val) in [
-            (SPI_DMA_CONF, 0),
-            (SPI_USER, 0),
-            (SPI_CTRL, SPI_WR_BIT_ORDER),
+        for (reg, bad_val, needle) in [
+            (SPI_DMA_CONF, 0, "DMA_CONF[28]"),
+            (SPI_USER, 0, "USER[27]"),
+            (SPI_CTRL, SPI_WR_BIT_ORDER, "CTRL[26]"),
         ] {
             let mut bad = ready_board();
             bad.write(reg, bad_val, &mut no_memory).unwrap();
-            assert!(send_frame(&mut bad, DIVIDE_BY_25, FRAME_DESCRIPTOR).is_err());
+            let err = send_frame(&mut bad, DIVIDE_BY_25, FRAME_DESCRIPTOR).unwrap_err();
+            assert!(err.contains(needle), "{err}");
         }
     }
 
