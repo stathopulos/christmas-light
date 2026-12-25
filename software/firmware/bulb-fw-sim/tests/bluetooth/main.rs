@@ -263,6 +263,25 @@ fn the_rest_of_a_cut_notification_belongs_to_it() {
         value.extend(client.read_more(&bulb.state, 42).await.unwrap());
         assert_eq!(decode_state(&value), Ok(expected));
 
+        // Once the notification's continuation offset has been consumed, a later standalone
+        // Read Blob at offset 20 must refresh live state instead of replaying the retired snapshot.
+        let expected_after = {
+            let mut buf = [0u8; protocol::MAX_PACKET_LEN];
+            let state = sim.state().await;
+            let len = protocol::encode_state(&state, &mut buf).unwrap();
+            buf[..len].to_vec()
+        };
+        let mut after_tail = client.read_more(&bulb.state, 20).await.unwrap();
+        while 20 + after_tail.len() < expected_after.len() {
+            after_tail.extend(
+                client
+                    .read_more(&bulb.state, 20 + after_tail.len())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(after_tail, expected_after[20..]);
+
         let state = client.read(&bulb.state).await.unwrap();
         assert_eq!(decode_state(&state), Ok(sim.state().await));
     });
@@ -420,8 +439,12 @@ fn a_long_read_is_not_a_mix_of_two_states() {
         }
         let before = client.read(&bulb.state).await.unwrap();
 
-        let mut value = client.read_start(&bulb.state).await.unwrap();
+        // Interleaving a Telemetry read by handle after brightness and name change must not
+        // overwrite State's in-progress snapshot or clear its continuation offset.
+        let mut interleaved = client.read_start(&bulb.state).await.unwrap();
+        sim.apply(Command::SetBrightness { brightness: 123 }).await;
         sim.apply(name("Another name of the bulb")).await;
+        assert!(client.read(&bulb.telemetry).await.is_ok());
         // A rejected write or device-name Read By Type mid-read must not overwrite the snapshot.
         // At the default 23-byte MTU, Read By Type returns at most 19 value bytes.
         client.write_without_response(&bulb.state, &[1, 2, 3]);
@@ -431,10 +454,15 @@ fn a_long_read_is_not_a_mix_of_two_states() {
         );
         // Long enough for the server to notice the change.
         Timer::after(SOON).await;
-        while value.len() < before.len() {
-            value.extend(client.read_more(&bulb.state, value.len()).await.unwrap());
+        while interleaved.len() < before.len() {
+            interleaved.extend(
+                client
+                    .read_more(&bulb.state, interleaved.len())
+                    .await
+                    .unwrap(),
+            );
         }
-        assert_eq!(value, before);
+        assert_eq!(interleaved, before);
         let after = client.read(&bulb.state).await.unwrap();
         assert_ne!(after, before);
 
@@ -451,6 +479,38 @@ fn a_long_read_is_not_a_mix_of_two_states() {
             by_type.extend(client.read_more(&bulb.state, by_type.len()).await.unwrap());
         }
         assert_eq!(by_type, after);
+
+        // Standalone unmatched Read Blob at offset 2 after a live state change must refresh from
+        // the current snapshot instead of returning stale bytes left in the attribute table, and
+        // subsequent chunks must continue from that refreshed snapshot.
+        sim.apply(Command::SetBrightness { brightness: 77 }).await;
+        Timer::after(SOON).await;
+        let expected_live = {
+            let mut buf = [0u8; protocol::MAX_PACKET_LEN];
+            let state = sim.state().await;
+            let len = protocol::encode_state(&state, &mut buf).unwrap();
+            buf[..len].to_vec()
+        };
+        let mut blob = client.read_more(&bulb.state, 2).await.unwrap();
+        // Change the name (late bytes in the state packet) so any accidental refresh during the
+        // remaining chunks would be detected.
+        sim.apply(name("Fourth name mid-blob")).await;
+        Timer::after(SOON).await;
+        while 2 + blob.len() < expected_live.len() {
+            blob.extend(client.read_more(&bulb.state, 2 + blob.len()).await.unwrap());
+        }
+        assert_eq!(blob, expected_live[2..]);
+
+        // A short read (fewer bytes than ATT_MTU - 1) must retire its continuation so growing the
+        // characteristic later and issuing a standalone ReadBlob(22) refreshes live state instead
+        // of returning INVALID_OFFSET against the old short value.
+        let services = client.discover().await;
+        let device_name = &services[0].characteristics[0];
+        assert_eq!(device_name.uuid, "2a00");
+        sim.apply(name("Christmas Bulb")).await;
+        assert_eq!(client.read(device_name).await.unwrap(), b"Christmas Bulb");
+        sim.apply(name("Longer name for the bulb")).await;
+        assert_eq!(client.read_more(device_name, 22).await.unwrap(), b"lb");
     });
 }
 
@@ -480,19 +540,36 @@ fn continuous_writes_do_not_starve_telemetry_and_frames() {
             }
         };
         let observe = async {
-            let telemetry = phone.notification(&bulb.telemetry, SECOND * 2).await;
-            let frame = phone.notification(&bulb.frame, SECOND * 2).await;
-            (telemetry, frame)
+            // Warm up well past the 12 controller buffers and host queue so the outbound path is
+            // actually saturated before we measure fairness.
+            Timer::after(Duration::from_millis(600)).await;
+            let before = sim
+                .firmware(|app| {
+                    let s = app.ble_stats();
+                    (s.telemetry_notifications, s.frame_notifications)
+                })
+                .await;
+            Timer::after(SECOND * 2).await;
+            let after = sim
+                .firmware(|app| {
+                    let s = app.ble_stats();
+                    (s.telemetry_notifications, s.frame_notifications)
+                })
+                .await;
+            (before, after)
         };
-        let (telemetry, frame) = match embassy_futures::select::select(observe, writes).await {
-            Either::First(pair) => pair,
+        let (before, after) = match embassy_futures::select::select(observe, writes).await {
+            Either::First(counts) => counts,
             Either::Second(()) => unreachable!(),
         };
         assert!(
-            telemetry.is_some(),
-            "telemetry starved during continuous writes"
+            after.0 > before.0,
+            "telemetry starved during saturated continuous writes ({before:?} -> {after:?})"
         );
-        assert!(frame.is_some(), "frames starved during continuous writes");
+        assert!(
+            after.1 > before.1,
+            "frames starved during saturated continuous writes ({before:?} -> {after:?})"
+        );
     });
 }
 
