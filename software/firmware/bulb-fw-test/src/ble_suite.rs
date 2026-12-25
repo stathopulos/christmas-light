@@ -37,6 +37,9 @@ pub async fn run_ble_tests(
         .read_state()
         .await
         .map_err(|e| format!("initial state read failed: {e}"))?;
+    if orig_state.mode == LightMode::Unknown {
+        return Err("this tool can't restore the bulb's newer pattern, so pick another one".into());
+    }
 
     let mut cases = Vec::new();
 
@@ -195,6 +198,7 @@ pub async fn run_ble_tests(
                 .send_command(&Command::SetCustomPattern { custom })
                 .await;
         }
+        LightMode::Unknown => {}
     }
     let _ = ctrl.set_power(orig_state.power).await;
 

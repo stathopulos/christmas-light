@@ -10,6 +10,7 @@
 //! - Light sleep, which stops the firmware until a timer or `SW1` ends it, and which the chip
 //!   refuses while the radio or the USB console holds a wake lock
 
+use bulb_core::hardware::LED_RAIL_MV;
 use bulb_core::{
     estimate_led_current_ma, estimate_total_current_ma, Rgbw, CHARGE_CURRENT_MA,
     CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
@@ -325,9 +326,9 @@ impl VirtualPcbHal {
             .map(|t| self.now_ms.saturating_sub(t))
             .unwrap_or(BOOST_SETTLE_MS);
         if elapsed >= BOOST_SETTLE_MS {
-            4_950 // R8=732k, R9=100k -> 0.595 * 8.32 = 4.95 V
+            LED_RAIL_MV
         } else {
-            ((4_950 * elapsed) / BOOST_SETTLE_MS) as u16
+            (u64::from(LED_RAIL_MV) * elapsed / BOOST_SETTLE_MS) as u16
         }
     }
 

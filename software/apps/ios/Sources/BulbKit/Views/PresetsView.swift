@@ -56,6 +56,7 @@ struct PresetsView: View {
         case let .builtin(pattern, _): return pattern.tileGradient
         case let .custom(.sequence(stops, len, _, _)): return stops.prefix(Int(len)).map(\.color.previewColor)
         case let .custom(.paint3x3(leds, _, _)): return leds.map(\.previewColor)
+        case .unknown: return [.gray]
         }
     }
 }

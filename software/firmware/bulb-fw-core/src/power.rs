@@ -194,6 +194,27 @@ pub fn select_sleep_mode(
     }
 }
 
+/// Compute the RTC timer wake interval (ms) until the next enabled daily schedule `on_minute`.
+pub fn compute_schedule_wake_ms(
+    cfg: &SleepConfig,
+    clock_synced: bool,
+    local_minute_of_day: u16,
+    sub_minute_ms: u16,
+) -> Option<u64> {
+    if !(clock_synced && cfg.schedule.enabled) {
+        return None;
+    }
+    let now = local_minute_of_day % 1440;
+    let target = cfg.schedule.on_minute % 1440;
+    let delta_mins = if target > now {
+        (target - now) as u64
+    } else {
+        (1440 - now + target) as u64
+    };
+    let sub_ms = (sub_minute_ms as u64) % 60_000;
+    Some((delta_mins * 60_000).saturating_sub(sub_ms))
+}
+
 /// Compute the earliest RTC timer wake interval (ms) from daily schedule + periodic BLE wake window.
 pub fn compute_next_wake_ms(
     cfg: &SleepConfig,
@@ -201,30 +222,13 @@ pub fn compute_next_wake_ms(
     local_minute_of_day: u16,
     sub_minute_ms: u16,
 ) -> Option<u64> {
-    let mut earliest: Option<u64> = None;
-
-    if cfg.ble_wake_interval_secs > 0 {
-        let ms = (cfg.ble_wake_interval_secs as u64) * 1000;
-        earliest = Some(ms);
+    let ble_ms =
+        (cfg.ble_wake_interval_secs > 0).then(|| u64::from(cfg.ble_wake_interval_secs) * 1000);
+    let sched_ms = compute_schedule_wake_ms(cfg, clock_synced, local_minute_of_day, sub_minute_ms);
+    match (ble_ms, sched_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
-
-    if clock_synced && cfg.schedule.enabled {
-        let now = local_minute_of_day % 1440;
-        let target = cfg.schedule.on_minute % 1440;
-        let delta_mins = if target > now {
-            (target - now) as u64
-        } else {
-            (1440 - now + target) as u64
-        };
-        let sub_ms = (sub_minute_ms as u64) % 60_000;
-        let sched_ms = (delta_mins * 60_000).saturating_sub(sub_ms);
-        earliest = Some(match earliest {
-            Some(cur) => cur.min(sched_ms),
-            None => sched_ms,
-        });
-    }
-
-    earliest
 }
 
 #[cfg(test)]

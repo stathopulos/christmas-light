@@ -1,5 +1,7 @@
 //! Hardware geometry, electrical limits, and pinout constants derived from
 //! `pcb/controller/controller.kicad_pcb` (Rev A) and `pcb/leds/leds.kicad_pcb`.
+//!
+//! `firmware/bulb-fw-pcb` tests the pins, LED order, divider, charger and LED rail against them.
 
 use crate::color::Rgbw;
 
@@ -37,6 +39,9 @@ pub const CONTROLLER_SLEEP_UA: u16 = 50;
 /// Battery ADC voltage divider on IO4 (R16 = 1 MΩ to +BATT, R15 = 1 MΩ to GND => 2:1 ratio).
 pub const VBATT_ADC_DIVIDER_NUM: u32 = 2;
 pub const VBATT_ADC_DIVIDER_DEN: u32 = 1;
+
+/// `TPS61023` output that feeds the LEDs in mV (`595 * (1 + R8 / R9)`, `R8` = 732 kΩ, `R9` = 100 kΩ).
+pub const LED_RAIL_MV: u16 = 4950;
 
 /// ESP32-C3-MINI-1-N4 Rev A GPIO assignments from `pcb/controller/controller.kicad_pcb`.
 pub mod pins {

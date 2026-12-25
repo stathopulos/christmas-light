@@ -10,7 +10,7 @@
 //! - `diag ...` machine-readable self-checks and bench automation
 //! - All shared `bulb_core::text_cmd` commands (when `alloc` is enabled)
 
-use bulb_core::hardware::MAX_POWER_LIMIT_MA;
+use bulb_core::hardware::{pins, MAX_POWER_LIMIT_MA};
 use bulb_core::{estimate_led_current_ma, index_to_designator, index_to_xy, Rgbw, LED_COUNT};
 
 use crate::hal::{BoardHal, FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A};
@@ -260,7 +260,13 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         );
         let _ = writeln!(
             out,
-            "PINS vbatt_adc=IO4 boost_en=IO6 led_data=IO7 button_sw1=IO9 usb_dm=IO18 usb_dp=IO19"
+            "PINS vbatt_adc=IO{} boost_en=IO{} led_data=IO{} button_sw1=IO{} usb_dm=IO{} usb_dp=IO{}",
+            pins::VBATT_ADC,
+            pins::BOOST_EN,
+            pins::LED_DATA,
+            pins::BUTTON_SW1,
+            pins::USB_DM,
+            pins::USB_DP
         );
         return true;
     }
@@ -611,7 +617,7 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
         let secs = parts
             .next()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(5)
+            .unwrap_or(60)
             .clamp(1, 86_400);
         app.test_light_sleep(secs * 1000, now_ms);
         let _ = writeln!(out, "OK sleep_scheduled=light ignore_usb_s={secs}");

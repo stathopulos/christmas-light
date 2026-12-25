@@ -78,6 +78,8 @@ struct Link {
     ending: Option<u8>,
     to_client: VecDeque<Vec<u8>>,
     to_bulb: VecDeque<Vec<u8>>,
+    /// Remaining link-layer fragments for the front `to_client` ACL packet across connection events.
+    pending_frags: usize,
     /// The packet the client is putting back together.
     partial: Vec<u8>,
     inbox: VecDeque<Vec<u8>>,
@@ -319,6 +321,7 @@ impl State {
             ending: None,
             to_client: VecDeque::new(),
             to_bulb: VecDeque::new(),
+            pending_frags: 0,
             partial: Vec::new(),
             inbox: VecDeque::new(),
         });
@@ -372,12 +375,22 @@ impl State {
 
             let mut completed = 0;
             let mut air = if link.deaf { 0 } else { link.packets_per_event };
-            while let Some(packet) = link.to_client.front() {
-                let cost = packet.len().div_ceil(link.data_len);
-                if cost > air {
+            while air > 0 {
+                let Some(packet) = link.to_client.front() else {
+                    link.pending_frags = 0;
+                    break;
+                };
+                let need = if link.pending_frags > 0 {
+                    link.pending_frags
+                } else {
+                    packet.len().div_ceil(link.data_len).max(1)
+                };
+                if need > air {
+                    link.pending_frags = need - air;
                     break;
                 }
-                air -= cost;
+                air -= need;
+                link.pending_frags = 0;
                 link.partial.extend(link.to_client.pop_front().unwrap());
                 completed += 1;
                 let whole = 4 + usize::from(u16::from_le_bytes([link.partial[0], link.partial[1]]));

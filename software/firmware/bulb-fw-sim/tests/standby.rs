@@ -365,4 +365,51 @@ fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     // Afterwards the computer keeps the bulb awake again.
     advance_until(&mut board, 10_000 + CYCLE_MS, |b| b.app.is_usb_connected());
     assert_eq!(asleep_percent(&mut board, 10 * MINUTE_MS), 0);
+
+    // Even a short `hw sleep light 5` enters light sleep right after the USB flush grace.
+    let mut short_board = VirtualBoard::new();
+    plug_in(&mut short_board, true);
+    short_board.advance(1_000, 16);
+    let (ok, _) = short_board.console_cmd("hw sleep light 5");
+    assert!(ok);
+    short_board.advance(2_000, 20);
+    assert!(
+        short_board.is_light_sleeping() || short_board.app.light_sleep_stats().0 > 0,
+        "hw sleep light 5 never entered light sleep"
+    );
+}
+
+#[test]
+fn off_bulb_ignores_short_ble_wake_interval_and_short_press_waits_to_start_drivers() {
+    // Switched-off bulb must keep 30 s sleep cadence even when `ble_wake_interval_secs = 1`.
+    let mut board = idle(OFF, |sleep| sleep.ble_wake_interval_secs = 1);
+    let sleeps_before = board.app.light_sleep_stats().0;
+    board.advance(2 * CYCLE_MS, 20);
+    let sleeps = board.app.light_sleep_stats().0 - sleeps_before;
+    assert!((1..=3).contains(&sleeps), "unexpected {sleeps} sleeps");
+
+    // While SW1 is debouncing from sleep, drivers stay off so radio init cannot stall the press.
+    let mut board = idle(ASLEEP, |_| {});
+    board.app.hal_mut().button_pressed = true;
+    board.advance(20, 20);
+    assert!(
+        !board.app.drivers_wanted(),
+        "drivers started before press gesture completed"
+    );
+    board.advance(40, 20);
+    board.app.hal_mut().button_pressed = false;
+    board.advance(100, 20);
+    assert!(is_lit(&board) && board.app.drivers_wanted());
+}
+
+#[test]
+fn initial_boot_silent_radio_restarts_even_before_first_advertisement() {
+    let mut board = VirtualBoard::new();
+    board.app.hal_mut().set_drivers(false);
+    board.app.hal_mut().radio_restart_fails = true;
+    board.app.mark_radio_present();
+    board.app.set_ble_connection_state(false, false);
+    advance_until(&mut board, RADIO_START_TIMEOUT_MS + 200, |b| {
+        b.app.hal().reboot_count > 0
+    });
 }

@@ -52,6 +52,9 @@ impl Standby {
         let linger_until_ms = now_ms.saturating_add(linger_ms);
         // A bulb that is told to sleep while it is off no longer has to wait for the longer time.
         self.awake_until_ms = self.awake_until_ms.min(linger_until_ms);
+        if !self.awake {
+            self.next_window_ms = self.next_window_ms.min(now_ms.saturating_add(interval_ms));
+        }
         if in_use {
             self.awake_until_ms = linger_until_ms;
         } else if !self.awake && now_ms >= self.next_window_ms {

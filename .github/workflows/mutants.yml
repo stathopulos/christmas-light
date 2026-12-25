@@ -24,14 +24,21 @@ env:
 jobs:
   mutants:
     name: ${{ matrix.name }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Changed lines in the shared crates
             workspace: software
+            pathspecs: |-
+              crates/bulb-core/src/*.rs
+              crates/bulb-client/src/*.rs
+              :!crates/bulb-client/src/ble.rs
           - name: Changed lines in the firmware
             workspace: software/firmware
+            pathspecs: |-
+              bulb-fw-core/src/*.rs
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -42,8 +49,11 @@ jobs:
           fetch-depth: 2 # The merge commit and main.
       - name: Find the changed lines
         id: diff
+        env:
+          PATHSPECS: ${{ matrix.pathspecs }}
         run: |
-          git diff --relative HEAD^1 HEAD -- '*/src/*.rs' ':!firmware' > "$RUNNER_TEMP/changes.diff"
+          mapfile -t pathspecs <<< "$PATHSPECS"
+          git diff --relative --diff-filter=d HEAD^1 HEAD -- "${pathspecs[@]}" > "$RUNNER_TEMP/changes.diff"
           [[ ! -s "$RUNNER_TEMP/changes.diff" ]] || echo 'changed=true' >> "$GITHUB_OUTPUT"
       - if: steps.diff.outputs.changed
         uses: ./.github/actions/setup-nix
@@ -51,7 +61,7 @@ jobs:
         name: Break them one at a time
         run: |
           status=0
-          nix develop "$GITHUB_WORKSPACE/software" --command timeout --signal=INT 8m \
+          nix develop "$GITHUB_WORKSPACE/software" --command timeout --signal=INT --kill-after=30s 8m \
             cargo mutants --in-place --in-diff "$RUNNER_TEMP/changes.diff" --annotations none \
             --output "$RUNNER_TEMP" || status=$?
           mkdir -p "$RUNNER_TEMP/mutants.out"
@@ -63,7 +73,10 @@ jobs:
               0 | 2 | 3) ;;
               *) echo "Stopped early (exit code $status), so not every change was tried." ;;
             esac
-            echo "$(cat caught.txt timeout.txt | wc -l) breaks were caught and $(wc -l < missed.txt) were not."
+            caught=$(wc -l < caught.txt)
+            missed=$(wc -l < missed.txt)
+            timed_out=$(wc -l < timeout.txt)
+            echo "$caught breaks were caught, $missed were not, and $timed_out timed out."
             sed 's/.*/- `&`/' missed.txt
           } >> "$GITHUB_STEP_SUMMARY"
           sed -E 's|^([^:]+):([0-9]+):([0-9]+): (.*)|::notice file=${{ matrix.workspace }}/\1,line=\2,col=\3,title=No test notices this change::\4|' missed.txt

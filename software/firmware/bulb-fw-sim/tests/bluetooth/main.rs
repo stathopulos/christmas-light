@@ -9,9 +9,10 @@ use std::cell::Cell;
 
 use bulb_client::BulbController;
 use bulb_core::*;
-use bulb_fw_core::parse_advertising_packets;
+use bulb_fw_core::{parse_advertising_packets, uuid_be_to_le};
 use client::*;
 use embassy_futures::join::join;
+use embassy_futures::select::Either;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_oneof, BoxedStrategy, Just, Strategy};
@@ -421,13 +422,77 @@ fn a_long_read_is_not_a_mix_of_two_states() {
 
         let mut value = client.read_start(&bulb.state).await.unwrap();
         sim.apply(name("Another name of the bulb")).await;
+        // A rejected write or device-name Read By Type mid-read must not overwrite the snapshot.
+        // At the default 23-byte MTU, Read By Type returns at most 19 value bytes.
+        client.write_without_response(&bulb.state, &[1, 2, 3]);
+        assert_eq!(
+            client.read_by_uuid(0x2A00).await.unwrap(),
+            b"Another name of the"
+        );
         // Long enough for the server to notice the change.
         Timer::after(SOON).await;
         while value.len() < before.len() {
             value.extend(client.read_more(&bulb.state, value.len()).await.unwrap());
         }
         assert_eq!(value, before);
-        assert_ne!(client.read(&bulb.state).await.unwrap(), before);
+        let after = client.read(&bulb.state).await.unwrap();
+        assert_ne!(after, before);
+
+        // Read By Type on State at MTU 23 followed by Read Blob at offset 19 must continue the
+        // Read By Type snapshot instead of restoring an older notification snapshot.
+        let uuid_le = uuid_be_to_le(protocol::CHAR_STATE_UUID_BYTES);
+        let req = [&[0x08, 1, 0, 0xFF, 0xFF][..], &uuid_le].concat();
+        let resp = client.request(&req).await.unwrap();
+        let mut by_type = resp[3..].to_vec();
+        assert_eq!(by_type.len(), 19);
+        sim.apply(name("Third name after read")).await;
+        Timer::after(SOON).await;
+        while by_type.len() < after.len() {
+            by_type.extend(client.read_more(&bulb.state, by_type.len()).await.unwrap());
+        }
+        assert_eq!(by_type, after);
+    });
+}
+
+#[test]
+fn continuous_writes_do_not_starve_telemetry_and_frames() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let bulb = phone.connect_and_subscribe().await;
+        let pattern = BuiltinPattern::Rainbow;
+        phone
+            .command(
+                &bulb,
+                Command::SetBuiltinPattern {
+                    pattern,
+                    params: pattern.default_params(),
+                },
+            )
+            .await;
+        phone.notifications(&bulb.state, SOON).await;
+        phone.set_packets_per_event(1);
+        // Keep State dirty continuously while outbound bandwidth is capped to 1 packet per event.
+        let writes = async {
+            for brightness in (100..=255u8).cycle() {
+                let cmd = encoded(&Command::SetBrightness { brightness });
+                phone.write_without_response(&bulb.command, &cmd);
+                Timer::after(Duration::from_millis(15)).await;
+            }
+        };
+        let observe = async {
+            let telemetry = phone.notification(&bulb.telemetry, SECOND * 2).await;
+            let frame = phone.notification(&bulb.frame, SECOND * 2).await;
+            (telemetry, frame)
+        };
+        let (telemetry, frame) = match embassy_futures::select::select(observe, writes).await {
+            Either::First(pair) => pair,
+            Either::Second(()) => unreachable!(),
+        };
+        assert!(
+            telemetry.is_some(),
+            "telemetry starved during continuous writes"
+        );
+        assert!(frame.is_some(), "frames starved during continuous writes");
     });
 }
 
