@@ -1188,7 +1188,7 @@ fn color_name(color: Rgbw) -> &'static str {
         .unwrap_or("Custom color")
 }
 
-fn mode_label(mode: LightMode) -> &'static str {
+pub fn mode_label(mode: LightMode) -> &'static str {
     match mode {
         LightMode::Solid { color } => match white_temperature(color) {
             Some(k) if k <= 2400 => "Amber white",
@@ -1205,6 +1205,7 @@ fn mode_label(mode: LightMode) -> &'static str {
         LightMode::Custom {
             custom: CustomPattern::Paint3x3 { .. },
         } => "Painted LEDs",
+        LightMode::Unknown => "Newer pattern",
     }
 }
 

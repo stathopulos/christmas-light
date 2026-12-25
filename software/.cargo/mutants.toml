@@ -1,0 +1,16 @@
+# Mutation tests of the shared crates. See docs/builds.md#mutation-tests.
+profile = "mutants"
+minimum_test_timeout = 60
+examine_globs = ["crates/bulb-core/src/**", "crates/bulb-client/src/**"]
+# Needs a Bluetooth adapter.
+exclude_globs = ["crates/bulb-client/src/ble.rs"]
+exclude_re = [
+    # Wording of messages.
+    "fmt::(Debug|Display) for",
+    "::expecting",
+    # Flags that never overlap, so both operators give the same byte.
+    'replace \| with \^',
+]
+# The other crates that check what these two do.
+test_package = ["bulb-core", "bulb-client", "bulb-ffi", "bulb-web"]
+additional_cargo_test_args = ["--lib", "--bins", "--tests"]

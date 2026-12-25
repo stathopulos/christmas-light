@@ -303,7 +303,7 @@ public final class BulbViewModel: ObservableObject {
                 selectedTab = .color
                 solidDraft = color
             }
-        case .builtin:
+        case .builtin, .unknown:
             selectedTab = .patterns
         case let .custom(.sequence(stops, len, transition, speed)):
             selectedTab = .custom
@@ -335,7 +335,7 @@ public final class BulbViewModel: ObservableObject {
         guard state.power, !telemetry.isSleeping else { return false }
         if shown.fadeTotalMs > 0 { return true }
         switch state.mode {
-        case .solid, .builtin(.solid, _), .custom(.paint3x3(_, .static, _)): return false
+        case .solid, .builtin(.solid, _), .custom(.paint3x3(_, .static, _)), .unknown: return false
         default: return true
         }
     }

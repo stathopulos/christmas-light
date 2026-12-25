@@ -46,7 +46,15 @@ jobs:
             'software/crates/bulb-core/Cargo.toml', 'software/crates/bulb-client/Cargo.toml',
             'software/crates/bulb-testkit/Cargo.toml') }}
       - name: Check both workspaces and build the production and QEMU images
-        run: nix build -L --keep-going --no-link .#checks.x86_64-linux.firmware .#verify-firmware
+        run: |
+          nix build -L --keep-going --no-link .#checks.x86_64-linux.firmware .#verify-firmware
+          cp "$(nix path-info .#checks.x86_64-linux.firmware)/tests/coverage" "$RUNNER_TEMP/firmware-coverage.lcov"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          archive: false
+          path: ${{ runner.temp }}/firmware-coverage.lcov
+          if-no-files-found: error
+          retention-days: 14
       - name: Compare a fresh build of the entire production output
         run: |
           nix build -L .#firmware

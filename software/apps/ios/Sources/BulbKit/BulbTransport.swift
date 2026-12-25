@@ -786,7 +786,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
 // MARK: - WsSimTransport (`ws://127.0.0.1:9753/ws` Live Hub Bridge)
 
-private struct WsDeviceSnapshotWire: Decodable {
+struct WsDeviceSnapshotWire: Decodable {
     let id: String
     let name: String
     let state: BulbState
@@ -801,12 +801,14 @@ private struct WsDeviceSnapshotWire: Decodable {
     }
 }
 
-private enum WsServerMessageWire: Decodable {
+enum WsServerMessageWire: Decodable {
     case devices([WsDeviceSnapshotWire])
     case gattNotify(deviceId: String, charName: String, hex: String)
     case textResult(deviceId: String, result: TextResult)
     case pong
     case error(deviceId: String?, message: String)
+    /// Sent by a hub newer than this app.
+    case unknown
 
     private enum CodingKeys: String, CodingKey {
         case type
@@ -843,7 +845,7 @@ private enum WsServerMessageWire: Decodable {
                 message: try c.decode(String.self, forKey: .message)
             )
         default:
-            self = .error(deviceId: nil, message: "Unknown WS message type '\(type)'")
+            self = .unknown
         }
     }
 }
@@ -1190,7 +1192,7 @@ public final class WsSimTransport: BulbTransport {
             }
             finishPendingTextRequest(with: result)
 
-        case .pong:
+        case .pong, .unknown:
             break
 
         case let .error(deviceId, message):
