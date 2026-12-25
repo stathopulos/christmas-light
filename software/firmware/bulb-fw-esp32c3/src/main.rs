@@ -18,6 +18,7 @@ mod stack;
 #[cfg(not(feature = "qemu"))]
 mod usb_console;
 
+#[cfg(not(feature = "qemu"))]
 use bulb_core::hardware::pins;
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::ble_gatt::{run_ble_peripheral, signal_advertising, AdvertisingSignal};
