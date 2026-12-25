@@ -1160,3 +1160,38 @@ fn stalled_adv_stop_write_triggers_controlled_restart_without_dropping_controlle
         );
     });
 }
+
+#[test]
+fn refused_vanished_second_client_does_not_reboot_awake_bulb() {
+    simulate(|sim| async move {
+        let first = sim.client(1);
+        let bulb = first.connect_and_subscribe().await;
+
+        // A second peer intrudes while the active client is served, is refused by the bulb, and
+        // vanishes before ACKing LL_TERMINATE_IND (taking the full 4 s supervision timeout).
+        let intruder = sim.client(2);
+        intruder.intrude();
+        intruder.vanish();
+        Timer::after(Duration::from_millis(100)).await;
+
+        // Active client disconnects cleanly while the bulb is lit/awake.
+        first
+            .command(&bulb, Command::SetBrightness { brightness: 180 })
+            .await;
+        first.disconnect();
+
+        // Wait past the 3.25 s HCI recovery timeout AND the 4 s supervision timeout.
+        // The bulb must remain awake, never reboot, and immediately serve another client.
+        let third = sim.client(3);
+        let bulb3 = third.connect_and_subscribe().await;
+        let state = decode_state(&third.read(&bulb3.state).await.unwrap()).unwrap();
+        assert_eq!(state.brightness, 180);
+        Timer::after(Duration::from_secs(5)).await;
+        assert_eq!(
+            sim.firmware(|app| app.hal().reboot_count).await,
+            0,
+            "a vanished refused peer's supervision timeout must never reboot a healthy bulb"
+        );
+        third.disconnect();
+    });
+}
