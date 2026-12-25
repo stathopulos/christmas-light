@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bulb_core::text_cmd::TextResult;
-use bulb_core::{BuiltinPattern, Command, VirtualBulb, MAX_PACKET_LEN};
+use bulb_core::{BuiltinPattern, Command, LightMode, VirtualBulb, MAX_PACKET_LEN};
 use serde::{Deserialize, Serialize};
 
 use crate::controller::execute_text_on_sim_ext;
@@ -68,6 +68,17 @@ impl SimStoreFile {
         let store: Self = serde_json::from_str(&raw)?;
         if store.bulbs.is_empty() {
             return Ok(Self::default_bulbs());
+        }
+        // Every command writes the whole file, which would replace a mode that can't be read.
+        let mut modes = store.bulbs.iter().flat_map(|entry| {
+            let presets = entry.bulb.presets.iter().map(|slot| slot.mode);
+            presets.chain([entry.bulb.state.mode])
+        });
+        if modes.any(|mode| mode == LightMode::Unknown) {
+            return Err(BulbError::Transport(format!(
+                "{} has a pattern from a newer version of bulb",
+                path.display()
+            )));
         }
         Ok(store)
     }

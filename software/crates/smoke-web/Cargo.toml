@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+bulb-core.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true

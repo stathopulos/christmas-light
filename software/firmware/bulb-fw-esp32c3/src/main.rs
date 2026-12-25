@@ -11,12 +11,14 @@ extern crate alloc;
 mod bench;
 mod board;
 mod flash_store;
+mod pads;
 #[cfg(feature = "qemu")]
 mod qemu_console;
 mod stack;
 #[cfg(not(feature = "qemu"))]
 mod usb_console;
 
+use bulb_core::hardware::pins;
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::ble_gatt::{run_ble_peripheral, signal_advertising, AdvertisingSignal};
 use bulb_fw_core::FirmwareApp;
@@ -38,6 +40,8 @@ use esp_radio::ble::controller::BleConnector;
 use static_cell::StaticCell;
 
 use crate::board::Esp32C3Board;
+#[cfg(not(feature = "qemu"))]
+use crate::pads::Io;
 
 // esp_app_desc! takes the version from this isolated package. Reject drift from telemetry.
 const _: () = {
@@ -122,12 +126,11 @@ async fn main(spawner: Spawner) -> ! {
     #[cfg(not(feature = "qemu"))]
     {
         // 6. Launch native USB Serial/JTAG console on IO18 (D-) / IO19 (D+) for test
-        if let Ok(usb) = UsbSerialJtag::new(
-            peripherals.USB_DEVICE,
-            peripherals.GPIO19,
-            peripherals.GPIO18,
-            UsbConfig::default(),
-        ) {
+        let usb_dp: Io<'_, { pins::USB_DP }> = peripherals.GPIO19;
+        let usb_dm: Io<'_, { pins::USB_DM }> = peripherals.GPIO18;
+        if let Ok(usb) =
+            UsbSerialJtag::new(peripherals.USB_DEVICE, usb_dp, usb_dm, UsbConfig::default())
+        {
             let (rx, tx) = usb.into_async().split();
             if let Ok(token) = usb_console::usb_console_task(rx, tx, app) {
                 spawner.spawn(token);

@@ -269,9 +269,13 @@ fn a_connected_app_cannot_keep_a_depleted_bulb_awake() {
             Command::SleepNow { fade_out_secs: 0 },
         ],
     );
-    while board.app.hal().sleep_log.is_empty() {
+    for _ in 0..2_000 {
+        if !board.app.hal().sleep_log.is_empty() {
+            break;
+        }
         board.advance(4, 4);
     }
+    assert!(!board.app.hal().sleep_log.is_empty(), "never entered sleep");
     // The app connects in the Bluetooth window after the first wake.
     board.advance(1_000, 100);
     board.app.set_ble_connection_state(true, false);
@@ -371,6 +375,96 @@ fn a_failing_save_is_not_retried_at_every_frame() {
         let board = board.reboot(ResetReason::PowerOn);
         assert_eq!(board.app.state().brightness, 90, "asleep: {asleep}");
     }
+}
+
+/// A transient save failure just before non-emergency deep sleep still gets one last chance once
+/// flash recovers, and erasing flash clears any earlier backoff.
+#[test]
+fn deep_sleep_gets_one_final_save_retry_and_erase_clears_backoff() {
+    let mut board = VirtualBoard::new();
+    let deep_sleep = SleepConfig {
+        wake_on_button: false,
+        ble_wake_interval_secs: 60,
+        ..plain_sleep()
+    };
+    send(&mut board, &[Command::SetSleepConfig { sleep: deep_sleep }]);
+    board.advance(SAVE_DEBOUNCE_MS + 100, 20);
+
+    // Trigger one failed debounced save, then let flash recover and enter deep sleep within 2 s.
+    send(&mut board, &[Command::SetBrightness { brightness: 135 }]);
+    board
+        .app
+        .hal_mut()
+        .flash()
+        .inject_fault(FlashFault::BitFlipAfterWrite {
+            byte_offset: 40,
+            bit_mask: 1,
+        });
+    board.advance(SAVE_DEBOUNCE_MS + 20, 20);
+    assert!(board.app.storage_stats().dirty);
+
+    board.app.hal_mut().flash().clear_fault();
+    send(&mut board, &[Command::SleepNow { fade_out_secs: 0 }]);
+    until_deep_sleep(&mut board);
+    let board = board.reboot(ResetReason::DeepSleepWakeTimer);
+    assert_eq!(board.app.state().brightness, 135);
+
+    // If flash stays broken, deep sleep spends at most one last-chance retry rather than looping.
+    let mut board = VirtualBoard::new();
+    send(&mut board, &[Command::SetSleepConfig { sleep: deep_sleep }]);
+    board.advance(SAVE_DEBOUNCE_MS + 100, 20);
+    send(&mut board, &[Command::SetBrightness { brightness: 125 }]);
+    let bad_cell = FlashFault::BitFlipAfterWrite {
+        byte_offset: 40,
+        bit_mask: 1,
+    };
+    board.app.hal_mut().flash().inject_fault(bad_cell);
+    board.advance(SAVE_DEBOUNCE_MS + 20, 20);
+    let writes_after_first_fail = board.app.hal().flash_ref().write_ops();
+    send(&mut board, &[Command::SleepNow { fade_out_secs: 0 }]);
+    for _ in 0..25 {
+        board.app.hal_mut().flash().inject_fault(bad_cell);
+        board.advance(20, 20);
+    }
+    assert_eq!(
+        board.app.hal().flash_ref().write_ops(),
+        writes_after_first_fail + 1
+    );
+
+    // An erase clears any prior failure backoff so a new edit saves before light sleep within 2 s.
+    let mut board = VirtualBoard::new();
+    send(&mut board, &[Command::SetBrightness { brightness: 77 }]);
+    board
+        .app
+        .hal_mut()
+        .flash()
+        .inject_fault(FlashFault::BitFlipAfterWrite {
+            byte_offset: 40,
+            bit_mask: 1,
+        });
+    board.advance(SAVE_DEBOUNCE_MS + 20, 20);
+    assert!(board.app.storage_stats().dirty);
+    board.app.hal_mut().flash().clear_fault();
+    board.app.erase_storage_all().unwrap();
+    send(
+        &mut board,
+        &[
+            Command::SetSleepConfig {
+                sleep: plain_sleep(),
+            },
+            Command::SetBrightness { brightness: 145 },
+            Command::SleepNow { fade_out_secs: 0 },
+        ],
+    );
+    for _ in 0..50 {
+        if !board.app.hal().sleep_log.is_empty() {
+            break;
+        }
+        board.advance(20, 20);
+    }
+    assert!(!board.app.hal().sleep_log.is_empty(), "never entered sleep");
+    let board = board.reboot(ResetReason::PowerOn);
+    assert_eq!(board.app.state().brightness, 145);
 }
 
 #[test]

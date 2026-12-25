@@ -4,6 +4,8 @@
 
 mod bridge;
 mod canvas;
+#[cfg(test)]
+mod formats;
 mod icons;
 mod model;
 #[cfg(test)]

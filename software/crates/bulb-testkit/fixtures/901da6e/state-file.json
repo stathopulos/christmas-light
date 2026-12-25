@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "bulbs": [
+    {
+      "id": "sim-1",
+      "bulb": {
+        "state": {
+          "power": true,
+          "brightness": 133,
+          "mode": {"kind":"custom","custom":{"kind":"sequence","stops":[{"color":{"r":255,"g":0,"b":0,"w":0},"duration_ds":4},{"color":{"r":255,"g":0,"b":46,"w":164},"duration_ds":12},{"color":{"r":60,"g":0,"b":156,"w":162},"duration_ds":25},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15}],"len":3,"transition":"sparkle","speed":160}},
+          "sleep": {"timer_mins":45,"fade_out_secs":90,"schedule":{"enabled":true,"on_minute":1050,"off_minute":1395},"low_battery_mv":3310,"wake_on_button":true,"ble_wake_interval_secs":30},
+          "active_preset": null,
+          "power_limit_ma": 431,
+          "battery_capacity_mah": 6200,
+          "name": "Porch Left"
+        },
+        "presets": [
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"fire","params":{"speed":47,"intensity":191,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":111},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"candle","params":{"speed":54,"intensity":182,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":122},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"breathe","params":{"speed":61,"intensity":173,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":133},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"twinkle","params":{"speed":68,"intensity":164,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":144},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"rainbow","params":{"speed":75,"intensity":155,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":155},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"aurora","params":{"speed":82,"intensity":146,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":166},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"christmas","params":{"speed":89,"intensity":137,"primary":{"r":255,"g":18,"b":0,"w":164},"secondary":{"r":0,"g":62,"b":153,"w":164}}},"brightness":177},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"snowfall","params":{"speed":105,"intensity":210,"primary":{"r":0,"g":36,"b":180,"w":0},"secondary":{"r":50,"g":115,"b":216,"w":164}}},"brightness":177}
+        ],
+        "battery_uv": 3878790,
+        "battery_uv_rem": 7200000000,
+        "charging": true,
+        "uptime_ms": 109000,
+        "sleep_remaining_ms": 0,
+        "fade_total_ms": 60000,
+        "fade_remaining_ms": 53000,
+        "identify_remaining_ms": 0,
+        "is_sleeping": false,
+        "clock_synced": true,
+        "local_minute_of_day": 1123,
+        "clock_ms_acc": 49000
+      }
+    },
+    {
+      "id": "sim-2",
+      "bulb": {
+        "state": {
+          "power": true,
+          "brightness": 200,
+          "mode": {"kind":"custom","custom":{"kind":"paint3x3","leds":[{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164}],"motion":"breathe","speed":128}},
+          "sleep": {"timer_mins":0,"fade_out_secs":30,"schedule":{"enabled":false,"on_minute":1020,"off_minute":1380},"low_battery_mv":3200,"wake_on_button":true,"ble_wake_interval_secs":30},
+          "active_preset": 4,
+          "power_limit_ma": 450,
+          "battery_capacity_mah": 5000,
+          "name": "Süßer Baum"
+        },
+        "presets": [
+          {"occupied":true,"mode":{"kind":"custom","custom":{"kind":"sequence","stops":[{"color":{"r":255,"g":0,"b":0,"w":0},"duration_ds":5},{"color":{"r":12,"g":230,"b":36,"w":0},"duration_ds":5},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15}],"len":2,"transition":"snap","speed":116}},"brightness":200},
+          {"occupied":true,"mode":{"kind":"custom","custom":{"kind":"sequence","stops":[{"color":{"r":255,"g":0,"b":0,"w":0},"duration_ds":7},{"color":{"r":12,"g":230,"b":36,"w":0},"duration_ds":7},{"color":{"r":18,"g":95,"b":255,"w":0},"duration_ds":7},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15}],"len":3,"transition":"fade","speed":116}},"brightness":200},
+          {"occupied":true,"mode":{"kind":"custom","custom":{"kind":"sequence","stops":[{"color":{"r":255,"g":62,"b":0,"w":0},"duration_ds":9},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15},{"color":{"r":24,"g":8,"b":0,"w":255},"duration_ds":15}],"len":1,"transition":"ripple","speed":116}},"brightness":200},
+          {"occupied":true,"mode":{"kind":"custom","custom":{"kind":"paint3x3","leds":[{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":62,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0},{"r":255,"g":0,"b":0,"w":0}],"motion":"static","speed":128}},"brightness":200},
+          {"occupied":true,"mode":{"kind":"custom","custom":{"kind":"paint3x3","leds":[{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164},{"r":0,"g":62,"b":153,"w":164}],"motion":"breathe","speed":128}},"brightness":200},
+          {"occupied":true,"mode":{"kind":"custom","custom":{"kind":"paint3x3","leds":[{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":0,"g":220,"b":180,"w":10},{"r":255,"g":12,"b":68,"w":10}],"motion":"rotate","speed":9}},"brightness":88},
+          {"occupied":true,"mode":{"kind":"builtin","pattern":"solid","params":{"speed":128,"intensity":180,"primary":{"r":24,"g":8,"b":0,"w":255},"secondary":{"r":255,"g":140,"b":20,"w":40}}},"brightness":200},
+          {"occupied":false,"mode":{"kind":"solid","color":{"r":24,"g":8,"b":0,"w":255}},"brightness":0}
+        ],
+        "battery_uv": 4049972,
+        "battery_uv_rem": 16560000000,
+        "charging": false,
+        "uptime_ms": 600,
+        "sleep_remaining_ms": 0,
+        "fade_total_ms": 0,
+        "fade_remaining_ms": 0,
+        "identify_remaining_ms": 1380,
+        "is_sleeping": false,
+        "clock_synced": false,
+        "local_minute_of_day": 0,
+        "clock_ms_acc": 0
+      }
+    }
+  ]
+}

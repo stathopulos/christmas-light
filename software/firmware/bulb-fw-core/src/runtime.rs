@@ -741,7 +741,14 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// Erase both NOR flash persistence sectors.
     pub fn erase_storage_all(&mut self) -> Result<(), FlashError> {
         match self.storage.erase_all(self.hal.flash()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                for slot in &mut self.bulb.presets {
+                    if slot.mode == bulb_core::LightMode::Unknown {
+                        *slot = bulb_core::PresetSlot::default();
+                    }
+                }
+                Ok(())
+            }
             Err(err) => {
                 self.flash_errors = self.flash_errors.saturating_add(1);
                 Err(err)
@@ -1012,7 +1019,22 @@ impl<H: BoardHal> FirmwareApp<H> {
                     .take()
                     .map(|(m, _)| m)
                     .unwrap_or(mode);
-                if self.storage.has_unsaved(now_ms) && self.save_deferred(true, now_ms) {
+                let allow_final_retry = matches!(
+                    mode,
+                    SleepMode::Deep {
+                        low_battery_cutoff: false,
+                        ..
+                    }
+                );
+                let should_save = if self.storage.has_unsaved(now_ms) {
+                    true
+                } else if allow_final_retry && self.storage.has_final_deep_sleep_retry(now_ms) {
+                    self.storage.note_final_deep_sleep_retry_used();
+                    true
+                } else {
+                    false
+                };
+                if should_save && self.save_deferred(true, now_ms) {
                     outcome.flash_committed = true;
                 }
                 if let SleepMode::Deep {
