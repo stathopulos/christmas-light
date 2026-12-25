@@ -1,0 +1,7 @@
+{
+  "retained": [
+    {"hex": "424c42520100320434120000187301000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e44a5382", "value": {"is_sleeping":true,"low_battery_cutoff":false,"clock_synced":false,"local_minute_of_day":1074,"sub_minute_ms":4660,"sleep_duration_ms":95000,"battery":null}},
+    {"hex": "424c42520a0032043412000018730100507e333fd57610bacb350f3e6a6b8f3e58744f3f4e300b39f6fd05b986630739e2af7635fd7799351b28b236ee341535509cfab4377c4a341f8bdf3b544a8bbab271843ade9633b7ba66d6364add463d6885623f044de08097d3", "value": {"is_sleeping":false,"low_battery_cutoff":true,"clock_synced":false,"local_minute_of_day":1074,"sub_minute_ms":4660,"sleep_duration_ms":95000,"battery":{"percent":77,"on_usb_power":false,"minutes_left_at_100_ma":3218,"resistance_mohm":139,"charge_current_ma":0,"learned_capacity_mah":7650}}},
+    {"hex": "424c42520c0032043412000018730100fd7a8a3e713d6b3d4bfe7b3efd2cb13ecdcccc3e9261393af7dd55b998358739ab430cb7717590b9d06aa03a18ebf6b9a4ab7db8ccdc943932ad063a202c473b6787afbaec47153b5795ccba9b45b23c6885623f05151d6e00b7", "value": {"is_sleeping":false,"low_battery_cutoff":false,"clock_synced":true,"local_minute_of_day":1074,"sub_minute_ms":4660,"sleep_duration_ms":95000,"battery":{"percent":21,"on_usb_power":true,"minutes_left_at_100_ma":2515,"resistance_mohm":246,"charge_current_ma":1406,"learned_capacity_mah":15500}}}
+  ]
+}

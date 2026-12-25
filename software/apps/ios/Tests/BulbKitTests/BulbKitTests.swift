@@ -49,7 +49,7 @@ final class BulbKitTests: XCTestCase {
             .setName(name: "Porch Star"),
             .setBrightness(brightness: 185),
             .setSolidColor(color: customColor),
-            .setPowerLimit(limitMa: 380),
+            .setPowerLimit(limitMa: 280),
             .setBatteryCapacity(capacityMah: 6000),
             .syncClock(localMinuteOfDay: 19 * 60 + 30, unixSecs: 1_766_174_400),
         ] {
@@ -64,7 +64,7 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(decodedState.name, "Porch Star")
         XCTAssertEqual(decodedState.brightness, 185)
         XCTAssertEqual(decodedState.mode, .solid(color: customColor))
-        XCTAssertEqual(decodedState.powerLimitMa, 380)
+        XCTAssertEqual(decodedState.powerLimitMa, 280)
         XCTAssertEqual(decodedState.batteryCapacityMah, 6000)
         XCTAssertTrue(decodedState.power)
 

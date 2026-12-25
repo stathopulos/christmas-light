@@ -320,8 +320,9 @@ impl Estimate {
             - (open_circuit(self.x[SOC]).0 + self.x[POL] - self.drop(supply, sample.load_a))
     }
 
-    /// Correct the estimate with the sample. Returns its log-likelihood and whether it fits.
-    fn correct(&mut self, supply: usize, sample: &GaugeSample, full_soc: f32) -> (f32, bool) {
+    /// Correct the estimate with the sample, unless it is a [`MISFIT`]. Returns its log-likelihood
+    /// and squared error relative to the expected variance.
+    fn correct(&mut self, supply: usize, sample: &GaugeSample, full_soc: f32) -> (f32, f32) {
         let slope = open_circuit(self.x[SOC]).1;
         let gradient = if supply == USB {
             [slope, 1.0, 0.0, 1.0, 0.0]
@@ -331,8 +332,7 @@ impl Estimate {
         let error = self.error(supply, sample);
         let (change, variance) = self.sensitivity(&gradient, SAMPLE_NOISE_V * SAMPLE_NOISE_V);
         let misfit = error * error / variance;
-        let fits = misfit <= MISFIT;
-        if fits {
+        if misfit <= MISFIT {
             let drain = (self.x[DRAIN], self.p[DRAIN][DRAIN]);
             self.shift(&change, variance, error);
             if supply == BATTERY && self.x[SOC] > full_soc - FULL_MARGIN {
@@ -347,7 +347,7 @@ impl Estimate {
             self.shift(&change, variance, -self.x[CHG]);
         }
         self.clamp();
-        (-0.5 * (misfit.min(MISFIT) + ln(variance)), fits)
+        (-0.5 * (misfit.min(MISFIT) + ln(variance)), misfit)
     }
 
     /// Covariance of every state with a measurement, and the variance of that measurement.
@@ -541,12 +541,12 @@ impl FuelGauge {
             }
             let run = |mut estimate: Estimate, score: f32| {
                 estimate.predict(supply, sample, self.capacity_ah);
-                let (likelihood, fits) = estimate.correct(supply, sample, self.full_soc);
-                (estimate, score + likelihood, fits)
+                let (likelihood, misfit) = estimate.correct(supply, sample, self.full_soc);
+                (estimate, score + likelihood, misfit)
             };
             let mut best = run(self.estimates[supply], self.scores[supply]);
             // Something happened just now. That has to explain the sample, not only come closer.
-            let better = |estimate: Estimate, score: f32, best: &(Estimate, f32, bool)| {
+            let better = |estimate: Estimate, score: f32, best: &(Estimate, f32, f32)| {
                 let new = run(estimate, score);
                 let explains = new.0.error(supply, sample).abs() < EXPLAINED_V;
                 (explains && new.1 > best.1).then_some(new)
@@ -554,10 +554,13 @@ impl FuelGauge {
             if supply != self.leader {
                 best = better(switched, -SWITCH_COST, &best).unwrap_or(best);
             } else if supply == BATTERY {
-                // The rest voltage stays the same, so the charge did not change either.
+                // The rest voltage stays the same, so the charge did not change either. This cannot be
+                // better, and need not be tried, unless the sample fits badly.
                 let mut contact = self.estimates[BATTERY];
                 contact.loosen(RES);
-                let new = better(contact, self.scores[BATTERY] - CONTACT_COST, &best);
+                let new = (best.2 > 2.0 * CONTACT_COST)
+                    .then(|| better(contact, self.scores[BATTERY] - CONTACT_COST, &best))
+                    .flatten();
                 // A single odd sample is noise.
                 let odd_before = core::mem::replace(&mut self.odd, new.is_some());
                 best = new.filter(|_| odd_before).unwrap_or(best);
@@ -571,20 +574,20 @@ impl FuelGauge {
                 stopped.stop_charging();
                 best = better(stopped, self.scores[USB] - STOP_COST, &best).unwrap_or(best);
             }
-            if supply == USB && !best.2 {
+            if supply == USB && best.2 > MISFIT {
                 let mut changed = charging;
                 changed.change_charging();
                 best = better(changed, self.scores[USB] - CHARGER_COST, &best).unwrap_or(best);
             }
             // Other cells, or a level that was wrong before, explain the voltage as well as a
             // charger does. Let both compete.
-            let off = !best.2 || best.0.error(BATTERY, sample).abs() > RESTART_MISMATCH_V;
+            let off = best.2 > MISFIT || best.0.error(BATTERY, sample).abs() > RESTART_MISMATCH_V;
             if let (Some(cost), BATTERY, true) = (reread, supply, off) {
-                best = (best.0, -cost, true);
+                best = (best.0, -cost, 0.0);
                 best.0.read_from_voltage(BATTERY, sample);
             }
             (self.estimates[supply], self.scores[supply]) = (best.0, best.1);
-            fits |= best.2;
+            fits |= best.2 <= MISFIT;
         }
         self.leader = usize::from(self.scores[USB] > self.scores[BATTERY]);
         let top = self.scores[self.leader];
