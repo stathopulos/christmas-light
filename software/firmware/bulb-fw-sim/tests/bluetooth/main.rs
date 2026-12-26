@@ -24,6 +24,8 @@ use sim::simulate;
 const SECOND: Duration = Duration::from_secs(1);
 /// Long enough for a change to reach a client. The server looks for changes every 120 ms.
 const SOON: Duration = Duration::from_millis(250);
+/// A sleeping bulb has stopped its radio this long after its last client left.
+const STOPS: Duration = Duration::from_secs(6);
 
 fn name(text: &str) -> Command {
     Command::SetName {
@@ -626,7 +628,7 @@ fn advertising_follows_sleep() {
         let telemetry = decode_telemetry(telemetry.last().unwrap()).unwrap();
         assert!(telemetry.is_sleeping);
         phone.disconnect();
-        Timer::after(SOON).await;
+        Timer::after(STOPS).await;
 
         // Asleep, the bulb shows up for five seconds every minute.
         for _ in 0..3 {
@@ -662,12 +664,15 @@ fn advertising_follows_sleep() {
 fn a_client_that_connects_as_advertising_stops_is_served() {
     simulate(|sim| async move {
         let (phone, tablet) = (sim.client(1), sim.client(2));
-        // The bulb stops advertising to change its name and to sleep.
-        for command in [name("Tree"), Command::SleepNow { fade_out_secs: 0 }] {
+        // The bulb stops advertising to change its name, and before it stops the radio to sleep.
+        for (command, after) in [
+            (name("Tree"), SOON),
+            (Command::SleepNow { fade_out_secs: 0 }, STOPS),
+        ] {
             assert!(phone.scan(SECOND).await.is_some());
             phone.connect_at_the_last_moment();
             sim.apply(command).await;
-            Timer::after(SOON).await;
+            Timer::after(after).await;
             let bulb = with_timeout(SECOND, phone.find_bulb()).await;
             let bulb = bulb.expect("the bulb ignores its client");
             assert_eq!(tablet.scan(SECOND).await, None);
@@ -1055,5 +1060,141 @@ fn no_stranger_can_crash_or_hang_the_bulb() {
             phone.disconnect();
             Timer::after(SOON).await;
         }
+    });
+}
+
+/// On the board this happens about 2,500 times a day.
+#[test]
+fn the_radio_starts_again_for_every_wake_window() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        let sleep_now = Command::SleepNow { fade_out_secs: 0 };
+        let bulb = phone.connect_and_subscribe().await;
+        phone.command(&bulb, sleep_now).await;
+        phone.disconnect();
+        Timer::after(STOPS).await;
+        for night in 0..30 {
+            let starts = sim.radio.starts();
+            Timer::after(SECOND * 35 * 3).await;
+            assert_eq!(sim.radio.starts(), starts + 3, "night {night}");
+            // Connects in the window, and the bulb sleeps on afterwards.
+            assert!(phone.scan(SECOND * 40).await.is_some());
+            let bulb = phone.connect_and_subscribe().await;
+            phone
+                .command(&bulb, Command::SetBrightness { brightness: 0 })
+                .await;
+            assert!(!sim.state().await.power);
+            Timer::after(SECOND * 60).await;
+            assert!(phone.is_connected());
+            phone.disconnect();
+            Timer::after(STOPS).await;
+            assert!(!sim.radio.is_on());
+        }
+        assert!(phone.scan(SECOND * 40).await.is_some());
+        let bulb = phone.connect_and_subscribe().await;
+        phone.command(&bulb, Command::Wake).await;
+        phone.disconnect();
+        Timer::after(SECOND * 10).await;
+        assert!(phone.scan(SECOND).await.is_some());
+        let (reboots, (sleeps, _)) = sim
+            .firmware(|app| (app.hal().reboot_count, app.light_sleep_stats()))
+            .await;
+        assert_eq!(reboots, 0);
+        assert!(sleeps > 90 && sim.radio.starts() > 90);
+    });
+}
+
+#[test]
+fn unrelated_events_and_delayed_adv_stop_do_not_drop_controller_early() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        assert!(phone.scan(SECOND).await.is_some());
+
+        // Inject 3 unrelated HCI events and delay CommandComplete(0x200A) past the initial
+        // 250 ms shutdown wait (350 ms) so shutdown must wait for the real matching completion.
+        sim.radio.inject_unrelated_events_before_adv_stop(3);
+        sim.radio.delay_adv_stop(Duration::from_millis(350));
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+
+        // Wait until linger expires and advertising stop is in progress (unrelated events already
+        // arrived, real CommandComplete(0x200A) still ~200 ms away).
+        Timer::after(Duration::from_millis(5_150)).await;
+        assert!(
+            sim.radio.is_on(),
+            "controller dropped early on unrelated events before CommandComplete(0x200A)"
+        );
+        assert!(!sim.radio.was_cut_off());
+
+        // Once the delayed CommandComplete arrives, the controller shuts down cleanly without reboot.
+        Timer::after(Duration::from_millis(350)).await;
+        assert!(!sim.radio.is_on());
+        assert!(!sim.radio.was_cut_off());
+        assert_eq!(sim.firmware(|app| app.hal().reboot_count).await, 0);
+
+        // Next wake window starts and serves clients normally.
+        assert!(phone.scan(SECOND * 35).await.is_some());
+    });
+}
+
+#[test]
+fn stalled_adv_stop_write_triggers_controlled_restart_without_dropping_controller() {
+    simulate(|sim| async move {
+        let phone = sim.client(1);
+        assert!(phone.scan(SECOND).await.is_some());
+
+        sim.apply(name("Before Stall")).await;
+        sim.radio.stall_adv_stop_write();
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+
+        // Wait past linger (5 s) + shutdown wait (250 ms) + recovery timeout (3 s).
+        Timer::after(Duration::from_millis(8_600)).await;
+        assert!(
+            sim.radio.is_on(),
+            "controller must never be dropped while an HCI write is stalled"
+        );
+        assert!(!sim.radio.was_cut_off());
+        assert!(
+            sim.firmware(|app| app.hal().reboot_count).await > 0,
+            "stalled controller shutdown must request controlled restart"
+        );
+        assert!(
+            !sim.firmware(|app| app.storage_stats().dirty).await,
+            "controlled restart must flush dirty settings before reboot"
+        );
+    });
+}
+
+#[test]
+fn refused_vanished_second_client_does_not_reboot_awake_bulb() {
+    simulate(|sim| async move {
+        let first = sim.client(1);
+        let bulb = first.connect_and_subscribe().await;
+
+        // A second peer intrudes while the active client is served, is refused by the bulb, and
+        // vanishes before ACKing LL_TERMINATE_IND (taking the full 4 s supervision timeout).
+        let intruder = sim.client(2);
+        intruder.intrude();
+        intruder.vanish();
+        Timer::after(Duration::from_millis(100)).await;
+
+        // Active client disconnects cleanly while the bulb is lit/awake.
+        first
+            .command(&bulb, Command::SetBrightness { brightness: 180 })
+            .await;
+        first.disconnect();
+
+        // Wait past the 3.25 s HCI recovery timeout AND the 4 s supervision timeout.
+        // The bulb must remain awake, never reboot, and immediately serve another client.
+        let third = sim.client(3);
+        let bulb3 = third.connect_and_subscribe().await;
+        let state = decode_state(&third.read(&bulb3.state).await.unwrap()).unwrap();
+        assert_eq!(state.brightness, 180);
+        Timer::after(Duration::from_secs(5)).await;
+        assert_eq!(
+            sim.firmware(|app| app.hal().reboot_count).await,
+            0,
+            "a vanished refused peer's supervision timeout must never reboot a healthy bulb"
+        );
+        third.disconnect();
     });
 }

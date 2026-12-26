@@ -4,7 +4,7 @@ use bulb_core::text_cmd::execute_text_on_sim;
 use bulb_core::{
     estimate_led_current_ma, BulbState, Command, LightMode, Rgbw, VirtualBulb, LED_COUNT,
 };
-use bulb_fw_core::{BoostOverride, BoostRailState, ResetReason, SAVE_DEBOUNCE_MS};
+use bulb_fw_core::{BoardHal, BoostOverride, BoostRailState, ResetReason, SAVE_DEBOUNCE_MS};
 use bulb_fw_sim::VirtualBoard;
 use bulb_testkit::strategies::*;
 use bulb_testkit::text::line;
@@ -54,7 +54,8 @@ fn event() -> impl Strategy<Value = Event> {
         1 => vec(any::<u8>(), 0..70).prop_map(Event::Noise),
         2 => console.prop_map(Event::Console),
         2 => prop_oneof![4 => 40..3_500u64, 1 => 8_100..8_500u64].prop_map(Event::Hold),
-        3 => prop_oneof![2 => 1..2_000u64, 1 => 5_000..8_000u64].prop_map(Event::Wait),
+        3 => prop_oneof![4 => 1..2_000u64, 2 => 5_000..8_000u64, 1 => 300_000..340_000u64]
+            .prop_map(Event::Wait),
         // Below or well above the default 3.2 V cutoff.
         2 => prop_oneof![3_000..=3_150u16, 3_500..=4_250u16].prop_map(Event::Battery),
         1 => any::<bool>().prop_map(Event::Usb),
@@ -90,7 +91,10 @@ fn run(mut board: VirtualBoard, event: Event) -> VirtualBoard {
             board.app.hal_mut().usb_vbus_present = on;
             board.app.hal_mut().usb_host_attached = on;
         }
-        Event::BleConnected(on) => board.app.set_ble_connection_state(on, !on),
+        Event::BleConnected(true) => {
+            board.connect_ble();
+        }
+        Event::BleConnected(false) => board.disconnect_ble(),
         Event::AdcFails => board.app.hal_mut().inject_adc_error = true,
         Event::LedTransferFails => board.app.hal_mut().inject_led_tx_error = true,
         Event::Reboot(reason) => board = board.reboot(reason),
@@ -120,6 +124,10 @@ fn check_board(board: &VirtualBoard) -> Result<(), TestCaseError> {
     }
     if app.is_sleeping() && automatic {
         prop_assert!(unlit, "the LED rail drains the battery during sleep");
+    }
+    if board.is_light_sleeping() {
+        prop_assert!(!hal.boost_enabled() && !hal.wake_lock_held());
+        prop_assert!(!app.ble_stats().connected, "hung up on a client");
     }
 
     // Clients read what the board is really doing.
@@ -194,7 +202,8 @@ proptest! {
     /// The apps preview with `VirtualBulb`, so the firmware must not add rules of its own.
     #[test]
     fn firmware_and_simulator_stay_in_step(
-        steps in vec((command(), 0..20_000u64), 1..12),
+        // Some long enough for a bulb that is off to rest. The apps must not notice.
+        steps in vec((command(), prop_oneof![9 => 0..20_000u64, 1 => 300_000..400_000u64]), 1..12),
     ) {
         let mut board = VirtualBoard::new();
         let mut sim = VirtualBulb::default();
@@ -205,6 +214,10 @@ proptest! {
             }
             board.send_ble_command(&cmd).unwrap();
             board.advance(ms, 50);
+            // The firmware catches up with the time when it wakes from light sleep.
+            if board.is_light_sleeping() {
+                board.step_now();
+            }
             sim.apply_command(cmd);
             sim.tick(ms);
 

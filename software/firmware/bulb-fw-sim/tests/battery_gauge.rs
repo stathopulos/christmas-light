@@ -448,17 +448,11 @@ fn a_level_change_does_not_postpone_saving_settings() {
 #[test]
 fn firmware_keeps_the_level_through_timed_deep_sleep() {
     let mut board = lit_board(3_800);
-    let mut sleep = board.app.state().sleep;
-    sleep.wake_on_button = false;
-    board
-        .send_ble_command(&Command::SetSleepConfig { sleep })
-        .unwrap();
     let level = board.app.telemetry().battery_pct;
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
     for _ in 0..20 {
-        board.advance(8_000, 100);
+        board.advance(5_000, 100);
+        assert!(board.console_cmd("hw sleep deep 30").0);
+        while board.advance(20, 20).sleep_entered.is_none() {}
         assert!(board.app.hal().rtc_retention.unwrap().battery.is_some());
         board = board.reboot(ResetReason::DeepSleepWakeTimer);
     }

@@ -7,11 +7,14 @@
 //! - `IO9` (`SW1`) -> mechanical tactile switch with optional contact bounce injection
 //! - `U1` (`BQ25302` CC/CV charge to 4.1 V) + `Q1`/`D1` power path + `U6` (`XB7608AJ` 2.4 V hard cutoff)
 //! - Internal 4 MiB SPI NOR flash (`bulb_cfg` partition via [`VirtualNorFlash`])
+//! - Light sleep, which stops the firmware until a timer or `SW1` ends it, and which the chip
+//!   refuses while the radio or the USB console holds a wake lock
 
 use bulb_core::hardware::LED_RAIL_MV;
 use bulb_core::{
     estimate_led_current_ma, estimate_total_current_ma, Rgbw, CHARGE_CURRENT_MA,
-    CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, LED_COUNT,
+    CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA, CONTROLLER_LIGHT_SLEEP_UA,
+    CONTROLLER_SLEEP_UA, LED_COUNT,
 };
 use bulb_fw_core::{
     decode_and_verify_spi_waveform, BoardHal, DecodedWaveform, HalError, ResetReason, SleepMode,
@@ -32,6 +35,9 @@ const POLARIZATION_TAU_S: f64 = 1200.0;
 const POLARIZATION_RATIO: f64 = 0.5;
 /// Voltage below the regulation voltage at which `BQ25302` starts a new charge.
 const RECHARGE_BELOW_MV: f64 = 160.0;
+
+/// Time from starting the radio and the USB console until apps and computers can find the bulb.
+const DRIVER_START_MS: u64 = 300;
 
 /// Microvolts the open-circuit voltage would move over a full charge at its slope at `ocv_uv`.
 fn ocv_slope_uv(ocv_uv: u32) -> u128 {
@@ -118,6 +124,8 @@ pub struct VirtualPcbHal {
     charge_finished: bool,
     /// Hardware sleep lasts until the next step.
     asleep: bool,
+    /// When the wake timer ends the light sleep that stops the firmware now.
+    light_sleep_until_ms: Option<u64>,
     /// Current the USB supply lets the charger use, in mA.
     pub charge_current_ma: u16,
     /// Battery pack capacity in mAh for charge and discharge calculation.
@@ -140,9 +148,15 @@ pub struct VirtualPcbHal {
     pub inject_led_tx_error: bool,
     // Button IO9
     pub button_pressed: bool,
+    /// When the radio and the USB console started. They hold wake locks.
+    drivers_since_ms: Option<u64>,
+    /// The radio stays silent once it was stopped (fault injection).
+    pub radio_restart_fails: bool,
+    /// Another driver holds a wake lock and never lets go (fault injection).
+    pub stuck_wake_lock: bool,
     // Sleep behavior & RTC-retained RAM
-    pub next_light_sleep_wake: WakeEvent,
     pub sleep_log: Vec<SleepRecord>,
+    pub light_sleep_ms: u64,
     pub rtc_retention: Option<SleepRetention>,
     // Flash
     flash: VirtualNorFlash,
@@ -177,6 +191,7 @@ impl VirtualPcbHal {
             polarization_mv: 0.0,
             charge_finished: false,
             asleep: false,
+            light_sleep_until_ms: None,
             charge_current_ma: CHARGE_CURRENT_MA,
             battery_capacity_mah: 5_000,
             battery_internal_mohm: 120,
@@ -188,8 +203,11 @@ impl VirtualPcbHal {
             inject_adc_error: false,
             inject_led_tx_error: false,
             button_pressed: false,
-            next_light_sleep_wake: WakeEvent::Timer,
+            drivers_since_ms: Some(0),
+            radio_restart_fails: false,
+            stuck_wake_lock: false,
             sleep_log: Vec::new(),
+            light_sleep_ms: 0,
             rtc_retention: None,
             flash,
             watchdog_feeds: 0,
@@ -201,6 +219,40 @@ impl VirtualPcbHal {
 
     pub fn flash_ref(&self) -> &VirtualNorFlash {
         &self.flash
+    }
+
+    /// A running driver holds one, and the chip then refuses light sleep.
+    pub fn wake_lock_held(&self) -> bool {
+        self.drivers_since_ms.is_some() || self.stuck_wake_lock
+    }
+
+    /// Start or stop the radio and the USB console, as their tasks do between two steps of the main
+    /// loop.
+    pub fn set_drivers(&mut self, running: bool) {
+        if running != self.drivers_since_ms.is_some() {
+            self.drivers_since_ms = running.then_some(self.now_ms);
+        }
+    }
+
+    /// The drivers are running and ready. After a start of the bulb they are ready at once.
+    fn drivers_up(&self) -> bool {
+        self.drivers_since_ms
+            .is_some_and(|since| since == 0 || self.now_ms - since >= DRIVER_START_MS)
+    }
+
+    pub(crate) fn radio_up(&self) -> bool {
+        self.drivers_up() && !(self.radio_restart_fails && self.drivers_since_ms != Some(0))
+    }
+
+    /// Time until the wake timer ends the current light sleep. `None` while the firmware runs.
+    pub fn light_sleep_remaining_ms(&self) -> Option<u64> {
+        self.light_sleep_until_ms
+            .map(|until| until.saturating_sub(self.now_ms))
+    }
+
+    pub fn end_light_sleep(&mut self) {
+        self.light_sleep_until_ms = None;
+        self.asleep = false;
     }
 
     /// Physical LEDs currently latched on the 3×3 LED board (black if 5 V boost is off).
@@ -252,6 +304,10 @@ impl VirtualPcbHal {
     fn battery_current_ma(&self) -> f64 {
         if self.usb_vbus_present {
             -self.charger_current_ma()
+        } else if self.light_sleep_until_ms.is_some() {
+            f64::from(CONTROLLER_LIGHT_SLEEP_UA) / 1000.0
+        } else if self.asleep {
+            f64::from(CONTROLLER_SLEEP_UA) / 1000.0
         } else {
             f64::from(self.total_battery_current_ma())
         }
@@ -314,12 +370,11 @@ impl VirtualPcbHal {
         // Integrate battery OCV with remainder accumulation so 60 FPS ticks do not truncate to 0 uV.
         let cap = self.battery_capacity_mah.max(500) as u128;
         let den = cap * 3_600_000 * 1000;
-        let asleep = std::mem::take(&mut self.asleep) && !self.usb_vbus_present;
-        let current_ua = if asleep {
-            f64::from(CONTROLLER_SLEEP_UA)
-        } else {
-            self.battery_current_ma() * 1000.0
-        };
+        if self.light_sleep_until_ms.is_some() {
+            self.light_sleep_ms += delta_ms;
+        }
+        // Use the same mode-specific current for discharge, polarization, C15, and terminal V.
+        let current_ua = self.battery_current_ma() * 1000.0;
         let num = current_ua.abs() as u128 * (delta_ms as u128) * ocv_slope_uv(self.battery_ocv_uv)
             + self.battery_ocv_uv_rem as u128;
         let delta_uv = (num / den).min(u32::MAX as u128) as u32;
@@ -348,6 +403,8 @@ impl VirtualPcbHal {
                     battery_mv: term_mv,
                 });
         }
+        // Deep sleep ends the program, so the model only skips one step.
+        self.asleep = false;
     }
 
     /// Capture a structured snapshot of all simulated PCB rails, pins, and stats.
@@ -488,8 +545,9 @@ impl BoardHal for VirtualPcbHal {
         self.button_pressed
     }
 
+    /// A computer only shows once it has set up the console.
     fn is_usb_connected(&self) -> bool {
-        self.usb_host_attached
+        self.usb_host_attached && self.drivers_up()
     }
 
     fn flash(&mut self) -> &mut Self::Flash {
@@ -506,10 +564,21 @@ impl BoardHal for VirtualPcbHal {
 
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
         let wake = match mode {
-            SleepMode::Light { .. } => self.next_light_sleep_wake,
-            SleepMode::Deep { .. } => WakeEvent::DeepSleepEntered,
+            SleepMode::Light { .. } if self.wake_lock_held() => return WakeEvent::BleOrConsole,
+            // The level of `IO9` ends the sleep at once.
+            SleepMode::Light { .. } if self.button_pressed => WakeEvent::Button,
+            // The firmware continues here after the sleep. `VirtualBoard` runs its next step then.
+            SleepMode::Light { wake_after_ms } => {
+                // The board never sets the timer to less than this.
+                let sleep_ms = wake_after_ms.unwrap_or(u64::MAX).max(50);
+                self.light_sleep_until_ms = Some(self.now_ms.saturating_add(sleep_ms));
+                WakeEvent::Timer
+            }
+            SleepMode::Deep { .. } => {
+                self.asleep = true;
+                WakeEvent::DeepSleepEntered
+            }
         };
-        self.asleep = wake != WakeEvent::BleOrConsole;
         if self.sleep_log.len() >= 64 {
             self.sleep_log.remove(0);
         }

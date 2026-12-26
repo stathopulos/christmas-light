@@ -110,6 +110,10 @@ private struct BulbPicker: View {
             viewModel.cancelConnection()
             if viewModel.isScanningBLE { viewModel.stopBLEScan() }
         }
+        if viewModel.isScanningBLE {
+            Text("A bulb that is off or asleep can take 35 seconds to show up. Press its button to skip the wait.")
+                .font(.subheadline).foregroundStyle(BulbTheme.muted)
+        }
 
         Divider()
         DisclosureGroup("Simulator hub", isExpanded: $hubExpanded) {

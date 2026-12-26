@@ -11,16 +11,16 @@
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::convert::Infallible;
+use core::marker::PhantomData;
 
-use bt_hci_transport::{PacketToController, PacketToHost, ReadHciError, Transport};
+use bt_hci_transport::{PacketKind, PacketToController, PacketToHost, ReadHciError, Transport};
 use bulb_core::protocol::{
     CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
 };
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
-use embassy_futures::join::join;
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
@@ -28,11 +28,13 @@ use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use embedded_io::ErrorType;
+use embedded_io::{ErrorType, Read as EmbeddedRead, Write as EmbeddedWrite};
+use embedded_io_async::Read as AsyncEmbeddedRead;
 use heapless::Vec;
 use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 
+use crate::standby::RADIO_START_TIMEOUT_MS;
 use crate::{
     build_adv_data, build_scan_response, uuid_be_to_le, BleGattSnapshot, BoardHal, FirmwareApp,
     StepOutcome,
@@ -76,12 +78,372 @@ struct BulbService {
     frame: Vec<u8, 36>,
 }
 
-/// Lets the server deal with each packet before the host stack takes the next one, and wakes the
-/// peripheral task whenever an HCI packet arrives so late or unwanted connections are accepted or
-/// refused immediately without polling timers or fixed delays.
+/// Bounded wait for normal controller stop/disconnect HCI completion before entering recovery.
+const RADIO_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+/// Hard bound before requesting a controlled chip restart if the controller stays wedged.
+const RADIO_RECOVERY_TIMEOUT: Duration = Duration::from_millis(RADIO_START_TIMEOUT_MS);
+/// Exceeds the BLE 32 s maximum supervision timeout so a vanished peer never triggers a spurious
+/// controller-wedge reboot while the controller legitimately waits out the air link.
+const LINK_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(33);
+/// HCI Disconnect opcode (OGF 0x01, OCF 0x0006).
+const HCI_OP_DISCONNECT: u16 = 0x0406;
+/// HCI Reset opcode (OGF 0x03, OCF 0x0003).
+const HCI_OP_RESET: u16 = 0x0C03;
+/// HCI LE Set Advertising Enable opcode (OGF 0x08, OCF 0x000A).
+const HCI_OP_LE_SET_ADV_ENABLE: u16 = 0x200A;
+
+/// Captures the first 8 bytes of an outgoing HCI packet so `OneByOne` can track exact opcodes and
+/// disconnect handles without allocating.
+struct CmdPrefix {
+    buf: [u8; 8],
+    len: usize,
+}
+
+impl ErrorType for CmdPrefix {
+    type Error = Infallible;
+}
+
+impl EmbeddedWrite for CmdPrefix {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Infallible> {
+        let space = self.buf.len().saturating_sub(self.len);
+        let take = space.min(data.len());
+        self.buf[self.len..self.len + take].copy_from_slice(&data[..take]);
+        self.len += take;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+/// Reader wrapper that mirrors the first 8 bytes of an incoming HCI packet while delegating
+/// deserialization unchanged to the inner `PacketToHost` type.
+struct TapReader<'r, R> {
+    inner: &'r mut R,
+    prefix: [u8; 8],
+    len: usize,
+}
+
+impl<'r, R> TapReader<'r, R> {
+    fn new(inner: &'r mut R) -> Self {
+        Self {
+            inner,
+            prefix: [0; 8],
+            len: 0,
+        }
+    }
+
+    fn record(&mut self, data: &[u8]) {
+        let space = self.prefix.len().saturating_sub(self.len);
+        let take = space.min(data.len());
+        self.prefix[self.len..self.len + take].copy_from_slice(&data[..take]);
+        self.len += take;
+    }
+}
+
+impl<R: ErrorType> ErrorType for TapReader<'_, R> {
+    type Error = R::Error;
+}
+
+impl<R: EmbeddedRead> EmbeddedRead for TapReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let n = self.inner.read(buf)?;
+        self.record(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<R: AsyncEmbeddedRead> AsyncEmbeddedRead for TapReader<'_, R> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let n = self.inner.read(buf).await?;
+        self.record(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Captures raw HCI event headers alongside the decoded `PacketToHost` value.
+struct InspectHost<'a, P> {
+    inner: P,
+    kind: PacketKind,
+    prefix: [u8; 8],
+    len: usize,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'a, P: PacketToHost<'a>> PacketToHost<'a> for InspectHost<'a, P> {
+    fn read_hci<R: EmbeddedRead>(
+        kind: PacketKind,
+        data: &mut R,
+        buf: &'a mut [u8],
+    ) -> Result<Self, ReadHciError<R::Error>> {
+        let mut tap = TapReader::new(data);
+        let inner = P::read_hci(kind, &mut tap, buf)?;
+        Ok(Self {
+            inner,
+            kind,
+            prefix: tap.prefix,
+            len: tap.len,
+            _marker: PhantomData,
+        })
+    }
+
+    async fn read_hci_async<R: AsyncEmbeddedRead>(
+        kind: PacketKind,
+        data: &mut R,
+        buf: &'a mut [u8],
+    ) -> Result<Self, ReadHciError<R::Error>> {
+        let mut tap = TapReader::new(data);
+        let inner = P::read_hci_async(kind, &mut tap, buf).await?;
+        Ok(Self {
+            inner,
+            kind,
+            prefix: tap.prefix,
+            len: tap.len,
+            _marker: PhantomData,
+        })
+    }
+}
+
+/// Shared single-task HCI progress state between `OneByOne` and `run_radio`.
+struct HciState {
+    hci_event: Signal<CriticalSectionRawMutex, ()>,
+    write_lock: Mutex<NoopRawMutex, ()>,
+    writes_in_flight: Cell<u32>,
+    adv_stop_writes: Cell<u32>,
+    adv_stop_pending: Cell<u32>,
+    pending_cmds: RefCell<Vec<u16, 16>>,
+    disconnect_pending: RefCell<Vec<u16, 4>>,
+    in_flight_disconnect: Cell<Option<u16>>,
+    active_handles: RefCell<Vec<u16, 4>>,
+    /// True after an ACL packet write until a subsequent HCI command write completes, so shutdown
+    /// can flush `esp-radio`'s async `PACKET_IN_FLIGHT` flag before dropping `BleConnector`.
+    last_write_was_acl: Cell<bool>,
+}
+
+struct CmdTrack {
+    opcode: u16,
+    is_adv_disable: bool,
+    disconnect_handle: Option<u16>,
+    added_disconnect: bool,
+}
+
+impl HciState {
+    fn new() -> Self {
+        Self {
+            hci_event: Signal::new(),
+            write_lock: Mutex::new(()),
+            writes_in_flight: Cell::new(0),
+            adv_stop_writes: Cell::new(0),
+            adv_stop_pending: Cell::new(0),
+            pending_cmds: RefCell::new(Vec::new()),
+            disconnect_pending: RefCell::new(Vec::new()),
+            in_flight_disconnect: Cell::new(None),
+            active_handles: RefCell::new(Vec::new()),
+            last_write_was_acl: Cell::new(false),
+        }
+    }
+
+    fn begin_cmd(&self, bytes: &[u8]) -> Option<CmdTrack> {
+        if bytes.len() < 3 {
+            return None;
+        }
+        let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let _ = self.pending_cmds.borrow_mut().push(opcode);
+        let is_adv_disable = opcode == HCI_OP_LE_SET_ADV_ENABLE
+            && bytes.len() >= 4
+            && bytes[2] == 0x01
+            && bytes[3] == 0x00;
+        if is_adv_disable {
+            self.adv_stop_writes
+                .set(self.adv_stop_writes.get().wrapping_add(1));
+            self.adv_stop_pending
+                .set(self.adv_stop_pending.get().saturating_add(1));
+        }
+        let mut added_disconnect = false;
+        let disconnect_handle = if opcode == HCI_OP_DISCONNECT && bytes.len() >= 5 {
+            let handle = u16::from_le_bytes([bytes[3], bytes[4]]) & 0x0FFF;
+            self.in_flight_disconnect.set(Some(handle));
+            let mut list = self.disconnect_pending.borrow_mut();
+            if !list.contains(&handle) {
+                added_disconnect = list.push(handle).is_ok();
+            }
+            Some(handle)
+        } else {
+            None
+        };
+        Some(CmdTrack {
+            opcode,
+            is_adv_disable,
+            disconnect_handle,
+            added_disconnect,
+        })
+    }
+
+    fn rollback_cmd(&self, track: CmdTrack) {
+        let mut cmds = self.pending_cmds.borrow_mut();
+        if let Some(pos) = cmds.iter().rposition(|&op| op == track.opcode) {
+            cmds.remove(pos);
+        }
+        if track.is_adv_disable {
+            self.adv_stop_writes
+                .set(self.adv_stop_writes.get().wrapping_sub(1));
+            self.adv_stop_pending
+                .set(self.adv_stop_pending.get().saturating_sub(1));
+        }
+        if let Some(handle) = track.disconnect_handle {
+            if self.in_flight_disconnect.get() == Some(handle) {
+                self.in_flight_disconnect.set(None);
+            }
+            if track.added_disconnect {
+                let mut disc = self.disconnect_pending.borrow_mut();
+                if let Some(pos) = disc.iter().rposition(|&h| h == handle) {
+                    disc.remove(pos);
+                }
+            }
+        }
+    }
+
+    fn observe_event(&self, bytes: &[u8]) {
+        if bytes.len() < 2 {
+            return;
+        }
+        match bytes[0] {
+            // Command Complete: [0x0E, len, num_pkts, op_lo, op_hi, ...]
+            0x0E if bytes.len() >= 5 => {
+                let opcode = u16::from_le_bytes([bytes[3], bytes[4]]);
+                if opcode == HCI_OP_RESET {
+                    self.adv_stop_pending.set(0);
+                    self.pending_cmds.borrow_mut().clear();
+                    self.disconnect_pending.borrow_mut().clear();
+                    self.in_flight_disconnect.set(None);
+                    self.active_handles.borrow_mut().clear();
+                    self.last_write_was_acl.set(false);
+                    return;
+                }
+                let mut cmds = self.pending_cmds.borrow_mut();
+                if let Some(pos) = cmds.iter().position(|&op| op == opcode) {
+                    cmds.remove(pos);
+                }
+                if opcode == HCI_OP_LE_SET_ADV_ENABLE {
+                    self.adv_stop_pending
+                        .set(self.adv_stop_pending.get().saturating_sub(1));
+                }
+            }
+            // Command Status: [0x0F, len, status, num_pkts, op_lo, op_hi]
+            0x0F if bytes.len() >= 6 => {
+                let status = bytes[2];
+                let opcode = u16::from_le_bytes([bytes[4], bytes[5]]);
+                let mut cmds = self.pending_cmds.borrow_mut();
+                if let Some(pos) = cmds.iter().position(|&op| op == opcode) {
+                    cmds.remove(pos);
+                }
+                if opcode == HCI_OP_DISCONNECT {
+                    let handle = self.in_flight_disconnect.take();
+                    if status != 0 {
+                        if let Some(handle) = handle {
+                            let mut disc = self.disconnect_pending.borrow_mut();
+                            if let Some(pos) = disc.iter().position(|&h| h == handle) {
+                                disc.remove(pos);
+                            }
+                            // 0x02 = Unknown Connection Identifier: the controller has no such
+                            // link and will not emit DisconnectionComplete.
+                            if status == 0x02 {
+                                let mut active = self.active_handles.borrow_mut();
+                                if let Some(pos) = active.iter().position(|&h| h == handle) {
+                                    active.remove(pos);
+                                }
+                            }
+                        }
+                    }
+                } else if status != 0 && opcode == HCI_OP_LE_SET_ADV_ENABLE {
+                    self.adv_stop_pending
+                        .set(self.adv_stop_pending.get().saturating_sub(1));
+                }
+            }
+            // Disconnection Complete: [0x05, len, status, h_lo, h_hi, reason]
+            0x05 if bytes.len() >= 5 => {
+                let handle = u16::from_le_bytes([bytes[3], bytes[4]]) & 0x0FFF;
+                let mut disc = self.disconnect_pending.borrow_mut();
+                if let Some(pos) = disc.iter().position(|&h| h == handle) {
+                    disc.remove(pos);
+                }
+                let mut active = self.active_handles.borrow_mut();
+                if let Some(pos) = active.iter().position(|&h| h == handle) {
+                    active.remove(pos);
+                }
+            }
+            // LE Meta Event: Connection Complete (0x01) / Enhanced Connection Complete (0x0A)
+            0x3E if bytes.len() >= 6 => {
+                let subevent = bytes[2];
+                let status = bytes[3];
+                if (subevent == 0x01 || subevent == 0x0A) && status == 0 {
+                    let handle = u16::from_le_bytes([bytes[4], bytes[5]]) & 0x0FFF;
+                    let mut active = self.active_handles.borrow_mut();
+                    if !active.contains(&handle) {
+                        let _ = active.push(handle);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stop_written(&self, stops_before: Option<u32>) -> bool {
+        stops_before.is_none_or(|b| self.adv_stop_writes.get() != b)
+    }
+
+    fn has_hci_stall(&self, stops_before: Option<u32>) -> bool {
+        self.writes_in_flight.get() > 0
+            || self.adv_stop_pending.get() > 0
+            || !self.pending_cmds.borrow().is_empty()
+            || !self.stop_written(stops_before)
+    }
+
+    fn adv_stop_done(&self, stops_before: u32) -> bool {
+        !self.has_hci_stall(Some(stops_before))
+    }
+
+    fn has_pending_links(&self) -> bool {
+        !self.disconnect_pending.borrow().is_empty() || !self.active_handles.borrow().is_empty()
+    }
+
+    fn is_link_pending(&self, handle: u16) -> bool {
+        self.disconnect_pending.borrow().contains(&handle)
+            || self.active_handles.borrow().contains(&handle)
+    }
+
+    fn sync_shutdown_links(&self, tracked: &mut Vec<(u16, Instant), 4>, now: Instant) {
+        tracked.retain(|(h, _)| self.is_link_pending(*h));
+        for &h in self.active_handles.borrow().iter() {
+            if !tracked.iter().any(|(existing, _)| *existing == h) {
+                let _ = tracked.push((h, now));
+            }
+        }
+        for &h in self.disconnect_pending.borrow().iter() {
+            if !tracked.iter().any(|(existing, _)| *existing == h) {
+                let _ = tracked.push((h, now));
+            }
+        }
+    }
+
+    /// True once all HCI writes, commands, and links have finished (ignoring `last_write_was_acl`,
+    /// which shutdown flushes with a sync HCI command once links and commands are idle).
+    fn is_idle(&self) -> bool {
+        !self.has_hci_stall(None) && !self.has_pending_links()
+    }
+
+    fn is_quiesced(&self) -> bool {
+        self.is_idle() && !self.last_write_was_acl.get()
+    }
+}
+
+/// Lets the server deal with each packet before the host stack takes the next one, serializes
+/// outgoing HCI writes, and wakes the peripheral task whenever a matching HCI event arrives or a
+/// write completes so shutdown waits for real controller completions instead of arbitrary packets.
 struct OneByOne<'a, T> {
     inner: T,
-    hci_event: &'a Signal<CriticalSectionRawMutex, ()>,
+    state: &'a HciState,
 }
 
 impl<T: ErrorType> ErrorType for OneByOne<'_, T> {
@@ -91,59 +453,93 @@ impl<T: ErrorType> ErrorType for OneByOne<'_, T> {
 impl<T: Transport> Transport for OneByOne<'_, T> {
     async fn read<'a, P: PacketToHost<'a>>(&self, rx: &'a mut [u8]) -> Result<P, Self::Error> {
         yield_now().await;
-        let pkt = self.inner.read(rx).await?;
-        self.hci_event.signal(());
-        Ok(pkt)
+        let inspected: InspectHost<'a, P> = self.inner.read(rx).await?;
+        if inspected.kind == PacketKind::Event {
+            self.state.observe_event(&inspected.prefix[..inspected.len]);
+        }
+        self.state.hci_event.signal(());
+        Ok(inspected.inner)
     }
 
     async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Self::Error> {
-        self.inner.write(tx).await
+        let _guard = self.state.write_lock.lock().await;
+        let track = if P::KIND == PacketKind::Cmd {
+            let mut prefix = CmdPrefix {
+                buf: [0; 8],
+                len: 0,
+            };
+            if tx.write_hci(&mut prefix).is_ok() {
+                self.state.begin_cmd(&prefix.buf[..prefix.len])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Note: if this future is cancelled while `inner.write` is pending, `writes_in_flight`
+        // remains non-zero intentionally because `esp-radio`'s `PACKET_IN_FLIGHT` is only cleared
+        // asynchronously by the controller's `notify_host_send_available` callback.
+        if P::KIND == PacketKind::AclData {
+            self.state.last_write_was_acl.set(true);
+        }
+        self.state
+            .writes_in_flight
+            .set(self.state.writes_in_flight.get().saturating_add(1));
+        let res = self.inner.write(tx).await;
+        self.state
+            .writes_in_flight
+            .set(self.state.writes_in_flight.get().saturating_sub(1));
+        if res.is_err() {
+            if let Some(t) = track {
+                self.state.rollback_cmd(t);
+            }
+        } else if P::KIND == PacketKind::Cmd {
+            self.state.last_write_was_acl.set(false);
+        }
+        self.state.hci_event.signal(());
+        res
     }
 }
 
-/// Signal the BLE peripheral task if this firmware step changed what it should advertise.
-/// `was_allowed` is the caller's record of the last answer and starts out `true`.
+/// Signal the BLE peripheral task if this firmware step changed what the radio should do. `last` is
+/// the caller's record of whether it should run and advertise. It starts out as `(true, true)`.
 pub fn signal_advertising<H: BoardHal>(
     app: &FirmwareApp<H>,
     outcome: &StepOutcome,
-    now_ms: u64,
-    was_allowed: &mut bool,
+    last: &mut (bool, bool),
     adv_ctrl: &AdvertisingSignal,
 ) {
-    let should_adv = app.should_ble_advertise(now_ms);
+    let should_adv = app.should_ble_advertise();
     let connected = app.ble_stats().connected;
-    if should_adv != *was_allowed || (should_adv && !connected && outcome.adv_name_changed) {
-        *was_allowed = should_adv;
+    let radio = (app.drivers_wanted(), should_adv);
+    if radio != *last || (should_adv && !connected && outcome.adv_name_changed) {
+        *last = radio;
         adv_ctrl.signal(());
     }
 }
 
-/// Run the BLE HCI runner + GATT peripheral advertising/connection loop indefinitely.
-pub async fn run_ble_peripheral<T, H>(
-    connector: T,
+/// A Bluetooth controller that can be switched on and off.
+pub trait Radio {
+    type Controller<'a>: Transport<Error: From<ReadHciError<Infallible>>>
+    where
+        Self: 'a;
+
+    /// Switch the controller on. Dropping what this returns switches it off again.
+    fn start(&mut self) -> Self::Controller<'_>;
+}
+
+/// Run the GATT server, and the radio whenever the firmware wants it.
+pub async fn run_ble_peripheral<R: Radio, H: BoardHal>(
+    mut radio: R,
     app: &SharedApp<H>,
     adv_ctrl: &AdvertisingSignal,
     bd_addr_bytes: [u8; 6],
-) -> !
-where
-    T: Transport,
-    T::Error: From<ReadHciError<Infallible>>,
-    H: BoardHal,
-{
-    let hci_event: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-    let controller: ExternalController<_, 20> = ExternalController::new(OneByOne {
-        inner: connector,
-        hci_event: &hci_event,
-    });
-    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
-        HostResources::new();
+) -> ! {
     let address = Address::random(bd_addr_bytes);
-    let stack = trouble_host::new(controller, &mut resources)
-        .set_random_address(address)
-        .build();
-    let mut runner = stack.runner();
-    let mut peripheral = stack.peripheral();
+    app.lock().await.mark_radio_present();
 
+    // The server outlives the radio. `#[gatt_server]` keeps its values in statics that can only be
+    // claimed once, so building it a second time would panic.
     let mut name_store = [0u8; MAX_NAME_LEN];
     let initial_name = {
         let guard = app.lock().await;
@@ -175,6 +571,270 @@ where
     // Seed initial characteristic values from booted FirmwareApp
     sync_server_attributes(&server, &device_name_char, app).await;
 
+    loop {
+        let wanted = {
+            let mut guard = app.lock().await;
+            adv_ctrl.reset();
+            guard.set_ble_connection_state(false, false);
+            guard.should_ble_advertise()
+        };
+        if !wanted {
+            adv_ctrl.wait().await;
+            continue;
+        }
+        // Dropping the controller on return switches the radio off and releases its wake lock.
+        run_radio(
+            radio.start(),
+            &server,
+            &device_name_char,
+            app,
+            adv_ctrl,
+            address,
+        )
+        .await;
+    }
+}
+
+enum AdvStopOutcome<'d, P: PacketPool> {
+    Accepted(Connection<'d, P>),
+    Stopped,
+    TimedOut(Option<Connection<'d, P>>),
+}
+
+/// Wait for `LeSetAdvEnable(false)`'s matching `CommandComplete(0x200A)` while preserving any late
+/// client that connected before advertising stopped. Never returns `Accepted` until the stop
+/// command completes so a late connection cannot bypass stalled-advertising recovery.
+async fn wait_adv_stopped_or_accept<'d, C: Controller, P: PacketPool>(
+    peripheral: &mut Peripheral<'d, C, P>,
+    hci: &HciState,
+    stops_before: u32,
+) -> AdvStopOutcome<'d, P> {
+    let deadline = Instant::now() + RADIO_SHUTDOWN_TIMEOUT;
+    let mut late_conn: Option<Connection<'d, P>> = None;
+    loop {
+        yield_now().await;
+        while let Some(c) = peripheral.try_accept() {
+            if late_conn.is_none() {
+                late_conn = Some(c);
+            } else {
+                drop(c);
+            }
+        }
+        if hci.adv_stop_done(stops_before) {
+            return match late_conn {
+                Some(c) => AdvStopOutcome::Accepted(c),
+                None => AdvStopOutcome::Stopped,
+            };
+        }
+        if Instant::now() >= deadline {
+            return AdvStopOutcome::TimedOut(late_conn);
+        }
+        match select(hci.hci_event.wait(), Timer::at(deadline)).await {
+            Either::First(()) => {}
+            Either::Second(()) => {
+                while let Some(c) = peripheral.try_accept() {
+                    if late_conn.is_none() {
+                        late_conn = Some(c);
+                    } else {
+                        drop(c);
+                    }
+                }
+                return if hci.adv_stop_done(stops_before) {
+                    match late_conn {
+                        Some(c) => AdvStopOutcome::Accepted(c),
+                        None => AdvStopOutcome::Stopped,
+                    }
+                } else {
+                    AdvStopOutcome::TimedOut(late_conn)
+                };
+            }
+        }
+    }
+}
+
+/// Wait until all in-flight HCI writes, pending commands, and connection disconnects finish so
+/// `BleConnector` can safely flush any trailing ACL packet and shut down.
+async fn wait_hci_idle<'d, C: Controller, P: PacketPool>(
+    peripheral: &mut Peripheral<'d, C, P>,
+    hci: &HciState,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        yield_now().await;
+        while let Some(c) = peripheral.try_accept() {
+            drop(c);
+        }
+        if hci.is_idle() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        match select(hci.hci_event.wait(), Timer::at(deadline)).await {
+            Either::First(()) => {}
+            Either::Second(()) => {
+                while let Some(c) = peripheral.try_accept() {
+                    drop(c);
+                }
+                return hci.is_idle();
+            }
+        }
+    }
+}
+
+enum RecoveryOutcome<'d, P: PacketPool> {
+    Accepted(Connection<'d, P>),
+    Quiesced,
+    ResumeRadio,
+}
+
+enum RecoveryMode<'d, P: PacketPool> {
+    StopAdvertising {
+        stops_before: u32,
+        late_conn: Option<Connection<'d, P>>,
+    },
+    Shutdown,
+}
+
+/// Controlled recovery when advertising stop or radio shutdown times out with unresolved work.
+/// Distinguishes genuine HCI controller stalls (`RADIO_RECOVERY_TIMEOUT`, 3 s) from normal
+/// air-link supervision-timeout disconnects (`LINK_DISCONNECT_TIMEOUT`, 33 s) so a vanished peer
+/// never causes a spurious reboot. Per-handle `shutdown_links` timestamps persist across
+/// wake-window resumes so periodic 30 s wake windows cannot reset the 33 s deadline for a missing
+/// disconnect event. Keeps `BleConnector` alive until idle (or until the bulb wants to advertise
+/// again) and requests a clean restart without dropping the controller if the controller truly
+/// wedges.
+async fn recover_stalled_radio<'d, C: Controller, P: PacketPool, H: BoardHal>(
+    peripheral: &mut Peripheral<'d, C, P>,
+    hci: &HciState,
+    app: &SharedApp<H>,
+    adv_ctrl: &AdvertisingSignal,
+    mut mode: RecoveryMode<'d, P>,
+    shutdown_links: &mut Vec<(u16, Instant), 4>,
+) -> RecoveryOutcome<'d, P> {
+    let mut hci_stall_deadline: Option<Instant> = None;
+    let mut reboot_requested = false;
+    loop {
+        yield_now().await;
+        while let Some(c) = peripheral.try_accept() {
+            match &mut mode {
+                RecoveryMode::StopAdvertising {
+                    late_conn: slot @ None,
+                    ..
+                } => *slot = Some(c),
+                _ => drop(c),
+            }
+        }
+        let now = Instant::now();
+        let stops_before = match &mode {
+            RecoveryMode::StopAdvertising { stops_before, .. } => Some(*stops_before),
+            RecoveryMode::Shutdown => None,
+        };
+        let is_shutdown = matches!(mode, RecoveryMode::Shutdown);
+        if is_shutdown {
+            hci.sync_shutdown_links(shutdown_links, now);
+        } else {
+            shutdown_links.retain(|(h, _)| hci.is_link_pending(*h));
+        }
+        let done = match stops_before {
+            Some(b) => hci.adv_stop_done(b),
+            None => hci.is_idle(),
+        };
+        if done {
+            return match mode {
+                RecoveryMode::StopAdvertising {
+                    late_conn: Some(c), ..
+                } => RecoveryOutcome::Accepted(c),
+                _ => RecoveryOutcome::Quiesced,
+            };
+        }
+        let link_deadline = if is_shutdown {
+            shutdown_links
+                .iter()
+                .map(|(_, since)| *since + LINK_DISCONNECT_TIMEOUT)
+                .min()
+        } else {
+            None
+        };
+        let stalled = hci.has_hci_stall(stops_before);
+        if stalled {
+            if hci_stall_deadline.is_none() {
+                hci_stall_deadline = Some(now + RADIO_RECOVERY_TIMEOUT);
+            }
+        } else {
+            hci_stall_deadline = None;
+            // If we are shutting down only because the bulb went idle, and it wakes up again while
+            // waiting out a vanished peer's supervision timeout, resume advertising immediately
+            // (preserving `shutdown_links` timestamps for any handles still pending).
+            if is_shutdown
+                && link_deadline.is_none_or(|d| now < d)
+                && app.lock().await.should_ble_advertise()
+            {
+                return RecoveryOutcome::ResumeRadio;
+            }
+        }
+        let stall_expired = hci_stall_deadline.is_some_and(|d| now >= d);
+        let link_expired = link_deadline.is_some_and(|d| now >= d);
+        if !reboot_requested && (stall_expired || link_expired) {
+            log::warn!("BLE controller wedged during shutdown/stop; requesting controlled restart");
+            app.lock().await.request_radio_restart();
+            reboot_requested = true;
+        }
+        if reboot_requested {
+            hci.hci_event.wait().await;
+            continue;
+        }
+        let next_deadline = match (hci_stall_deadline, link_deadline) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => now + RADIO_RECOVERY_TIMEOUT,
+        };
+        if is_shutdown {
+            match select3(
+                hci.hci_event.wait(),
+                adv_ctrl.wait(),
+                Timer::at(next_deadline),
+            )
+            .await
+            {
+                Either3::First(()) | Either3::Second(()) | Either3::Third(()) => {}
+            }
+        } else {
+            match select(hci.hci_event.wait(), Timer::at(next_deadline)).await {
+                Either::First(()) | Either::Second(()) => {}
+            }
+        }
+    }
+}
+
+/// Run the BLE HCI runner + advertising/connection loop until the firmware no longer wants the radio.
+async fn run_radio<T, H>(
+    connector: T,
+    server: &BulbGattServer<'_>,
+    device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
+    app: &SharedApp<H>,
+    adv_ctrl: &AdvertisingSignal,
+    address: Address,
+) where
+    T: Transport,
+    T::Error: From<ReadHciError<Infallible>>,
+    H: BoardHal,
+{
+    let hci = HciState::new();
+    let controller: ExternalController<_, 20> = ExternalController::new(OneByOne {
+        inner: connector,
+        state: &hci,
+    });
+    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
+        HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources)
+        .set_random_address(address)
+        .build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
+
     let runner_fut = async {
         loop {
             if let Err(err) = runner.run().await {
@@ -185,9 +845,11 @@ where
 
     let peripheral_fut = async {
         let adv_data = build_adv_data();
+        let mut shutdown_links: Vec<(u16, Instant), 4> = Vec::new();
         loop {
+            shutdown_links.retain(|(h, _)| hci.is_link_pending(*h));
             // Serve a late connection that landed while advertising was stopping before either
-            // sleeping or starting a new advertiser.
+            // shutting the radio down or starting a new advertiser.
             let conn = if let Some(c) = peripheral.try_accept() {
                 c
             } else {
@@ -196,12 +858,10 @@ where
                 let adv_prep = {
                     let mut guard = app.lock().await;
                     adv_ctrl.reset();
-                    let now_ms = Instant::now().as_millis();
-                    if !guard.should_ble_advertise(now_ms) {
-                        guard.set_ble_connection_state(false, false);
+                    guard.set_ble_connection_state(false, false);
+                    if !guard.should_ble_advertise() {
                         None
                     } else {
-                        guard.set_ble_connection_state(false, true);
                         guard.acknowledge_adv_name_updated();
                         let name = guard.state().name;
                         let (scan_buf, scan_len) = build_scan_response(&name);
@@ -211,63 +871,125 @@ where
                     }
                 };
 
-                match adv_prep {
-                    None => {
-                        // Sleeping outside a BLE wake window: keep advertising paused until
-                        // signaled, while still accepting any late connection the controller
-                        // reports as advertising finishes stopping.
-                        let late_conn = loop {
-                            if let Some(c) = peripheral.try_accept() {
-                                break Some(c);
-                            }
-                            match select(adv_ctrl.wait(), hci_event.wait()).await {
-                                Either::First(()) => break None,
-                                Either::Second(()) => yield_now().await,
-                            }
-                        };
-                        match late_conn {
-                            Some(c) => c,
-                            None => continue,
+                let Some((scan_buf, scan_len, name_vec)) = adv_prep else {
+                    // First wait until all pending HCI commands and links are idle so TxRunner has
+                    // no live links to emit more ACL packets and the command permit is free.
+                    if !wait_hci_idle(&mut peripheral, &hci, RADIO_SHUTDOWN_TIMEOUT).await {
+                        match recover_stalled_radio(
+                            &mut peripheral,
+                            &hci,
+                            app,
+                            adv_ctrl,
+                            RecoveryMode::Shutdown,
+                            &mut shutdown_links,
+                        )
+                        .await
+                        {
+                            RecoveryOutcome::ResumeRadio => continue,
+                            RecoveryOutcome::Quiesced | RecoveryOutcome::Accepted(_) => {}
                         }
                     }
-                    Some((scan_buf, scan_len, name_vec)) => {
-                        let _ = server.set(&device_name_char, &name_vec);
-
-                        let adv = Advertisement::ConnectableScannableUndirected {
+                    // If the last controller write was ACL, flush `esp-radio`'s async
+                    // `PACKET_IN_FLIGHT` flag with a synchronous `LeSetAdvData` command now that
+                    // all links and commands are idle. If the flush itself stalls past the recovery
+                    // bound, request a controlled restart without dropping `BleConnector`.
+                    if hci.last_write_was_acl.get() {
+                        let flush_adv = Advertisement::ConnectableScannableUndirected {
                             adv_data: &adv_data,
-                            scan_data: &scan_buf[..scan_len],
+                            scan_data: &[],
                         };
-
-                        let advertiser = match peripheral
-                            .advertise(&AdvertisementParameters::default(), adv)
-                            .await
+                        match select(
+                            peripheral.update_adv_data(flush_adv),
+                            Timer::after(RADIO_RECOVERY_TIMEOUT),
+                        )
+                        .await
                         {
-                            Ok(a) => a,
-                            Err(err) => {
-                                log::warn!("BLE advertise error: {:?}", err);
-                                Timer::after(Duration::from_millis(500)).await;
-                                continue;
-                            }
-                        };
-
-                        // Race connection accept against sleep-pause or live rename signals.
-                        // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
-                        match select(advertiser.accept(), adv_ctrl.wait()).await {
-                            Either::First(Ok(c)) => c,
-                            Either::First(Err(err)) => {
-                                log::warn!("BLE accept error: {:?}", err);
+                            Either::First(_) if hci.is_quiesced() => break,
+                            Either::First(_) => {
+                                // A late event arrived during the flush; loop to handle it cleanly.
                                 continue;
                             }
                             Either::Second(()) => {
-                                app.lock().await.set_ble_connection_state(false, false);
-                                continue;
+                                log::warn!(
+                                    "BLE controller wedged flushing trailing ACL write; requesting controlled restart"
+                                );
+                                app.lock().await.request_radio_restart();
+                                loop {
+                                    hci.hci_event.wait().await;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                };
+
+                let _ = server.set(device_name_char, &name_vec);
+
+                let adv = Advertisement::ConnectableScannableUndirected {
+                    adv_data: &adv_data,
+                    scan_data: &scan_buf[..scan_len],
+                };
+
+                let advertiser = match peripheral
+                    .advertise(&AdvertisementParameters::default(), adv)
+                    .await
+                {
+                    Ok(a) => a,
+                    Err(err) => {
+                        log::warn!("BLE advertise error: {:?}", err);
+                        select(Timer::after(Duration::from_millis(500)), adv_ctrl.wait()).await;
+                        continue;
+                    }
+                };
+
+                // Only report success, because the firmware restarts the chip if the radio stays silent.
+                app.lock().await.set_ble_connection_state(false, true);
+
+                // Race connection accept against sleep-pause or live rename signals.
+                // Dropping `advertiser.accept()` cancels active advertising in `trouble-host`.
+                let stops_before = hci.adv_stop_writes.get();
+                let outcome = select(advertiser.accept(), adv_ctrl.wait()).await;
+                match outcome {
+                    Either::First(Ok(c)) => c,
+                    Either::First(Err(err)) => {
+                        log::warn!("BLE accept error: {:?}", err);
+                        continue;
+                    }
+                    Either::Second(()) => {
+                        app.lock().await.set_ble_connection_state(false, false);
+                        // Wait for the controller's matching CommandComplete(0x200A) so no late
+                        // connection is dropped and `esp-radio`'s `PACKET_IN_FLIGHT` clears before
+                        // `run_radio` exits.
+                        match wait_adv_stopped_or_accept(&mut peripheral, &hci, stops_before).await
+                        {
+                            AdvStopOutcome::Accepted(c) => c,
+                            AdvStopOutcome::Stopped => continue,
+                            AdvStopOutcome::TimedOut(late_conn) => {
+                                match recover_stalled_radio(
+                                    &mut peripheral,
+                                    &hci,
+                                    app,
+                                    adv_ctrl,
+                                    RecoveryMode::StopAdvertising {
+                                        stops_before,
+                                        late_conn,
+                                    },
+                                    &mut shutdown_links,
+                                )
+                                .await
+                                {
+                                    RecoveryOutcome::Accepted(c) => c,
+                                    RecoveryOutcome::Quiesced | RecoveryOutcome::ResumeRadio => {
+                                        continue
+                                    }
+                                }
                             }
                         }
                     }
                 }
             };
 
-            let gatt_conn = match conn.with_attribute_server(&server) {
+            let gatt_conn = match conn.with_attribute_server(server) {
                 Ok(gc) => gc,
                 Err(err) => {
                     log::warn!("BLE GATT attach error: {:?}", err);
@@ -279,16 +1001,18 @@ where
                 let mut guard = app.lock().await;
                 guard.set_ble_connection_state(true, false);
             }
-            sync_server_attributes(&server, &device_name_char, app).await;
+            sync_server_attributes(server, device_name_char, app).await;
 
             select(
-                handle_connection(&server, &device_name_char, &gatt_conn, app),
-                refuse_others(&mut peripheral, &hci_event),
+                handle_connection(server, device_name_char, &gatt_conn, app),
+                refuse_others(&mut peripheral, &hci.hci_event),
             )
             .await;
 
             // Drain any second client that connected right as the active client left so it is
-            // neither stranded in sleep nor served on the next loop iteration.
+            // neither stranded in sleep nor served on the next loop iteration. Do not block or
+            // reboot on a vanished refused peer's supervision timeout while the radio stays up;
+            // full quiesce runs when exiting `run_radio`.
             while let Some(c) = peripheral.try_accept() {
                 drop(c);
             }
@@ -300,8 +1024,7 @@ where
         }
     };
 
-    join(runner_fut, peripheral_fut).await;
-    unreachable!()
+    select(runner_fut, peripheral_fut).await;
 }
 
 /// Turn away every client that connects while another one is being served.
@@ -857,4 +1580,55 @@ async fn push_one_dirty_notification<P: PacketPool, H: BoardHal>(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_command_status_error_clears_exact_in_flight_handle() {
+        let hci = HciState::new();
+        // LE Connection Complete for handles 0x0010 and 0x0020.
+        hci.observe_event(&[0x3E, 19, 0x01, 0x00, 0x10, 0x00]);
+        hci.observe_event(&[0x3E, 19, 0x0A, 0x00, 0x20, 0x00]);
+        assert_eq!(hci.active_handles.borrow().as_slice(), &[0x0010, 0x0020]);
+
+        // Disconnect handle 0x0010 succeeds with CommandStatus(0x00) -> remains pending.
+        let _ = hci.begin_cmd(&[0x06, 0x04, 0x03, 0x10, 0x00, 0x13]);
+        hci.observe_event(&[0x0F, 0x04, 0x00, 0x01, 0x06, 0x04]);
+        assert_eq!(hci.disconnect_pending.borrow().as_slice(), &[0x0010]);
+
+        // Disconnect handle 0x0020 fails with 0x02 (Unknown Connection Identifier).
+        // Must clear handle 0x0020 from both disconnect_pending and active_handles while leaving
+        // handle 0x0010 intact.
+        let _ = hci.begin_cmd(&[0x06, 0x04, 0x03, 0x20, 0x00, 0x13]);
+        hci.observe_event(&[0x0F, 0x04, 0x02, 0x01, 0x06, 0x04]);
+        assert_eq!(hci.disconnect_pending.borrow().as_slice(), &[0x0010]);
+        assert_eq!(hci.active_handles.borrow().as_slice(), &[0x0010]);
+        assert!(!hci.is_quiesced());
+
+        // DisconnectionComplete for handle 0x0010 finishes quiescing cleanly.
+        hci.observe_event(&[0x05, 0x04, 0x00, 0x10, 0x00, 0x16]);
+        assert!(hci.is_quiesced());
+    }
+
+    #[test]
+    fn hci_reset_and_stop_tracking_maintain_exact_stall_state() {
+        let hci = HciState::new();
+        let before = hci.adv_stop_writes.get();
+        // Until LeSetAdvEnable(false) is actually written, stop_written(Some(before)) is false.
+        assert!(hci.has_hci_stall(Some(before)));
+        assert!(!hci.adv_stop_done(before));
+
+        // Populate active handle, pending disconnect, pending command, and ACL flag.
+        hci.observe_event(&[0x3E, 19, 0x01, 0x00, 0x01, 0x00]);
+        let _ = hci.begin_cmd(&[0x06, 0x04, 0x03, 0x01, 0x00, 0x13]);
+        hci.last_write_was_acl.set(true);
+        assert!(!hci.is_quiesced());
+
+        // HCI Reset CommandComplete clears all pre-reset tracked state.
+        hci.observe_event(&[0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);
+        assert!(hci.is_quiesced());
+    }
 }

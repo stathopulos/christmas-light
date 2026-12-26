@@ -25,29 +25,33 @@ use crate::hal::{
     BoardHal, FlashError, ResetReason, SleepMode, SleepRetention, WakeEvent, FW_VERSION_MAJOR,
     FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_A,
 };
-use crate::power::{select_sleep_mode, BoostOverride, BoostRailState, PowerAction, PowerSequencer};
+use crate::power::{
+    compute_schedule_wake_ms, select_sleep_mode, BoostOverride, BoostRailState, PowerAction,
+    PowerSequencer,
+};
 use crate::sk6812::{
     decode_and_verify_spi_waveform, encode_black_spi, encode_frame_spi, SK6812_SPI_BUF_LEN,
     SK6812_SPI_HZ,
+};
+use crate::standby::{
+    Standby, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS, RADIO_START_TIMEOUT_MS, WAKE_INTERVAL_MS,
 };
 use crate::storage::{PersistedConfig, StorageManager, StorageStats};
 
 /// Target LED refresh cadence (~60 FPS).
 pub const LED_FRAME_INTERVAL_MS: u64 = 16;
-/// Loop interval during active-idle standby. Short SW1 presses still pass the 30 ms debounce.
+/// Loop interval of a sleeping bulb while the chip is awake. Short SW1 presses still pass the 30 ms
+/// debounce.
 pub const STANDBY_POLL_INTERVAL_MS: u64 = 20;
 /// Telemetry GATT notification refresh cadence (1 Hz).
 pub const TELEMETRY_NOTIFY_INTERVAL_MS: u64 = 1_000;
 /// Step interval for the `hw led walk` serpentine verification pattern.
 pub const TEST_WALK_STEP_MS: u64 = 350;
-/// Grace window (ms) after entering sleep while a BLE central is connected so final
-/// ATT write responses and `is_sleeping = true` notifications flush over the air before radio sleep.
-pub const BLE_SLEEP_FLUSH_GRACE_MS: u64 = 250;
-/// Active advertising window (ms) kept awake after a periodic timer wake so BLE centrals can
-/// discover, connect, and send `Command::Wake` before the bulb returns to sleep.
+/// How long a sleeping bulb wakes up for, so that BLE centrals can discover it, connect, and send
+/// `Command::Wake`.
 pub const BLE_WAKE_WINDOW_MS: u64 = 5_000;
-/// Brief delay (ms) before entering a console-scheduled sleep (`hw sleep ...`) so USB Serial/JTAG
-/// finishes flushing the acknowledgement line when LEDs are already off.
+/// Brief delay (ms) before `hw sleep deep` so USB Serial/JTAG finishes flushing the acknowledgement
+/// line when LEDs are already off.
 pub const CONSOLE_SLEEP_FLUSH_GRACE_MS: u64 = 50;
 
 /// Built-in test LED override modes for board test (`hw led ...`).
@@ -113,16 +117,6 @@ impl SelfCheckReport {
     }
 }
 
-/// Active BLE advertising window state following a periodic timer wake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BleWakeWindow {
-    Inactive,
-    /// Set immediately when `enter_sleep` returns `WakeEvent::Timer`; computes the real
-    /// post-wake deadline on the next `step(post_wake_now_ms)` so sleep duration isn't subtracted.
-    Pending,
-    Until(u64),
-}
-
 /// Change of the battery level that is worth a flash write. A full cycle costs about 20 of the
 /// 800,000 writes the two sectors last for.
 const BATTERY_SAVE_STEP_PCT: u8 = 10;
@@ -150,16 +144,26 @@ pub struct FirmwareApp<H: BoardHal> {
     led_tx_errors: u32,
     adc_errors: u32,
     flash_errors: u32,
-    pending_sleep_test: Option<(SleepMode, u64)>,
-    sleep_entered_at_ms: Option<u64>,
-    ble_wake_window: BleWakeWindow,
-    standby_next_ble_wake_ms: Option<u64>,
+    /// Deep sleep for `hw sleep deep`, and when to enter it.
+    deep_sleep_test: Option<(SleepMode, u64)>,
+    /// Until then, `hw sleep light` lets the bulb sleep although a computer is attached.
+    ignore_usb_until_ms: u64,
+    /// True from `hw sleep light` until its first light sleep so the initial wait is only the USB
+    /// flush grace instead of a full 5 s wake window.
+    light_sleep_test_pending: bool,
+    standby: Standby,
+    /// The radio has worked since boot. The emulator has none.
+    radio_seen: bool,
+    /// How long the radio has been silent although it should advertise.
+    radio_silent_ms: u64,
+    light_sleeps: u32,
+    light_sleep_ms: u64,
     clock_sub_minute_ms: u16,
     reboot_requested: bool,
     force_frame_tx: bool,
     /// Battery level in the last flash record.
     saved_battery_pct: u8,
-    /// The time until the next step was spent in hardware light sleep.
+    /// The time until the next step was spent in light sleep.
     light_slept: bool,
 }
 
@@ -237,7 +241,6 @@ impl<H: BoardHal> FirmwareApp<H> {
             }
         };
 
-        let mut ble_wake_window = BleWakeWindow::Inactive;
         let mut clock_sub_minute_ms = 0u16;
 
         if reset_reason == ResetReason::DeepSleepWakeTimer {
@@ -291,10 +294,6 @@ impl<H: BoardHal> FirmwareApp<H> {
                             clock_sub_minute_ms = (total_ms % 60_000) as u16;
                         }
                     }
-                    if bulb.is_sleeping && bulb.state.sleep.ble_wake_interval_secs > 0 {
-                        ble_wake_window =
-                            BleWakeWindow::Until(now_ms.saturating_add(BLE_WAKE_WINDOW_MS));
-                    }
                 }
             }
         } else {
@@ -333,10 +332,14 @@ impl<H: BoardHal> FirmwareApp<H> {
             led_tx_errors: 0,
             adc_errors,
             flash_errors,
-            pending_sleep_test: None,
-            sleep_entered_at_ms: None,
-            ble_wake_window,
-            standby_next_ble_wake_ms: None,
+            deep_sleep_test: None,
+            ignore_usb_until_ms: 0,
+            light_sleep_test_pending: false,
+            standby: Standby::new(now_ms),
+            radio_seen: false,
+            radio_silent_ms: 0,
+            light_sleeps: 0,
+            light_sleep_ms: 0,
             clock_sub_minute_ms,
             reboot_requested: false,
             force_frame_tx: true,
@@ -453,21 +456,31 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn set_ble_connection_state(&mut self, connected: bool, advertising: bool) {
         self.ble_stats.connected = connected;
         self.ble_stats.advertising = advertising;
+        self.radio_seen |= connected || advertising;
     }
 
-    /// True when the BLE peripheral should advertise (awake, or inside an active sleep wake window).
-    pub fn should_ble_advertise(&self, now_ms: u64) -> bool {
-        if !self.bulb.is_sleeping {
-            return true;
-        }
-        if self.battery_reading().low_battery_cutoff {
-            return false;
-        }
-        match self.ble_wake_window {
-            BleWakeWindow::Pending => true,
-            BleWakeWindow::Until(until) => now_ms < until,
-            BleWakeWindow::Inactive => false,
-        }
+    /// Record that a BLE peripheral task is running on this platform so the radio-silent watchdog
+    /// also catches initial-boot hangs before the first successful advertisement.
+    pub fn mark_radio_present(&mut self) {
+        self.radio_seen = true;
+    }
+
+    /// The platform keeps the radio and the USB console running while this is `true`, and stops them
+    /// otherwise.
+    pub fn drivers_wanted(&self) -> bool {
+        self.standby.is_awake()
+    }
+
+    /// Light sleeps since boot, and the time spent in them in milliseconds.
+    pub fn light_sleep_stats(&self) -> (u32, u64) {
+        (self.light_sleeps, self.light_sleep_ms)
+    }
+
+    /// True when the BLE peripheral should advertise. A sleeping bulb can be told not to.
+    pub fn should_ble_advertise(&self) -> bool {
+        self.drivers_wanted()
+            && !self.battery_reading().low_battery_cutoff
+            && !(self.bulb.is_sleeping && self.bulb.state.sleep.ble_wake_interval_secs == 0)
     }
 
     pub fn frames_transmitted(&self) -> u32 {
@@ -605,7 +618,6 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn apply_command(&mut self, cmd: Command, now_ms: u64) {
         let prev_name = self.bulb.state.name;
         let prev_low_mv = self.bulb.state.sleep.low_battery_mv;
-        let prev_ble_wake_secs = self.bulb.state.sleep.ble_wake_interval_secs;
         let prev_capacity_mah = self.bulb.state.battery_capacity_mah;
         let persists = !matches!(
             cmd,
@@ -620,12 +632,6 @@ impl<H: BoardHal> FirmwareApp<H> {
         if let Command::SyncClock { unix_secs, .. } = cmd {
             self.clock_sub_minute_ms = ((unix_secs % 60) * 1000) as u16;
         }
-        if matches!(cmd, Command::SleepNow { .. }) {
-            self.ble_wake_window = BleWakeWindow::Inactive;
-            self.standby_next_ble_wake_ms = None;
-            self.sleep_entered_at_ms = None;
-        }
-
         // Clear low-voltage cutoff only on USB attachment or explicit threshold reconfiguration,
         // never on repeated Wake / SetPower(true) while the cell is still depleted.
         if self.hal.is_usb_connected() {
@@ -634,12 +640,6 @@ impl<H: BoardHal> FirmwareApp<H> {
         if let Command::SetSleepConfig { sleep } = cmd {
             if sleep.low_battery_mv != prev_low_mv {
                 self.battery.clear_low_cutoff();
-            }
-            if sleep.ble_wake_interval_secs != prev_ble_wake_secs {
-                self.standby_next_ble_wake_ms = None;
-                if sleep.ble_wake_interval_secs == 0 {
-                    self.ble_wake_window = BleWakeWindow::Inactive;
-                }
             }
         }
 
@@ -654,8 +654,8 @@ impl<H: BoardHal> FirmwareApp<H> {
                 .apply_command(Command::SleepNow { fade_out_secs: 0 });
         }
         if !self.bulb.is_sleeping {
-            self.pending_sleep_test = None;
-            self.standby_next_ble_wake_ms = None;
+            self.deep_sleep_test = None;
+            self.ignore_usb_until_ms = 0;
         }
 
         if self.bulb.state.name != prev_name {
@@ -777,6 +777,28 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.flush_storage_now(true)
     }
 
+    /// How long the bulb stays awake after it was last used, and how long it sleeps between two wake
+    /// windows. Nobody asked a bulb that is only switched off to sleep, so its settings for sleep
+    /// don't apply.
+    fn standby_times(&self, now_ms: u64) -> (u64, u64) {
+        if !self.bulb.is_sleeping {
+            return (OFF_DELAY_MS, WAKE_INTERVAL_MS);
+        }
+        let mut interval_ms = match self.bulb.state.sleep.ble_wake_interval_secs {
+            0 => MAX_WAKE_INTERVAL_MS,
+            secs => (u64::from(secs) * 1000).min(MAX_WAKE_INTERVAL_MS),
+        };
+        if now_ms < self.ignore_usb_until_ms {
+            interval_ms = interval_ms.min(self.ignore_usb_until_ms - now_ms);
+        }
+        let linger_ms = if self.light_sleep_test_pending && now_ms < self.ignore_usb_until_ms {
+            CONSOLE_SLEEP_FLUSH_GRACE_MS
+        } else {
+            BLE_WAKE_WINDOW_MS
+        };
+        (linger_ms, interval_ms)
+    }
+
     /// Compute the sleep mode the power manager will use when entering sleep.
     pub fn planned_sleep_mode(&self) -> SleepMode {
         let low_batt = self.battery_reading().low_battery_cutoff;
@@ -789,24 +811,33 @@ impl<H: BoardHal> FirmwareApp<H> {
         )
     }
 
-    /// Schedule a one-shot hardware sleep test (`hw sleep light|deep <secs>`).
-    /// Waits briefly (`CONSOLE_SLEEP_FLUSH_GRACE_MS`) so USB Serial/JTAG finishes transmitting
-    /// the command acknowledgement before entering sleep even when LEDs are already off.
-    pub fn schedule_test_sleep(&mut self, mode: SleepMode, now_ms: u64) {
-        self.pending_sleep_test = Some((mode, now_ms.saturating_add(CONSOLE_SLEEP_FLUSH_GRACE_MS)));
-        self.ble_wake_window = BleWakeWindow::Inactive;
-        self.standby_next_ble_wake_ms = None;
-        self.bulb
-            .apply_command(Command::SleepNow { fade_out_secs: 0 });
-        self.force_frame_tx = true;
-        self.refresh_gatt_state();
-        self.refresh_gatt_telemetry();
-        self.refresh_gatt_frame_at(now_ms);
+    /// Sleep as if no computer were attached, for `hw sleep light`.
+    pub fn test_light_sleep(&mut self, ms: u64, now_ms: u64) {
+        self.sleep_for_test(now_ms);
+        self.ignore_usb_until_ms = now_ms.saturating_add(ms);
+        self.light_sleep_test_pending = true;
+    }
+
+    fn sleep_for_test(&mut self, now_ms: u64) {
+        if !self.bulb.is_sleeping {
+            self.apply_command(Command::SleepNow { fade_out_secs: 0 }, now_ms);
+        }
+    }
+
+    /// Enter deep sleep once, for `hw sleep deep`. Waits briefly (`CONSOLE_SLEEP_FLUSH_GRACE_MS`) so
+    /// USB Serial/JTAG finishes transmitting the command acknowledgement.
+    pub fn test_deep_sleep(&mut self, ms: u64, now_ms: u64) {
+        self.sleep_for_test(now_ms);
+        let mode = SleepMode::Deep {
+            wake_after_ms: Some(ms),
+            low_battery_cutoff: false,
+        };
+        self.deep_sleep_test = Some((mode, now_ms.saturating_add(CONSOLE_SLEEP_FLUSH_GRACE_MS)));
     }
 
     /// How long the platform loop waits before the next `step`.
     pub fn step_interval_ms(&self) -> u64 {
-        if self.is_sleeping() {
+        if self.bulb.is_sleeping && !self.hal.is_button_pressed() && !self.button.is_pressed() {
             STANDBY_POLL_INTERVAL_MS
         } else {
             LED_FRAME_INTERVAL_MS
@@ -820,10 +851,13 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         let delta_ms = now_ms.saturating_sub(self.last_tick_ms);
         self.last_tick_ms = now_ms;
+        self.restart_if_radio_is_silent(delta_ms);
 
         // Account for the charge used since the last step, before anything changes the load.
         if core::mem::take(&mut self.light_slept) {
-            self.battery.record_sleep(delta_ms);
+            self.battery.record_light_sleep(delta_ms);
+            self.light_sleeps = self.light_sleeps.saturating_add(1);
+            self.light_sleep_ms = self.light_sleep_ms.saturating_add(delta_ms);
         } else {
             let lit = self.hal.boost_enabled();
             let led_ma = estimate_led_current_ma(&self.last_rendered_frame);
@@ -835,8 +869,9 @@ impl<H: BoardHal> FirmwareApp<H> {
         let raw_btn = self.hal.is_button_pressed();
         if let Some(ev) = self.button.update(raw_btn, now_ms) {
             outcome.button_event = Some(ev);
-            self.handle_button_event(ev, now_ms);
-            outcome.state_changed = true;
+            if self.handle_button_event(ev, now_ms) {
+                outcome.state_changed = true;
+            }
         }
 
         // Steps 2 and 3 can both put the bulb to sleep, and BLE clients must hear about either.
@@ -953,82 +988,71 @@ impl<H: BoardHal> FirmwareApp<H> {
             outcome.flash_committed = self.save_deferred(false, now_ms);
         }
 
-        // 8. Enter hardware Light/Deep sleep once sleeping AND TPS61023 boost rail is fully off.
-        //    - If a BLE client is connected (and not emergency low-batt), allow BLE_SLEEP_FLUSH_GRACE_MS.
-        //    - After a periodic timer wake, compute the 5 s BLE window using post-wake `now_ms`
-        //      so hardware sleep duration never eats the wake window.
-        //    - Persist volatile sleep/clock/sub-minute metadata in RTC RAM (zero NOR flash wear)
-        //      and flush NOR flash only when durable settings are actually dirty.
-        if self.bulb.is_sleeping {
-            let entered_at = *self.sleep_entered_at_ms.get_or_insert(now_ms);
-            let mode = self
-                .pending_sleep_test
-                .map(|(m, _)| m)
-                .unwrap_or_else(|| self.planned_sleep_mode());
-            let sleep_test_ready = self
-                .pending_sleep_test
-                .is_none_or(|(_, earliest)| now_ms >= earliest);
-            let urgent = matches!(
-                mode,
-                SleepMode::Deep {
-                    low_battery_cutoff: true,
-                    ..
-                }
-            );
-
-            // In active-idle standby (WakeEvent::BleOrConsole), periodically open the BLE wake
-            // advertising window on the configured `ble_wake_interval_secs` cadence.
-            if !urgent && self.bulb.state.sleep.ble_wake_interval_secs > 0 {
-                if let Some(wake_at) = self.standby_next_ble_wake_ms {
-                    if now_ms >= wake_at {
-                        self.standby_next_ble_wake_ms = None;
-                        self.ble_wake_window =
-                            BleWakeWindow::Until(now_ms.saturating_add(BLE_WAKE_WINDOW_MS));
-                    }
-                }
-            } else {
-                self.standby_next_ble_wake_ms = None;
+        // 8. Sleep if the LED rail is off and nobody uses the bulb.
+        // Emergency low-battery cutoff always overrides any pending sleep test.
+        let low_batt = self.battery_reading().low_battery_cutoff;
+        if low_batt {
+            self.deep_sleep_test = None;
+            self.light_sleep_test_pending = false;
+        }
+        let planned = if low_batt {
+            self.planned_sleep_mode()
+        } else {
+            match self.deep_sleep_test {
+                Some((mode, at_ms)) if now_ms >= at_ms => mode,
+                _ => self.planned_sleep_mode(),
             }
-
-            // Promote `Pending` -> `Until(post_wake_now_ms + BLE_WAKE_WINDOW_MS)` on the first step after wake.
-            if matches!(self.ble_wake_window, BleWakeWindow::Pending) {
-                self.ble_wake_window = if urgent {
-                    BleWakeWindow::Inactive
-                } else {
-                    BleWakeWindow::Until(now_ms.saturating_add(BLE_WAKE_WINDOW_MS))
-                };
-            }
-            let wake_window_active = match self.ble_wake_window {
-                BleWakeWindow::Until(until) if !urgent => {
-                    now_ms < until || self.ble_stats.connected
-                }
-                _ => false,
-            };
-            if !wake_window_active {
-                self.ble_wake_window = BleWakeWindow::Inactive;
-            }
-
-            let ble_grace_done = !self.ble_stats.connected
-                || urgent
-                || now_ms.saturating_sub(entered_at) >= BLE_SLEEP_FLUSH_GRACE_MS;
-
-            if self.power.is_rail_off() && ble_grace_done && !wake_window_active && sleep_test_ready
-            {
-                let mode = self
-                    .pending_sleep_test
-                    .take()
-                    .map(|(m, _)| m)
-                    .unwrap_or(mode);
-                let allow_final_retry = matches!(
-                    mode,
-                    SleepMode::Deep {
-                        low_battery_cutoff: false,
-                        ..
-                    }
+        };
+        let button_busy = raw_btn || self.button.is_pressed();
+        let mode = match planned {
+            SleepMode::Deep { .. } => Some(planned),
+            SleepMode::Light { .. } => {
+                // Keep BLE/USB drivers off while SW1 is still debouncing/held (so BleConnector
+                // init never stalls a short press from sleep, even across a scheduled window
+                // boundary, and ignored presses under `sleep button off` never spin up drivers).
+                // `button_busy` below keeps the chip out of sleep until press and release finish.
+                let in_use = !self.power.is_rail_off()
+                    || outcome.state_changed
+                    || self.ble_stats.connected
+                    || (self.hal.is_usb_connected() && now_ms >= self.ignore_usb_until_ms);
+                let defer_wake = button_busy && !in_use;
+                let (linger_ms, interval_ms) = self.standby_times(now_ms);
+                let sched_ms = compute_schedule_wake_ms(
+                    &self.bulb.state.sleep,
+                    self.bulb.clock_synced,
+                    self.bulb.local_minute_of_day,
+                    self.clock_sub_minute_ms,
                 );
+                self.standby
+                    .step(now_ms, in_use, defer_wake, linger_ms, interval_ms)
+                    .map(|ms| SleepMode::Light {
+                        wake_after_ms: Some(sched_ms.map_or(ms, |schedule| schedule.min(ms))),
+                    })
+            }
+        };
+        if let Some(mode) = mode.filter(|m| {
+            self.power.is_rail_off()
+                && (!button_busy
+                    || matches!(
+                        m,
+                        SleepMode::Deep {
+                            low_battery_cutoff: true,
+                            ..
+                        }
+                    ))
+        }) {
+            if let SleepMode::Deep {
+                wake_after_ms,
+                low_battery_cutoff,
+            } = mode
+            {
+                // The chip restarts from deep sleep. RTC RAM keeps the sleep and the clock without
+                // flash wear, and flash only needs settings that changed. Allow one bounded
+                // last-chance retry before non-emergency deep sleep so a recovered flash error
+                // does not drop pending settings across reset.
                 let should_save = if self.storage.has_unsaved(now_ms) {
                     true
-                } else if allow_final_retry && self.storage.has_final_deep_sleep_retry(now_ms) {
+                } else if !low_battery_cutoff && self.storage.has_final_deep_sleep_retry(now_ms) {
                     self.storage.note_final_deep_sleep_retry_used();
                     true
                 } else {
@@ -1037,63 +1061,57 @@ impl<H: BoardHal> FirmwareApp<H> {
                 if should_save && self.save_deferred(true, now_ms) {
                     outcome.flash_committed = true;
                 }
-                if let SleepMode::Deep {
-                    wake_after_ms,
+                let retention = SleepRetention {
+                    is_sleeping: true,
                     low_battery_cutoff,
-                } = mode
-                {
-                    let retention = SleepRetention {
-                        is_sleeping: true,
-                        low_battery_cutoff,
-                        clock_synced: self.bulb.clock_synced,
-                        local_minute_of_day: self.bulb.local_minute_of_day,
-                        sub_minute_ms: self.clock_sub_minute_ms,
-                        sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
-                        battery: Some(self.battery.gauge().checkpoint()),
-                    };
-                    self.hal.save_sleep_retention(Some(retention));
-                }
-                let wake = self.hal.enter_sleep(mode);
-                outcome.sleep_entered = Some(mode);
-                outcome.wake_event = Some(wake);
-                self.light_slept = matches!(wake, WakeEvent::Button | WakeEvent::Timer);
-                match wake {
-                    WakeEvent::Button if self.bulb.state.sleep.wake_on_button => {
-                        self.sleep_entered_at_ms = None;
-                        self.ble_wake_window = BleWakeWindow::Inactive;
-                        self.standby_next_ble_wake_ms = None;
-                        self.button
-                            .consume_wake_press(self.hal.is_button_pressed(), now_ms);
-                        self.apply_command(Command::Wake, now_ms);
-                        outcome.state_changed = true;
-                    }
-                    WakeEvent::Timer
-                        if !urgent && self.bulb.state.sleep.ble_wake_interval_secs > 0 =>
-                    {
-                        self.ble_wake_window = BleWakeWindow::Pending;
-                        self.standby_next_ble_wake_ms = None;
-                    }
-                    WakeEvent::BleOrConsole
-                        if !urgent
-                            && self.bulb.state.sleep.ble_wake_interval_secs > 0
-                            && self.standby_next_ble_wake_ms.is_none() =>
-                    {
-                        let interval_ms =
-                            (self.bulb.state.sleep.ble_wake_interval_secs as u64) * 1000;
-                        self.standby_next_ble_wake_ms = Some(now_ms.saturating_add(interval_ms));
-                    }
-                    _ => {}
-                }
+                    clock_synced: self.bulb.clock_synced,
+                    local_minute_of_day: self.bulb.local_minute_of_day,
+                    sub_minute_ms: self.clock_sub_minute_ms,
+                    sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
+                    battery: Some(self.battery.gauge().checkpoint()),
+                };
+                self.hal.save_sleep_retention(Some(retention));
+                self.deep_sleep_test = None;
             }
-        } else {
-            self.sleep_entered_at_ms = None;
-            self.ble_wake_window = BleWakeWindow::Inactive;
-            self.standby_next_ble_wake_ms = None;
-            self.pending_sleep_test = None;
+            let wake = self.hal.enter_sleep(mode);
+            outcome.sleep_entered = Some(mode);
+            outcome.wake_event = Some(wake);
+            self.light_slept = matches!(wake, WakeEvent::Button | WakeEvent::Timer);
+            if self.light_slept {
+                self.light_sleep_test_pending = false;
+            }
         }
 
         outcome.adv_name_changed = self.gatt.adv_name_dirty;
         outcome
+    }
+
+    /// Nobody can reach a bulb whose radio should advertise and doesn't. This runs before the rest of
+    /// a step, so `delta_ms` is not time spent asleep.
+    /// Save any dirty settings and request a controlled chip reset when the BLE controller is
+    /// wedged (for example if an HCI shutdown command never completes so dropping `BleConnector`
+    /// would leave `esp-radio`'s `PACKET_IN_FLIGHT` stuck).
+    pub fn request_radio_restart(&mut self) {
+        self.radio_silent_ms = 0;
+        if self.storage.is_initialized() && self.storage.stats().dirty {
+            let _ = self.flush_storage_now(false);
+        }
+        self.hal.request_reboot();
+    }
+
+    fn restart_if_radio_is_silent(&mut self, delta_ms: u64) {
+        let silent = self.radio_seen
+            && self.should_ble_advertise()
+            && !self.ble_stats.connected
+            && !self.ble_stats.advertising;
+        self.radio_silent_ms = if silent {
+            self.radio_silent_ms + delta_ms
+        } else {
+            0
+        };
+        if self.radio_silent_ms >= RADIO_START_TIMEOUT_MS {
+            self.request_radio_restart();
+        }
     }
 
     /// Run a non-destructive built-in hardware & firmware self-check (exposed as `diag selfcheck`).
@@ -1217,13 +1235,19 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.bulb.render_frame()
     }
 
-    fn handle_button_event(&mut self, ev: ButtonEvent, now_ms: u64) {
+    fn handle_button_event(&mut self, ev: ButtonEvent, now_ms: u64) -> bool {
+        // Without wake on button, only a factory reset wakes the bulb. It is the way out for someone who
+        // can't reach it any other way.
+        if self.bulb.is_sleeping
+            && !self.bulb.state.sleep.wake_on_button
+            && ev != ButtonEvent::FactoryReset
+        {
+            return false;
+        }
         match ev {
             ButtonEvent::ShortPress => {
                 if self.bulb.is_sleeping {
-                    if self.bulb.state.sleep.wake_on_button {
-                        self.apply_command(Command::Wake, now_ms);
-                    }
+                    self.apply_command(Command::Wake, now_ms);
                 } else {
                     let next = !self.bulb.state.power;
                     self.apply_command(Command::SetPower { on: next }, now_ms);
@@ -1254,6 +1278,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                 let _ = self.factory_reset(now_ms);
             }
         }
+        true
     }
 
     fn build_persisted_config(&self, clean_shutdown: bool) -> PersistedConfig {

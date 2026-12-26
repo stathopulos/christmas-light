@@ -46,24 +46,65 @@ impl VirtualBoard {
     }
 
     /// Advance simulated wall time by `delta_ms` in increments of `step_ms`, running both
-    /// analog board model and `FirmwareApp::step` at every tick.
+    /// analog board model and `FirmwareApp::step` at every tick. The firmware does not run during
+    /// light sleep, which ends early only when `SW1` is pressed.
     pub fn advance(&mut self, delta_ms: u64, step_ms: u64) -> StepOutcome {
         let step_ms = step_ms.max(1);
         let mut remaining = delta_ms;
         let mut last = StepOutcome::default();
         while remaining > 0 {
-            let chunk = remaining.min(step_ms);
+            let asleep_ms = self.app.hal().light_sleep_remaining_ms();
+            let chunk = remaining.min(step_ms).min(asleep_ms.unwrap_or(step_ms));
             self.now_ms = self.now_ms.saturating_add(chunk);
             self.app.hal_mut().advance_model(chunk);
-            last = self.app.step(self.now_ms);
             remaining -= chunk;
+            if self.is_light_sleeping() {
+                continue;
+            }
+            last = self.step_now();
         }
         last
     }
 
     /// Step once without advancing time (useful right after injecting a command or pin change).
     pub fn step_now(&mut self) -> StepOutcome {
-        self.app.step(self.now_ms)
+        self.app.hal_mut().end_light_sleep();
+        let outcome = self.app.step(self.now_ms);
+        // The other tasks run once the chip is awake again.
+        if !self.is_light_sleeping() {
+            self.run_drivers();
+        }
+        outcome
+    }
+
+    /// The firmware is stopped in light sleep.
+    pub fn is_light_sleeping(&self) -> bool {
+        let hal = self.app.hal();
+        !hal.button_pressed && hal.light_sleep_remaining_ms().is_some_and(|ms| ms > 0)
+    }
+
+    /// What the radio and USB tasks of `bulb-fw-esp32c3` do after each step.
+    fn run_drivers(&mut self) {
+        let wanted = self.app.drivers_wanted();
+        self.app.hal_mut().set_drivers(wanted);
+        let stats = self.app.ble_stats();
+        let advertising = self.app.hal().radio_up() && self.app.should_ble_advertise();
+        if !stats.connected && stats.advertising != advertising {
+            self.app.set_ble_connection_state(false, advertising);
+        }
+    }
+
+    /// Connect a BLE client. Fails unless the bulb advertises, as for a real one.
+    pub fn connect_ble(&mut self) -> bool {
+        let found = !self.is_light_sleeping() && self.app.ble_stats().advertising;
+        if found {
+            self.app.set_ble_connection_state(true, false);
+        }
+        found
+    }
+
+    pub fn disconnect_ble(&mut self) {
+        self.app.set_ble_connection_state(false, false);
     }
 
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
@@ -100,8 +141,10 @@ impl VirtualBoard {
         Self::boot_with_hal(hal, now)
     }
 
-    /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path.
+    /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path. It ends a
+    /// light sleep, although a real bulb hears nothing then. [`Self::connect_ble`] checks that.
     pub fn send_ble_command(&mut self, cmd: &Command) -> Result<Vec<u8>, ProtocolError> {
+        self.app.hal_mut().end_light_sleep();
         let mut buf = [0u8; MAX_PACKET_LEN];
         let n = encode_command(cmd, &mut buf)?;
         self.app.handle_gatt_command(&buf[..n], self.now_ms)?;
@@ -110,6 +153,7 @@ impl VirtualBoard {
 
     /// Send raw bytes directly to `CHAR_COMMAND_UUID`.
     pub fn write_gatt_raw(&mut self, bytes: &[u8]) -> Result<Command, ProtocolError> {
+        self.app.hal_mut().end_light_sleep();
         self.app.handle_gatt_command(bytes, self.now_ms)
     }
 
@@ -130,6 +174,7 @@ impl VirtualBoard {
 
     /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
     pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
+        self.app.hal_mut().end_light_sleep();
         let mut out = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
         let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
         (ok, out.as_str().to_string())

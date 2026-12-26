@@ -85,7 +85,7 @@
     "stack_bytes": 456
   },
   "image": {
-    "flash_bytes": 492112,
+    "flash_bytes": 509952,
     "ram_bytes": 103688
   },
   "minute/lit": {
@@ -95,8 +95,8 @@
   },
   "minute/standby": {
     "heap_bytes": 0,
-    "instructions": 19677702,
-    "stack_bytes": 1564
+    "instructions": 2516464,
+    "stack_bytes": 1580
   },
   "save": {
     "heap_bytes": 0,

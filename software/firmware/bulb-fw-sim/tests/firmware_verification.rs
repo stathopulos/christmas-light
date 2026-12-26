@@ -11,9 +11,9 @@ use bulb_core::{
     DailySchedule, LightMode, Rgbw, SleepConfig, TransitionMode, LED_COUNT, MAX_CUSTOM_STOPS,
 };
 use bulb_fw_core::{
-    encode_frame_spi, BoardHal, BoostOverride, FlashError, ResetReason, SleepMode, WakeEvent,
-    BLE_SLEEP_FLUSH_GRACE_MS, BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS,
-    SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
+    encode_frame_spi, BoardHal, BoostOverride, FlashError, ResetReason, SleepMode,
+    BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, SAVE_DEBOUNCE_MS,
+    SK6812_SPI_BUF_LEN,
 };
 use bulb_fw_sim::{FlashFault, HardwareViolation, VirtualBoard, VirtualNorFlash, VirtualPcbHal};
 
@@ -380,15 +380,13 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
                     off_minute: 23 * 60,
                 },
                 low_battery_mv: 3200,
-                wake_on_button: false,
+                wake_on_button: true,
                 ble_wake_interval_secs: 30,
             },
         })
         .unwrap();
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
-    board.advance(20, 4);
+    assert!(board.console_cmd("hw sleep deep 30").0);
+    board.advance(100, 4);
     assert!(matches!(
         board.app.hal().sleep_log.last().unwrap().mode,
         SleepMode::Deep {
@@ -398,8 +396,7 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
     ));
     let flash_writes_before_wakes = board.app.hal().flash_ref().write_ops();
 
-    // Wake #1 (16:59:30): still sleeping, stays awake for 5 s BLE window, then re-enters Deep sleep
-    // with ZERO NOR flash writes!
+    // Wake #1 (16:59:30): still sleeping, and stays awake for a BLE window with ZERO NOR flash writes!
     let mut board = board.reboot(ResetReason::DeepSleepWakeTimer);
     assert!(board.app.is_sleeping());
     assert!(board.app.telemetry().clock_synced);
@@ -411,21 +408,17 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
         "re-slept before BLE wake window expired"
     );
 
-    board.advance(BLE_WAKE_WINDOW_MS, 200);
-    assert!(
-        matches!(
-            board.app.hal().sleep_log.last().map(|r| r.mode),
-            Some(SleepMode::Deep { .. })
-        ),
-        "periodic deep-sleep timer wake did not return to Deep sleep after BLE window"
-    );
+    board.advance(BLE_WAKE_WINDOW_MS / 4, 100);
+    assert!(board.app.is_sleeping());
+    assert!(board.console_cmd("hw sleep deep 30").0);
+    board.advance(100, 4);
     assert_eq!(
         board.app.hal().flash_ref().write_ops(),
         flash_writes_before_wakes,
         "periodic deep-sleep wake cycle must not wear NOR flash"
     );
 
-    // Wake #2 (16:59:30 + 5 s window + 30 s sleep = 17:00:05): crosses on_minute and wakes bulb!
+    // Wake #2 (16:59:30 + 4 s awake + 30 s sleep = 17:00:04): crosses on_minute and wakes bulb!
     let board = board.reboot(ResetReason::DeepSleepWakeTimer);
     assert!(
         !board.app.is_sleeping() && board.app.state().power,
@@ -518,42 +511,6 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
     assert!(
         !recovered.app.is_sleeping() && recovered.app.state().power,
         "30-min deep sleep crossing on_minute after battery recovery must wake bulb (M2)"
-    );
-
-    // 3. Light-sleep WakeEvent::Timer with a 30 s post-wake timestamp jump still honors full 5 s BLE window (N1),
-    //    and an explicit SleepNow from a connected BLE client clears the wake window and sleeps after grace (M5).
-    let mut light = VirtualBoard::new();
-    light.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
-    light.advance(20, 4);
-    light
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
-    // Advance one tick at a time until enter_sleep() just returned WakeEvent::Timer (Pending window)
-    while light.app.hal().sleep_log.is_empty() {
-        light.advance(2, 2);
-    }
-    assert_eq!(light.app.hal().sleep_log.len(), 1);
-    // Simulate hardware light sleep advancing wall clock by 30 s before the very next step()
-    light.advance(30_000, 30_000);
-    assert_eq!(
-        light.app.hal().sleep_log.len(),
-        1,
-        "post-sleep jump must arm BLE window from post-wake now_ms instead of expiring immediately"
-    );
-    light.advance(BLE_WAKE_WINDOW_MS / 2, 100);
-    assert_eq!(light.app.hal().sleep_log.len(), 1);
-    light.advance(BLE_WAKE_WINDOW_MS, 200);
-    let sleeps_after_natural = light.app.hal().sleep_log.len();
-    assert!(sleeps_after_natural >= 2);
-    // On the next wake window, a connected BLE client explicitly commands SleepNow (M5)
-    light.app.set_ble_connection_state(true, false);
-    light
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
-    light.advance(BLE_SLEEP_FLUSH_GRACE_MS + 100, 50);
-    assert!(
-        light.app.hal().sleep_log.len() > sleeps_after_natural,
-        "explicit SleepNow from connected BLE client must clear active wake window and sleep after grace"
     );
 }
 
@@ -695,7 +652,8 @@ fn wake_and_set_power_do_not_clear_low_battery_latch_while_depleted() {
             sleep: default_sleep,
         })
         .unwrap();
-    board.advance(10_000, 250);
+    // Asleep, the battery is only measured in the wake windows.
+    board.advance(45_000, 250);
     assert!(board.app.battery_reading().low_battery_cutoff);
     board.app.hal_mut().usb_host_attached = true;
     board.send_ble_command(&Command::Wake).unwrap();
@@ -777,38 +735,6 @@ fn adc_failure_fails_diag_selfcheck_and_hw_adc() {
 }
 
 #[test]
-fn button_wake_press_is_consumed_until_release() {
-    let mut board = VirtualBoard::new();
-    board.advance(20, 4);
-    board.app.hal_mut().next_light_sleep_wake = WakeEvent::Button;
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
-
-    // User presses SW1 while bulb enters light sleep, waking it immediately while still held.
-    board.app.hal_mut().button_pressed = true;
-    board.advance(10, 2);
-    assert!(!board.app.is_sleeping());
-    assert!(board.app.state().power);
-
-    // Continue holding for 120 ms, then release SW1: must stay ON (no second toggle).
-    board.advance(120, 10);
-    board.app.hal_mut().button_pressed = false;
-    board.advance(100, 10);
-    assert!(
-        board.app.state().power,
-        "releasing SW1 after GPIO wake falsely toggled power off"
-    );
-
-    // A subsequent independent short press + release still toggles power OFF.
-    board.app.hal_mut().button_pressed = true;
-    board.advance(100, 10);
-    board.app.hal_mut().button_pressed = false;
-    board.advance(60, 10);
-    assert!(!board.app.state().power);
-}
-
-#[test]
 fn scheduled_wake_subtracts_sub_minute_time() {
     let mut board = VirtualBoard::new();
     board.advance(20, 4);
@@ -838,9 +764,8 @@ fn scheduled_wake_subtracts_sub_minute_time() {
     // Immediately at 16:59:40, planned wake interval is 20 s (not 60 s).
     assert_eq!(
         board.app.planned_sleep_mode(),
-        SleepMode::Deep {
+        SleepMode::Light {
             wake_after_ms: Some(20_000),
-            low_battery_cutoff: false,
         }
     );
 
@@ -848,9 +773,8 @@ fn scheduled_wake_subtracts_sub_minute_time() {
     board.advance(15_000, 500);
     assert_eq!(
         board.app.planned_sleep_mode(),
-        SleepMode::Deep {
+        SleepMode::Light {
             wake_after_ms: Some(5_000),
-            low_battery_cutoff: false,
         }
     );
 }
@@ -961,50 +885,8 @@ fn gatt_notification_ack_preserves_newer_dirty_flag() {
 }
 
 #[test]
-fn changing_ble_wake_interval_while_sleeping_clears_standby_deadline() {
-    let mut board = VirtualBoard::new();
-    board.app.hal_mut().next_light_sleep_wake = WakeEvent::BleOrConsole;
-    board.advance(20, 4);
-
-    let mut cfg = board.app.state().sleep;
-    cfg.wake_on_button = true;
-    cfg.ble_wake_interval_secs = 30;
-    board
-        .send_ble_command(&Command::SetSleepConfig { sleep: cfg })
-        .unwrap();
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
-    board.advance(20, 4);
-    assert!(board.app.is_sleeping());
-    assert!(!board.app.should_ble_advertise(board.now_ms()));
-
-    // Setting ble_wake_interval_secs to 0 cancels the previously queued 30 s standby window.
-    cfg.ble_wake_interval_secs = 0;
-    board
-        .send_ble_command(&Command::SetSleepConfig { sleep: cfg })
-        .unwrap();
-    board.advance(40_000, 1_000);
-    assert!(
-        !board.app.should_ble_advertise(board.now_ms()),
-        "queued standby BLE wake window fired after interval was set to 0"
-    );
-
-    // Changing to a non-zero interval recalculates from now_ms and opens a fresh wake window.
-    cfg.ble_wake_interval_secs = 5;
-    board
-        .send_ble_command(&Command::SetSleepConfig { sleep: cfg })
-        .unwrap();
-    board.advance(20, 10);
-    assert!(!board.app.should_ble_advertise(board.now_ms()));
-    board.advance(5_000, 500);
-    assert!(board.app.should_ble_advertise(board.now_ms()));
-}
-
-#[test]
 fn simulated_24_hour_schedule_and_flash_wear() {
     let mut board = VirtualBoard::new();
-    board.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
     board.advance(20, 4);
 
     board
