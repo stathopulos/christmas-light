@@ -260,3 +260,103 @@ fn capture() {
         ],
     );
 }
+
+fn diagnostics_value(d: &diagnostics::Diagnostics) -> Value {
+    json!({
+        "recovery":d.recovery,
+        "record":d.crash.as_ref().map(ToString::to_string),
+        "event_id":d.crash.as_ref().map(|c|text_cmd::bytes_to_hex(&c.event_id)),
+    })
+}
+
+#[test]
+#[ignore = "records new fixtures, see bulb-testkit/fixtures/README.md"]
+fn capture_diagnostics() {
+    use diagnostics::*;
+    let mut frames = [0; MAX_FRAMES];
+    frames[..2].copy_from_slice(&[0x42012342, 0x40381234]);
+    let entries = [
+        Diagnostics {
+            recovery: false,
+            crash: None,
+        },
+        Diagnostics {
+            recovery: true,
+            crash: None,
+        },
+        Diagnostics {
+            recovery: true,
+            crash: Some(CrashReport {
+                kind: 2,
+                in_a_row: 3,
+                event_id: [1, 2, 3, 4, 5, 6, 7, 8],
+                uptime_ms: 12345,
+                build_id: std::array::from_fn(|i| i as u8),
+                frames,
+                count: 2,
+            }),
+        },
+    ]
+    .map(|d| {
+        entry(
+            None,
+            d.encode(&mut [0; MAX_DIAGNOSTICS_LEN]),
+            &diagnostics_value(&d),
+        )
+    });
+    save(
+        "diagnostics.json",
+        &[
+            ("uuid", vec![json!(CHAR_DIAGNOSTICS_UUID).to_string()]),
+            ("diagnostics", entries.to_vec()),
+        ],
+    );
+}
+
+#[test]
+fn diagnostics_tokens_are_local_to_a_crash_even_on_older_records() {
+    use diagnostics::Diagnostics;
+    let mut raw = vec![0; 53];
+    raw[..4].copy_from_slice(&[1, 0, 1, 2]);
+    let token = |bytes: &[u8]| Diagnostics::decode(bytes).unwrap().token();
+    assert_eq!(token(&[1, 1, 0]), None);
+    let legacy = token(&raw).unwrap();
+    raw[1] = 1;
+    raw.extend([0xde, 0xad]);
+    assert_eq!(token(&raw).unwrap(), legacy);
+    raw[12] = 1;
+    assert_ne!(token(&raw).unwrap(), legacy);
+    raw[4..12].copy_from_slice(&[0xab; 8]);
+    assert_eq!(token(&raw).unwrap(), "abababababababab");
+    raw[5] = 0;
+    assert_eq!(token(&raw).unwrap(), "ab00abababababab");
+}
+
+#[test]
+fn diagnostics_keep_their_meaning() {
+    use diagnostics::*;
+    for (_, uuid) in values("diagnostics.json", "uuid") {
+        assert_eq!(uuid, CHAR_DIAGNOSTICS_UUID);
+    }
+    for case in cases("diagnostics.json", "diagnostics") {
+        let mut raw = case.bytes;
+        let d = Diagnostics::decode(&raw).unwrap();
+        assert_eq!(diagnostics_value(&d), case.value);
+        assert!(d.encode(&mut [0; MAX_DIAGNOSTICS_LEN]).starts_with(&raw));
+        for len in 0..raw.len() {
+            assert!(Diagnostics::decode(&raw[..len]).is_none());
+        }
+        raw[1] |= 0x80;
+        raw.extend([0xaa; 4]);
+        assert_eq!(Diagnostics::decode(&raw), Some(d));
+        raw[0] = 2;
+        assert!(Diagnostics::decode(&raw).is_none());
+    }
+    let mut invalid = [1; MAX_DIAGNOSTICS_LEN];
+    for (kind, streak, count) in [(4, 1, 1), (1, 0, 1), (1, 1, 21)] {
+        invalid[2] = kind;
+        invalid[3] = streak;
+        invalid[52] = count;
+        assert!(Diagnostics::decode(&invalid).is_none());
+    }
+}

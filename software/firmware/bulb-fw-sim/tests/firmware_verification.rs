@@ -1007,3 +1007,133 @@ fn a_flash_error_does_not_hide_a_crash() {
         assert!(board.console_cmd("hw crash").1.contains("uptime_ms=3 "));
     }
 }
+
+#[test]
+fn third_quick_crash_is_a_temporary_boot_even_after_edits_and_clear() {
+    let mut board = VirtualBoard::new();
+    for cmd in [
+        "brightness 175",
+        "name Keepsake",
+        "preset save 1",
+        "powerlimit 123",
+        "clock 12:00",
+        "hw flash save",
+    ] {
+        assert!(board.console_cmd(cmd).0, "{cmd}");
+    }
+    let saved = *board.app.state();
+    let presets = *board.app.presets();
+    let bytes = board.app.hal().flash_ref().raw_bytes()[..8192].to_vec();
+    for kind in [CrashKind::Panic, CrashKind::Exception] {
+        board = board.crash(CrashRecord::new(kind, 59999, [0; 32]));
+        assert!(!board.app.diagnostics().recovery);
+        assert_eq!(board.app.state().brightness, 175);
+    }
+    board = board.crash(CrashRecord::new(CrashKind::Hang, 1, [0; 32]));
+    assert!(board.app.diagnostics().recovery);
+    assert_eq!(board.app.state(), &bulb_core::BulbState::default());
+    assert_eq!(board.app.presets(), &bulb_core::default_presets());
+    assert!(board.console_cmd("hw crash clear").0);
+    assert!(board.app.diagnostics().recovery);
+    board
+        .send_ble_command(&Command::SetBrightness { brightness: 12 })
+        .unwrap();
+    assert!(board.console_cmd("preset save 1").0);
+    board.advance(65000, 50);
+    assert!(!board.console_cmd("hw flash save").0);
+    assert!(!board.console_cmd("hw flash verify").0);
+    board.app.request_radio_restart();
+    assert_eq!(&board.app.hal().flash_ref().raw_bytes()[..8192], bytes);
+    board = board.reboot(ResetReason::Software);
+    assert!(!board.app.diagnostics().recovery);
+    assert_eq!(board.app.state(), &saved);
+    assert_eq!(board.app.presets(), &presets);
+}
+
+#[test]
+fn identical_crashes_are_distinct_but_history_never_triggers_recovery() {
+    let mut board = VirtualBoard::new();
+    let record = CrashRecord::new(CrashKind::Panic, 60000, [0; 32]);
+    board = board.crash(record);
+    let first = board.app.diagnostics();
+    board = board.crash(record);
+    assert_ne!(first, board.app.diagnostics());
+    assert_eq!(board.app.last_crash().unwrap().in_a_row, 1);
+    for _ in 0..2 {
+        board = board.crash(CrashRecord::new(CrashKind::Panic, 1, [0; 32]));
+    }
+    let history = board.app.diagnostics();
+    assert!(history.recovery);
+    for reason in [
+        ResetReason::Software,
+        ResetReason::PowerOn,
+        ResetReason::Watchdog,
+    ] {
+        board = board.reboot(reason);
+        assert_eq!(board.app.diagnostics().crash, history.crash);
+        assert!(!board.app.diagnostics().recovery);
+    }
+}
+
+#[test]
+fn old_or_torn_event_ids_do_not_hide_a_valid_record() {
+    use bulb_fw_core::CRASH_RECORD_BYTES;
+    let mut board = VirtualBoard::new();
+    for _ in 0..3 {
+        board = board.crash(CrashRecord::new(CrashKind::Hang, 42, [0; 32]));
+    }
+    let expected = *board.app.last_crash().unwrap();
+    let trailer = 8192 + CRASH_RECORD_BYTES;
+    for len in [1, 12] {
+        let raw = board.app.hal_mut().flash().raw_bytes_mut();
+        assert_eq!(
+            CrashRecord::decode(raw[8192..trailer].try_into().unwrap()),
+            Some(expected)
+        );
+        raw[trailer..trailer + len].fill(0xff);
+        board = board.reboot(ResetReason::PowerOn);
+        assert_eq!(board.app.last_crash(), Some(&expected));
+        assert_eq!(board.app.diagnostics().crash.unwrap().event_id, [0; 8]);
+        assert!(!board.app.diagnostics().recovery);
+    }
+}
+
+#[test]
+fn explicit_factory_reset_leaves_recovery_and_allows_saving_again() {
+    let mut board = VirtualBoard::new();
+    assert!(board.console_cmd("brightness 175").0);
+    assert!(board.console_cmd("hw flash save").0);
+    for _ in 0..3 {
+        board = board.crash(CrashRecord::new(CrashKind::Hang, 1, [0; 32]));
+    }
+    assert!(board.app.diagnostics().recovery);
+    assert!(board.console_cmd("hw flash factory-reset").0);
+    assert!(!board.app.diagnostics().recovery);
+    assert!(board.app.last_crash().is_some());
+    assert!(board.console_cmd("brightness 33").0);
+    board.advance(10000, 50);
+    board = board.reboot(ResetReason::PowerOn);
+    assert_eq!(board.app.state().brightness, 33);
+}
+
+#[test]
+fn deep_sleep_does_not_commit_temporary_settings_or_gauge() {
+    let mut board = VirtualBoard::new();
+    assert!(board.console_cmd("brightness 175").0);
+    assert!(board.console_cmd("hw flash save").0);
+    for _ in 0..3 {
+        board = board.crash(CrashRecord::new(CrashKind::Panic, 1, [0; 32]));
+    }
+    let writes = board.app.hal().flash_ref().write_ops();
+    for cmd in ["brightness 12", "clock 14:00", "hw sleep deep 30"] {
+        assert!(board.console_cmd(cmd).0);
+    }
+    board.advance(200, 4);
+    let retained = board.app.hal().rtc_retention.unwrap();
+    assert!(!retained.clock_synced);
+    assert!(retained.battery.is_none());
+    assert_eq!(writes, board.app.hal().flash_ref().write_ops());
+    board = board.reboot(ResetReason::DeepSleepWakeTimer);
+    assert_eq!(board.app.state().brightness, 175);
+    assert!(!board.app.diagnostics().recovery);
+}

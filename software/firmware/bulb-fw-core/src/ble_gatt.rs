@@ -17,6 +17,7 @@ use core::convert::Infallible;
 use core::marker::PhantomData;
 
 use bt_hci_transport::{PacketKind, PacketToController, PacketToHost, ReadHciError, Transport};
+use bulb_core::diagnostics::{CHAR_DIAGNOSTICS_UUID_BYTES, MAX_DIAGNOSTICS_LEN};
 use bulb_core::protocol::{
     CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
@@ -82,9 +83,12 @@ struct BulbService {
     #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,
 
-    // Last, so that the handles above stay the same for phones that remember them.
     #[characteristic(uuid = uuid_be_to_le(CHAR_UPDATE_UUID_BYTES), read, write)]
     update: Vec<u8, MAX_UPDATE_LEN>,
+
+    // Append only. Phones remember the handles above.
+    #[characteristic(uuid = uuid_be_to_le(CHAR_DIAGNOSTICS_UUID_BYTES), read)]
+    diagnostics: Vec<u8, MAX_DIAGNOSTICS_LEN>,
 }
 
 /// Bounded wait for normal controller stop/disconnect HCI completion before entering recovery.
@@ -1156,6 +1160,8 @@ fn value_handle_for_uuid(server: &BulbGattServer<'_>, uuid: Uuid) -> Option<u16>
         Some(server.bulb.frame.handle)
     } else if uuid == Uuid::from(uuid_be_to_le(CHAR_UPDATE_UUID_BYTES)) {
         Some(server.bulb.update.handle)
+    } else if uuid == Uuid::from(uuid_be_to_le(CHAR_DIAGNOSTICS_UUID_BYTES)) {
+        Some(server.bulb.diagnostics.handle)
     } else {
         None
     }
@@ -1170,6 +1176,14 @@ async fn sync_single_attribute<H: BoardHal>(
 ) -> usize {
     if handle == device_name_char.handle {
         sync_device_name(server, device_name_char, app).await
+    } else if handle == server.bulb.diagnostics.handle {
+        let mut buf = [0; MAX_DIAGNOSTICS_LEN];
+        let report = app.lock().await.diagnostics();
+        let bytes = report.encode(&mut buf);
+        let mut value = Vec::<u8, MAX_DIAGNOSTICS_LEN>::new();
+        let _ = value.extend_from_slice(bytes);
+        let _ = server.set(&server.bulb.diagnostics, &value);
+        bytes.len()
     } else if handle == server.bulb.update.handle {
         // An ATT write leaves three bytes less than the MTU for its value.
         let room = usize::from(att_mtu).saturating_sub(3);
@@ -1199,6 +1213,7 @@ struct ReadContinuations {
     frame: Option<(u16, usize)>,
     device_name: Option<(u16, usize)>,
     update: Option<(u16, usize)>,
+    diagnostics: Option<(u16, usize)>,
 }
 
 impl ReadContinuations {
@@ -1218,6 +1233,8 @@ impl ReadContinuations {
             Some(&mut self.device_name)
         } else if handle == server.bulb.update.handle {
             Some(&mut self.update)
+        } else if handle == server.bulb.diagnostics.handle {
+            Some(&mut self.diagnostics)
         } else {
             None
         }

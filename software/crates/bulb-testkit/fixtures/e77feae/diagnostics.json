@@ -1,0 +1,10 @@
+{
+  "uuid": [
+    "c1050007-b01b-4c48-9a54-786d61730001"
+  ],
+  "diagnostics": [
+    {"hex": "010000", "value": {"event_id":null,"record":null,"recovery":false}},
+    {"hex": "010100", "value": {"event_id":null,"record":null,"recovery":true}},
+    {"hex": "0101020301020304050607083930000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f024223014234123840", "value": {"event_id":"0102030405060708","record":"crash=exception uptime_ms=12345 in_a_row=3 build_id=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\nCRASH text withheld\nCRASH pc 0x42012342 0x40381234","recovery":true}}
+  ]
+}

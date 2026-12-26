@@ -52,6 +52,7 @@ The bulb serves one client at a time. After ten minutes without a client read or
 | Telemetry | `c1050004-b01b-4c48-9a54-786d61730001` | Read, Notify | 23-byte `DeviceTelemetry` |
 | Frame (debug) | `c1050005-b01b-4c48-9a54-786d61730001` | Read, Notify | 36-byte `[r,g,b,w] × 9` |
 | Update | `c1050006-b01b-4c48-9a54-786d61730001` | Read, Write | [Firmware updates](#firmware-updates) |
+| Diagnostics | `c1050007-b01b-4c48-9a54-786d61730001` | Read | [Crash and recovery](#crash-and-recovery) (3 to 133 B) |
 
 Clients should raise the ATT MTU, as phones, computers and browsers do by
 themselves. With the default of 23 bytes, a notification carries only the first 20
@@ -79,10 +80,59 @@ can't be sent, because the bulb doesn't support queued writes.
 | `0x0F` | `SetBatteryCapacity` | `capacity_mah: u16` (`500..30000`) |
 | `0x10` | `RequestState` | _(empty)_ |
 
+### Crash and recovery
+
+Discover Diagnostics by UUID and read it on each connection or refresh. Older bulbs omit it.
+A missing characteristic, failed read or unsupported packet leaves diagnostics unavailable.
+Keep the normal controls working and retain the last seen ID. State, Telemetry, Command and
+Update are unchanged. Diagnostics follows Update so cached handles still work.
+
+| Byte offset | Field |
+| --- | --- |
+| 0 | Version 1 |
+| 1 | Flags. Bit 0 means [temporary recovery](firmware.md#7-crash-records) is active right now. Ignore other bits. |
+| 2 | Kind. 0 means no record and ends the packet here. 1 panic, 2 exception, 3 hang. |
+| 3 | Consecutive crashes, 1 to 255 |
+| 4 | Opaque event ID, 8 bytes in wire order |
+| 12 | Uptime of the run that crashed in ms, u64 little-endian |
+| 20 | SHA-256 of its ELF, 32 bytes in wire order, all zeros if unavailable |
+| 52 | Frame count N, 0 to 20 |
+| 53 | N little-endian u32 instruction addresses, innermost first. Zero marks a withheld address. |
+
+Use a full GATT read, including Read Blob continuations at small MTUs. Reject short values,
+unknown versions or kinds and invalid counts. Ignore trailing bytes. The recovery flag can
+remain set after a USB clear and can be clear even with a three-crash record.
+
+**Since last seen.** Keep a local token per stable peripheral ID, independent of the bulb's
+changeable name. A present record with a different token (including the first observation)
+is new. Remember the token after showing the report. Use the event ID, or bytes 2 through
+the final frame when the ID is all zeros (legacy or damaged trailer). Exclude flags and
+unknown extensions. A successful no-record read clears the local token. Reading never
+acknowledges a crash for another client. Only the latest record survives. A failed flash
+copy can lose the event ID on reset.
+
+**Copy report.** Anyone nearby can read this subset. The bulb omits panic text, paths and
+other arbitrary data. Format the three lines exactly as in the
+[fixtures](../crates/bulb-testkit/fixtures/e77feae/diagnostics.json), using lowercase hex,
+`none` for a missing build ID, and just `CRASH pc` for zero frames. This lets
+`bulb-fw-test crash <build-directory> --log <file>` symbolize the addresses with the matching ELF.
+
+For iOS and Web tests, use those fixtures, repeat a read after toggling only bit 0, then
+change just the event ID. Only the latter should show a new crash. Also test two bulbs with
+the same name, an absent characteristic, a truncated frame, and a packet with extra bytes.
+The Rust codec lives in [diagnostics.rs](../crates/bulb-core/src/diagnostics.rs).
+
+```sh
+bulb --transport ble --device <id> crash
+bulb --transport ble --device <id> --json crash --since <previous-token>
+```
+
+The CLI leaves token storage to the caller. JSON has `recovery`, `new`, `token` and `record`.
+With no record the last two are null and `new` is false. Without `--since`, any record is new.
+
 ### Firmware updates
 
-The Update characteristic takes a new firmware image from the bulb's owner. It is the last one in
-the service, so apps that don't know it are not affected. The messages are in
+The Update characteristic takes a new firmware image from the bulb's owner. Its handle stays the same when new characteristics are appended. The messages are in
 [`bulb_core::update`](../crates/bulb-core/src/update.rs), and
 [`bulb_client::update`](../crates/bulb-client/src/update.rs) sends them.
 

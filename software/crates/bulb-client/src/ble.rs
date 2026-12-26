@@ -340,6 +340,29 @@ impl BtleplugTransport {
         disconnect_peripheral(&self.peripheral).await
     }
 
+    /// A missing characteristic is normal on firmware predating diagnostics.
+    pub async fn diagnostics(
+        &self,
+    ) -> Result<Option<bulb_core::diagnostics::Diagnostics>, BulbError> {
+        use bulb_core::diagnostics::{Diagnostics, CHAR_DIAGNOSTICS_UUID};
+        let uuid = parse_uuid(CHAR_DIAGNOSTICS_UUID)?;
+        let Some(ch) = self
+            .peripheral
+            .characteristics()
+            .into_iter()
+            .find(|c| c.uuid == uuid)
+        else {
+            return Ok(None);
+        };
+        let bytes = tokio::time::timeout(BLE_REPLY_TIMEOUT, self.peripheral.read(&ch))
+            .await
+            .map_err(|_| BulbError::Ble("diagnostics read timed out".into()))?
+            .map_err(|e| BulbError::Ble(format!("diagnostics read failed: {e}")))?;
+        Diagnostics::decode(&bytes)
+            .map(Some)
+            .ok_or_else(|| BulbError::Ble("invalid or unsupported diagnostics".into()))
+    }
+
     fn update_char(&self) -> Result<&Characteristic, BulbError> {
         self.update_char.as_ref().ok_or_else(|| {
             BulbError::Ble(

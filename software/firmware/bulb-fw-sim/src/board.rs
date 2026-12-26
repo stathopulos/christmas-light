@@ -6,7 +6,7 @@ use bulb_core::{
     DeviceTelemetry, ProtocolError, Rgbw, LED_COUNT, MAX_PACKET_LEN,
 };
 use bulb_fw_core::{
-    execute_console_line, FirmwareApp, FixedResponse, ResetReason, StepOutcome,
+    execute_console_line, CrashRecord, FirmwareApp, FixedResponse, ResetReason, StepOutcome,
     CONSOLE_RESPONSE_BYTES,
 };
 
@@ -107,6 +107,26 @@ impl VirtualBoard {
         self.app.set_ble_connection_state(false, false);
     }
 
+    /// Model the chip's crash handler and first boot, without the physical restart delay.
+    pub fn crash(mut self, mut record: CrashRecord) -> Self {
+        let previous = if matches!(
+            self.app.reset_reason(),
+            ResetReason::Crash | ResetReason::Watchdog
+        ) {
+            self.app.hal().rtc_crash.map_or(0, |c| c.in_a_row)
+        } else {
+            0
+        };
+        record.follow(previous, record.uptime_ms);
+        record.reported = false;
+        self.app.hal_mut().rtc_crash = Some(record);
+        self.reboot(if record.kind == bulb_fw_core::CrashKind::Hang {
+            ResetReason::Watchdog
+        } else {
+            ResetReason::Crash
+        })
+    }
+
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
     pub fn reboot(self, reason: ResetReason) -> Self {
         self.reboot_for(reason, 0)
@@ -130,11 +150,21 @@ impl VirtualBoard {
         } else {
             None
         };
-        let rtc_crash = self
-            .app
-            .hal()
-            .rtc_crash
-            .filter(|_| reason != ResetReason::PowerOn);
+        // A bare watchdog reset has no new trace. Never present a previous
+        // boot's already reported RTC record as the cause of this reset.
+        let rtc_crash = match reason {
+            ResetReason::PowerOn => None,
+            ResetReason::Crash | ResetReason::Watchdog => self
+                .app
+                .hal()
+                .rtc_crash
+                .filter(|r| !r.reported)
+                .map(|mut r| {
+                    r.reported = true;
+                    r
+                }),
+            _ => self.app.hal().rtc_crash,
+        };
         let now = self.now_ms;
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
