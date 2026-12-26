@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,10 +29,31 @@ struct HubEntry {
     bulb: VirtualBulb,
 }
 
+/// Events delivered in a single total order across all WebSocket connections so a direct tagged
+/// reply can never overtake an earlier broadcast (or vice versa).
+#[derive(Clone)]
+enum HubEvent {
+    StateChange {
+        /// `(conn_id, req_id)` that initiated a `gatt_write`, so only that client gets `req_id`
+        /// tagged on its state notification while every other client gets an untagged broadcast.
+        origin: Option<(u64, u64)>,
+        device_id: String,
+        state_hex: Option<String>,
+        telemetry_hex: Option<String>,
+        devices: Vec<WsDeviceSnapshot>,
+    },
+    Broadcast(String),
+    Direct {
+        conn_id: u64,
+        messages: Vec<String>,
+    },
+}
+
 /// Shared state across all HTTP and WebSocket connections in `sim-server`.
 pub struct SimHub {
     bulbs: RwLock<Vec<HubEntry>>,
-    broadcast_tx: broadcast::Sender<String>,
+    broadcast_tx: broadcast::Sender<HubEvent>,
+    next_conn_id: AtomicU64,
 }
 
 impl SimHub {
@@ -48,7 +70,7 @@ impl SimHub {
             params: BuiltinPattern::Fire.default_params(),
         });
 
-        let (broadcast_tx, _) = broadcast::channel(256);
+        let (broadcast_tx, _) = broadcast::channel(512);
         Arc::new(Self {
             bulbs: RwLock::new(vec![
                 HubEntry {
@@ -61,6 +83,7 @@ impl SimHub {
                 },
             ]),
             broadcast_tx,
+            next_conn_id: AtomicU64::new(1),
         })
     }
 
@@ -81,42 +104,40 @@ impl SimHub {
 
     fn broadcast_msg(&self, msg: &WsServerMessage) {
         if let Ok(json) = serde_json::to_string(msg) {
-            let _ = self.broadcast_tx.send(json);
+            let _ = self.broadcast_tx.send(HubEvent::Broadcast(json));
         }
     }
 
-    async fn broadcast_device_update(&self, device_id: &str) {
-        let (state_hex, telemetry_hex, devices) = {
-            let guard = self.bulbs.read().await;
-            let devices: Vec<WsDeviceSnapshot> = guard
-                .iter()
-                .map(|e| WsDeviceSnapshot::from_virtual_bulb(e.id.clone(), &e.bulb))
-                .collect();
-            let target = devices.iter().find(|d| d.id == device_id);
-            (
-                target.and_then(|d| d.state_hex.clone()),
-                target.and_then(|d| d.telemetry_hex.clone()),
-                devices,
-            )
-        };
+    fn send_direct(&self, conn_id: u64, replies: Vec<WsServerMessage>) {
+        let messages: Vec<String> = replies
+            .iter()
+            .filter_map(|m| serde_json::to_string(m).ok())
+            .collect();
+        if !messages.is_empty() {
+            let _ = self
+                .broadcast_tx
+                .send(HubEvent::Direct { conn_id, messages });
+        }
+    }
 
-        if let Some(hex) = state_hex {
-            self.broadcast_msg(&WsServerMessage::GattNotify {
-                device_id: device_id.to_string(),
-                characteristic: "state".to_string(),
-                hex,
-                req_id: None,
-            });
-        }
-        if let Some(hex) = telemetry_hex {
-            self.broadcast_msg(&WsServerMessage::GattNotify {
-                device_id: device_id.to_string(),
-                characteristic: "telemetry".to_string(),
-                hex,
-                req_id: None,
-            });
-        }
-        self.broadcast_msg(&WsServerMessage::Devices { devices });
+    fn broadcast_state_change_locked(
+        &self,
+        entries: &[HubEntry],
+        device_id: &str,
+        origin: Option<(u64, u64)>,
+    ) {
+        let devices: Vec<WsDeviceSnapshot> = entries
+            .iter()
+            .map(|e| WsDeviceSnapshot::from_virtual_bulb(e.id.clone(), &e.bulb))
+            .collect();
+        let target = devices.iter().find(|d| d.id == device_id);
+        let _ = self.broadcast_tx.send(HubEvent::StateChange {
+            origin,
+            device_id: device_id.to_string(),
+            state_hex: target.and_then(|d| d.state_hex.clone()),
+            telemetry_hex: target.and_then(|d| d.telemetry_hex.clone()),
+            devices,
+        });
     }
 }
 
@@ -181,7 +202,7 @@ pub fn spawn_ticker(hub: Arc<SimHub>) -> tokio::task::JoinHandle<()> {
             interval.tick().await;
             tick_count = tick_count.wrapping_add(1);
 
-            let (changed_states, all_telemetry, devices_snapshot) = {
+            {
                 let mut guard = hub.bulbs.write().await;
                 let mut changed_states = Vec::new();
                 for entry in guard.iter_mut() {
@@ -221,27 +242,25 @@ pub fn spawn_ticker(hub: Arc<SimHub>) -> tokio::task::JoinHandle<()> {
                     None
                 };
 
-                (changed_states, all_telemetry, devices_snapshot)
-            };
-
-            for (device_id, hex) in changed_states {
-                hub.broadcast_msg(&WsServerMessage::GattNotify {
-                    device_id,
-                    characteristic: "state".to_string(),
-                    hex,
-                    req_id: None,
-                });
-            }
-            for (device_id, hex) in all_telemetry {
-                hub.broadcast_msg(&WsServerMessage::GattNotify {
-                    device_id,
-                    characteristic: "telemetry".to_string(),
-                    hex,
-                    req_id: None,
-                });
-            }
-            if let Some(devices) = devices_snapshot {
-                hub.broadcast_msg(&WsServerMessage::Devices { devices });
+                for (device_id, hex) in changed_states {
+                    hub.broadcast_msg(&WsServerMessage::GattNotify {
+                        device_id,
+                        characteristic: "state".to_string(),
+                        hex,
+                        req_id: None,
+                    });
+                }
+                for (device_id, hex) in all_telemetry {
+                    hub.broadcast_msg(&WsServerMessage::GattNotify {
+                        device_id,
+                        characteristic: "telemetry".to_string(),
+                        hex,
+                        req_id: None,
+                    });
+                }
+                if let Some(devices) = devices_snapshot {
+                    hub.broadcast_msg(&WsServerMessage::Devices { devices });
+                }
             }
         }
     })
@@ -363,9 +382,13 @@ async fn http_cmd(
         match find_entry_index(&guard, selector) {
             Some(idx) => {
                 let id = guard[idx].id.clone();
-                execute_text_on_sim_ext(&mut guard[idx].bulb, &cmd_line)
-                    .map(|res| (id, res))
-                    .map_err(|err| (StatusCode::BAD_REQUEST, err))
+                match execute_text_on_sim_ext(&mut guard[idx].bulb, &cmd_line) {
+                    Ok(res) => {
+                        hub.broadcast_state_change_locked(&guard, &id, None);
+                        Ok(res)
+                    }
+                    Err(err) => Err((StatusCode::BAD_REQUEST, err)),
+                }
             }
             None => Err((
                 StatusCode::NOT_FOUND,
@@ -375,10 +398,7 @@ async fn http_cmd(
     };
 
     match exec_out {
-        Ok((device_id, result)) => {
-            hub.broadcast_device_update(&device_id).await;
-            (StatusCode::OK, Json(serde_json::to_value(result).unwrap()))
-        }
+        Ok(result) => (StatusCode::OK, Json(serde_json::to_value(result).unwrap())),
         Err((status, err)) => (status, Json(json!({ "ok": false, "error": err }))),
     }
 }
@@ -389,10 +409,18 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(hub): State<Arc<SimHub>>) -> imp
 
 async fn handle_ws(socket: WebSocket, hub: Arc<SimHub>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut rx = hub.broadcast_tx.subscribe();
+    let conn_id = hub.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let (mut rx, initial_devices) = {
+        let guard = hub.bulbs.read().await;
+        let rx = hub.broadcast_tx.subscribe();
+        let devices = guard
+            .iter()
+            .map(|e| WsDeviceSnapshot::from_virtual_bulb(e.id.clone(), &e.bulb))
+            .collect::<Vec<_>>();
+        (rx, devices)
+    };
 
     // Send initial `devices` snapshot and initial `gatt_notify` for `sim-1`.
-    let initial_devices = hub.snapshots().await;
     if let Ok(json) = serde_json::to_string(&WsServerMessage::Devices {
         devices: initial_devices.clone(),
     }) {
@@ -425,28 +453,26 @@ async fn handle_ws(socket: WebSocket, hub: Arc<SimHub>) {
 
     loop {
         tokio::select! {
+            biased;
             broadcast_res = rx.recv() => {
                 match broadcast_res {
-                    Ok(json) => {
-                        if sender.send(Message::Text(json.into())).await.is_err() {
+                    Ok(event) => {
+                        if !deliver_hub_event(&mut sender, conn_id, event).await {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Direct tagged replies share this channel, so disconnect lagged clients
+                        // instead of silently dropping acknowledgements.
+                        break;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             maybe_msg = receiver.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
-                        let replies = process_ws_client_text(&hub, text.as_str()).await;
-                        for reply in replies {
-                            if let Ok(json) = serde_json::to_string(&reply) {
-                                if sender.send(Message::Text(json.into())).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
+                        process_ws_client_text(&hub, conn_id, text.as_str()).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if sender.send(Message::Pong(payload)).await.is_err() {
@@ -461,28 +487,99 @@ async fn handle_ws(socket: WebSocket, hub: Arc<SimHub>) {
     }
 }
 
-async fn process_ws_client_text(hub: &Arc<SimHub>, raw: &str) -> Vec<WsServerMessage> {
+async fn deliver_hub_event(
+    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+    conn_id: u64,
+    event: HubEvent,
+) -> bool {
+    match event {
+        HubEvent::Broadcast(json) => sender.send(Message::Text(json.into())).await.is_ok(),
+        HubEvent::Direct {
+            conn_id: target,
+            messages,
+        } => {
+            if target != conn_id {
+                return true;
+            }
+            for json in messages {
+                if sender.send(Message::Text(json.into())).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+        HubEvent::StateChange {
+            origin,
+            device_id,
+            state_hex,
+            telemetry_hex,
+            devices,
+        } => {
+            let req_id = origin.and_then(|(c, rid)| (c == conn_id).then_some(rid));
+            if let Some(hex) = state_hex {
+                if let Ok(json) = serde_json::to_string(&WsServerMessage::GattNotify {
+                    device_id: device_id.clone(),
+                    characteristic: "state".to_string(),
+                    hex,
+                    req_id,
+                }) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            if let Some(hex) = telemetry_hex {
+                if let Ok(json) = serde_json::to_string(&WsServerMessage::GattNotify {
+                    device_id,
+                    characteristic: "telemetry".to_string(),
+                    hex,
+                    req_id: None,
+                }) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            if let Ok(json) = serde_json::to_string(&WsServerMessage::Devices { devices }) {
+                if sender.send(Message::Text(json.into())).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+async fn process_ws_client_text(hub: &Arc<SimHub>, conn_id: u64, raw: &str) {
     let msg: WsClientMessage = match serde_json::from_str(raw) {
         Ok(m) => m,
         Err(e) => {
-            return vec![WsServerMessage::Error {
-                device_id: None,
-                message: format!("invalid client message: {e}"),
-                req_id: None,
-            }];
+            hub.send_direct(
+                conn_id,
+                vec![WsServerMessage::Error {
+                    device_id: None,
+                    message: format!("invalid client message: {e}"),
+                    req_id: None,
+                }],
+            );
+            return;
         }
     };
 
     match msg {
-        WsClientMessage::Ping => vec![WsServerMessage::Pong],
+        WsClientMessage::Ping => hub.send_direct(conn_id, vec![WsServerMessage::Pong]),
         WsClientMessage::Select { device_id, req_id } => {
             let guard = hub.bulbs.read().await;
             let Some(idx) = find_entry_index(&guard, Some(&device_id)) else {
-                return vec![WsServerMessage::Error {
-                    device_id: Some(device_id.clone()),
-                    message: format!("device '{device_id}' not found"),
-                    req_id,
-                }];
+                hub.send_direct(
+                    conn_id,
+                    vec![WsServerMessage::Error {
+                        device_id: Some(device_id.clone()),
+                        message: format!("device '{device_id}' not found"),
+                        req_id,
+                    }],
+                );
+                return;
             };
             let entry = &guard[idx];
             let mut out = Vec::new();
@@ -502,7 +599,7 @@ async fn process_ws_client_text(hub: &Arc<SimHub>, raw: &str) -> Vec<WsServerMes
                     req_id,
                 });
             }
-            out
+            hub.send_direct(conn_id, out);
         }
         WsClientMessage::GattRead {
             device_id,
@@ -511,14 +608,18 @@ async fn process_ws_client_text(hub: &Arc<SimHub>, raw: &str) -> Vec<WsServerMes
         } => {
             let guard = hub.bulbs.read().await;
             let Some(idx) = find_entry_index(&guard, Some(&device_id)) else {
-                return vec![WsServerMessage::Error {
-                    device_id: Some(device_id.clone()),
-                    message: format!("device '{device_id}' not found"),
-                    req_id,
-                }];
+                hub.send_direct(
+                    conn_id,
+                    vec![WsServerMessage::Error {
+                        device_id: Some(device_id.clone()),
+                        message: format!("device '{device_id}' not found"),
+                        req_id,
+                    }],
+                );
+                return;
             };
             let entry = &guard[idx];
-            match read_char_hex(&entry.bulb, &characteristic) {
+            let replies = match read_char_hex(&entry.bulb, &characteristic) {
                 Ok(hex) => vec![WsServerMessage::GattNotify {
                     device_id: entry.id.clone(),
                     characteristic,
@@ -530,7 +631,8 @@ async fn process_ws_client_text(hub: &Arc<SimHub>, raw: &str) -> Vec<WsServerMes
                     message,
                     req_id,
                 }],
-            }
+            };
+            hub.send_direct(conn_id, replies);
         }
         WsClientMessage::GattWrite {
             device_id,
@@ -540,75 +642,211 @@ async fn process_ws_client_text(hub: &Arc<SimHub>, raw: &str) -> Vec<WsServerMes
             let payload = match decode_hex(&hex) {
                 Ok(b) => b,
                 Err(e) => {
-                    return vec![WsServerMessage::Error {
-                        device_id: Some(device_id),
-                        message: e.to_string(),
-                        req_id,
-                    }];
+                    hub.send_direct(
+                        conn_id,
+                        vec![WsServerMessage::Error {
+                            device_id: Some(device_id),
+                            message: e.to_string(),
+                            req_id,
+                        }],
+                    );
+                    return;
                 }
             };
 
-            let (resolved_id, state_hex) = {
-                let mut guard = hub.bulbs.write().await;
-                let Some(idx) = find_entry_index(&guard, Some(&device_id)) else {
-                    return vec![WsServerMessage::Error {
+            let mut guard = hub.bulbs.write().await;
+            let Some(idx) = find_entry_index(&guard, Some(&device_id)) else {
+                hub.send_direct(
+                    conn_id,
+                    vec![WsServerMessage::Error {
                         device_id: Some(device_id.clone()),
                         message: format!("device '{device_id}' not found"),
                         req_id,
-                    }];
-                };
-                if let Err(e) = guard[idx].bulb.handle_gatt_write(&payload) {
-                    return vec![WsServerMessage::Error {
+                    }],
+                );
+                return;
+            };
+            if let Err(e) = guard[idx].bulb.handle_gatt_write(&payload) {
+                hub.send_direct(
+                    conn_id,
+                    vec![WsServerMessage::Error {
                         device_id: Some(guard[idx].id.clone()),
                         message: format!("protocol error: {e}"),
                         req_id,
-                    }];
-                }
-                let id = guard[idx].id.clone();
-                let s_hex = read_char_hex(&guard[idx].bulb, "state").ok();
-                (id, s_hex)
-            };
-
-            hub.broadcast_device_update(&resolved_id).await;
-            if let (Some(rid), Some(hex)) = (req_id, state_hex) {
-                vec![WsServerMessage::GattNotify {
-                    device_id: resolved_id,
-                    characteristic: "state".to_string(),
-                    hex,
-                    req_id: Some(rid),
-                }]
-            } else {
-                Vec::new()
+                    }],
+                );
+                return;
             }
+            let id = guard[idx].id.clone();
+            hub.broadcast_state_change_locked(&guard, &id, req_id.map(|rid| (conn_id, rid)));
         }
         WsClientMessage::TextCmd { device_id, line } => {
-            let exec_res = {
-                let mut guard = hub.bulbs.write().await;
-                let Some(idx) = find_entry_index(&guard, Some(&device_id)) else {
-                    return vec![WsServerMessage::Error {
+            let mut guard = hub.bulbs.write().await;
+            let Some(idx) = find_entry_index(&guard, Some(&device_id)) else {
+                hub.send_direct(
+                    conn_id,
+                    vec![WsServerMessage::Error {
                         device_id: Some(device_id.clone()),
                         message: format!("device '{device_id}' not found"),
                         req_id: None,
-                    }];
-                };
-                let id = guard[idx].id.clone();
-                execute_text_on_sim_ext(&mut guard[idx].bulb, &line).map(|res| (id, res))
+                    }],
+                );
+                return;
             };
-
-            match exec_res {
-                Ok((id, result)) => {
-                    hub.broadcast_device_update(&id).await;
-                    vec![WsServerMessage::TextResult {
-                        device_id: id,
-                        result,
-                    }]
+            let id = guard[idx].id.clone();
+            match execute_text_on_sim_ext(&mut guard[idx].bulb, &line) {
+                Ok(result) => {
+                    hub.broadcast_state_change_locked(&guard, &id, None);
+                    hub.send_direct(
+                        conn_id,
+                        vec![WsServerMessage::TextResult {
+                            device_id: id,
+                            result,
+                        }],
+                    );
                 }
-                Err(message) => vec![WsServerMessage::Error {
-                    device_id: Some(device_id),
-                    message,
-                    req_id: None,
-                }],
+                Err(message) => {
+                    hub.send_direct(
+                        conn_id,
+                        vec![WsServerMessage::Error {
+                            device_id: Some(device_id),
+                            message,
+                            req_id: None,
+                        }],
+                    );
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bulb_core::{decode_state, encode_command};
+    use tokio_tungstenite::tungstenite::Message as ClientMsg;
+
+    #[tokio::test]
+    async fn rapid_gatt_writes_never_deliver_older_broadcast_after_newer_reply() {
+        let hub = SimHub::new_default();
+        let app = build_router(hub);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+
+        // Drain initial devices + state + telemetry snapshot messages.
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+
+        let write_hex = |brightness: u8| {
+            let mut buf = [0u8; MAX_PACKET_LEN];
+            let n = encode_command(&Command::SetBrightness { brightness }, &mut buf).unwrap();
+            encode_hex(&buf[..n])
+        };
+
+        // Fire two rapid writes back-to-back before reading any replies.
+        for (req_id, brightness) in [(1u64, 50u8), (2u64, 100u8)] {
+            let msg = serde_json::to_string(&WsClientMessage::GattWrite {
+                device_id: "sim-1".to_string(),
+                hex: write_hex(brightness),
+                req_id: Some(req_id),
+            })
+            .unwrap();
+            ws.send(ClientMsg::Text(msg.into())).await.unwrap();
+        }
+
+        let mut seen_req2 = false;
+        let mut saw_brightness_after_req2 = Vec::new();
+        while let Ok(Some(Ok(ClientMsg::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        {
+            let parsed: WsServerMessage = serde_json::from_str(text.as_str()).unwrap();
+            match parsed {
+                WsServerMessage::GattNotify {
+                    device_id,
+                    characteristic,
+                    hex,
+                    req_id,
+                } if device_id == "sim-1" && characteristic == "state" => {
+                    let b = decode_state(&decode_hex(&hex).unwrap()).unwrap().brightness;
+                    if seen_req2 {
+                        saw_brightness_after_req2.push(b);
+                    }
+                    if req_id == Some(2) {
+                        assert_eq!(b, 100);
+                        seen_req2 = true;
+                    }
+                }
+                WsServerMessage::Devices { devices } => {
+                    if let Some(d) = devices.iter().find(|d| d.id == "sim-1") {
+                        if seen_req2 {
+                            saw_brightness_after_req2.push(d.state.brightness);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(seen_req2, "expected tagged reply for second write");
+        assert!(
+            saw_brightness_after_req2.iter().all(|&b| b == 100),
+            "older brightness broadcast arrived after req_id=2: {saw_brightness_after_req2:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lagged_ws_client_is_disconnected_instead_of_dropping_replies() {
+        let hub = SimHub::new_default();
+        let app = build_router(Arc::clone(&hub));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        // Wait for initial snapshot so the server task is subscribed and in its select loop.
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Overflow the 512-entry broadcast channel without reading from `ws`.
+        for _ in 0..600 {
+            hub.broadcast_msg(&WsServerMessage::Pong);
+        }
+
+        // Drain whatever buffered frames were already written before the server noticed lag, then
+        // confirm the connection closes rather than silently skipping messages.
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
+                Ok(None) | Ok(Some(Ok(ClientMsg::Close(_)))) | Ok(Some(Err(_))) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Some(Ok(_))) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(closed, "lagged WebSocket client should be disconnected");
+        server.abort();
     }
 }

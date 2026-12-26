@@ -266,3 +266,42 @@ fn capture() {
         [sleeping, low_battery, clock].map(|state| entry(None, &state.encode(), &asleep(&state)));
     save("sleep.json", &[("retained", retained.to_vec())]);
 }
+
+#[path = "formats/crash.rs"]
+mod crash;
+#[path = "formats/retained.rs"]
+mod retained;
+
+#[test]
+fn crash_trailer_is_optional_and_independently_checked() {
+    use bulb_core::text_cmd::bytes_to_hex;
+
+    for mut case in cases("crash.json", "sectors") {
+        let app = crash::boot(&case.bytes);
+        let id = app.diagnostics().crash.unwrap().event_id;
+        let expected = case.value["event_id"]
+            .as_str()
+            .unwrap_or("0000000000000000");
+        assert_eq!(bytes_to_hex(&id), expected, "{}", case.name);
+
+        // The reader before event IDs consumes exactly this prefix.
+        let written = crash::saved_sector(*app.last_crash().unwrap());
+        assert_eq!(&written[..296], &case.bytes[..296], "{}", case.name);
+        assert_eq!(
+            &written[304..308],
+            &bulb_fw_core::crc32(&written[296..304]).to_le_bytes()
+        );
+
+        case.bytes[296] ^= 1;
+        let damaged = crash::boot(&case.bytes);
+        assert_eq!(damaged.last_crash(), app.last_crash());
+        assert_eq!(damaged.diagnostics().crash.unwrap().event_id, [0; 8]);
+
+        case.bytes[8] ^= 1;
+        assert!(
+            crash::boot(&case.bytes).last_crash().is_none(),
+            "{}",
+            case.name
+        );
+    }
+}

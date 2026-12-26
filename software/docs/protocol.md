@@ -59,6 +59,19 @@ themselves. With the default of 23 bytes, a notification carries only the first 
 bytes of a value, and the client has to read the rest. Commands over 20 bytes
 can't be sent, because the bulb doesn't support queued writes.
 
+### Discovering new features
+
+The standard Generic Attribute service (`0x1801`) exposes Service Changed (`0x2A05`, Indicate).
+The table remains fixed during a connection. An update restarts the bulb and all clients are
+unbonded, so a subscription ends with the connection. Clients should rediscover on reconnect,
+as described in [Bluetooth Core, GATT §§2.5.2 and 7.1](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/generic-attribute-profile--gatt-.html).
+Do not depend on an indication being sent for a change that occurred while disconnected.
+
+Some clients cached the older table without Service Changed. The first USB install with two
+app slots sets one previously unused bit of the static random address, so those clients get
+a fresh discovery. The address remains stable after that. Keep existing characteristic handles
+stable and append new bulb characteristics after Update.
+
 ### Command Opcodes
 
 | Opcode | Name | Body |
