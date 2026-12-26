@@ -1375,8 +1375,10 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                     GattEvent::Other(other) => {
                         let incoming = other.payload().incoming();
                         let is_command = matches!(incoming, AttClient::Command(_));
+                        // The host rejects handle zero. Don't replace an in-progress read
+                        // with a new snapshot for a request that will get no data.
                         if let AttClient::Request(AttReq::ReadByType {
-                            start,
+                            start: start @ 1..,
                             end,
                             attribute_type,
                         }) = incoming
