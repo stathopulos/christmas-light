@@ -5,6 +5,7 @@ Bulbs, apps and saved data are not updated together. Each directory here holds w
 | File | What it is | Read by |
 | --- | --- | --- |
 | `bluetooth.json` | Every command, state, telemetry and frame packet, and the Bluetooth IDs | `bulb-core`, iPhone app |
+| `diagnostics.json` | Optional Bluetooth crash and recovery characteristic and copyable report | `bulb-core` |
 | `flash.json` | The bulb's settings partition after a save | Firmware |
 | `sleep.json` | What the bulb keeps in RTC memory during deep sleep | Firmware |
 | `hub.json` | Messages between `bulb sim-server` and each app | `bulb-client` (hub and CLI), web app, iPhone app |
@@ -50,6 +51,7 @@ Sometimes the old data isn't worth supporting. Then make sure it is refused and 
 
 | Directory | Contains |
 | --- | --- |
+| `e77feae` | First Bluetooth diagnostics packets, captured separately with `capture_diagnostics`. |
 | `901da6e` | The first fixtures. None of these formats had changed since they were introduced, apart from the fuel gauge data that #18 added to `flash.json` and `sleep.json`. |
 
 The messages in its `hub.json` were recorded between the real hub and the CLI, `ble_bridge.js` and the iPhone app's `WsSimTransport`. Its `state-file.json` was saved by the CLI, with only the line breaks changed.

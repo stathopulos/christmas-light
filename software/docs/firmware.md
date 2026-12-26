@@ -104,7 +104,13 @@ When the firmware crashes, it saves what happened, turns the LED power off and r
 
 Each record also has the time since the start, the number of crashes in a row and the build ID, which is the SHA-256 of `firmware.elf`.
 
-To read it, connect the bulb over USB-C and pass the directory with the `firmware.elf` it was running. The tool prints the functions and lines that led to the crash, and refuses any other build.
+Read the [public report](protocol.md#crash-and-recovery) without a cable using
+`bulb --transport ble --device <id> crash`. Save the output to a file to use with `--log`.
+Panic messages can contain private data and stay on the USB console. The optional eight-byte
+event ID and its CRC follow the original record in the same sector. Older firmware can still
+read the record and leaves that trailer erased when it writes a new one.
+
+For the full report, connect the bulb over USB-C and pass the directory with the `firmware.elf` it was running. The tool prints the functions and lines that led to the crash, and refuses any other build.
 
 ```sh
 nix run .#fw-test -- crash result
@@ -114,10 +120,12 @@ Or send `hw crash` on the [serial console](#flashing-and-serial-console), save t
 
 - **Where it is kept:** the crash itself only writes to RTC memory, which survives a reset. The next start copies the record to the third sector of `bulb_cfg`. People take the batteries out or press `SW2` before they look for a cable, and both clear RTC memory. A factory reset keeps the record.
 - **Repeated crashes:** the first two restart at once. If they keep coming within a minute of starting, the bulb waits 10 seconds before the next try, then twice as long each time, up to 10 minutes. It looks dead meanwhile: the LEDs are off, and neither Bluetooth nor the console answers. Press and release `SW1` to start it now. `SW2` or removing all power also resets the count.
-- **A setting that crashes the bulb:** it is saved, so it survives a restart, and also new firmware from the web installer or `flash-and-test`. If the bulb runs for 8 seconds, hold `SW1` that long for a factory reset. Otherwise connect USB-C and erase the settings with `espflash erase-region 0x3F0000 0x2000`. This keeps the crash record.
+- **Temporary recovery.** From the third quick crash onward the bulb starts after the wait with factory defaults, including the default Bluetooth name and presets. It skips the settings scan and the retained clock. Changes during this boot work in memory only. Even a long run, a preset save, clearing the crash, or a restart for an update leaves the settings sectors alone. USB flash save and verify report `NotInitialized` and self-check reports `storage_ok=false` because the scan was skipped.
+- **Retry saved settings.** Press `SW2` or cycle power. Any ordinary restart, including a deep sleep wake or an update, tries the original settings again. A historical crash alone never starts recovery. The owner key and firmware rollback still work, so you can install a fix before retrying.
+- **Discard saved settings.** After the wait, hold `SW1` for eight seconds for a factory reset. This also releases ownership. To keep the owner, use USB `hw flash erase` then `reboot`. Successful erase ends recovery and enables saves again. Neither action clears the crash report.
 - **Hangs:** if the processor was idle, something never woke the main loop, and the record cannot tell what. If interrupts were off, the watchdog resets the chip a second later and only the kind and an approximate time are left.
 - **ROM code:** functions in the chip's ROM, such as `memcpy`, have no names, so look at the function below them, which called them. If one ROM function calls another, the caller of the first is missing.
-- **After the restart:** the light is on or off as before, and the [clock and schedule](#clock-and-daily-schedule) go on.
+- **Outside recovery:** the light is on or off as before, and the [clock and schedule](#clock-and-daily-schedule) go on.
 - **Not recorded:** a crash while flash is being written looks like a hang without a backtrace, because the code that saves records is in flash itself.
 
 `hw info` reports `reset=crash` after a panic or an exception, and `reset=watchdog` after a hang. `diag selfcheck` has the kind in `last_crash`, which does not fail the check.
