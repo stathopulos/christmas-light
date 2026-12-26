@@ -344,9 +344,20 @@
       click("swatch-3");
       click("btn-power");
       drop();
-      await said("Bluetooth disconnected");
+      await said("Bluetooth paused. Reconnect from the bulb list.");
       check(app().via === "Simulator", "The app should let go of the bulb");
-      await connected("Indigo");
+      check(!link, "The app reconnected without a request");
+      click("btn-device");
+      const reconnect = document.querySelector("[data-reconnect]");
+      check(reconnect?.textContent.includes("Mantel"), "The last bulb should be available to reconnect");
+      before.set("choose", () => { throw new Error("Reconnect should skip the chooser"); });
+      reconnect.click();
+      await showsBulb("Indigo");
+      await said("Connected to Mantel");
+      before.delete("choose");
+      click("btn-device");
+      check(!document.querySelector("[data-reconnect]"), "The stale reconnect action should be gone");
+      element("devices").close();
       await until(() => writes === sent + 1, "Only the clock should be sent");
     },
 

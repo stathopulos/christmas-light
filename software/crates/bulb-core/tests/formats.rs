@@ -314,6 +314,25 @@ fn capture_diagnostics() {
 }
 
 #[test]
+fn diagnostics_tokens_are_local_to_a_crash_even_on_older_records() {
+    use diagnostics::Diagnostics;
+    let mut raw = vec![0; 53];
+    raw[..4].copy_from_slice(&[1, 0, 1, 2]);
+    let token = |bytes: &[u8]| Diagnostics::decode(bytes).unwrap().token();
+    assert_eq!(token(&[1, 1, 0]), None);
+    let legacy = token(&raw).unwrap();
+    raw[1] = 1;
+    raw.extend([0xde, 0xad]);
+    assert_eq!(token(&raw).unwrap(), legacy);
+    raw[12] = 1;
+    assert_ne!(token(&raw).unwrap(), legacy);
+    raw[4..12].copy_from_slice(&[0xab; 8]);
+    assert_eq!(token(&raw).unwrap(), "abababababababab");
+    raw[5] = 0;
+    assert_eq!(token(&raw).unwrap(), "ab00abababababab");
+}
+
+#[test]
 fn diagnostics_keep_their_meaning() {
     use diagnostics::*;
     for (_, uuid) in values("diagnostics.json", "uuid") {
