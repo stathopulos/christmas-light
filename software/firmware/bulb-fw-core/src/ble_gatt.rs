@@ -56,6 +56,9 @@ const L2CAP_CHANNELS_MAX: usize = 0;
 /// How often to look for changes that a client should hear about.
 const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
+/// Release the only client slot after ten minutes without a client read or write.
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 #[gatt_server]
 struct BulbGattServer {
     bulb: BulbService,
@@ -448,7 +451,7 @@ impl HciState {
 /// outgoing HCI writes, and wakes the peripheral task whenever a matching HCI event arrives or a
 /// write completes so shutdown waits for real controller completions instead of arbitrary packets.
 struct OneByOne<'a, T> {
-    inner: T,
+    inner: &'a T,
     state: &'a HciState,
 }
 
@@ -830,7 +833,7 @@ async fn run_radio<T, H>(
 {
     let hci = HciState::new();
     let controller: ExternalController<_, 20> = ExternalController::new(OneByOne {
-        inner: connector,
+        inner: &connector,
         state: &hci,
     });
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
@@ -840,14 +843,6 @@ async fn run_radio<T, H>(
         .build();
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
-
-    let runner_fut = async {
-        loop {
-            if let Err(err) = runner.run().await {
-                log::warn!("BLE runner error: {:?}", err);
-            }
-        }
-    };
 
     let peripheral_fut = async {
         let adv_data = build_adv_data();
@@ -1030,7 +1025,55 @@ async fn run_radio<T, H>(
         }
     };
 
-    select(runner_fut, peripheral_fut).await;
+    if let Either::First(result) = select(runner.run(), peripheral_fut).await {
+        // The host no longer delivers disconnect events. End the GATT session (including
+        // any Bluetooth update) before replacing the stack, even if sleep is now due.
+        log::warn!("BLE runner stopped: {:?}", result);
+        app.lock().await.set_ble_connection_state(false, false);
+        if !matches!(
+            select(
+                reset_controller(&connector, &hci),
+                Timer::after(RADIO_RECOVERY_TIMEOUT)
+            )
+            .await,
+            Either::First(true)
+        ) {
+            log::warn!("BLE reset failed; requesting controlled restart");
+            app.lock().await.request_radio_restart();
+            core::future::pending::<()>().await;
+        }
+    }
+}
+
+/// With both host tasks stopped, use a fresh command slot to reset the live controller.
+/// Only a successful Reset completion proves advertising and all links have stopped.
+/// Never overlap a cancelled transport write or mistake an older reset for ours.
+async fn reset_controller<T: Transport>(connector: &T, hci: &HciState) -> bool
+where
+    T::Error: From<ReadHciError<Infallible>>,
+{
+    use bt_hci::cmd::{controller_baseband::Reset, SyncCmd};
+    use bt_hci::controller::Controller as _;
+
+    if hci.writes_in_flight.get() != 0 || hci.pending_cmds.borrow().contains(&HCI_OP_RESET) {
+        return false;
+    }
+    let controller: ExternalController<_, 1> = ExternalController::new(OneByOne {
+        inner: connector,
+        state: hci,
+    });
+    let drain = async {
+        let Ok(mut buf) = controller.alloc_buf() else {
+            return;
+        };
+        while controller.read(&mut buf).await.is_ok() {
+            yield_now().await;
+        }
+    };
+    matches!(
+        select(Reset::new().exec(&controller), drain).await,
+        Either::First(Ok(()))
+    ) && hci.is_quiesced()
 }
 
 /// Turn away every client that connects while another one is being served.
@@ -1307,6 +1350,8 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     let replies: Channel<NoopRawMutex, Reply<'_, P>, 1> = Channel::new();
     let notify_now: Signal<NoopRawMutex, ()> = Signal::new();
 
+    let idle_at = Cell::new(Instant::now() + CLIENT_IDLE_TIMEOUT);
+
     // Receive incoming ATT events independently from outbound reply/notification sends so a full
     // outbound queue while sending a reply never stalls Write-Without-Response bursts and incoming
     // writes never cancel or starve Telemetry/Frame notifications.
@@ -1318,6 +1363,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                 GattConnectionEvent::Disconnected { .. } => break,
                 GattConnectionEvent::Gatt { event } => match event {
                     GattEvent::Read(read_ev) => {
+                        idle_at.set(Instant::now() + CLIENT_IDLE_TIMEOUT);
                         // Refresh only the requested characteristic right before a fresh read, and
                         // never between the parts of an in-progress long read.
                         let (handle, offset) = match read_ev.payload().incoming() {
@@ -1391,6 +1437,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         }
                     }
                     GattEvent::Write(write_ev) => {
+                        idle_at.set(Instant::now() + CLIENT_IDLE_TIMEOUT);
                         let handle = write_ev.handle();
                         let is_command =
                             matches!(write_ev.payload().incoming(), AttClient::Command(_));
@@ -1461,6 +1508,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             attribute_type,
                         }) = incoming
                         {
+                            idle_at.set(Instant::now() + CLIENT_IDLE_TIMEOUT);
                             let by_type_cap = conn.raw().att_mtu().saturating_sub(4);
                             if attribute_type == Uuid::from(characteristic::DEVICE_NAME) {
                                 // Android reads the device name by its type.
@@ -1547,7 +1595,14 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
         }
     };
 
-    select(events_fut, outbound_fut).await;
+    // Keep the timeout independent of outbound backpressure. Recheck the deadline on
+    // wake so bursts of writes need neither a new timer nor a wakeup for each packet.
+    let idle_fut = async {
+        while Instant::now() < idle_at.get() {
+            Timer::at(idle_at.get()).await;
+        }
+    };
+    select3(events_fut, outbound_fut, idle_fut).await;
 }
 
 /// Push at most one dirty characteristic in round-robin order (`next_notify`), returning `true` if

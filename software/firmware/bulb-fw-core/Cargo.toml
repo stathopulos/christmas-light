@@ -10,10 +10,11 @@ default = ["alloc"]
 alloc = ["bulb-core/alloc"]
 std = ["alloc", "bulb-core/std"]
 # The Bluetooth server. The device and its host tests turn it on.
-ble = ["dep:bt-hci-transport", "dep:embassy-futures", "dep:embassy-sync", "dep:embassy-time", "dep:embedded-io", "dep:embedded-io-async", "dep:heapless", "dep:log", "dep:static_cell", "dep:trouble-host"]
+ble = ["dep:bt-hci", "dep:bt-hci-transport", "dep:embassy-futures", "dep:embassy-sync", "dep:embassy-time", "dep:embedded-io", "dep:embedded-io-async", "dep:heapless", "dep:log", "dep:static_cell", "dep:trouble-host"]
 
 [dependencies]
 bulb-core = { path = "../../crates/bulb-core", default-features = false }
+bt-hci = { version = "0.11", optional = true, default-features = false }
 bt-hci-transport = { version = "0.1", optional = true }
 ed25519-dalek = { version = "3", default-features = false }
 embassy-futures = { version = "0.1", optional = true }
