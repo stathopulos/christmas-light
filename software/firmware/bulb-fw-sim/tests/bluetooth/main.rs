@@ -497,8 +497,14 @@ fn a_long_read_is_not_a_mix_of_two_states() {
         let mut blob = client.read_more(&bulb.state, 2).await.unwrap();
         // Change the name (late bytes in the state packet) so any accidental refresh during the
         // remaining chunks would be detected.
-        sim.apply(name("Fourth name mid-blob")).await;
+        sim.apply(name("Fourth name mid-blob!")).await;
         Timer::after(SOON).await;
+        // An invalid start handle must not refresh the snapshot of the ongoing read.
+        let invalid = [&[0x08, 0, 0, 0xFF, 0xFF][..], &uuid_le].concat();
+        assert_eq!(
+            client.request(&invalid).await,
+            Err(AttError::Rejected(0x01))
+        );
         while 2 + blob.len() < expected_live.len() {
             blob.extend(client.read_more(&bulb.state, 2 + blob.len()).await.unwrap());
         }
