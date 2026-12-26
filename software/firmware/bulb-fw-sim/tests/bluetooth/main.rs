@@ -2,12 +2,14 @@
 //! it.
 
 mod client;
+mod firmware_update;
 mod radio;
 mod sim;
 
 use std::cell::Cell;
 
 use bulb_client::BulbController;
+use bulb_core::update::CHAR_UPDATE_UUID;
 use bulb_core::*;
 use bulb_fw_core::{parse_advertising_packets, uuid_be_to_le};
 use client::*;
@@ -80,6 +82,7 @@ fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
                 (CHAR_STATE_UUID, notify, true),
                 (CHAR_TELEMETRY_UUID, notify, true),
                 (CHAR_FRAME_UUID, notify, true),
+                (CHAR_UPDATE_UUID, CAN_READ | CAN_WRITE, false),
             ]
         );
     });

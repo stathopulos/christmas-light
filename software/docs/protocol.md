@@ -49,6 +49,7 @@ Power safety: default 5 V LED rail cap is `450 mA` (`< 0.5 A` matching 26–28 A
 | State | `c1050003-b01b-4c48-9a54-786d61730001` | Read, Notify | Full `BulbState` snapshot (≤ 100 B) |
 | Telemetry | `c1050004-b01b-4c48-9a54-786d61730001` | Read, Notify | 23-byte `DeviceTelemetry` |
 | Frame (debug) | `c1050005-b01b-4c48-9a54-786d61730001` | Read, Notify | 36-byte `[r,g,b,w] × 9` |
+| Update | `c1050006-b01b-4c48-9a54-786d61730001` | Read, Write | [Firmware updates](#firmware-updates) |
 
 Clients should raise the ATT MTU, as phones, computers and browsers do by
 themselves. With the default of 23 bytes, a notification carries only the first 20
@@ -75,6 +76,56 @@ can't be sent, because the bulb doesn't support queued writes.
 | `0x0E` | `SetPowerLimit` | `limit_ma: u16` (`50..720`) |
 | `0x0F` | `SetBatteryCapacity` | `capacity_mah: u16` (`500..30000`) |
 | `0x10` | `RequestState` | _(empty)_ |
+
+### Firmware updates
+
+The Update characteristic takes a new firmware image from the bulb's owner. It is the last one in
+the service, so apps that don't know it are not affected. The messages are in
+[`bulb_core::update`](../crates/bulb-core/src/update.rs), and
+[`bulb_client::update`](../crates/bulb-client/src/update.rs) sends them.
+
+| Write | Message | Body after `[ver=1:u8][op:u8]` |
+| :---: | --- | --- |
+| `0x01` | `Challenge` | _(empty)_ |
+| `0x02` | `Begin` | `image_len: u32, sha256: [u8; 32], signature: [u8; 64]` |
+| `0x03` | `Data` | `offset: u32, bytes` |
+| `0x04` | `Install` | _(empty)_ |
+| `0x05` | `Confirm` | `signature: [u8; 64]` |
+| `0x06` | `Cancel` | _(empty)_ |
+
+1. Write `Challenge` and read the status, which has a new nonce.
+2. Sign `"christmas-bulb/update/v1" + nonce + image_len + sha256` with the owner's Ed25519 key and
+   write `Begin`. The bulb checks the signature before it erases anything. A nonce works once.
+3. Write the image in order, with up to `max_data` bytes in each `Data`, in multiples of four. If a
+   write fails, read the status and go on from `received`.
+4. Write `Install`. The bulb compares what is in its flash with the signed SHA-256 and restarts
+   after half a second.
+5. Connect again once the new firmware has run for 10 seconds, write `Challenge` and read the
+   status, then sign `"christmas-bulb/confirm/v1" + nonce + image_id` with the owner's Ed25519 key
+   and write `Confirm`. Before 10 seconds have passed, the bulb answers `Busy` without consuming
+   the nonce. Without a valid confirmation, the bulb goes back to its previous firmware after 5
+   minutes or at any restart.
+
+Every write needs a response. The bulb answers a refused one with ATT error `0x13` and puts the
+reason in the status. A transfer ends when its client disconnects or stays silent for 30 seconds.
+The client needs an MTU of at least 105.
+
+Reading the characteristic returns the status. Later versions may add fields to the end.
+
+| Bytes | Field |
+| --- | --- |
+| `0` | Version, `1` |
+| `1` | Phase: `0` idle, `1` receiving, `2` restarting, `3` new firmware on trial |
+| `2` | `1` if the bulb has an owner |
+| `3` | Why the last request was refused, or `0`: `1` can't undo updates, `2` no owner, `3` bad signature, `4` low battery, `5` busy, `6` not bulb firmware, `7` out of order, `8` damaged image, `9` flash error, `10` unreadable message |
+| `4..8` | `received: u32` |
+| `8` | Last update: `0` none, `1` kept, `2` rolled back |
+| `9` | `max_data: u8` for this connection |
+| `10` | Running app slot, `0` or `1` |
+| `11..14` | Firmware version |
+| `14..16` | Reserved |
+| `16..32` | Nonce, or zeros |
+| `32..52` | First 20 bytes of the image's SHA-256 that the phase and last update are about |
 
 ## 3. Shared Text Command Interface
 

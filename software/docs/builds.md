@@ -44,6 +44,7 @@ bulb sim-server
 The hub listens on loopback. On your laptop, use
 `ssh -L 9753:127.0.0.1:9753 user@vps` and connect to `ws://127.0.0.1:9753/ws`.
 Use `nix run .#headless -- sim-server` for a temporary instance.
+`bulb update` installs new firmware on [a bulb that you own](firmware.md#updates-over-bluetooth).
 The Nix CLI packages depend on their store closures. Use the downloadable
 archives below to run outside Nix.
 
@@ -289,7 +290,7 @@ Downloads expire after 14 days.
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
 | `firmware-coverage.lcov` | Firmware job. Coverage of the firmware logic, board simulator and test tool |
 | `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
-| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
+| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, bootloader, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |
 | `bulb-apple.tar.gz` | BulbFFI XCFramework and unsigned debug app for the Apple silicon iOS Simulator |
 

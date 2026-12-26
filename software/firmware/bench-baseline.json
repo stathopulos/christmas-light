@@ -11,8 +11,8 @@
   },
   "boot": {
     "heap_bytes": 0,
-    "instructions": 828481,
-    "stack_bytes": 7540
+    "instructions": 829423,
+    "stack_bytes": 8452
   },
   "console/pattern": {
     "heap_bytes": 440,
@@ -85,8 +85,8 @@
     "stack_bytes": 456
   },
   "image": {
-    "flash_bytes": 492112,
-    "ram_bytes": 103688
+    "flash_bytes": 537792,
+    "ram_bytes": 106944
   },
   "minute/lit": {
     "heap_bytes": 0,

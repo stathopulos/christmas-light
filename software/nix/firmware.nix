@@ -63,12 +63,12 @@ let
         installPhase = ''
           mkdir -p "$out"
           cp "$CARGO_TARGET_DIR/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3" "$out/firmware.elf"
-          cp partitions.csv "$out/"
+          cp partitions.csv bootloader/bootloader.bin "$out/"
           cd "$out"
-          flags=(save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv)
+          flags=(save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv --bootloader bootloader.bin)
           espflash "''${flags[@]}" --merge firmware.elf merged.bin
           espflash "''${flags[@]}" firmware.elf app.bin
-          sha256sum firmware.elf app.bin merged.bin partitions.csv > SHA256SUMS
+          sha256sum firmware.elf app.bin merged.bin partitions.csv bootloader.bin > SHA256SUMS
         '';
       }
     );

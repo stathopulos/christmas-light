@@ -7,6 +7,7 @@
 //! - State (Read, Notify, `<= 128 B`)
 //! - Telemetry (Read, Notify, `23 B`)
 //! - Frame (Read, Notify, `36 B`)
+//! - Update (Read, Write, `<= 244 B`)
 //!
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
@@ -20,6 +21,7 @@ use bulb_core::protocol::{
     CHAR_COMMAND_UUID_BYTES, CHAR_FRAME_UUID_BYTES, CHAR_STATE_UUID_BYTES,
     CHAR_TELEMETRY_UUID_BYTES, SERVICE_UUID_BYTES,
 };
+use bulb_core::update::{CHAR_UPDATE_UUID_BYTES, MAX_UPDATE_LEN};
 use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_futures::yield_now;
@@ -37,7 +39,7 @@ use trouble_host::prelude::*;
 use crate::standby::RADIO_START_TIMEOUT_MS;
 use crate::{
     build_adv_data, build_scan_response, uuid_be_to_le, BleGattSnapshot, BoardHal, FirmwareApp,
-    StepOutcome,
+    StepOutcome, UpdateLink,
 };
 
 /// Firmware runtime shared by the core loop, BLE GATT and console.
@@ -76,6 +78,10 @@ struct BulbService {
 
     #[characteristic(uuid = uuid_be_to_le(CHAR_FRAME_UUID_BYTES), read, notify)]
     frame: Vec<u8, 36>,
+
+    // Last, so that the handles above stay the same for phones that remember them.
+    #[characteristic(uuid = uuid_be_to_le(CHAR_UPDATE_UUID_BYTES), read, write)]
+    update: Vec<u8, MAX_UPDATE_LEN>,
 }
 
 /// Bounded wait for normal controller stop/disconnect HCI completion before entering recovery.
@@ -1105,6 +1111,8 @@ fn value_handle_for_uuid(server: &BulbGattServer<'_>, uuid: Uuid) -> Option<u16>
         Some(server.bulb.telemetry.handle)
     } else if uuid == Uuid::from(uuid_be_to_le(CHAR_FRAME_UUID_BYTES)) {
         Some(server.bulb.frame.handle)
+    } else if uuid == Uuid::from(uuid_be_to_le(CHAR_UPDATE_UUID_BYTES)) {
+        Some(server.bulb.update.handle)
     } else {
         None
     }
@@ -1114,10 +1122,20 @@ async fn sync_single_attribute<H: BoardHal>(
     server: &BulbGattServer<'_>,
     device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
     handle: u16,
+    att_mtu: u16,
     app: &SharedApp<H>,
 ) -> usize {
     if handle == device_name_char.handle {
         sync_device_name(server, device_name_char, app).await
+    } else if handle == server.bulb.update.handle {
+        // An ATT write leaves three bytes less than the MTU for its value.
+        let room = usize::from(att_mtu).saturating_sub(3);
+        let status = app.lock().await.update_status(room).encode();
+        let mut uv = Vec::<u8, MAX_UPDATE_LEN>::new();
+        let _ = uv.extend_from_slice(&status);
+        let len = uv.len();
+        let _ = server.set(&server.bulb.update, &uv);
+        len
     } else if handle == server.bulb.state.handle
         || handle == server.bulb.telemetry.handle
         || handle == server.bulb.frame.handle
@@ -1137,6 +1155,7 @@ struct ReadContinuations {
     telemetry: Option<(u16, usize)>,
     frame: Option<(u16, usize)>,
     device_name: Option<(u16, usize)>,
+    update: Option<(u16, usize)>,
 }
 
 impl ReadContinuations {
@@ -1154,8 +1173,21 @@ impl ReadContinuations {
             Some(&mut self.frame)
         } else if handle == device_name_char.handle {
             Some(&mut self.device_name)
+        } else if handle == server.bulb.update.handle {
+            Some(&mut self.update)
         } else {
             None
+        }
+    }
+
+    fn clear(
+        &mut self,
+        server: &BulbGattServer<'_>,
+        device_name_char: &Characteristic<Vec<u8, MAX_NAME_LEN>>,
+        handle: u16,
+    ) {
+        if let Some(slot) = self.slot_mut(server, device_name_char, handle) {
+            *slot = None;
         }
     }
 
@@ -1270,6 +1302,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     app: &SharedApp<H>,
 ) {
     let cmd_handle = server.bulb.command.handle;
+    let update_handle = server.bulb.update.handle;
     let notified = RefCell::new(NotifiedState::new(app.lock().await.gatt_snapshot().clone()));
     let replies: Channel<NoopRawMutex, Reply<'_, P>, 1> = Channel::new();
     let notify_now: Signal<NoopRawMutex, ()> = Signal::new();
@@ -1293,10 +1326,17 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             }
                             _ => (read_ev.handle(), 0),
                         };
-                        let part_len = conn.raw().att_mtu() - 1;
+                        let att_mtu = conn.raw().att_mtu();
+                        let part_len = att_mtu - 1;
                         if offset == 0 {
-                            let len =
-                                sync_single_attribute(server, device_name_char, handle, app).await;
+                            let len = sync_single_attribute(
+                                server,
+                                device_name_char,
+                                handle,
+                                att_mtu,
+                                app,
+                            )
+                            .await;
                             notified.borrow_mut().clear_continuation(server, handle);
                             read_cont.record(server, device_name_char, handle, 0, part_len, len);
                         } else if let Some(len) =
@@ -1326,9 +1366,16 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             );
                         } else {
                             // Unmatched ReadBlob: refresh this characteristic from live state so
-                            // notifications sent with `store = false` cannot leave stale bytes.
-                            let len =
-                                sync_single_attribute(server, device_name_char, handle, app).await;
+                            // notifications sent with `store = false` or prior writes cannot leave
+                            // stale bytes.
+                            let len = sync_single_attribute(
+                                server,
+                                device_name_char,
+                                handle,
+                                att_mtu,
+                                app,
+                            )
+                            .await;
                             notified.borrow_mut().clear_continuation(server, handle);
                             read_cont.record(
                                 server,
@@ -1366,6 +1413,37 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             } else if let Ok(reply) =
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
+                                send_reply(&replies, reply, is_command).await;
+                            }
+                        } else if handle == update_handle {
+                            read_cont.clear(server, device_name_char, handle);
+                            let now_ms = Instant::now().as_millis();
+                            let message = write_ev.with_data(|_offset, raw| {
+                                Vec::<u8, MAX_UPDATE_LEN>::from_slice(raw).ok()
+                            });
+                            let reply = match message {
+                                Some(message) => {
+                                    let result = app.lock().await.handle_update(
+                                        &message,
+                                        UpdateLink::Bluetooth,
+                                        now_ms,
+                                    );
+                                    // The sender waits for the reply, which paces it to the flash.
+                                    match result {
+                                        Ok(()) => write_ev.accept(),
+                                        Err(_) => write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED),
+                                    }
+                                }
+                                None => {
+                                    let _ = app.lock().await.handle_update(
+                                        &[],
+                                        UpdateLink::Bluetooth,
+                                        now_ms,
+                                    );
+                                    write_ev.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
+                                }
+                            };
+                            if let Ok(reply) = reply {
                                 send_reply(&replies, reply, is_command).await;
                             }
                         } else if let Ok(reply) = write_ev.accept() {
@@ -1407,6 +1485,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                         server,
                                         device_name_char,
                                         handle,
+                                        conn.raw().att_mtu(),
                                         app,
                                     )
                                     .await;
