@@ -596,20 +596,30 @@ fn a_level_change_does_not_postpone_saving_settings() {
     assert_eq!(board.app.state().sleep, sleep);
 }
 
+fn enter_timed_deep_sleep(board: &mut VirtualBoard) {
+    assert!(board.console_cmd("hw sleep deep 30").0);
+    for _ in 0..100 {
+        if let Some(mode) = board.advance(20, 20).sleep_entered {
+            assert!(matches!(
+                mode,
+                bulb_fw_core::SleepMode::Deep {
+                    wake_after_ms: Some(30_000),
+                    low_battery_cutoff: false,
+                }
+            ));
+            return;
+        }
+    }
+    panic!("the bulb didn't enter timed deep sleep within two seconds");
+}
+
 #[test]
 fn firmware_keeps_the_level_through_timed_deep_sleep() {
     let mut board = lit_board(3_800);
-    let mut sleep = board.app.state().sleep;
-    sleep.wake_on_button = false;
-    board
-        .send_ble_command(&Command::SetSleepConfig { sleep })
-        .unwrap();
     let level = board.app.telemetry().battery_pct;
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
     for _ in 0..20 {
-        board.advance(8_000, 100);
+        board.advance(5_000, 100);
+        enter_timed_deep_sleep(&mut board);
         assert!(board.app.hal().rtc_retention.unwrap().battery.is_some());
         board = board.reboot(ResetReason::DeepSleepWakeTimer);
     }
@@ -622,16 +632,10 @@ fn a_finished_charge_does_not_dirty_flash_on_timer_wakes() {
     board.app.hal_mut().usb_vbus_present = true;
     board.advance(4 * 3_600_000, 100);
     assert!(board.app.fuel_gauge().charge_finished());
-    let mut sleep = board.app.state().sleep;
-    sleep.wake_on_button = false;
-    board
-        .send_ble_command(&Command::SetSleepConfig { sleep })
-        .unwrap();
-    board
-        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
-        .unwrap();
+    // A normal standby window now uses light sleep. Exercise the timed deep
+    // sleep path explicitly, so each wake must restore the retained gauge.
     for _ in 0..3 {
-        board.advance(8000, 100);
+        enter_timed_deep_sleep(&mut board);
         assert!(board.app.hal().rtc_retention.unwrap().stop_timer > 0);
         board = board.reboot(ResetReason::DeepSleepWakeTimer);
         board.advance(2000, 100);

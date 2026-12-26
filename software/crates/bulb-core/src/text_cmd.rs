@@ -287,6 +287,11 @@ pub fn format_status(state: &BulbState, t: &DeviceTelemetry) -> String {
     } else {
         "sleep=off".to_string()
     };
+    let sleep_str = if state.sleep.schedule.enabled && !t.clock_synced {
+        format!("{sleep_str} | daily schedule paused until you set the clock")
+    } else {
+        sleep_str
+    };
     let chg = if t.charging { "+" } else { "" };
     let time = match (t.charging, t.full_in_mins, t.estimated_runtime_mins) {
         (true, Some(0), _) => ", full".to_string(),

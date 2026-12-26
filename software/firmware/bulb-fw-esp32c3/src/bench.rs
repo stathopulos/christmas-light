@@ -83,6 +83,8 @@ struct BenchBoard {
     flash: BenchFlash,
     boost_enabled: bool,
     samples: u16,
+    /// Light sleep that the clock of the bench has not caught up with.
+    slept_ms: u64,
 }
 
 impl BenchBoard {
@@ -91,6 +93,7 @@ impl BenchBoard {
             flash: BenchFlash(alloc::vec![0xFF; MIN_STORAGE_BYTES]),
             boost_enabled: false,
             samples: 0,
+            slept_ms: 0,
         }
     }
 }
@@ -131,9 +134,13 @@ impl BoardHal for BenchBoard {
         ResetReason::PowerOn
     }
 
-    /// Stay awake in standby, as the board does while Bluetooth or USB holds a wake lock.
-    fn enter_sleep(&mut self, _mode: SleepMode) -> WakeEvent {
-        WakeEvent::BleOrConsole
+    /// Sleep until the wake timer ends it, as if the drivers stopped at once.
+    fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
+        let SleepMode::Light { wake_after_ms } = mode else {
+            panic!("the bench board only light-sleeps");
+        };
+        self.slept_ms += wake_after_ms.expect("a light sleep without an end");
+        WakeEvent::Timer
     }
 }
 
@@ -220,12 +227,14 @@ impl Bench {
     /// One minute of the main loop at its own pace, so work that runs more often costs more.
     fn minute(&mut self) -> Cost {
         self.settle();
+        self.app.hal_mut().slept_ms = 0;
         let mut cost = Cost::default();
         cost.measure(&mut || {
             let end = self.now_ms + 60_000;
             while self.now_ms < end {
                 self.app.step(self.now_ms);
-                self.now_ms += self.app.step_interval_ms();
+                let slept_ms = core::mem::take(&mut self.app.hal_mut().slept_ms);
+                self.now_ms += slept_ms + self.app.step_interval_ms();
             }
         });
         cost
@@ -349,8 +358,10 @@ pub fn run(out: &mut impl Write) {
     bench
         .app
         .apply_command(Command::SleepNow { fade_out_secs: 0 }, bench.now_ms);
+    let (sleeps, _) = bench.app.light_sleep_stats();
     let cost = bench.minute();
     assert!(bench.app.is_sleeping() && !bench.app.boost_enabled());
+    assert!(bench.app.light_sleep_stats().0 > sleeps);
     cost.report(out, "minute/standby");
 
     // A large frame can skip the window without writing to it, so search the whole stack once.

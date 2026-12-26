@@ -46,28 +46,74 @@ impl VirtualBoard {
     }
 
     /// Advance simulated wall time by `delta_ms` in increments of `step_ms`, running both
-    /// analog board model and `FirmwareApp::step` at every tick.
+    /// analog board model and `FirmwareApp::step` at every tick. The firmware does not run during
+    /// light sleep, which ends early only when `SW1` is pressed.
     pub fn advance(&mut self, delta_ms: u64, step_ms: u64) -> StepOutcome {
         let step_ms = step_ms.max(1);
         let mut remaining = delta_ms;
         let mut last = StepOutcome::default();
         while remaining > 0 {
-            let chunk = remaining.min(step_ms);
+            let asleep_ms = self.app.hal().light_sleep_remaining_ms();
+            let chunk = remaining.min(step_ms).min(asleep_ms.unwrap_or(step_ms));
             self.now_ms = self.now_ms.saturating_add(chunk);
             self.app.hal_mut().advance_model(chunk);
-            last = self.app.step(self.now_ms);
             remaining -= chunk;
+            if self.is_light_sleeping() {
+                continue;
+            }
+            last = self.step_now();
         }
         last
     }
 
     /// Step once without advancing time (useful right after injecting a command or pin change).
     pub fn step_now(&mut self) -> StepOutcome {
-        self.app.step(self.now_ms)
+        self.app.hal_mut().end_light_sleep();
+        let outcome = self.app.step(self.now_ms);
+        // The other tasks run once the chip is awake again.
+        if !self.is_light_sleeping() {
+            self.run_drivers();
+        }
+        outcome
+    }
+
+    /// The firmware is stopped in light sleep.
+    pub fn is_light_sleeping(&self) -> bool {
+        let hal = self.app.hal();
+        !hal.button_pressed && hal.light_sleep_remaining_ms().is_some_and(|ms| ms > 0)
+    }
+
+    /// What the radio and USB tasks of `bulb-fw-esp32c3` do after each step.
+    fn run_drivers(&mut self) {
+        let wanted = self.app.drivers_wanted();
+        self.app.hal_mut().set_drivers(wanted);
+        let stats = self.app.ble_stats();
+        let advertising = self.app.hal().radio_up() && self.app.should_ble_advertise();
+        if !stats.connected && stats.advertising != advertising {
+            self.app.set_ble_connection_state(false, advertising);
+        }
+    }
+
+    /// Connect a BLE client. Fails unless the bulb advertises, as for a real one.
+    pub fn connect_ble(&mut self) -> bool {
+        let found = !self.is_light_sleeping() && self.app.ble_stats().advertising;
+        if found {
+            self.app.set_ble_connection_state(true, false);
+        }
+        found
+    }
+
+    pub fn disconnect_ble(&mut self) {
+        self.app.set_ble_connection_state(false, false);
     }
 
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
     pub fn reboot(self, reason: ResetReason) -> Self {
+        self.reboot_for(reason, 0)
+    }
+
+    /// Like [`Self::reboot`], for a restart that takes `ms`.
+    pub fn reboot_for(self, reason: ResetReason, ms: u64) -> Self {
         let rtc_retention = if matches!(
             reason,
             ResetReason::DeepSleepWakeTimer
@@ -78,23 +124,43 @@ impl VirtualBoard {
         } else {
             None
         };
+        let rtc_crash = self
+            .app
+            .hal()
+            .rtc_crash
+            .filter(|_| reason != ResetReason::PowerOn);
         let now = self.now_ms;
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
         let flash = self.app.hal().flash_ref().clone();
+        let mut updates = self.app.hal().updates.clone();
+        updates.power_on();
         let mut hal = VirtualPcbHal::new(flash);
+        hal.updates = updates;
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
+        hal.rtc_crash = rtc_crash;
+        hal.rtc_drift_pct = self.app.hal().rtc_drift_pct;
+        hal.clock_note = self.app.hal().clock_note;
+        if matches!(reason, ResetReason::PowerOn | ResetReason::Brownout) {
+            // Resets the RTC timer and this register. The memory may still hold the note.
+            hal.clock_note.checksum = 0;
+        } else {
+            hal.rtc_ticks = self.app.hal().rtc_ticks;
+        }
+        hal.advance_rtc(ms);
         let asleep_ms = match (reason, rtc_retention) {
             (ResetReason::DeepSleepWakeTimer, Some(retained)) => retained.sleep_duration_ms,
             _ => 0,
         };
         hal.keep_power_from(self.app.hal(), asleep_ms);
-        Self::boot_with_hal(hal, now)
+        Self::boot_with_hal(hal, now + ms)
     }
 
-    /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path.
+    /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path. It ends a
+    /// light sleep, although a real bulb hears nothing then. [`Self::connect_ble`] checks that.
     pub fn send_ble_command(&mut self, cmd: &Command) -> Result<Vec<u8>, ProtocolError> {
+        self.app.hal_mut().end_light_sleep();
         let mut buf = [0u8; MAX_PACKET_LEN];
         let n = encode_command(cmd, &mut buf)?;
         self.app.handle_gatt_command(&buf[..n], self.now_ms)?;
@@ -103,6 +169,7 @@ impl VirtualBoard {
 
     /// Send raw bytes directly to `CHAR_COMMAND_UUID`.
     pub fn write_gatt_raw(&mut self, bytes: &[u8]) -> Result<Command, ProtocolError> {
+        self.app.hal_mut().end_light_sleep();
         self.app.handle_gatt_command(bytes, self.now_ms)
     }
 
@@ -123,6 +190,7 @@ impl VirtualBoard {
 
     /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
     pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
+        self.app.hal_mut().end_light_sleep();
         let mut out = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
         let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
         (ok, out.as_str().to_string())

@@ -23,22 +23,37 @@ const terminal = {
 
 // The image starts at flash address 0. Skip the data partitions between the
 // partition table and the app, and stop where the image ends, so that saved
-// settings survive.
+// settings survive. Only the boot selection has to go, or a bulb that last
+// updated over Bluetooth would keep starting that firmware from its other slot.
 async function readImage(bytes) {
   const view = new DataView(bytes.buffer);
+  const partitions = [];
   for (let at = PARTITION_TABLE; view.getUint16(at, true) === PARTITION_MAGIC; at += 32) {
-    if (view.getUint8(at + 2) !== 0) continue; // type 0 is an app
-    const app = view.getUint32(at + 4, true);
+    partitions.push({
+      kind: view.getUint16(at + 2), // type and subtype
+      address: view.getUint32(at + 4, true),
+      size: view.getUint32(at + 8, true),
+    });
+  }
+  const bootSelection = partitions.find(({ kind }) => kind === 0x0100);
+  const app = partitions.find(({ kind }) => kind >> 8 === 0)?.address;
+  if (app && bootSelection) {
     // The app ends with its own SHA-256, so a cut or padded file fails here.
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(app, -32)));
     if (!hash.every((byte, i) => byte === bytes.at(i - 32))) throw new Error("firmware.bin is damaged");
     // esp_app_desc_t follows the image and segment headers.
     const version = new TextDecoder().decode(bytes.subarray(app + 48, app + 80)).split("\0")[0];
+    // Start of the build ID, which `hw info` prints on the bulb.
+    const rawId = bytes.subarray(app + 176, app + 208);
+    const build = rawId.some(Boolean)
+      ? Array.from(rawId.subarray(0, 6), (byte) => byte.toString(16).padStart(2, "0")).join("")
+      : "";
     const files = [
       { address: 0, data: bytes.slice(0, PARTITION_TABLE + FLASH_SECTOR) },
+      { address: bootSelection.address, data: new Uint8Array(bootSelection.size).fill(0xff) },
       { address: app, data: bytes.slice(app) },
     ];
-    return { version, files };
+    return { version, build, files };
   }
   throw new Error("firmware.bin has no app partition");
 }
@@ -121,6 +136,10 @@ if (!navigator.serial) {
     if (!response.ok) throw new Error(`firmware.bin: HTTP ${response.status}`);
     const image = await readImage(new Uint8Array(await response.arrayBuffer()));
     button.textContent = `Install version ${image.version}`;
+    if (image.build) {
+      $("build").querySelector("code").textContent = image.build;
+      $("build").hidden = false;
+    }
     button.onclick = () => install(image);
     button.disabled = false;
   } catch (err) {

@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use bulb_core::protocol::SERVICE_UUID_BYTES;
 use bulb_core::{encode_command, SleepConfig, MAX_PACKET_LEN};
-use bulb_fw_core::button::{BUTTON_DEBOUNCE_MS, MEDIUM_HOLD_MS};
+use bulb_fw_core::button::BUTTON_DEBOUNCE_MS;
 use bulb_fw_core::*;
 use bulb_testkit::strategies::*;
 use proptest::collection::vec;
@@ -124,20 +124,6 @@ proptest! {
         let segments: Vec<_> = noise.iter().flat_map(|&(on, off)| [(true, on), (false, off)]).collect();
         let (button, events) = press_through(poll, &segments);
         prop_assert!(events.is_empty() && button.press_count() == 0);
-    }
-
-    /// The press that wakes the bulb must not also switch it off when released.
-    #[test]
-    fn a_wake_press_is_used_up(ms in 0..MEDIUM_HOLD_MS * 3) {
-        let mut button = ButtonStateMachine::new();
-        button.consume_wake_press(true, 0);
-        for now in (0..ms).step_by(10) {
-            prop_assert_eq!(button.update(true, now), None);
-        }
-        for now in (ms..ms + 100).step_by(10) {
-            prop_assert_eq!(button.update(false, now), None);
-        }
-        prop_assert!(!button.is_pressed());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use bulb_core::text_cmd::TextResult;
 use bulb_core::{BuiltinPattern, LightMode, Rgbw};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
+use sha2::Digest;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -45,6 +46,38 @@ fn headless_cli_rejects_bluetooth_only_options() {
     ] {
         assert_eq!(run_bulb(&args).status.code(), Some(2), "{args:?}");
     }
+}
+
+#[test]
+fn updates_need_a_real_bulb_a_firmware_image_and_a_key() {
+    let dir = tempdir().unwrap();
+    let firmware = dir.path().join("app.bin");
+    let key = dir.path().join("owner.key");
+    let (firmware, key) = (firmware.to_str().unwrap(), key.to_str().unwrap());
+    let fails_with = |args: &[&str], reason: &str| {
+        let output = run_bulb(args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(reason),
+            "{error}"
+        );
+    };
+    fails_with(&["update", firmware], "only a real bulb");
+    fails_with(&["update", firmware, "--usb"], "can't read");
+    std::fs::write(firmware, vec![0xE9; 100_000]).unwrap();
+    fails_with(&["update", firmware, "--usb"], "isn't a firmware image");
+
+    // The smallest image that passes: headers, the app descriptor and a SHA-256.
+    let mut image = vec![0; 256];
+    image[0] = 0xE9;
+    image[12] = 5;
+    image[48..53].copy_from_slice(b"9.9.9");
+    image[80..95].copy_from_slice(b"bulb-fw-esp32c3");
+    let hash = sha2::Sha256::digest(&image);
+    image.extend(hash);
+    std::fs::write(firmware, image).unwrap();
+    let args = ["update", firmware, "--usb", "--key", key];
+    fails_with(&args, "Claim the bulb");
 }
 
 fn free_local_port() -> u16 {

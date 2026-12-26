@@ -8,6 +8,7 @@ use btleplug::api::{
     Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
+use bulb_core::update::CHAR_UPDATE_UUID;
 use bulb_core::{
     decode_state, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID,
     SERVICE_UUID,
@@ -17,9 +18,12 @@ use uuid::Uuid;
 
 use crate::error::BulbError;
 use crate::transport::{BulbDeviceInfo, BulbTransport, TransportKind};
+use crate::update::UpdateTransport;
 
 const BLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const BLE_SETTLE_WINDOW: Duration = Duration::from_millis(400);
+/// Bluetooth itself gives up on a connection when a reply takes this long.
+const BLE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 type BleRank = (bool, u8, i16);
 type RankedBleCandidate = (Peripheral, BulbDeviceInfo, BleRank);
@@ -177,6 +181,7 @@ pub async fn connect_ble(
     let state_uuid = parse_uuid(CHAR_STATE_UUID)?;
     let telemetry_uuid = parse_uuid(CHAR_TELEMETRY_UUID)?;
     let frame_uuid = parse_uuid(CHAR_FRAME_UUID)?;
+    let update_uuid = parse_uuid(CHAR_UPDATE_UUID)?;
     let selector = id_or_name.map(str::trim).filter(|s| !s.is_empty());
 
     let adapter = default_adapter().await?;
@@ -273,13 +278,20 @@ pub async fn connect_ble(
             ))
         })?;
         let frame_char = find_char(frame_uuid);
+        let update_char = find_char(update_uuid);
 
-        Ok::<_, BulbError>((cmd_char, state_char, telemetry_char, frame_char))
+        Ok::<_, BulbError>((
+            cmd_char,
+            state_char,
+            telemetry_char,
+            frame_char,
+            update_char,
+        ))
     })
     .await
     .unwrap_or_else(|_| Err(BulbError::Ble("BLE connection setup timed out".into())));
 
-    let (cmd_char, state_char, telemetry_char, frame_char) = match setup {
+    let (cmd_char, state_char, telemetry_char, frame_char, update_char) = match setup {
         Ok(chars) => chars,
         Err(err) => {
             if owns_connection {
@@ -297,6 +309,7 @@ pub async fn connect_ble(
         state_char,
         telemetry_char,
         frame_char,
+        update_char,
     })
 }
 
@@ -317,6 +330,7 @@ pub struct BtleplugTransport {
     state_char: Characteristic,
     telemetry_char: Characteristic,
     frame_char: Option<Characteristic>,
+    update_char: Option<Characteristic>,
 }
 
 impl BtleplugTransport {
@@ -324,6 +338,37 @@ impl BtleplugTransport {
     /// Controller cleanup only disconnects connections initiated by this transport.
     pub async fn disconnect(&self) -> Result<(), BulbError> {
         disconnect_peripheral(&self.peripheral).await
+    }
+
+    fn update_char(&self) -> Result<&Characteristic, BulbError> {
+        self.update_char.as_ref().ok_or_else(|| {
+            BulbError::Ble(
+                "this bulb's firmware is too old for Bluetooth updates. Install it over USB once. If \
+                 you just did, turn Bluetooth on this computer off and on, so that it looks again"
+                    .into(),
+            )
+        })
+    }
+}
+
+#[async_trait]
+impl UpdateTransport for BtleplugTransport {
+    async fn write_update(&self, message: &[u8]) -> Result<(), BulbError> {
+        let write = self
+            .peripheral
+            .write(self.update_char()?, message, WriteType::WithResponse);
+        tokio::time::timeout(BLE_REPLY_TIMEOUT, write)
+            .await
+            .map_err(|_| BulbError::Ble("the bulb stopped answering during the update".into()))?
+            .map_err(|e| BulbError::Ble(format!("GATT update write failed: {e}")))
+    }
+
+    async fn read_update(&self) -> Result<Vec<u8>, BulbError> {
+        let read = self.peripheral.read(self.update_char()?);
+        tokio::time::timeout(BLE_REPLY_TIMEOUT, read)
+            .await
+            .map_err(|_| BulbError::Ble("the bulb didn't report its update status".into()))?
+            .map_err(|e| BulbError::Ble(format!("GATT update read failed: {e}")))
     }
 }
 

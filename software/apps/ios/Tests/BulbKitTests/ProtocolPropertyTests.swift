@@ -122,7 +122,7 @@ final class ProtocolPropertyTests: XCTestCase {
 }
 
 /// SplitMix64, with a value generator for each protocol type.
-private struct Generator: RandomNumberGenerator {
+struct Generator: RandomNumberGenerator {
     var state: UInt64
 
     mutating func next() -> UInt64 {

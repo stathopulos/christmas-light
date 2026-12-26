@@ -5,24 +5,29 @@
 //! - [`SimTransport`]: local [`bulb_core::VirtualBulb`] transport with real binary GATT roundtrip and multi-bulb JSON persistence
 //! - `BtleplugTransport`: real BLE GATT transport via `btleplug` (feature `ble`, enabled by default)
 //! - [`WsSimTransport`]: WebSocket client connecting to a running `bulb sim-server` hub
+//! - [`update`]: signed firmware updates over `BtleplugTransport` or the serial [`Console`]
 //! - [`BulbController`]: high-level typed wrapper with auto wall-clock sync and shared text command execution
 
 #[cfg(feature = "ble")]
 pub mod ble;
+pub mod console;
 pub mod controller;
 pub mod error;
 pub mod hex;
 pub mod sim;
 pub mod transport;
+pub mod update;
 pub mod ws;
 
 #[cfg(feature = "ble")]
 pub use ble::{connect_ble, scan_ble, BtleplugTransport};
+pub use console::Console;
 pub use controller::BulbController;
 pub use error::BulbError;
 pub use hex::{decode_hex, encode_hex};
 pub use sim::{list_sim_devices, SimStoreEntry, SimStoreFile, SimTransport};
 pub use transport::{BulbDeviceInfo, BulbTransport, TransportKind};
+pub use update::{FirmwareImage, UpdateTransport};
 pub use ws::{
     list_ws_devices, normalize_ws_url, WsClientMessage, WsDeviceSnapshot, WsServerMessage,
     WsSimTransport,

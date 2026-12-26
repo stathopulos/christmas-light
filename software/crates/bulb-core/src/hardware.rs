@@ -46,6 +46,8 @@ pub const BOOST_EFFICIENCY_PCT: u8 = 93;
 
 /// Draw of the controller while awake with Bluetooth on (mA), measured on a Rev A board.
 pub const CONTROLLER_ACTIVE_MA: u16 = 70;
+/// Light-sleep quiescent current in uA (ESP32-C3 light sleep with GPIO9 wake + LDO, BOOST_EN low).
+pub const CONTROLLER_LIGHT_SLEEP_UA: u16 = 250;
 /// Deep-sleep quiescent current in uA (ME6210A33M3G 1.6 uA + ESP32-C3 deep sleep ~45 uA, BOOST_EN low).
 pub const CONTROLLER_SLEEP_UA: u16 = 50;
 
@@ -220,7 +222,7 @@ pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u
     battery_current_ma(estimate_led_current_ma(frame))
 }
 
-/// Battery-side current draw in mA while the LEDs draw `led_ma` from the 5 V rail.
+/// Battery-side current draw in mA while the LEDs draw `led_ma` from their rail.
 pub fn battery_current_ma(led_ma: u16) -> u16 {
     // Power stays the same apart from the losses, and a pack is at about 3.7 V.
     let batt_led_ma = led_ma as u32 * LED_RAIL_MV as u32 / (37 * BOOST_EFFICIENCY_PCT as u32);
