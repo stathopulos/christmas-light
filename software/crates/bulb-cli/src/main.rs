@@ -134,6 +134,13 @@ enum Commands {
         port: Option<String>,
     },
 
+    /// Read recovery status and the last crash over Bluetooth.
+    Crash {
+        /// Compare with the token from this bulb's previous crash report.
+        #[arg(long)]
+        since: Option<String>,
+    },
+
     /// Install firmware on a bulb that you own, with `--transport ble` or over USB.
     Update {
         #[command(flatten)]
@@ -315,6 +322,24 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             print_done(&owner::run(command, port.as_deref())?, cli.json);
             return Ok(());
         }
+        Commands::Crash { since } => {
+            #[cfg(feature = "ble")]
+            if matches!(cli.transport, TransportArg::Ble) {
+                let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(BLE_CONNECT_SECS));
+                let bulb = connect_ble(cli.device.as_deref(), timeout).await?;
+                let status = bulb.diagnostics().await;
+                let _ = BulbTransport::disconnect(&bulb).await;
+                let status = status?.ok_or_else(|| {
+                    BulbError::Ble("this bulb does not expose crash diagnostics".into())
+                })?;
+                println!("{}", crash_output(&status, since.as_deref(), cli.json));
+                return Ok(());
+            }
+            let _ = since;
+            return Err(BulbError::Command(
+                "crash requires --transport ble and a Bluetooth-enabled build".into(),
+            ));
+        }
         Commands::Update { args, usb, port } => {
             let target = match cli.transport {
                 _ if *usb || port.is_some() => update::Target::Usb(port.clone()),
@@ -453,6 +478,7 @@ fn command_to_text_line(cmd: &Commands) -> Option<String> {
         | Commands::Repl
         | Commands::Watch { .. }
         | Commands::Owner { .. }
+        | Commands::Crash { .. }
         | Commands::Update { .. }
         | Commands::SimServer { .. } => return None,
     })
@@ -571,4 +597,56 @@ async fn run_repl(controller: &BulbController, json_mode: bool) -> Result<(), Bu
     }
 
     Ok(())
+}
+
+#[cfg(feature = "ble")]
+fn crash_output(
+    status: &bulb_core::diagnostics::Diagnostics,
+    since: Option<&str>,
+    json_mode: bool,
+) -> String {
+    use bulb_core::diagnostics::MAX_DIAGNOSTICS_LEN;
+    let token = status.crash.as_ref().map(|c| {
+        if c.event_id == [0; 8] {
+            bulb_client::encode_hex(&status.encode(&mut [0; MAX_DIAGNOSTICS_LEN])[2..])
+        } else {
+            bulb_client::encode_hex(&c.event_id)
+        }
+    });
+    let new = token.is_some() && token.as_deref() != since;
+    let record = status.crash.as_ref().map(ToString::to_string);
+    if json_mode {
+        return json!({"recovery":status.recovery,"new":new,"token":token,"record":record})
+            .to_string();
+    }
+    let mode = if status.recovery {
+        "Recovery active. Changes are temporary. Restart to retry saved settings."
+    } else {
+        "Recovery inactive."
+    };
+    match (token, record) {
+        (Some(token), Some(record)) => format!("{mode}\nnew={new} token={token}\n{record}"),
+        _ => format!("{mode}\ncrash=none"),
+    }
+}
+
+#[cfg(all(test, feature = "ble"))]
+#[test]
+fn crash_comparison_ignores_recovery_and_keeps_the_copyable_record() {
+    use bulb_core::diagnostics::Diagnostics;
+    let mut bytes = [0; 53];
+    bytes[..5].copy_from_slice(&[1, 1, 3, 4, 42]);
+    let mut status = Diagnostics::decode(&bytes).unwrap();
+    let first: serde_json::Value =
+        serde_json::from_str(&crash_output(&status, None, true)).unwrap();
+    assert_eq!(first["new"], true);
+    assert_eq!(first["recovery"], true);
+    status.recovery = false;
+    let next = crash_output(&status, first["token"].as_str(), false);
+    assert!(next.contains("new=false"));
+    assert!(next.ends_with(
+        "crash=hang uptime_ms=0 in_a_row=4 build_id=none\nCRASH text withheld\nCRASH pc"
+    ));
+    status.crash = None;
+    assert!(crash_output(&status, None, false).ends_with("crash=none"));
 }

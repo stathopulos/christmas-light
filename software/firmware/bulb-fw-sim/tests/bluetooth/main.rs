@@ -68,6 +68,13 @@ fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
         phone.connect().await;
         let services = phone.discover().await;
         let bulb = services.iter().find(|s| s.uuid == SERVICE_UUID).unwrap();
+        assert_eq!(
+            bulb.characteristics
+                .iter()
+                .map(|c| c.handle)
+                .collect::<Vec<_>>(),
+            [9, 11, 14, 17, 20, 22]
+        );
         let characteristics: Vec<_> = bulb
             .characteristics
             .iter()
@@ -83,6 +90,7 @@ fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
                 (CHAR_TELEMETRY_UUID, notify, true),
                 (CHAR_FRAME_UUID, notify, true),
                 (CHAR_UPDATE_UUID, CAN_READ | CAN_WRITE, false),
+                (diagnostics::CHAR_DIAGNOSTICS_UUID, CAN_READ, false),
             ]
         );
     });
@@ -1281,5 +1289,46 @@ fn reads_and_writes_each_extend_the_idle_deadline() {
         assert!(first.is_connected());
         Timer::after(SECOND * 201).await;
         assert!(!first.is_connected());
+    });
+}
+
+#[test]
+fn diagnostics_are_read_only_redacted_and_consistent_across_blobs() {
+    use bulb_fw_core::{CrashKind, CrashRecord};
+    use bulb_fw_sim::VirtualBoard;
+    use std::fmt::Write;
+    simulate(|sim| async move {
+        let mut board = VirtualBoard::new();
+        let mut record = CrashRecord::new(CrashKind::Exception, 17, [7; 32]);
+        record.text.write_str("private panic").unwrap();
+        record.push_frame(0xdeadbeef);
+        for i in 1..20 {
+            record.push_frame(0x42000000 + i * 2);
+        }
+        for _ in 0..3 {
+            board = board.crash(record);
+        }
+        sim.firmware(|app| *app = board.app).await;
+        let phone = sim.client(1);
+        phone.connect().await;
+        let services = phone.discover().await;
+        let service = services.iter().find(|s| s.uuid == SERVICE_UUID).unwrap();
+        let ch = service.characteristics.last().unwrap();
+        assert!(phone.write(ch, &[1, 0, 0]).await.is_err());
+        let mut raw = phone.read_start(ch).await.unwrap();
+        assert_eq!(raw.len(), 22);
+        sim.firmware(|app| app.clear_last_crash().unwrap()).await;
+        while raw.len().is_multiple_of(22) {
+            let part = phone.read_more(ch, raw.len()).await.unwrap();
+            if part.is_empty() {
+                break;
+            }
+            raw.extend(part);
+        }
+        assert_eq!(raw.len(), 133);
+        assert_eq!(&raw[..4], &[1, 1, 2, 3]);
+        assert_eq!(&raw[53..61], &[0, 0, 0, 0, 2, 0, 0, 0x42]);
+        assert!(!raw.windows(7).any(|w| w == b"private"));
+        assert_eq!(phone.read(ch).await.unwrap(), [1, 1, 0]);
     });
 }

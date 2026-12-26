@@ -138,6 +138,8 @@ pub struct FirmwareApp<H: BoardHal> {
     boot_count: u32,
     clean_prev_shutdown: bool,
     last_crash: Option<CrashRecord>,
+    crash_id: [u8; 8],
+    recovery: bool,
     last_tick_ms: u64,
     last_frame_tx_ms: Option<u64>,
     last_telemetry_ms: u64,
@@ -195,17 +197,24 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         let mut storage = StorageManager::new();
         let mut flash_errors = 0u32;
-        let persisted = match storage.load(hal.flash()) {
-            Ok(cfg) => cfg,
-            Err(_) => {
-                flash_errors += 1;
-                None
+        let rtc = hal.crash_record();
+        let recovery = crash::needs_recovery(hal.reset_reason(), rtc.as_ref());
+        // Skip even decoding suspect settings. Leaving the store uninitialized
+        // disables dirty tracking and every save path until an explicit erase.
+        let persisted = if recovery {
+            None
+        } else {
+            match storage.load(hal.flash()) {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    flash_errors += 1;
+                    None
+                }
             }
         };
 
-        let (last_crash, copied) = crash::recover(&mut hal);
-        flash_errors += u32::from(copied.is_err());
-
+        let history = crash::recover(&mut hal, rtc);
+        flash_errors += u32::from(history.error);
         let mut bulb = VirtualBulb::default();
         let reset_reason = hal.reset_reason();
 
@@ -319,7 +328,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
 
         if let Some((clock, away_ms)) =
-            kept_clock.filter(|_| reset_reason != ResetReason::DeepSleepWakeTimer)
+            kept_clock.filter(|_| !recovery && reset_reason != ResetReason::DeepSleepWakeTimer)
         {
             clock_sub_minute_ms = clock.resume(&mut bulb, away_ms);
         }
@@ -346,7 +355,9 @@ impl<H: BoardHal> FirmwareApp<H> {
             test_led_override: None,
             boot_count,
             clean_prev_shutdown,
-            last_crash,
+            last_crash: history.record,
+            crash_id: history.event_id,
+            recovery,
             last_tick_ms: now_ms,
             last_frame_tx_ms: None,
             last_telemetry_ms: now_ms,
@@ -418,6 +429,13 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// The last crash that nobody has cleared, even if the bulb lost power since.
     pub fn last_crash(&self) -> Option<&CrashRecord> {
         self.last_crash.as_ref()
+    }
+
+    pub fn diagnostics(&self) -> bulb_core::diagnostics::Diagnostics {
+        bulb_core::diagnostics::Diagnostics {
+            recovery: self.recovery,
+            crash: self.last_crash().map(|c| c.public_report(self.crash_id)),
+        }
     }
 
     pub fn clear_last_crash(&mut self) -> Result<(), FlashError> {
@@ -755,6 +773,9 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Flush the current configuration immediately to NOR flash.
     pub fn flush_storage_now(&mut self, clean_shutdown: bool) -> Result<u32, FlashError> {
+        if self.recovery {
+            return Err(FlashError::NotInitialized);
+        }
         let cfg = self.build_persisted_config(clean_shutdown);
         match self.storage.save(self.hal.flash(), &cfg) {
             Ok(seq) => Ok(seq),
@@ -792,6 +813,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn erase_storage_all(&mut self) -> Result<(), FlashError> {
         match self.storage.erase_all(self.hal.flash()) {
             Ok(()) => {
+                self.recovery = false;
                 for slot in &mut self.bulb.presets {
                     if slot.mode == bulb_core::LightMode::Unknown {
                         *slot = bulb_core::PresetSlot::default();
@@ -1125,11 +1147,11 @@ impl<H: BoardHal> FirmwareApp<H> {
                 let retention = SleepRetention {
                     is_sleeping: true,
                     low_battery_cutoff,
-                    clock_synced: self.bulb.clock_synced,
+                    clock_synced: !self.recovery && self.bulb.clock_synced,
                     local_minute_of_day: self.bulb.local_minute_of_day,
                     sub_minute_ms: self.clock_sub_minute_ms,
                     sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
-                    battery: Some(self.battery.gauge().checkpoint()),
+                    battery: (!self.recovery).then(|| self.battery.gauge().checkpoint()),
                 };
                 self.hal.save_sleep_retention(Some(retention));
                 self.deep_sleep_test = None;
@@ -1351,6 +1373,9 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Save the clock for after a restart, if it is time to or the light was switched.
     fn note_clock(&mut self, now_ms: u64) {
+        if self.recovery {
+            return;
+        }
         let Some(ms_of_day) = self.clock_ms_of_day() else {
             return;
         };

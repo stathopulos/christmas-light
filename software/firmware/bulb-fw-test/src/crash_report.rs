@@ -298,6 +298,18 @@ mod tests {
     use std::fmt::Write;
 
     #[test]
+    fn reads_the_public_bluetooth_report() {
+        let mut record = CrashRecord::new(CrashKind::Exception, 90_061_007, [0x1F; 32]);
+        record.push_frame(0x4200_1234);
+        record.text.write_str("private").unwrap();
+        let board = bulb_fw_sim::VirtualBoard::new().crash(record);
+        let public = board.app.diagnostics().crash.unwrap().to_string();
+        let mut expected = Crash::parse(&record.to_string()).unwrap().unwrap();
+        expected.text = "withheld".into();
+        assert_eq!(Crash::parse(&public).unwrap(), Some(expected));
+    }
+
+    #[test]
     fn reads_what_the_console_prints() {
         let mut record = CrashRecord::new(CrashKind::Exception, 90_061_007, [0x1F; 32]);
         record.push_frame(0x4200_1234);

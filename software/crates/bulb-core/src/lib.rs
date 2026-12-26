@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod color;
+pub mod diagnostics;
 pub mod hardware;
 pub mod pattern;
 pub mod protocol;
