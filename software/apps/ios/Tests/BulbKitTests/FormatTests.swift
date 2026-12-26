@@ -60,7 +60,7 @@ final class FormatTests: XCTestCase {
                 try check(name, old["telemetry"], bulb.telemetry)
             }
             XCTAssertEqual(devices.count, message["devices"].list.count, name)
-        case let .gattNotify(deviceId, charName, hex):
+        case let .gattNotify(deviceId, charName, hex, _):
             XCTAssertEqual(.string(deviceId), message["device_id"], name)
             XCTAssertEqual(.string(charName), message["char"], name)
             XCTAssertEqual(.string(hex), message["hex"], name)
@@ -69,7 +69,7 @@ final class FormatTests: XCTestCase {
             try check(name, message["result"], result)
         case .pong:
             XCTAssertEqual(message["type"], .string("pong"), name)
-        case let .error(deviceId, text):
+        case let .error(deviceId, text, _):
             XCTAssertEqual(deviceId.map(JSON.string) ?? .null, message["device_id"], name)
             XCTAssertEqual(.string(text), message["message"], name)
         case .unknown:

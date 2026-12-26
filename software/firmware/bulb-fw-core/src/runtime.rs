@@ -899,7 +899,10 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// Execute one deterministic firmware loop iteration at monotonic timestamp `now_ms`.
     pub fn step(&mut self, now_ms: u64) -> StepOutcome {
         self.hal.feed_watchdog();
-        self.tick_update(now_ms);
+        // No transfer, pending restart or trial means no update deadline to check.
+        if self.update.keeps_awake() {
+            self.tick_update(now_ms);
+        }
         let mut outcome = StepOutcome::default();
 
         let delta_ms = now_ms.saturating_sub(self.last_tick_ms);

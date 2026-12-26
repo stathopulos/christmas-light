@@ -61,7 +61,18 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[gatt_server]
 struct BulbGattServer {
+    // Service Changed and its CCCD must stay put as the bulb service grows.
+    _gatt: GenericAttributeService,
     bulb: BulbService,
+}
+
+// The database is fixed for the lifetime of a connection. Firmware changes require a
+// reboot and we do not bond, so there is no peer to notify of an in-session change.
+// Advertising Service Changed tells unbonded clients to rediscover on reconnect.
+#[gatt_service(uuid = service::GATT)]
+struct GenericAttributeService {
+    #[characteristic(uuid = characteristic::SERVICE_CHANGED, indicate)]
+    service_changed: [u8; 4],
 }
 
 #[gatt_service(uuid = uuid_be_to_le(SERVICE_UUID_BYTES))]
@@ -574,7 +585,6 @@ pub async fn run_ble_peripheral<R: Radio, H: BoardHal>(
         gap.build();
         ch
     };
-    table.add_service(Service::new(service::GATT));
     let server = BulbGattServer::new(table);
 
     // Seed initial characteristic values from booted FirmwareApp
@@ -1461,6 +1471,12 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
                                 send_reply(&replies, reply, is_command).await;
+                            }
+                        } else if is_command {
+                            // Only the lighting command characteristic supports writes without
+                            // responses. Never change a subscription or flash on a Write Command.
+                            if let Ok(reply) = write_ev.reject(AttErrorCode::WRITE_NOT_PERMITTED) {
+                                send_reply(&replies, reply, true).await;
                             }
                         } else if handle == update_handle {
                             read_cont.clear(server, device_name_char, handle);

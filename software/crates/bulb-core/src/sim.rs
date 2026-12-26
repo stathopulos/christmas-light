@@ -73,6 +73,32 @@ impl VirtualBulb {
         }
     }
 
+    /// Take on what another bulb reported, so an app can show what a command does before that bulb
+    /// answers. A report doesn't say what its countdown is for. This takes it for the sleep timer.
+    pub fn load_reports(
+        &mut self,
+        state: BulbState,
+        telemetry: &DeviceTelemetry,
+        presets: [PresetSlot; PRESET_COUNT],
+    ) {
+        self.state = state;
+        self.presets = presets;
+        self.sleep_remaining_ms = u64::from(telemetry.sleep_remaining_secs) * 1000;
+        self.is_sleeping = telemetry.is_sleeping;
+        self.clock_synced = telemetry.clock_synced;
+        self.local_minute_of_day = telemetry.local_minute_of_day;
+    }
+
+    /// Copy what a command can change into a bulb's last telemetry. Battery readings stay as the
+    /// bulb reported them.
+    pub fn update_telemetry(&self, telemetry: &mut DeviceTelemetry) {
+        let next = self.telemetry();
+        telemetry.sleep_remaining_secs = next.sleep_remaining_secs;
+        telemetry.is_sleeping = next.is_sleeping;
+        telemetry.clock_synced = next.clock_synced;
+        telemetry.local_minute_of_day = next.local_minute_of_day;
+    }
+
     /// Decode and apply a raw BLE GATT Command characteristic write.
     pub fn handle_gatt_write(&mut self, bytes: &[u8]) -> Result<Command, ProtocolError> {
         let cmd = decode_command(bytes)?;
