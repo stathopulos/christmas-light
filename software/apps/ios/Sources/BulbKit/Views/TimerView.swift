@@ -45,6 +45,12 @@ struct TimerView: View {
             }
         ))
         if schedule.enabled {
+            if viewModel.scheduleNeedsClock {
+                Label("The daily schedule is paused until the bulb knows the time.", systemImage: "clock.badge.exclamationmark")
+                    .font(.callout)
+                Button("Set time from this device") { viewModel.syncClockNow() }
+                    .disabled(!viewModel.readyForCommands)
+            }
             time("Turn on", minute: schedule.onMinute) {
                 viewModel.setSchedule(enabled: true, onMinute: $0, offMinute: schedule.offMinute)
             }

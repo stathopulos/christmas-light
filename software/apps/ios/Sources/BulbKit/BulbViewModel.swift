@@ -864,6 +864,10 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setName(name: trimmed))
     }
 
+    var scheduleNeedsClock: Bool {
+        state.sleep.schedule.enabled && !telemetry.clockSynced
+    }
+
     public func syncClockNow() {
         let now = Date()
         let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
@@ -999,6 +1003,18 @@ public final class BulbViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    // Disconnecting explicitly switches to a simulator. An unexpected drop keeps the
+    // selected bulb so the user can reopen exactly that session without another scan.
+    var canReconnectBluetooth: Bool {
+        activeTransportKind == .ble && bleStatus == .disconnected && !isConnectingRemote
+            && bleDevices.contains { $0.id == activeDeviceId }
+    }
+
+    func reconnectBluetooth() {
+        guard canReconnectBluetooth else { return }
+        connectBLEDevice(activeDeviceId)
     }
 
     public func connectBLEDevice(_ id: String) {
