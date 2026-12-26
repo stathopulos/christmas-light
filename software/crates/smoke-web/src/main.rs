@@ -129,7 +129,11 @@ async fn bluetooth(dist: &Path) -> Result {
         let reply = execute_text_on_sim(&mut bulb.lock().unwrap(), &line)?;
         serde_json::to_string(&reply).map_err(|err| err.to_string())
     }
+    async fn lose_clock(State(bulb): Bulb) {
+        bulb.lock().unwrap().clock_synced = false;
+    }
     let routes = Router::new()
+        .route("/lose-clock", post(lose_clock))
         .route("/gatt/command", post(write))
         .route("/gatt/{name}", get(read))
         .route("/console", post(console))

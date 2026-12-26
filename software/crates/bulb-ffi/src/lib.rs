@@ -16,9 +16,11 @@ use std::slice;
 use bulb_core::text_cmd::{execute_text_on_sim, parse_text_command, TextAction, TextResult};
 use bulb_core::{
     decode_state, decode_telemetry, encode_command, encode_frame, BuiltinPattern, BulbState,
-    Command, PatternEngine, Rgbw, VirtualBulb, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID,
-    CHAR_TELEMETRY_UUID, LED_COUNT, MAX_PACKET_LEN, PALETTE_SWATCHES, SERVICE_UUID,
+    Command, DeviceTelemetry, PatternEngine, PresetSlot, Rgbw, VirtualBulb, CHAR_COMMAND_UUID,
+    CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT, MAX_PACKET_LEN,
+    PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
+use serde::{Deserialize, Serialize};
 
 const FRAME_BYTES: usize = LED_COUNT * 4;
 
@@ -441,6 +443,93 @@ pub extern "C" fn bulb_default_pattern_params_json(pattern_id: u8) -> *mut c_cha
 }
 
 // =========================================================================
+// Command Preview
+// =========================================================================
+
+/// A bulb as an app knows it: its last reports, and the fade and identify flash that reports leave
+/// out. Times are on the app's own clock, and zero when there is no fade or flash.
+#[derive(Serialize, Deserialize)]
+struct BulbSnapshot {
+    state: BulbState,
+    telemetry: DeviceTelemetry,
+    presets: [PresetSlot; PRESET_COUNT],
+    fade_until_ms: u64,
+    fade_total_ms: u64,
+    identify_until_ms: u64,
+}
+
+impl BulbSnapshot {
+    fn new(bulb: &VirtualBulb, telemetry: DeviceTelemetry, now_ms: u64) -> Self {
+        let until = |remaining_ms: u64| match remaining_ms {
+            0 => 0,
+            ms => now_ms.saturating_add(ms),
+        };
+        Self {
+            state: bulb.state,
+            telemetry,
+            presets: bulb.presets,
+            fade_until_ms: until(bulb.fade_remaining_ms),
+            fade_total_ms: bulb.fade_total_ms,
+            identify_until_ms: until(bulb.identify_remaining_ms),
+        }
+    }
+
+    fn bulb(&self, now_ms: u64) -> VirtualBulb {
+        let mut bulb = VirtualBulb::default();
+        bulb.load_reports(self.state, &self.telemetry, self.presets);
+        bulb.identify_remaining_ms = self.identify_until_ms.saturating_sub(now_ms);
+        let fade_ms = self.fade_until_ms.saturating_sub(now_ms);
+        if fade_ms > 0 {
+            // The reported countdown includes the fade.
+            bulb.sleep_remaining_ms = bulb.sleep_remaining_ms.saturating_sub(fade_ms);
+            bulb.fade_total_ms = self.fade_total_ms;
+            bulb.fade_remaining_ms = fade_ms;
+        } else if self.fade_total_ms > 0 {
+            // The fade is over, but the bulb hasn't reported that it's asleep yet.
+            bulb.apply_command(Command::SleepNow { fade_out_secs: 0 });
+        }
+        bulb
+    }
+}
+
+/// Apply a raw BLE GATT Command write to a JSON `BulbSnapshot`, to show its effect before the bulb
+/// reports it. Returns a newly allocated JSON `BulbSnapshot`, or `NULL` on invalid input.
+///
+/// # Safety
+/// `snapshot_json` must be `NULL` or a valid NUL-terminated C string.
+/// `data` must be `NULL` or valid for reads of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bulb_snapshot_apply_json(
+    snapshot_json: *const c_char,
+    now_ms: u64,
+    data: *const u8,
+    len: usize,
+) -> *mut c_char {
+    ffi_guard_ptr(|| {
+        if data.is_null() || len > isize::MAX as usize {
+            return ptr::null_mut();
+        }
+        let Ok(json) = (unsafe { cstr_to_str(snapshot_json) }) else {
+            return ptr::null_mut();
+        };
+        let Ok(known) = serde_json::from_str::<BulbSnapshot>(json) else {
+            return ptr::null_mut();
+        };
+        let mut bulb = known.bulb(now_ms);
+        // SAFETY: `data` is non-null and valid for `len` bytes.
+        if bulb
+            .handle_gatt_write(unsafe { slice::from_raw_parts(data, len) })
+            .is_err()
+        {
+            return ptr::null_mut();
+        }
+        let mut telemetry = known.telemetry;
+        bulb.update_telemetry(&mut telemetry);
+        json_to_c_ptr!(&BulbSnapshot::new(&bulb, telemetry, now_ms))
+    })
+}
+
+// =========================================================================
 // Opaque Virtual Bulb Simulator (`BulbSim`)
 // =========================================================================
 
@@ -589,21 +678,6 @@ pub unsafe extern "C" fn bulb_sim_render_frame(
     })
 }
 
-/// Current simulator fade multiplier for previews with optimistic UI edits.
-///
-/// # Safety
-/// `sim` must be null or a valid simulator pointer for shared access.
-#[no_mangle]
-pub unsafe extern "C" fn bulb_sim_fade_scale(sim: *const BulbSim) -> i32 {
-    ffi_guard_i32(|| {
-        // SAFETY: caller guarantees shared access for any non-null pointer.
-        match unsafe { sim.as_ref() } {
-            Some(sim) => i32::from(sim.inner.current_fade_scale()),
-            None => BULB_ERR_NULL_OR_UTF8,
-        }
-    })
-}
-
 /// Advance the simulator clock, sleep timers, fade-out, schedule, and battery model.
 ///
 /// # Safety
@@ -710,6 +784,23 @@ pub unsafe extern "C" fn bulb_sim_presets_json(sim: *const BulbSim) -> *mut c_ch
         // SAFETY: `sim` is non-null and valid for shared read.
         let sim_ref = unsafe { &*sim };
         json_to_c_ptr!(&sim_ref.inner.presets)
+    })
+}
+
+/// Return a newly allocated JSON `BulbSnapshot` of the simulator, with times relative to `now_ms`.
+///
+/// # Safety
+/// `sim` must be `NULL` or a valid `BulbSim` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn bulb_sim_snapshot_json(sim: *const BulbSim, now_ms: u64) -> *mut c_char {
+    // SAFETY: caller guarantees shared access for any non-null pointer.
+    ffi_guard_ptr(|| match unsafe { sim.as_ref() } {
+        Some(sim) => json_to_c_ptr!(&BulbSnapshot::new(
+            &sim.inner,
+            sim.inner.telemetry(),
+            now_ms
+        )),
+        None => ptr::null_mut(),
     })
 }
 
@@ -1274,6 +1365,9 @@ mod tests {
             assert!(bulb_sim_state_json(ptr::null()).is_null());
             assert!(bulb_sim_telemetry_json(ptr::null()).is_null());
             assert!(bulb_sim_presets_json(ptr::null()).is_null());
+            assert!(bulb_sim_snapshot_json(ptr::null(), 0).is_null());
+            assert!(bulb_snapshot_apply_json(ptr::null(), 0, buf.as_ptr(), 4).is_null());
+            assert!(bulb_snapshot_apply_json(valid_cmd.as_ptr(), 0, ptr::null(), 4).is_null());
             assert!(bulb_sim_exec_text_cmd(ptr::null_mut(), valid_line.as_ptr()).is_null());
 
             // Non-null sim with NULL / invalid UTF-8 line returns ok=false JSON
