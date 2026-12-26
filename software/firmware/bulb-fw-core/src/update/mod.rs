@@ -94,7 +94,7 @@ pub struct Updater {
     transfer: Option<Transfer>,
     trial: Option<Trial>,
     restart_at_ms: Option<u64>,
-    error: Option<UpdateError>,
+    error: Option<(UpdateLink, UpdateError)>,
     outcome: Option<UpdateOutcome>,
     image_id: [u8; IMAGE_ID_LEN],
 }
@@ -149,7 +149,7 @@ impl Updater {
         now_ms: u64,
     ) -> Result<(), UpdateError> {
         let result = self.dispatch(hal, raw, link, battery_ok, now_ms);
-        self.error = result.err();
+        self.error = result.err().map(|reason| (link, reason));
         if !matches!(
             result,
             Ok(()) | Err(UpdateError::OutOfOrder | UpdateError::Busy)
@@ -283,6 +283,10 @@ impl Updater {
 
     /// The client on `link` left. Only state belonging to that link is cleared.
     pub fn link_lost(&mut self, link: UpdateLink) {
+        // A new sender must not mistake the previous client's refusal for its own.
+        if self.error.is_some_and(|(source, _)| source == link) {
+            self.error = None;
+        }
         if self.nonce.is_some_and(|(nonce_link, _)| nonce_link == link) {
             self.nonce = None;
         }
@@ -343,7 +347,7 @@ impl Updater {
         UpdateStatus {
             phase,
             claimed: matches!(self.owner, OwnerState::Key(_)),
-            error: self.error,
+            error: self.error.map(|(_, reason)| reason),
             outcome: self.outcome.unwrap_or(UpdateOutcome::None),
             received: self.transfer.as_ref().map_or(0, |t| t.received as u32),
             max_data: (max_data & !3) as u8,
