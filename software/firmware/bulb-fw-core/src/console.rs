@@ -378,7 +378,7 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             reading.runtime_mins,
             gauge.full_in_mins().map_or(-1, i32::from),
             reading.charging_detected,
-            gauge.charge_current_ma(),
+            gauge.reported_charge_ma().map_or(-1, i32::from),
             gauge.resistance_mohm(),
             gauge.learned_capacity_mah(),
             app.state().battery_capacity_mah

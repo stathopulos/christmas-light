@@ -238,10 +238,12 @@ impl<H: BoardHal> FirmwareApp<H> {
         if let Some(ret) = retained.filter(|ret| ret.battery.is_some()) {
             if let Some(gauge) = &ret.battery {
                 battery.restore_gauge(capacity_mah, gauge, Some(ret.sleep_duration_ms));
+                battery.resume_stop_timer(ret.stop_timer);
             }
         } else if let Some(gauge) = &saved_gauge {
             battery.restore_gauge(capacity_mah, gauge, None);
         }
+        let charge_finished = battery.gauge().charge_finished();
         let measured_mode = measured_mode(&bulb.state);
         battery.set_mode_led_ma(PatternEngine::average_led_current_ma(&bulb.state));
         let mut adc_errors = 0u32;
@@ -366,7 +368,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             reboot_requested: false,
             force_frame_tx: true,
             saved_battery_pct,
-            charge_finished: false,
+            charge_finished,
             measured_mode,
             light_slept: false,
         };
@@ -553,7 +555,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         let battery = self.battery_reading();
         t.battery_pct = battery.battery_pct;
         let gauge = self.battery.gauge();
-        t.charge_ma = gauge.on_usb_power().then(|| gauge.charge_current_ma());
+        t.charge_ma = gauge.reported_charge_ma();
         t.full_in_mins = self.battery.full_in_mins();
         if !t.is_sleeping {
             t.estimated_runtime_mins = battery.runtime_mins;
@@ -1096,6 +1098,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                         local_minute_of_day: self.bulb.local_minute_of_day,
                         sub_minute_ms: self.clock_sub_minute_ms,
                         sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
+                        stop_timer: self.battery.gauge().stop_timer(),
                         battery: Some(self.battery.gauge().checkpoint()),
                     };
                     self.hal.save_sleep_retention(Some(retention));

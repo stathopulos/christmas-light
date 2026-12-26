@@ -132,6 +132,8 @@ pub struct SleepRetention {
     pub sub_minute_ms: u16,
     /// Armed deep-sleep RTC timer duration in ms (0 if none).
     pub sleep_duration_ms: u32,
+    /// Charge stop timer in previously reserved RTC bytes. Zero on older firmware.
+    pub stop_timer: u16,
     /// Fuel gauge state when entering deep sleep.
     pub battery: Option<GaugeCheckpoint>,
 }
@@ -156,7 +158,7 @@ impl SleepRetention {
         buf[5] = 0;
         buf[6..8].copy_from_slice(&(self.local_minute_of_day % 1440).to_le_bytes());
         buf[8..10].copy_from_slice(&(self.sub_minute_ms % 60_000).to_le_bytes());
-        buf[10..12].copy_from_slice(&[0, 0]);
+        buf[10..12].copy_from_slice(&self.stop_timer.to_le_bytes());
         buf[12..16].copy_from_slice(&self.sleep_duration_ms.to_le_bytes());
         if let Some(battery) = &self.battery {
             buf[RETENTION_BATTERY..RETENTION_CRC].copy_from_slice(&battery.0);
@@ -181,6 +183,7 @@ impl SleepRetention {
             clock_synced: (flags & 0x04) != 0,
             local_minute_of_day: u16::from_le_bytes([raw[6], raw[7]]) % 1440,
             sub_minute_ms: u16::from_le_bytes([raw[8], raw[9]]) % 60_000,
+            stop_timer: u16::from_le_bytes([raw[10], raw[11]]),
             sleep_duration_ms: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
             battery: raw[RETENTION_BATTERY..RETENTION_CRC]
                 .try_into()

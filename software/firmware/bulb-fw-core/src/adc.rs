@@ -172,6 +172,10 @@ impl BatteryMonitor {
         }
     }
 
+    pub(crate) fn resume_stop_timer(&mut self, timer: u16) {
+        self.gauge.resume_stop_timer(timer);
+    }
+
     /// Account for `ms` of running with the LEDs drawing `led_ma` from the 5 V rail.
     pub fn record_load(&mut self, led_ma: u16, ms: u64) {
         self.record_current(self.battery_load_a(led_ma), ms);

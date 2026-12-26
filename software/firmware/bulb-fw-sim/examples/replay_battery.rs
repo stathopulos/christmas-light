@@ -29,7 +29,7 @@ fn main() {
                 r.runtime_mins,
                 monitor.full_in_mins().map_or(-1, i32::from),
                 u8::from(r.charging_detected),
-                g.charge_current_ma(),
+                g.reported_charge_ma().map_or(-1, i32::from),
                 g.resistance_mohm(),
                 g.learned_capacity_mah(),
                 r.battery_mv

@@ -346,6 +346,14 @@ fn a_real_bulb_reads_close_to_its_charge_for_a_whole_discharge() {
         monitor.record_load(led_ma, 1000);
         let now_ms = second as u64 * 1000;
         let reading = monitor.push_sample(sample.adc_mv, now_ms, CUTOFF_MV, sample.usb_host);
+        if second < UNPLUGGED_S || second == PLUGGED_S {
+            assert_eq!(monitor.full_in_mins(), None, "at {second}s");
+            assert_eq!(monitor.gauge().reported_charge_ma(), None, "at {second}s");
+        }
+        if second == PLUGGED_S + 50 {
+            assert!(monitor.full_in_mins().is_some());
+            assert!(monitor.gauge().reported_charge_ma().is_some());
+        }
         // The gauge starts with a full battery that it knows nothing about, so it takes until the
         // LEDs turn on to notice that the bulb was unplugged.
         if !(UNPLUGGED_S + 900..PLUGGED_S).contains(&second) {
@@ -472,6 +480,9 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     assert!(plugged.charging);
     assert!(plugged.battery_mv > before.battery_mv + 100);
     assert!(plugged.battery_pct.abs_diff(before.battery_pct) <= 2);
+    assert_eq!((plugged.charge_ma, plugged.full_in_mins), (None, None));
+    board.advance(300_000, 100);
+    let plugged = board.read_ble_telemetry().unwrap();
     assert!((1_200..=2_500).contains(&plugged.charge_ma.unwrap()));
     let full_in = plugged.full_in_mins.unwrap();
     assert!((60..=300).contains(&full_in), "{full_in} min");
@@ -603,4 +614,56 @@ fn firmware_keeps_the_level_through_timed_deep_sleep() {
         board = board.reboot(ResetReason::DeepSleepWakeTimer);
     }
     assert!(board.app.telemetry().battery_pct.abs_diff(level) <= 2);
+}
+
+#[test]
+fn a_finished_charge_does_not_dirty_flash_on_timer_wakes() {
+    let mut board = lit_board(4000);
+    board.app.hal_mut().usb_vbus_present = true;
+    board.advance(4 * 3_600_000, 100);
+    assert!(board.app.fuel_gauge().charge_finished());
+    let mut sleep = board.app.state().sleep;
+    sleep.wake_on_button = false;
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep })
+        .unwrap();
+    board
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
+        .unwrap();
+    for _ in 0..3 {
+        board.advance(8000, 100);
+        assert!(board.app.hal().rtc_retention.unwrap().stop_timer > 0);
+        board = board.reboot(ResetReason::DeepSleepWakeTimer);
+        board.advance(2000, 100);
+        assert!(board.app.fuel_gauge().charge_finished());
+        let stats = board.app.storage_stats();
+        assert!(!stats.dirty);
+        assert_eq!(stats.commits_this_boot, 0);
+    }
+}
+
+#[test]
+fn a_charge_finishing_during_timer_wake_is_saved() {
+    let mut board = lit_board(4000);
+    board.app.hal_mut().usb_vbus_present = true;
+    for _ in 0..4 * HOUR_S {
+        let checkpoint = board.app.fuel_gauge().checkpoint();
+        board.advance(1000, 100);
+        if board.app.fuel_gauge().charge_finished() {
+            // Replay the final interval as a timed sleep with 59 seconds already observed.
+            board.app.hal_mut().rtc_retention = Some(bulb_fw_core::SleepRetention {
+                is_sleeping: true,
+                sleep_duration_ms: 30_000,
+                stop_timer: 591,
+                battery: Some(checkpoint),
+                ..Default::default()
+            });
+            board = board.reboot(ResetReason::DeepSleepWakeTimer);
+            assert!(board.app.fuel_gauge().charge_finished());
+            board.advance(SAVE_DEBOUNCE_MS + 1500, 100);
+            assert_eq!(board.app.storage_stats().commits_this_boot, 1);
+            return;
+        }
+    }
+    panic!("charger never stopped");
 }

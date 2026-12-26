@@ -79,12 +79,12 @@ const TAPER_DRIFT_A: f32 = 0.02;
 /// Resting voltage once the charger stops at its termination current.
 const FULL_REST_V: f32 = CHARGE_V - 0.03;
 const TERMINATION_A: f32 = CHARGE_TERMINATION_MA as f32 / 1000.0;
-/// The charger never holds less than its termination current. After this many samples at half of
+/// The charger never holds less than its termination current. After this many seconds at half of
 /// it, charging has finished.
 const FINISHED_A: f32 = TERMINATION_A / 2.0;
-const FINISHED_SAMPLES: u16 = 60;
+const FINISHED_S: f32 = 60.0;
 /// For this long after that, the voltage still settles and takes the estimate of the charge along.
-const SETTLED_SAMPLES: u16 = 3600;
+const SETTLED_S: f32 = 3600.0;
 /// A larger change than this is no settling. The bulb must have run on battery for a while.
 const SETTLING: f32 = 0.03;
 /// Range in which a finished charge may redefine "full", which absorbs meter and cell error.
@@ -123,7 +123,7 @@ const HANDLING_OHM: f32 = 0.09;
 const RESTART_ERROR: f32 = 0.05;
 /// Voltage error of the charger and meter. This close to [`CHARGE_V`] the current already falls.
 const METER_ERROR_V: f32 = 0.015;
-/// Uncertainty of the charge current above which there is no time to full, in A and relative to it.
+/// Uncertainty of the charge current above which there is no time to full, in A or relative to it.
 const CHARGE_CURRENT_DOUBT: f32 = 0.35;
 /// Error left after the first correction that means the cells were swapped. Near empty the voltage
 /// curve is so steep that very different cells can still pass for the old ones.
@@ -144,6 +144,8 @@ const FINISHED: u8 = 2;
 /// Set since the load model uses measured currents. It used to assume about twice as much, which
 /// makes the older resistance and capacity useless.
 const MEASURED_LOAD: u8 = 4;
+/// The upper five bits hold the remaining rise in mV, zero when no rise is required.
+const RISE_SHIFT: u8 = 3;
 
 /// Everything the gauge has learned, for storage in RTC memory or flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +316,10 @@ impl Estimate {
         self.clamp();
     }
 
+    fn usb_voltage(&self) -> f32 {
+        open_circuit(self.x[SOC]).0 + self.x[POL] + self.x[CHG]
+    }
+
     /// Difference between the sample and the voltage this estimate expects.
     fn error(&self, supply: usize, sample: &GaugeSample) -> f32 {
         sample.volts
@@ -340,7 +346,7 @@ impl Estimate {
                 (self.x[DRAIN], self.p[DRAIN][DRAIN]) = drain;
             }
         }
-        if self.x[CHG] < 0.0 {
+        if supply == USB && self.x[CHG] < 0.0 {
             // The charger cannot discharge the cells. Hold its current at zero and let the other
             // states explain the rest.
             let (change, variance) = self.sensitivity(&[0.0, 0.0, 0.0, 1.0, 0.0], 1e-6);
@@ -392,8 +398,10 @@ pub struct FuelGauge {
     capacity_ah: f32,
     /// State of charge at which the charger stops.
     full_soc: f32,
-    /// Samples since the charge current fell below [`FINISHED_A`].
-    finished: u16,
+    /// Seconds between observations below the finish threshold.
+    stopped_s: Option<f32>,
+    /// Starting on USB, a steady voltage could equally well be a full, resting pack.
+    usb_target_v: Option<f32>,
     percent: Option<u8>,
 }
 
@@ -410,7 +418,8 @@ impl FuelGauge {
             odd: false,
             capacity_ah: amp_hours(capacity_mah),
             full_soc: charge_at(FULL_REST_V),
-            finished: 0,
+            stopped_s: None,
+            usb_target_v: None,
             percent: None,
         }
     }
@@ -449,7 +458,11 @@ impl FuelGauge {
         gauge.full_soc = next().filter(|v| (FULL_SOC.0..=FULL_SOC.1).contains(v))?;
         gauge.leader = usize::from(flags[0] & ON_USB);
         if flags[0] & FINISHED != 0 {
-            gauge.finished = FINISHED_SAMPLES;
+            gauge.stopped_s = Some(FINISHED_S);
+        }
+        let remaining_mv = flags[0] >> RISE_SHIFT;
+        if remaining_mv != 0 {
+            gauge.usb_target_v = Some(estimate.usb_voltage() + f32::from(remaining_mv) / 1000.0);
         }
         gauge.percent = Some(flags[1]).filter(|&percent| percent <= 100);
         gauge.estimates = [estimate; 2];
@@ -487,6 +500,11 @@ impl FuelGauge {
         }
         let finished = if self.charge_finished() { FINISHED } else { 0 };
         bytes[GAUGE_CHECKPOINT_BYTES - 2] = self.leader as u8 | finished | MEASURED_LOAD;
+        if let Some(target) = self.usb_target_v {
+            let remaining_mv = (target - self.estimates[USB].usb_voltage()) * 1000.0;
+            bytes[GAUGE_CHECKPOINT_BYTES - 2] |=
+                ((remaining_mv + 0.5) as u8).clamp(1, 31) << RISE_SHIFT;
+        }
         bytes[GAUGE_CHECKPOINT_BYTES - 1] = self.percent.unwrap_or(u8::MAX);
         GaugeCheckpoint(bytes)
     }
@@ -503,7 +521,8 @@ impl FuelGauge {
     pub fn recalibrate(&mut self) {
         self.started = false;
         self.full_soc = charge_at(FULL_REST_V);
-        self.finished = 0;
+        self.stopped_s = None;
+        self.odd = false;
     }
 
     /// Process one sample. `empty_mv` is the voltage at which the bulb shuts down.
@@ -585,11 +604,15 @@ impl FuelGauge {
             if let (Some(cost), BATTERY, true) = (reread, supply, off) {
                 best = (best.0, -cost, 0.0);
                 best.0.read_from_voltage(BATTERY, sample);
+                self.odd = false;
             }
             (self.estimates[supply], self.scores[supply]) = (best.0, best.1);
             fits |= best.2 <= MISFIT;
         }
         self.leader = usize::from(self.scores[USB] > self.scores[BATTERY]);
+        if self.leader == USB {
+            self.odd = false;
+        }
         let top = self.scores[self.leader];
         self.scores = self.scores.map(|score| score - top);
 
@@ -597,7 +620,16 @@ impl FuelGauge {
         if self.misfits >= MISFIT_SAMPLES {
             self.read_from_voltage(sample);
         }
-        self.note_finished_charge();
+        // Without a preceding battery reading there was no observable plug-in step. Require
+        // a rise above sample noise in the filtered voltage before trusting the current.
+        if self.leader == BATTERY
+            || self
+                .usb_target_v
+                .is_some_and(|v| self.estimates[USB].usb_voltage() >= v)
+        {
+            self.usb_target_v = None;
+        }
+        self.note_finished_charge(sample.elapsed_s);
         self.refresh_percent(empty_mv);
     }
 
@@ -620,6 +652,9 @@ impl FuelGauge {
 
     /// Start over from the voltage alone.
     fn read_from_voltage(&mut self, sample: &GaugeSample) {
+        self.odd = false;
+        self.stopped_s = None;
+        self.usb_target_v = (self.leader == USB).then_some(sample.volts + 3.0 * SAMPLE_NOISE_V);
         self.estimates[1 - self.leader] = self.estimates[self.leader];
         for supply in [BATTERY, USB] {
             self.estimates[supply].read_from_voltage(supply, sample);
@@ -633,18 +668,39 @@ impl FuelGauge {
     }
 
     /// The charge at which the charger stops is 100%, whatever the voltage reads there.
-    fn note_finished_charge(&mut self) {
-        let soc = self.estimates[self.leader].x[SOC];
-        let amps = self.estimates[self.leader].charge_current();
-        if self.leader == BATTERY || amps > 2.0 * FINISHED_A {
-            self.finished = 0;
-        } else if amps < FINISHED_A && self.finished < SETTLED_SAMPLES {
-            self.finished += 1;
-            let just_now = self.finished == FINISHED_SAMPLES;
-            let settling = self.finished > FINISHED_SAMPLES && soc > self.full_soc - SETTLING;
+    fn note_finished_charge(&mut self, elapsed_s: f32) {
+        let estimate = &self.estimates[self.leader];
+        let amps = estimate.charge_current();
+        if self.leader == BATTERY || amps > TERMINATION_A {
+            self.stopped_s = None;
+        } else if amps < FINISHED_A || self.charge_finished() {
+            // The first low reading tells us nothing about when during sleep charging stopped.
+            let Some(previous) = self.stopped_s else {
+                self.stopped_s = Some(0.0);
+                return;
+            };
+            let seconds = previous + elapsed_s;
+            self.stopped_s = Some(seconds.min(SETTLED_S));
+            let soc = estimate.x[SOC];
+            let just_now = previous < FINISHED_S && seconds >= FINISHED_S;
+            let settling = previous >= FINISHED_S
+                && seconds <= SETTLED_S
+                && previous < SETTLED_S
+                && soc > self.full_soc - SETTLING;
             if (just_now || settling) && soc > FULL_SOC.0 {
                 self.full_soc = soc.min(FULL_SOC.1);
             }
+        }
+    }
+
+    /// RTC stores tenths of a second plus one, reserving zero for old records or no observation.
+    pub(crate) fn stop_timer(&self) -> u16 {
+        self.stopped_s.map_or(0, |s| (s * 10.0) as u16 + 1)
+    }
+
+    pub(crate) fn resume_stop_timer(&mut self, timer: u16) {
+        if let Some(ticks) = timer.checked_sub(1).filter(|_| self.on_usb_power()) {
+            self.stopped_s = Some((f32::from(ticks) / 10.0).min(SETTLED_S));
         }
     }
 
@@ -675,7 +731,7 @@ impl FuelGauge {
 
     /// True once the charger has stopped, until the bulb runs on battery or charges again.
     pub fn charge_finished(&self) -> bool {
-        self.finished >= FINISHED_SAMPLES
+        self.stopped_s.is_some_and(|s| s >= FINISHED_S)
     }
 
     /// True while USB powers the bulb, whether or not the battery is still charging.
@@ -701,18 +757,12 @@ impl FuelGauge {
         if self.leader != USB {
             return None;
         }
-        if self.percent() == 100 {
+        if self.percent() == 100 || self.charge_finished() {
             return Some(0);
         }
         let charging = &self.estimates[USB];
         let [soc, pol, res, _, drain] = charging.x;
-        let amps = charging.charge_current();
-        // The charger stops rather than go below its termination current. It may just have, and the
-        // gauge needs a while to be sure.
-        let doubt = CHARGE_CURRENT_DOUBT.max(CHARGE_CURRENT_DOUBT * amps);
-        if amps < TERMINATION_A || charging.charge_current_variance() > doubt * doubt {
-            return None;
-        }
+        let amps = self.known_charge_current()?;
         // The current stays the same until the cells reach the charge voltage, then falls as they
         // fill up. Both depend on how much the voltage still rises, not on its absolute value,
         // which differs between cells by more than what is left at the end.
@@ -737,6 +787,29 @@ impl FuelGauge {
     /// Learned resistance of the pack and its wiring.
     pub fn resistance_mohm(&self) -> u16 {
         (1000.0 * self.estimates[self.leader].x[RES]) as u16
+    }
+
+    // Require both limits. The absolute one rejects the charger's rated-current prior,
+    // and the relative one matters most as the current tapers toward termination.
+    fn known_charge_current(&self) -> Option<f32> {
+        let estimate = &self.estimates[USB];
+        let amps = estimate.charge_current();
+        let limit = CHARGE_CURRENT_DOUBT * amps.min(1.0);
+        (self.on_usb_power()
+            && self.usb_target_v.is_none()
+            && amps >= TERMINATION_A
+            && estimate.charge_current_variance() <= limit * limit)
+            .then_some(amps)
+    }
+
+    /// Report zero only for a confirmed stop. The raw model also carries an unobserved prior.
+    pub fn reported_charge_ma(&self) -> Option<u16> {
+        if self.charge_finished() {
+            Some(0)
+        } else {
+            self.known_charge_current()
+                .map(|amps| (1000.0 * amps) as u16)
+        }
     }
 
     /// Learned charge current, zero on battery power.
@@ -788,6 +861,111 @@ fn from_fn(value: impl Fn(usize, usize) -> f32) -> Matrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(volts: f32, usb_host: bool) -> GaugeSample {
+        GaugeSample {
+            volts,
+            usb_host,
+            elapsed_s: 1.0,
+            load_a: 0.2,
+            mean_load_a: 0.2,
+        }
+    }
+
+    #[test]
+    fn usb_start_needs_evidence_of_charging_even_across_a_restart() {
+        let mut gauge = FuelGauge::new(5000);
+        for _ in 0..300 {
+            gauge.update(&sample(3.8, true), 3200);
+        }
+        let mut gauge = FuelGauge::resume(5000, &gauge.checkpoint()).unwrap();
+        assert_eq!(
+            (gauge.reported_charge_ma(), gauge.full_in_mins()),
+            (None, None)
+        );
+        for second in 1..=600 {
+            if second % 30 == 0 {
+                gauge = FuelGauge::resume(5000, &gauge.checkpoint()).unwrap();
+            }
+            gauge.update(&sample(3.8 + second as f32 * 0.0001, true), 3200);
+        }
+        assert!(gauge.reported_charge_ma().is_some());
+        assert!(gauge.full_in_mins().is_some());
+    }
+
+    #[test]
+    fn uncertain_taper_is_not_a_time_or_current_reading() {
+        let mut gauge = FuelGauge::new(5000);
+        gauge.leader = USB;
+        let e = &mut gauge.estimates[USB];
+        e.loosen(CHG);
+        e.x[CHG] = 0.25 * e.x[RES];
+        e.p[CHG][CHG] = (0.15 * e.x[RES]).powi(2);
+        e.p[RES][RES] = 0.0;
+        assert_eq!(
+            (gauge.reported_charge_ma(), gauge.full_in_mins()),
+            (None, None)
+        );
+        gauge.estimates[USB].p[CHG][CHG] = 0.000001;
+        assert_eq!(gauge.reported_charge_ma(), Some(250));
+        assert!(gauge.full_in_mins().is_some());
+    }
+
+    #[test]
+    fn sparse_samples_time_a_stop_only_after_the_first_low_reading() {
+        let mut gauge = FuelGauge::new(5000);
+        gauge.leader = USB;
+        gauge.estimates[USB].stop_charging();
+        gauge.estimates[USB].x[SOC] = 0.9;
+        gauge.note_finished_charge(7200.0);
+        gauge.note_finished_charge(29.5);
+        let timer = gauge.stop_timer();
+        let mut gauge = FuelGauge::resume(5000, &gauge.checkpoint()).unwrap();
+        gauge.resume_stop_timer(timer);
+        gauge.note_finished_charge(30.0);
+        assert!(!gauge.charge_finished());
+        gauge.note_finished_charge(1.0);
+        assert_eq!(
+            (gauge.reported_charge_ma(), gauge.full_in_mins()),
+            (Some(0), Some(0))
+        );
+        assert_eq!(gauge.full_soc, 0.9);
+        gauge.estimates[USB].x[SOC] = 0.89;
+        gauge.note_finished_charge(1800.0);
+        assert_eq!(gauge.full_soc, 0.89);
+        gauge.estimates[USB].x[SOC] = 0.88;
+        gauge.note_finished_charge(1800.0);
+        assert_eq!(gauge.full_soc, 0.89);
+        gauge.estimates[USB].start_charging();
+        gauge.note_finished_charge(1.0);
+        assert!(!gauge.charge_finished());
+    }
+
+    #[test]
+    fn unused_charger_state_cannot_pull_the_battery_estimate() {
+        let mut e = Estimate::new();
+        e.x[CHG] = -0.1;
+        let resistance = e.x[RES];
+        let volts = open_circuit(e.x[SOC]).0 - 0.2 * resistance;
+        e.correct(BATTERY, &sample(volts, false), 0.95);
+        assert_eq!(e.x[RES], resistance);
+        assert_eq!(e.x[CHG], 0.0);
+    }
+
+    #[test]
+    fn contact_evidence_is_local_to_one_battery_run() {
+        let mut gauge = FuelGauge::new(5000);
+        gauge.update(&sample(3.7, false), 3200);
+        gauge.odd = true;
+        gauge.update(&sample(4.1, true), 3200);
+        assert!(!gauge.odd);
+        gauge.odd = true;
+        gauge.read_from_voltage(&sample(4.1, true));
+        assert!(!gauge.odd);
+        gauge.odd = true;
+        gauge.recalibrate();
+        assert!(!gauge.odd);
+    }
 
     #[test]
     fn voltage_and_charge_convert_both_ways() {

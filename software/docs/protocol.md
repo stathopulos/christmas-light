@@ -64,7 +64,7 @@ Power safety: all nine LEDs at full color and white draw `367 mA` from the 5 V r
 | `13` | `sleep_remaining_secs: u32` | Time until the sleep timer or fade ends |
 | `17` | `local_minute_of_day: u16` | Bulb clock |
 | `19` | `fw_major, fw_minor, fw_patch, hw_rev: u8` | Versions |
-| `23` | `charge_ma: u16` | Estimated current into the battery on USB power, or `0xFFFF` |
+| `23` | `charge_ma: u16` | Estimated current into the battery on USB power, `0` after a confirmed stop, or `0xFFFF` on battery or while uncertain |
 | `25` | `full_in_mins: u16` | Time until the battery is full, `0` once it is, or `0xFFFF` if on battery or not known yet |
 
 Older firmware stops after `hw_rev`, at 23 bytes. Clients must accept both lengths and

@@ -136,6 +136,7 @@ proptest! {
             local_minute_of_day: minute,
             sub_minute_ms: ms,
             sleep_duration_ms: duration,
+            stop_timer: ms,
             battery,
         };
         let mut raw = retained.encode();
