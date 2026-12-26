@@ -1377,6 +1377,8 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
                             ctrl.paused_ble.insert(id.clone(), (name, reconnect));
                             ctrl.show_toast("Bluetooth paused. Reconnect from the bulb list.");
                         }
+                    } else {
+                        ctrl.show_toast("Bluetooth disconnected");
                     }
                     ctrl.model.on_ble_disconnected(&id);
                     ctrl.sync_ui();
