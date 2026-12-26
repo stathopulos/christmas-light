@@ -17,7 +17,9 @@
 //! battery" and one for "on USB power", scores both by how well they predict the voltage, and
 //! reports the likelier one.
 
-use bulb_core::{CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA};
+use crate::adc::{ACTIVE_A, LIGHT_SLEEP_A};
+use crate::runtime::BLE_WAKE_WINDOW_MS;
+use bulb_core::{CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV};
 
 /// State of charge, `0..=1` of the rated capacity.
 const SOC: usize = 0;
@@ -741,13 +743,27 @@ impl FuelGauge {
 
     /// Minutes until the bulb shuts down at a steady `load_a`.
     pub fn runtime_mins(&self, empty_mv: u16, load_a: f32) -> u16 {
+        let load_a = load_a.max(ACTIVE_A);
+        (60.0 * self.remaining_ah(empty_mv, load_a, load_a) / load_a) as u16
+    }
+
+    fn remaining_ah(&self, empty_mv: u16, load_a: f32, mean_a: f32) -> f32 {
         let [soc, _, res, _, drain] = self.estimates[self.leader].x;
-        let load_a = load_a.max(CONTROLLER_ACTIVE_MA as f32 / 1000.0);
         // The bulb watches the voltage under load, so a heavy load leaves more charge unused.
-        let empty = charge_at(f32::from(empty_mv) / 1000.0 + load_a * (res + POL_OHM));
-        let left_ah = (soc - empty).max(0.0) * self.capacity_ah / drain;
-        // The cast saturates.
-        (60.0 * left_ah / load_a) as u16
+        let empty = charge_at(f32::from(empty_mv) / 1000.0 + load_a * res + mean_a * POL_OHM);
+        (soc - empty).max(0.0) * self.capacity_ah / drain
+    }
+
+    /// Assume no further use after disconnect. Voltage is sampled awake, but slow
+    /// polarization follows the average current over many wake windows.
+    pub(crate) fn standby_mins(&self, empty_mv: u16, grace_ms: u64, interval_ms: u64) -> u16 {
+        let duty = BLE_WAKE_WINDOW_MS as f32 / (interval_ms + BLE_WAKE_WINDOW_MS) as f32;
+        let mean_a = LIGHT_SLEEP_A + duty * (ACTIVE_A - LIGHT_SLEEP_A);
+        let left = self.remaining_ah(empty_mv, ACTIVE_A, mean_a) * 60.0;
+        let grace = grace_ms as f32 / 60_000.0;
+        // A nearly empty pack may not last through the initial active period.
+        let active = grace.min(left / ACTIVE_A);
+        (active + (left - active * ACTIVE_A).max(0.0) / mean_a) as u16
     }
 
     /// Minutes until the charger stops, `0` once it has. `None` on battery, and while the charge
@@ -965,6 +981,15 @@ mod tests {
         gauge.odd = true;
         gauge.recalibrate();
         assert!(!gauge.odd);
+    }
+
+    #[test]
+    fn standby_near_cutoff_can_end_during_the_active_grace() {
+        let mut gauge = FuelGauge::new(5000);
+        let estimate = &mut gauge.estimates[BATTERY];
+        estimate.x[SOC] = charge_at(3.2 + ACTIVE_A * estimate.x[RES]) + 0.0007;
+        assert!((1..5).contains(&gauge.standby_mins(3200, 300_000, 30_000)));
+        assert_eq!(gauge.standby_mins(3300, 300_000, 30_000), 0);
     }
 
     #[test]

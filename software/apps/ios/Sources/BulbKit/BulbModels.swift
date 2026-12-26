@@ -646,6 +646,7 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
     public var charging: Bool
     public var estimatedMa: UInt16
     public var estimatedRuntimeMins: UInt16
+    public var standbyRuntime: Bool?
     public var uptimeSecs: UInt32
     public var sleepRemainingSecs: UInt32
     public var isSleeping: Bool
@@ -701,6 +702,7 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
         case batteryPct = "battery_pct"
         case charging
         case estimatedMa = "estimated_ma"
+        case standbyRuntime = "standby_runtime"
         case estimatedRuntimeMins = "estimated_runtime_mins"
         case uptimeSecs = "uptime_secs"
         case sleepRemainingSecs = "sleep_remaining_secs"
@@ -723,6 +725,10 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
             if fullInMins == 0 { return ("Time to full", "Full") }
             let current = chargeMa.map { " (\($0) mA)" } ?? ""
             return ("Time to full", "~\(Self.format(minutes: fullInMins))\(current)")
+        }
+        if standbyRuntime == true {
+            let time = estimatedRuntimeMins == .max ? "45+ days" : "~\(Self.format(minutes: estimatedRuntimeMins))"
+            return ("Standby after disconnect", time)
         }
         if isSleeping || estimatedRuntimeMins == .max { return ("Estimated runtime", "—") }
         return ("Estimated runtime", "~\(Self.format(minutes: estimatedRuntimeMins))")

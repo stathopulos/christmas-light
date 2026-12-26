@@ -618,9 +618,13 @@ impl<H: BoardHal> FirmwareApp<H> {
         let gauge = self.battery.gauge();
         t.charge_ma = gauge.reported_charge_ma();
         t.full_in_mins = self.battery.full_in_mins();
-        if !t.is_sleeping {
-            t.estimated_runtime_mins = battery.runtime_mins;
-        }
+        t.standby_runtime = !self.needs_led_rail() && !battery.low_battery_cutoff;
+        t.estimated_runtime_mins = if t.standby_runtime {
+            let (grace, interval) = self.standby_policy();
+            gauge.standby_mins(self.bulb.state.sleep.low_battery_mv, grace, interval)
+        } else {
+            battery.runtime_mins
+        };
         t.fw_major = FW_VERSION_MAJOR;
         t.fw_minor = FW_VERSION_MINOR;
         t.fw_patch = FW_VERSION_PATCH;
@@ -881,21 +885,29 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// How long the bulb stays awake after it was last used, and how long it sleeps between two wake
     /// windows. Nobody asked a bulb that is only switched off to sleep, so its settings for sleep
     /// don't apply.
-    fn standby_times(&self, now_ms: u64) -> (u64, u64) {
+    fn standby_policy(&self) -> (u64, u64) {
         if !self.bulb.is_sleeping {
             return (OFF_DELAY_MS, WAKE_INTERVAL_MS);
         }
-        let mut interval_ms = match self.bulb.state.sleep.ble_wake_interval_secs {
+        let interval_ms = match self.bulb.state.sleep.ble_wake_interval_secs {
             0 => MAX_WAKE_INTERVAL_MS,
             secs => (u64::from(secs) * 1000).min(MAX_WAKE_INTERVAL_MS),
         };
+        (BLE_WAKE_WINDOW_MS, interval_ms)
+    }
+
+    fn standby_times(&self, now_ms: u64) -> (u64, u64) {
+        let (linger_ms, mut interval_ms) = self.standby_policy();
+        if !self.bulb.is_sleeping {
+            return (linger_ms, interval_ms);
+        }
         if now_ms < self.ignore_usb_until_ms {
             interval_ms = interval_ms.min(self.ignore_usb_until_ms - now_ms);
         }
         let linger_ms = if self.light_sleep_test_pending && now_ms < self.ignore_usb_until_ms {
             CONSOLE_SLEEP_FLUSH_GRACE_MS
         } else {
-            BLE_WAKE_WINDOW_MS
+            linger_ms
         };
         (linger_ms, interval_ms)
     }

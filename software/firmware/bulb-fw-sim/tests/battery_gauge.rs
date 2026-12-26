@@ -671,3 +671,103 @@ fn a_charge_finishing_during_timer_wake_is_saved() {
     }
     panic!("charger never stopped");
 }
+
+/// None switches off with a deliberately different sleep setting. Some(0) disables BLE wake.
+fn dark(board: &mut VirtualBoard, interval: Option<u16>) {
+    let sleep = bulb_core::SleepConfig {
+        ble_wake_interval_secs: interval.unwrap_or(600),
+        ..Default::default()
+    };
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep })
+        .unwrap();
+    let cmd = match interval {
+        Some(_) => Command::SleepNow { fade_out_secs: 0 },
+        None => Command::SetPower { on: false },
+    };
+    board.send_ble_command(&cmd).unwrap();
+    board.advance(2000, 100);
+}
+
+/// Let the firmware run its own wake windows and skip only the time it actually sleeps.
+fn standby_step(board: &mut VirtualBoard) {
+    let step = board.app.hal().light_sleep_remaining_ms().unwrap_or(100);
+    board.advance(step, step);
+}
+
+#[test]
+fn unplugging_a_full_dark_bulb_eventually_clears_usb() {
+    for interval in [Some(300), Some(0), None] {
+        let mut board = lit_board(3800);
+        board.app.hal_mut().usb_vbus_present = true;
+        board.advance(5 * 3_600_000, 1000);
+        dark(&mut board, interval);
+        board.advance(700_000, 1000);
+        assert!(board.is_light_sleeping());
+        let full = board.app.telemetry();
+        assert_eq!((full.battery_pct, full.full_in_mins), (100, Some(0)));
+        assert_eq!(full.estimated_runtime_mins == u16::MAX, interval.is_some());
+        board.app.hal_mut().usb_vbus_present = false;
+        let start = board.now_ms();
+        let slept = board.app.hal().light_sleep_ms;
+        for hour in 1..=if interval.is_some() { 168 } else { 24 } {
+            while board.now_ms() < start + hour * 3_600_000 {
+                standby_step(&mut board);
+            }
+            let t = board.app.telemetry();
+            // Even when USB looks plausible, a finished charge should not show current.
+            assert_eq!(t.charge_ma.unwrap_or(0), 0);
+            if hour >= 6 {
+                assert!(!t.charging, "{interval:?} after {hour} h: {t:?}");
+                assert_eq!((t.charge_ma, t.full_in_mins), (None, None));
+            }
+            let sleep_ms = board.app.hal().light_sleep_ms - slept;
+            let active_ms = board.now_ms() - start - sleep_ms;
+            let used_mah = (active_ms as f64 * 70.0 + sleep_ms as f64 * 0.25) / 3_600_000.0;
+            // Rough reference from rated capacity. Cutoff leaves some of it unused.
+            let expected = 100.0 - 100.0 * used_mah / 5000.0;
+            assert!(
+                (f64::from(t.battery_pct) - expected).abs() < 4.0,
+                "{interval:?} after {hour} h: {t:?}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disconnected_standby_prediction_tracks_time_to_cutoff() {
+    let mut predictions = Vec::new();
+    for interval in [None, Some(10), Some(30), Some(300), Some(600), Some(0)] {
+        let mut board = VirtualBoard::new();
+        // Small enough for even the longest prediction to fit in the packet.
+        board.app.hal_mut().battery_capacity_mah = 500;
+        board
+            .send_ble_command(&Command::SetBatteryCapacity { capacity_mah: 500 })
+            .unwrap();
+        board.advance(30_000, 100);
+        assert!(board.connect_ble());
+        dark(&mut board, interval);
+        let t = board.read_ble_telemetry().unwrap();
+        assert!(t.standby_runtime);
+        assert_eq!(t.is_sleeping, interval.is_some());
+        if interval.is_none() {
+            assert_eq!(t.estimated_ma, bulb_core::CONTROLLER_ACTIVE_MA);
+        }
+        let start = board.now_ms();
+        board.disconnect_ble();
+        while !board.app.battery_reading().low_battery_cutoff {
+            standby_step(&mut board);
+            assert!(board.now_ms() - start < 700 * 3_600_000);
+        }
+        let actual = (board.now_ms() - start) / 60_000;
+        let predicted = u64::from(t.estimated_runtime_mins);
+        assert!(
+            predicted.abs_diff(actual) < actual / 5,
+            "{interval:?}: {predicted} vs {actual} min"
+        );
+        predictions.push(predicted);
+    }
+    // Same 30 s cycle, but off spends five minutes awake before the first sleep.
+    assert!((25..=32).contains(&(predictions[2] - predictions[0])));
+    assert_eq!(predictions[4], predictions[5]);
+}
