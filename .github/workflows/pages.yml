@@ -10,6 +10,8 @@ on:
       - 'software/nix/**'
       - 'software/apps/flasher/**'
       - 'software/crates/bulb-web/**'
+      - 'software/crates/bulb-web-update/**'
+      - 'software/crates/bulb-update/**'
       - 'software/crates/bulb-core/**'
       - 'software/firmware/**'
       - 'software/Cargo.toml'

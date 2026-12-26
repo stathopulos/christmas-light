@@ -71,6 +71,24 @@ need neither a bulb nor an adapter.
 
 Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 
+## Web firmware updates
+
+The Nix web build includes the owner updater in `update/`. Trunk alone serves
+only the controller. In the deployed controller, open **Bulbs → Update bulb
+firmware** to load the separate signing worker. Use a trusted copy of the site
+and a trusted local `app.bin`. The image checksum detects corruption but cannot
+identify the publisher. Web Bluetooth reconnects to the selected device and
+does not authenticate the bulb.
+
+[Claim the bulb over USB](firmware.md#updates-over-bluetooth) with the CLI
+first. Select the encrypted OpenSSH key from that claim, enter its passphrase
+and check the versions before signing. Keep the tab awake through restart and
+confirmation. If interrupted, check the installed version after the five-minute
+rollback window. A transfer that stopped early must start again.
+
+The smoke test drives the same worker with a synthetic image and test key,
+checking the signed writes, interruptions, rollback and lost replies.
+
 ## Web installer
 
 [apps/flasher](../apps/flasher/) is a static page that writes the production

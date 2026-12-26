@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Update firmware · Christmas Bulb</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui; background: #111113; color: #eeeef0; }
+  main { max-width: 32rem; margin: 4vh auto; padding: 1rem; }
+  h1 { letter-spacing: -.04em; margin: .7rem 0; }
+  p { color: #c8c8d0; }
+  a, strong { color: #ffcf88; }
+  section { background: #202024; padding: 1.25rem; border-radius: 1.2rem; }
+  label, input, progress { display: block; width: 100%; box-sizing: border-box; }
+  label { margin: 1rem 0; }
+  input { margin-top: .35rem; font-size: 1rem; }
+  input[type=password] { padding: .6rem; border: 1px solid #666; border-radius: .5rem; }
+  button, ::file-selector-button { padding: .65rem .9rem; border-radius: .7rem; border: none; font: inherit; background: #414149; color: white; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  button.primary { background: #ffcf88; color: #221707; font-weight: 600; }
+  [hidden] { display: none; }
+  progress { accent-color: #ffcf88; }
+  #status { color: white; }
+</style>
+<main>
+  <a href="../">← Bulb controls</a>
+  <h1>Update firmware</h1>
+  <p>Use a charged bulb you’ve claimed over USB. Close other bulb apps. Keep this tab open and your device awake nearby for several minutes.</p>
+  <section>
+    <button id="choose" class="primary" disabled>Choose Bluetooth bulb</button>
+    <strong id="bulb"></strong>
+    <label id="files" hidden>Trusted firmware · app.bin<input type="file" id="image" accept=".bin"></label>
+    <strong id="target"></strong>
+    <div id="credentials" hidden>
+      <p>Only continue if you trust this site, the nearby bulb and the firmware source. The checksum checks for damage. It cannot prove who published the file. Bluetooth does not authenticate the bulb.</p>
+      <p>Your key and passphrase stay in this tab for local signing. This tool does not save or upload them.</p>
+      <label>Encrypted OpenSSH key from CLI claim<br><small>Default file · ~/.christmas-bulb-owner.key</small><input type="file" id="key"></label>
+      <label>Key passphrase<input type="password" autocomplete="off" id="password"></label>
+      <button id="send" class="primary" disabled>Sign and install</button>
+    </div>
+    <p role="status" id="status">Loading updater…</p>
+    <progress hidden id="meter"></progress>
+    <button id="cancel" hidden>Cancel</button>
+    <a href="./" id="again" hidden>Start over</a>
+  </section>
+</main>
+<script type="module" src="./page.js"></script>
+</html>

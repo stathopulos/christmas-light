@@ -427,6 +427,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bulb-web-update"
+version = "0.1.0"
+dependencies = [
+ "bulb-core",
+ "bulb-update",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2049,7 +2060,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bulb-core",
+ "bulb-update",
  "serde_json",
+ "sha2",
+ "ssh-key",
  "tempfile",
  "tokio",
  "tower-http",
@@ -2507,6 +2521,17 @@ dependencies = [
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-futures"
+version = "0.4.80"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
+dependencies = [
+ "js-sys",
+ "tokio",
+ "wasm-bindgen",
 ]
 
 [[package]]
