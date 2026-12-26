@@ -64,9 +64,13 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Published State
 
-    @Published public var state: BulbState
-    @Published public var telemetry: DeviceTelemetry
-    @Published public var presets: [PresetSlot]
+    /// What the app shows: `sent` plus the edits that are still waiting to go out.
+    @Published private(set) var shown: BulbSnapshot
+    /// The bulb once it has handled every command sent so far. Its reports land here.
+    private var sent: BulbSnapshot
+    public var state: BulbState { shown.state }
+    public var telemetry: DeviceTelemetry { shown.telemetry }
+    public var presets: [PresetSlot] { shown.presets }
 
     @Published public var selectedTab: BulbTab = .white
     @Published public var activeTransportKind: BulbDeviceKind = .simulator
@@ -104,17 +108,35 @@ public final class BulbViewModel: ObservableObject {
     @Published public var selectedBrush: Rgbw = Rgbw(r: 255, g: 0, b: 0)
 
     // Debounce & animation clock
-    private let clockStart = Date()
+    let clockStart = Date()
+    var now: () -> Date = { Date() }
     private var connectionTask: Task<Void, Never>?
-    private var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
-    /// Last confirmed mode, then edits awaiting an echo.
-    private var unconfirmed: [LightMode] = []
+    private var connectingKind: BulbDeviceKind?
+    private var connectionGeneration: UInt64 = 0
+    public var isConnectingRemote: Bool { connectingKind != nil }
+    private(set) var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
+    /// The last confirmed state, then what each command since should make of it. Bluetooth doesn't
+    /// need those. The bulb answers each command, and the transport drops reports from before it.
+    private var unconfirmed: [BulbState] = []
     private var lastEdit = Date.distantPast
+    /// When a command last changed what the app expects of the bulb.
+    private var lastPrediction = Date.distantPast
+    /// Commands that haven't reached the transport yet.
+    private var sending = 0
+    /// Incremented whenever the active transport or device changes so stale sends don't skew `sending`.
+    private var transportSession: UInt64 = 0
+    /// The bulb was told to recall a preset that this app hasn't seen.
+    private var awaitsUnknownPreset = false
+    /// Active BLE connection's confirmed state/timing/presets and still-in-flight writes, kept
+    /// across transport switching so re-selecting a connected bulb preserves pending edits and
+    /// unrelated write failures never erase an already-confirmed fade or identify.
+    private var bleSessionDeviceId: String?
+    private var confirmedBle = BulbSnapshot()
+    private var bleAwaitsUnknownPreset = false
+    private var nextBleWriteTag: UInt64 = 0
+    private var bleWriteCommands: [UInt64: (command: BulbCommand, atMs: UInt64, unknownAtIssue: Bool)] = [:]
     private var lastStateRequest = Date.distantPast
-    private let debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
-    @Published private var localIdentifyUntil: Date?
-    private var localFadeStart: Date?
-    private var localFadeDuration: TimeInterval = 0
+    var debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
 
     public init(startBackgroundTick: Bool = true) {
         let sim = SimBulbTransport(startTicker: startBackgroundTick)
@@ -125,10 +147,9 @@ public final class BulbViewModel: ObservableObject {
         self.bleTransport = ble
         self.wsTransport = ws
 
-        let initialBulb = sim.bulb(for: "sim-1")
-        self.state = (try? initialBulb?.state()) ?? BulbState()
-        self.telemetry = (try? initialBulb?.telemetry()) ?? DeviceTelemetry()
-        self.presets = (try? initialBulb?.presets()) ?? Self.fallbackPresets()
+        let initial = (try? sim.bulb(for: "sim-1")?.snapshot(nowMs: 0)) ?? BulbSnapshot()
+        self.shown = initial
+        self.sent = initial
         self.paletteSwatches = BulbCoreBridge.paletteSwatches()
         if case let .sequence(stops, len, _, _) = CustomPattern.defaultSequence() {
             self.sequenceStops = Array(stops.prefix(Int(len)))
@@ -137,7 +158,7 @@ public final class BulbViewModel: ObservableObject {
             self.paintLeds = leds
         }
         self.simDevices = sim.devices
-        self.unconfirmed = [state.mode]
+        self.unconfirmed = [initial.state]
 
         wireTransportCallbacks()
     }
@@ -160,18 +181,79 @@ public final class BulbViewModel: ObservableObject {
         }
 
         bleTransport.onStatusChanged = { [weak self] status in
-            self?.bleStatus = status
+            guard let self else { return }
+            self.bleStatus = status
+            switch status {
+            case .disconnected, .unavailable, .connecting:
+                self.resetBleSession()
+            default:
+                break
+            }
         }
         bleTransport.onDevicesChanged = { [weak self] list in
             self?.bleDevices = list
         }
         bleTransport.onStateUpdate = { [weak self] next in
-            guard let self, self.activeTransportKind == .ble else { return }
+            guard let self, self.bleTransport.isConnected,
+                  let currentId = self.bleTransport.activeDeviceId,
+                  self.bleSessionDeviceId == currentId else { return }
+            self.confirmedBle.state = next
+            if !self.bleTransport.hasPendingWrites
+                && (self.activeTransportKind != .ble || self.sending == 0) {
+                self.bleAwaitsUnknownPreset = false
+            }
+            guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             self.applyIncomingState(next)
         }
         bleTransport.onTelemetryUpdate = { [weak self] next in
-            guard let self, self.activeTransportKind == .ble else { return }
+            guard let self, self.bleTransport.isConnected,
+                  let currentId = self.bleTransport.activeDeviceId,
+                  self.bleSessionDeviceId == currentId else { return }
+            if !self.fadeContinues(next, in: self.confirmedBle) {
+                self.confirmedBle.clearFade()
+            }
+            if next.isSleeping {
+                self.confirmedBle.identifyUntilMs = 0
+            }
+            self.confirmedBle.telemetry = next
+            guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             self.applyIncomingTelemetry(next)
+        }
+        bleTransport.onWriteDropped = { [weak self] tag in
+            self?.bleWriteCommands.removeValue(forKey: tag)
+        }
+        bleTransport.onWriteSucceeded = { [weak self] tag in
+            guard let self, let tag, let entry = self.bleWriteCommands.removeValue(forKey: tag) else { return }
+            self.confirmedBle = self.apply(entry.command, to: self.confirmedBle, atMs: entry.atMs)
+            switch entry.command {
+            case let .recallPreset(slot) where self.confirmedBle.presets.indices.contains(Int(slot)):
+                self.bleAwaitsUnknownPreset = !self.confirmedBle.presets[Int(slot)].occupied
+            case let .savePreset(slot)
+                where (entry.unknownAtIssue || self.bleAwaitsUnknownPreset)
+                    && self.confirmedBle.presets.indices.contains(Int(slot)):
+                self.confirmedBle.presets[Int(slot)] = PresetSlot()
+            default:
+                break
+            }
+        }
+        bleTransport.onWriteRejected = { [weak self] tag, error, reportError in
+            guard let self else { return }
+            if let tag {
+                self.bleWriteCommands.removeValue(forKey: tag)
+            }
+            guard self.bleTransport.isConnected,
+                  let currentId = self.bleTransport.activeDeviceId,
+                  self.bleSessionDeviceId == currentId else { return }
+            self.bleAwaitsUnknownPreset = true
+            guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
+            // Roll back only unconfirmed effects while preserving previously confirmed fades,
+            // identify timing, and presets.
+            self.sent = self.rebuiltBleSnapshot()
+            self.awaitsUnknownPreset = true
+            self.showPendingEdits()
+            if reportError {
+                self.lastError = error.localizedDescription
+            }
         }
 
         wsTransport.onStatusChanged = { [weak self] status in
@@ -194,55 +276,118 @@ public final class BulbViewModel: ObservableObject {
         }
     }
 
-    private func clearLocalFade() {
-        localFadeStart = nil
-        localFadeDuration = 0
-    }
-
-    private func shouldClearLocalFadeFromRemote() -> Bool {
-        guard let start = localFadeStart else { return false }
-        return Date().timeIntervalSince(start) > 0.4
-    }
-
     private func applyIncomingTelemetry(_ next: DeviceTelemetry) {
-        self.telemetry = next
+        // The bulb reports its telemetry every second, so nothing is lost by skipping an old one.
+        if awaitsAnswer { return }
         // The bulb only reports changes. Ask again when an edit's echo never came.
         // Each request also returns telemetry, so space them out.
-        let now = Date()
-        if unconfirmed.count > 1, now.timeIntervalSince(lastEdit) >= 2, now.timeIntervalSince(lastStateRequest) >= 0.5 {
+        let now = now()
+        if !isConfirmed, now.timeIntervalSince(lastStateRequest) >= 0.5 {
             lastStateRequest = now
             sendCommand(.requestState)
         }
-        if next.isSleeping || (state.power && next.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
-            clearLocalFade()
+        if activeTransportKind == .simulator, let live = try? simTransport.bulb()?.snapshot(nowMs: nowMs) {
+            sent.presets = live.presets
+            sent.fadeUntilMs = live.fadeTotalMs == sent.fadeTotalMs ? steady(sent.fadeUntilMs, live.fadeUntilMs) : live.fadeUntilMs
+            sent.fadeTotalMs = live.fadeTotalMs
+            sent.identifyUntilMs = steady(sent.identifyUntilMs, live.identifyUntilMs)
+        } else if !fadeContinues(next) {
+            sent.clearFade()
         }
+        if next.isSleeping { sent.identifyUntilMs = 0 }
+        sent.telemetry = next
+        showPendingEdits()
+    }
+
+    /// The simulator moves in steps of 250 ms. A fade or flash that followed them would stutter.
+    private func steady(_ shown: UInt64, _ live: UInt64) -> UInt64 {
+        let (shownEnd, liveEnd) = (max(shown, nowMs), max(live, nowMs))
+        return max(shownEnd, liveEnd) - min(shownEnd, liveEnd) < 400 ? shown : live
+    }
+
+    /// Whether the bulb is in the last state this app expects. Quick edits can end where they
+    /// started, and their reports can be joined into one. An old report can also look like that,
+    /// so the steps in between stay in the list to recognize theirs.
+    private var isConfirmed: Bool { unconfirmed.first == unconfirmed.last }
+
+    /// Whether a report can still be from before the last command. State reports can be matched to
+    /// the command they answer, but telemetry can't.
+    private var awaitsAnswer: Bool {
+        let now = now()
+        return sending > 0
+            || (!isConfirmed && now.timeIntervalSince(lastEdit) < 2)
+            || (activeTransportKind == .wsHub && now.timeIntervalSince(lastPrediction) < 0.4)
+    }
+
+    /// Whether the bulb can still be in the fade this app started. It doesn't report fades, but its
+    /// countdown has to end with this one. A sleep timer set since then counts on top of it.
+    private func fadeContinues(_ next: DeviceTelemetry, in snapshot: BulbSnapshot? = nil) -> Bool {
+        let base = snapshot ?? sent
+        let left = Int(base.fadeUntilMs) - Int(nowMs)
+        let countdown = Int(next.sleepRemainingSecs) * 1000
+        let timer = Int(base.state.sleep.timerMins) * 60_000
+        // Allow for the time the command took, and for whole seconds.
+        let ends = { (expected: Int) in abs(countdown - expected) <= 2000 }
+        return countdown > 0 && (ends(left) || (countdown > timer && ends(left + timer)))
     }
 
     private func applyIncomingState(_ next: BulbState) {
-        var merged = next
-        // Preserve in-flight optimistic slider edits while debounced writes are pending
-        if pendingWrites["brightness"] != nil {
-            merged.brightness = state.brightness
-        }
-        if ["color", "pattern_params", "custom_seq", "custom_paint"].contains(where: { pendingWrites[$0] != nil }) {
-            merged.mode = state.mode
-            merged.activePreset = state.activePreset
-        }
+        // The bulb reports again after a command that is only now on its way to the transport.
+        if activeTransportKind == .ble, sending > 0 { return }
         // Echoes arrive in order and can lag behind quick edits. Keep the newest
-        // until the bulb confirms it. Follow a mode this app didn't send, or any
-        // mode once an echo is long overdue because its write was lost.
-        if Date().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: next.mode) {
+        // until the bulb confirms it. Follow a state this app didn't expect, or any
+        // state once an echo is long overdue because its write was lost.
+        if now().timeIntervalSince(lastEdit) < 2, let index = unconfirmed.firstIndex(of: next) {
             unconfirmed.removeFirst(index)
-            if unconfirmed.count > 1 { merged = state }
+            if !isConfirmed { return }
         } else {
-            unconfirmed = [next.mode]
+            unconfirmed = [next]
         }
-        let modeChanged = merged.mode != state.mode
-        self.state = merged
-        if !merged.power || (merged.power && !telemetry.isSleeping && telemetry.sleepRemainingSecs == 0 && shouldClearLocalFadeFromRemote()) {
-            clearLocalFade()
+        if sending == 0
+            && !(activeTransportKind == .wsHub && wsTransport.hasPendingWrite)
+            && !(activeTransportKind == .ble && bleTransport.hasPendingWrites) {
+            awaitsUnknownPreset = false
         }
-        if modeChanged { openActiveMode() }
+        let previous = state.mode
+        sent.state = next
+        showPendingEdits()
+        if state.mode != previous { openActiveMode() }
+    }
+
+    /// Bulb reports don't include edits that haven't been sent yet, so apply those on top.
+    private func showPendingEdits() {
+        shown = pendingWrites.values.reduce(sent) { apply($1.command, to: $0) }
+    }
+
+    /// Rust decides what a command does. One that can't be encoded never reaches the bulb.
+    private func apply(_ command: BulbCommand, to bulb: BulbSnapshot, atMs: UInt64? = nil) -> BulbSnapshot {
+        (try? BulbCoreBridge.apply(command, to: bulb, nowMs: atMs ?? nowMs)) ?? bulb
+    }
+
+    private func resetBleSession() {
+        bleSessionDeviceId = nil
+        confirmedBle = BulbSnapshot()
+        bleAwaitsUnknownPreset = false
+        bleWriteCommands.removeAll()
+    }
+
+    private func rebuiltBleSnapshot() -> BulbSnapshot {
+        var snapshot = confirmedBle
+        var unknown = bleAwaitsUnknownPreset
+        for tag in bleWriteCommands.keys.sorted() {
+            guard let entry = bleWriteCommands[tag] else { continue }
+            snapshot = apply(entry.command, to: snapshot, atMs: entry.atMs)
+            switch entry.command {
+            case let .recallPreset(slot) where snapshot.presets.indices.contains(Int(slot)):
+                unknown = !snapshot.presets[Int(slot)].occupied
+            case let .savePreset(slot)
+                where (unknown || entry.unknownAtIssue) && snapshot.presets.indices.contains(Int(slot)):
+                snapshot.presets[Int(slot)] = PresetSlot()
+            default:
+                break
+            }
+        }
+        return snapshot
     }
 
     /// Device changes and preset recalls select the relevant editor. Repeated state
@@ -278,12 +423,16 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: - Live preview
 
+    private var nowMs: UInt64 { previewMs(at: now()) }
+
+    private func previewMs(at date: Date) -> UInt64 {
+        UInt64(max(0, date.timeIntervalSince(clockStart) * 1000))
+    }
+
     var animatesPreview: Bool {
-        if let end = localIdentifyUntil, Date() < end { return true }
+        if nowMs < shown.identifyUntilMs { return true }
         guard state.power, !telemetry.isSleeping else { return false }
-        if localFadeStart != nil || (activeTransportKind == .simulator && simTransport.bulb()?.fadeScale != 255) {
-            return true
-        }
+        if shown.fadeTotalMs > 0 { return true }
         switch state.mode {
         case .solid, .builtin(.solid, _), .custom(.paint3x3(_, .static, _)), .unknown: return false
         default: return true
@@ -292,30 +441,12 @@ public final class BulbViewModel: ObservableObject {
 
     /// Use optimistic state for the preview before debounced writes reach the transport.
     public func renderFrame(at date: Date = Date()) -> [Rgbw] {
-        let elapsedMs = UInt64(max(0, date.timeIntervalSince(clockStart) * 1000.0))
-        let identifying = (localIdentifyUntil.map { date < $0 }) ?? false
-        let fadeScale: UInt8
-        if telemetry.isSleeping {
-            fadeScale = 0
-        } else if let start = localFadeStart, localFadeDuration > 0 {
-            let elapsed = date.timeIntervalSince(start)
-            if elapsed >= localFadeDuration {
-                fadeScale = 0
-            } else {
-                let remaining = max(0.0, 1.0 - elapsed / localFadeDuration)
-                fadeScale = UInt8(min(max((remaining * 255.0).rounded(), 0.0), 255.0))
-            }
-        } else if activeTransportKind == .simulator, let bulb = simTransport.bulb() {
-            // Timer and schedule fades start inside Rust. Keep rendering optimistic edits.
-            fadeScale = bulb.fadeScale
-        } else {
-            fadeScale = 255
-        }
+        let ms = previewMs(at: date)
         return (try? BulbCoreBridge.renderFrame(
             state: state,
-            timeMs: elapsedMs,
-            identify: identifying,
-            fadeScale: fadeScale
+            timeMs: ms,
+            identify: ms < shown.identifyUntilMs,
+            fadeScale: shown.fadeScale(atMs: ms)
         )) ?? Array(repeating: .black, count: BulbHardware.ledCount)
     }
 
@@ -367,72 +498,129 @@ public final class BulbViewModel: ObservableObject {
         return [command]
     }
 
+    private struct TaggedWrite {
+        let command: BulbCommand
+        let tag: UInt64?
+        let expectsState: Bool
+    }
+
     public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
         let writes = orderedWrites(for: command)
         let kind = activeTransportKind
         let id = activeDeviceId
+        let session = transportSession
         if let key = debounceKey {
             pendingWrites.removeValue(forKey: key)?.task.cancel()
         }
-        if debounceKey == nil { trackEdits(writes) }
+        let immediateItems = debounceKey == nil ? markSent(writes) : nil
         let task = Task { [weak self] in
+            let items: [TaggedWrite]
             if let key = debounceKey {
                 try? await Task.sleep(nanoseconds: self?.debounceNanoseconds ?? 55_000_000)
-                guard !Task.isCancelled else { return }
-                self?.pendingWrites[key] = nil
-                self?.trackEdits(writes)
+                guard !Task.isCancelled, let self, self.transportSession == session else { return }
+                self.pendingWrites[key] = nil
+                items = self.markSent(writes)
+            } else {
+                items = immediateItems ?? []
             }
-            await self?.dispatchGatt(writes, kind: kind, id: id)
+            await self?.dispatchGatt(items, kind: kind, id: id, session: session)
         }
         if let key = debounceKey {
             pendingWrites[key] = (command, task)
         }
+        showPendingEdits()
     }
 
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
+    /// The screen follows the bulb's answer.
     public func sendCommandNow(_ command: BulbCommand) async {
         let writes = orderedWrites(for: command)
-        trackEdits(writes)
-        await dispatchGatt(writes, kind: activeTransportKind, id: activeDeviceId)
+        let session = transportSession
+        let items = markSent(writes)
+        await dispatchGatt(items, kind: activeTransportKind, id: activeDeviceId, session: session)
     }
 
-    private func trackEdits(_ writes: [BulbCommand]) {
+    /// Expect these commands to take effect, and the bulb to echo each new state. `dispatchGatt`
+    /// has to follow.
+    private func markSent(_ writes: [BulbCommand]) -> [TaggedWrite] {
+        sending += 1
+        var items: [TaggedWrite] = []
+        items.reserveCapacity(writes.count)
+        let atMs = nowMs
         for command in writes {
-            let mode: LightMode
-            var recall = false
+            let previous = sent
+            let wasUnknown = awaitsUnknownPreset
+            sent = apply(command, to: sent, atMs: atMs)
+            if sent != previous { lastPrediction = now() }
             switch command {
-            case let .setSolidColor(color): mode = .solid(color: color)
-            case let .setBuiltinPattern(pattern, params): mode = .builtin(pattern: pattern, params: params)
-            case let .setCustomPattern(custom): mode = .custom(custom: custom)
-            case let .recallPreset(slot):
-                guard presets.indices.contains(Int(slot)), presets[Int(slot)].occupied else {
-                    // Only the bulb knows what this slot holds.
-                    unconfirmed = Array(unconfirmed.prefix(1))
-                    continue
-                }
-                mode = presets[Int(slot)].mode
-                recall = true // It can change brightness while keeping the mode.
-            default: continue
+            case let .recallPreset(slot) where sent.presets.indices.contains(Int(slot)):
+                awaitsUnknownPreset = !sent.presets[Int(slot)].occupied
+            case let .savePreset(slot) where wasUnknown && sent.presets.indices.contains(Int(slot)):
+                sent.presets[Int(slot)] = PresetSlot() // It saves what the app hasn't seen yet.
+            default: break
             }
-            if recall || unconfirmed.last != mode {
-                unconfirmed.append(mode)
-                lastEdit = Date()
+            let expectsState: Bool
+            switch command {
+            case .recallPreset, .requestState:
+                expectsState = true
+            default:
+                expectsState = sent.state != previous.state
+            }
+            let tag: UInt64?
+            if activeTransportKind == .ble {
+                nextBleWriteTag &+= 1
+                let assigned = nextBleWriteTag
+                bleWriteCommands[assigned] = (command, atMs, wasUnknown)
+                tag = assigned
+            } else {
+                tag = nil
+            }
+            items.append(TaggedWrite(command: command, tag: tag, expectsState: expectsState))
+            if sent.state != previous.state, activeTransportKind != .ble {
+                unconfirmed.append(sent.state)
+                lastEdit = now()
             }
         }
+        return items
     }
 
-    private func dispatchGatt(_ writes: [BulbCommand], kind: BulbDeviceKind, id: String) async {
+    private func dispatchGatt(_ items: [TaggedWrite], kind: BulbDeviceKind, id: String, session: UInt64) async {
+        var decremented = false
+        var enqueuedCount = 0
+        func finishSending() {
+            guard !decremented else { return }
+            decremented = true
+            if transportSession == session {
+                sending = max(0, sending - 1)
+            }
+        }
+        defer {
+            finishSending()
+            for item in items.dropFirst(enqueuedCount) {
+                if let tag = item.tag {
+                    bleWriteCommands.removeValue(forKey: tag)
+                }
+            }
+        }
         do {
-            for command in writes {
-                guard activeTransportKind == kind, activeDeviceId == id,
+            for (index, item) in items.enumerated() {
+                guard transportSession == session, activeTransportKind == kind, activeDeviceId == id,
                       activeTransport.activeDeviceId == id else { return }
-                try await activeTransport.writeGattCommand(BulbCoreBridge.encodeCommand(command))
+                let bytes = try BulbCoreBridge.encodeCommand(item.command)
+                if kind == .simulator, index == items.count - 1 {
+                    // SimBulbTransport emits state and telemetry synchronously inside writeGattCommand.
+                    // Release this batch's sending count right before its final write so telemetry
+                    // lands immediately unless another send batch is still queued behind it.
+                    finishSending()
+                }
+                if kind == .ble {
+                    try bleTransport.enqueueCommand(bytes, tag: item.tag, expectsState: item.expectsState)
+                } else {
+                    try await activeTransport.writeGattCommand(bytes)
+                }
+                enqueuedCount = index + 1
             }
             lastError = nil
-            if activeTransportKind == .simulator,
-               let refreshedPresets = simTransport.readPresets() {
-                presets = refreshedPresets
-            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -449,32 +637,18 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func setPower(_ on: Bool) {
-        clearLocalFade()
-        state.power = on
-        if on { telemetry.isSleeping = false }
         sendCommand(.setPower(on: on))
     }
 
     public func setBrightness(_ brightness: UInt8, debounced: Bool = true) {
-        state.brightness = brightness
-        if brightness > 0 && telemetry.isSleeping {
-            clearLocalFade()
-            telemetry.isSleeping = false
-            state.power = true
-        }
         sendCommand(.setBrightness(brightness: brightness), debounceKey: debounced ? "brightness" : nil)
     }
 
     // MARK: Solid Color, Color Mode vs White Mode
 
     public func setSolidColor(_ color: Rgbw, debounced: Bool = false) {
-        clearLocalFade()
         if selectedTab != .white { solidDraft = color }
         if selectedTab == .white || color.whiteTemperature != nil { whiteDraft = color }
-        state.mode = .solid(color: color)
-        state.activePreset = nil
-        state.power = true
-        telemetry.isSleeping = false
         sendCommand(.setSolidColor(color: color), debounceKey: debounced ? "color" : nil)
     }
 
@@ -492,28 +666,18 @@ public final class BulbViewModel: ObservableObject {
     // MARK: Built-in Patterns
 
     public func selectBuiltinPattern(_ pattern: BuiltinPattern) {
-        clearLocalFade()
         let params: PatternParams
         if case let .builtin(currentPat, currentParams) = state.mode, currentPat == pattern {
             params = currentParams
         } else {
             params = BulbCoreBridge.defaultPatternParams(for: pattern)
         }
-        state.mode = .builtin(pattern: pattern, params: params)
-        state.activePreset = nil
-        state.power = true
-        telemetry.isSleeping = false
         sendCommand(.setBuiltinPattern(pattern: pattern, params: params))
     }
 
     public func updatePatternParams(_ params: PatternParams, debounced: Bool = true) {
         // Without a pattern that this app knows, there is nothing to adjust.
         guard let pattern = activeBuiltinPattern else { return }
-        clearLocalFade()
-        state.mode = .builtin(pattern: pattern, params: params)
-        state.activePreset = nil
-        state.power = true
-        telemetry.isSleeping = false
         sendCommand(
             .setBuiltinPattern(pattern: pattern, params: params),
             debounceKey: debounced ? "pattern_params" : nil
@@ -523,7 +687,6 @@ public final class BulbViewModel: ObservableObject {
     // MARK: Custom Pattern Builder (Sequence & 3x3 Paint)
 
     public func applyCustomSequence(debounced: Bool = false) {
-        clearLocalFade()
         let safeStops = sequenceStops.isEmpty ? [CustomStop()] : sequenceStops
         let normalized = CustomPattern.normalizedStops(safeStops)
         let len = UInt8(min(max(safeStops.count, 1), BulbHardware.maxCustomStops))
@@ -533,10 +696,6 @@ public final class BulbViewModel: ObservableObject {
             transition: sequenceTransition,
             speed: sequenceSpeed
         )
-        state.mode = .custom(custom: custom)
-        state.activePreset = nil
-        state.power = true
-        telemetry.isSleeping = false
         sendCommand(.setCustomPattern(custom: custom), debounceKey: debounced ? "custom_seq" : nil)
     }
 
@@ -585,8 +744,8 @@ public final class BulbViewModel: ObservableObject {
         full.powerLimitMa = .max
         return (try? BulbCoreBridge.renderFrame(
             state: full,
-            timeMs: UInt64(max(0, date.timeIntervalSince(clockStart) * 1000.0)),
-            identify: localIdentifyUntil.map { date < $0 } ?? false
+            timeMs: previewMs(at: date),
+            identify: previewMs(at: date) < shown.identifyUntilMs
         )) ?? Array(repeating: .black, count: BulbHardware.ledCount)
     }
 
@@ -621,13 +780,8 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func applyCustomPaint(debounced: Bool = false) {
-        clearLocalFade()
         let normalized = CustomPattern.normalizedLeds(paintLeds)
         let custom = CustomPattern.paint3x3(leds: normalized, motion: paintMotion, speed: paintSpeed)
-        state.mode = .custom(custom: custom)
-        state.activePreset = nil
-        state.power = true
-        telemetry.isSleeping = false
         sendCommand(.setCustomPattern(custom: custom), debounceKey: debounced ? "custom_paint" : nil)
     }
 
@@ -651,15 +805,13 @@ public final class BulbViewModel: ObservableObject {
 
     public func setSleepTimer(minutes: UInt16) {
         var cfg = state.sleep
-        cfg.timerMins = min(minutes, 1440)
-        state.sleep = cfg
+        cfg.timerMins = minutes
         sendCommand(.setSleepConfig(sleep: cfg))
     }
 
     public func setFadeOutSecs(_ secs: UInt16, debounced: Bool = true) {
         var cfg = state.sleep
-        cfg.fadeOutSecs = min(secs, 600)
-        state.sleep = cfg
+        cfg.fadeOutSecs = secs
         sendCommand(.setSleepConfig(sleep: cfg), debounceKey: debounced ? "sleep_cfg" : nil)
     }
 
@@ -670,82 +822,45 @@ public final class BulbViewModel: ObservableObject {
             onMinute: onMinute % 1440,
             offMinute: offMinute % 1440
         )
-        state.sleep = cfg
         sendCommand(.setSleepConfig(sleep: cfg))
     }
 
     public func setLowBatteryMv(_ mv: UInt16) {
         var cfg = state.sleep
         cfg.lowBatteryMv = mv
-        state.sleep = cfg
         sendCommand(.setSleepConfig(sleep: cfg))
     }
 
     public func sleepNow() {
-        let fadeSecs = state.sleep.fadeOutSecs
-        if fadeSecs == 0 {
-            clearLocalFade()
-            telemetry.isSleeping = true
-            state.power = false
-        } else {
-            localFadeStart = Date()
-            localFadeDuration = TimeInterval(fadeSecs)
-            telemetry.sleepRemainingSecs = UInt32(fadeSecs)
-        }
-        sendCommand(.sleepNow(fadeOutSecs: fadeSecs))
+        sendCommand(.sleepNow(fadeOutSecs: state.sleep.fadeOutSecs))
     }
 
     public func wake() {
-        clearLocalFade()
-        telemetry.isSleeping = false
-        state.power = true
         sendCommand(.wake)
     }
 
     public func recallPreset(_ slot: UInt8) {
         guard Int(slot) < BulbHardware.presetCount else { return }
-        clearLocalFade()
-        if presets.indices.contains(Int(slot)), presets[Int(slot)].occupied {
-            let p = presets[Int(slot)]
-            state.mode = p.mode
-            state.brightness = p.brightness
-            state.activePreset = slot
-            state.power = true
-            telemetry.isSleeping = false
-            openActiveMode()
-        }
         sendCommand(.recallPreset(slot: slot))
+        if presets[Int(slot)].occupied { openActiveMode() }
     }
 
     public func savePreset(_ slot: UInt8) {
         guard Int(slot) < BulbHardware.presetCount else { return }
-        if presets.indices.contains(Int(slot)) {
-            presets[Int(slot)] = PresetSlot(occupied: true, mode: state.mode, brightness: state.brightness)
-        }
-        state.activePreset = slot
         sendCommand(.savePreset(slot: slot))
     }
 
     public func identify() {
-        let end = Date().addingTimeInterval(1.68)
-        localIdentifyUntil = end
         sendCommand(.identify)
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1680))
-            if self?.localIdentifyUntil == end { self?.localIdentifyUntil = nil }
-        }
     }
 
     public func setPowerLimit(_ ma: UInt16, debounced: Bool = true) {
-        let clamped = min(max(ma, BulbHardware.minPowerLimitMa), BulbHardware.maxPowerLimitMa)
-        state.powerLimitMa = clamped
-        sendCommand(.setPowerLimit(limitMa: clamped), debounceKey: debounced ? "power_limit" : nil)
+        sendCommand(.setPowerLimit(limitMa: ma), debounceKey: debounced ? "power_limit" : nil)
     }
 
     public func setName(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 24 else { return }
-        state.name = trimmed
         sendCommand(.setName(name: trimmed))
     }
 
@@ -765,19 +880,25 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func selectSimDevice(_ id: String) {
-        guard simTransport.bulb(for: id) != nil else { return }
-        cancelConnection()
+        switchToSimDevice(id, cancelPendingConnection: true)
+    }
+
+    private func switchToSimDevice(_ id: String, cancelPendingConnection: Bool) {
+        guard let bulb = simTransport.bulb(for: id) else { return }
+        if cancelPendingConnection { cancelConnection() }
         cancelPendingWrites()
-        clearLocalFade()
+        if activeTransportKind != .simulator || activeDeviceId != id {
+            transportSession &+= 1
+            sending = 0
+        }
         consoleHistory.removeAll()
         activeTransportKind = .simulator
         activeDeviceId = id
         unconfirmed = []
+        sent = (try? bulb.snapshot(nowMs: nowMs)) ?? BulbSnapshot()
         do {
             try simTransport.connect(deviceId: id)
-            localIdentifyUntil = nil
             openActiveMode()
-            presets = simTransport.readPresets() ?? Self.fallbackPresets()
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -795,50 +916,87 @@ public final class BulbViewModel: ObservableObject {
     var readyForCommands: Bool {
         switch activeTransportKind {
         case .simulator: return true
-        case .ble: return bleTransport.isConnected && bleTransport.activeDeviceId == activeDeviceId && bleTransport.cachedState() != nil
+        case .ble:
+            return bleTransport.isConnected
+                && bleTransport.activeDeviceId == activeDeviceId
+                && bleSessionDeviceId == activeDeviceId
+                && bleTransport.cachedState() != nil
+                && bleTransport.cachedTelemetry() != nil
         case .wsHub: return wsTransport.isConnected && wsTransport.activeDeviceId == activeDeviceId && wsTransport.cachedState(for: activeDeviceId) != nil
         }
     }
 
     private func activateRemote(_ kind: BulbDeviceKind, id: String) {
-        clearLocalFade()
-        localIdentifyUntil = nil
         cancelPendingWrites()
+        if activeTransportKind != kind || activeDeviceId != id {
+            transportSession &+= 1
+            sending = 0
+        }
         consoleHistory.removeAll()
         activeTransportKind = kind
         activeDeviceId = id
         // The protocol doesn't expose a remote slot directory. Never show another
         // bulb's preset previews, name or telemetry while waiting for its first read.
-        presets = Array(repeating: PresetSlot(), count: BulbHardware.presetCount)
         if kind == .ble {
-            state = bleTransport.cachedState() ?? BulbState(name: bleDevices.first { $0.id == id }?.name ?? "Bluetooth bulb")
-            telemetry = bleTransport.cachedTelemetry() ?? DeviceTelemetry()
+            if bleSessionDeviceId == id && bleTransport.isConnected {
+                sent = rebuiltBleSnapshot()
+                awaitsUnknownPreset = bleAwaitsUnknownPreset || bleTransport.hasPendingWrites
+            } else {
+                resetBleSession()
+                bleSessionDeviceId = id
+                confirmedBle = BulbSnapshot()
+                confirmedBle.state = bleTransport.cachedState() ?? BulbState(name: bleDevices.first { $0.id == id }?.name ?? "Bluetooth bulb")
+                confirmedBle.telemetry = bleTransport.cachedTelemetry() ?? DeviceTelemetry()
+                sent = confirmedBle
+                awaitsUnknownPreset = bleTransport.hasPendingWrites
+            }
         } else {
-            state = wsTransport.cachedState(for: id) ?? BulbState(name: "Simulator hub")
-            telemetry = wsTransport.cachedTelemetry(for: id) ?? DeviceTelemetry()
+            sent = BulbSnapshot()
+            sent.state = wsTransport.cachedState(for: id) ?? BulbState(name: "Simulator hub")
+            sent.telemetry = wsTransport.cachedTelemetry(for: id) ?? DeviceTelemetry()
+            awaitsUnknownPreset = wsTransport.hasPendingWrite
         }
-        unconfirmed = [state.mode]
+        showPendingEdits()
+        unconfirmed = [state]
+        lastPrediction = .distantPast
         openActiveMode()
         lastError = nil
     }
 
     // The last choice wins, even when an earlier radio or socket request finishes late.
-    func cancelConnection() {
-        connectionTask?.cancel()
-        connectionTask = nil
-        if bleStatus == .connecting { bleTransport.disconnect() }
-        if wsStatus == .connecting { wsTransport.disconnect() }
+    func cancelConnection(for kind: BulbDeviceKind? = nil) {
+        if kind == nil || connectingKind == kind {
+            connectionGeneration &+= 1
+            connectionTask?.cancel()
+            connectionTask = nil
+            connectingKind = nil
+        }
+        if (kind == nil || kind == .ble), bleStatus == .connecting { bleTransport.disconnect() }
+        if (kind == nil || kind == .wsHub), wsStatus == .connecting { wsTransport.disconnect() }
     }
 
     private func connectRemote(_ kind: BulbDeviceKind, using connect: @escaping @MainActor () async throws -> String) {
         cancelConnection()
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
+        connectingKind = kind
         connectionTask = Task { [weak self] in
+            defer {
+                if self?.connectionGeneration == generation {
+                    self?.connectionTask = nil
+                    self?.connectingKind = nil
+                }
+            }
             do {
                 try Task.checkCancellation()
                 let id = try await connect()
-                if !Task.isCancelled { self?.activateRemote(kind, id: id) }
+                if !Task.isCancelled, self?.connectionGeneration == generation {
+                    self?.activateRemote(kind, id: id)
+                }
             } catch {
-                if !Task.isCancelled { self?.lastError = error.localizedDescription }
+                if !Task.isCancelled, self?.connectionGeneration == generation {
+                    self?.lastError = error.localizedDescription
+                }
             }
         }
     }
@@ -867,13 +1025,15 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func disconnectBLEDevice() {
+        cancelConnection(for: .ble)
         bleTransport.disconnect()
-        if activeTransportKind == .ble { selectSimDevice("sim-1") }
+        if activeTransportKind == .ble { switchToSimDevice("sim-1", cancelPendingConnection: false) }
     }
 
     public func disconnectWSHub() {
+        cancelConnection(for: .wsHub)
         wsTransport.disconnect()
-        if activeTransportKind == .wsHub { selectSimDevice("sim-1") }
+        if activeTransportKind == .wsHub { switchToSimDevice("sim-1", cancelPendingConnection: false) }
     }
 
     // MARK: Shared Text Command Interface (`bulb_core::text_cmd`)
@@ -883,17 +1043,27 @@ public final class BulbViewModel: ObservableObject {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let kind = activeTransportKind
         let id = activeDeviceId
+        let gattBefore = kind != .simulator
+            ? BulbCoreBridge.parseTextCommandToGatt(trimmed, state: state)
+            : nil
         let result = await activeTransport.execTextCommand(trimmed, currentState: state)
+        let savedSlot: Int? = if result.ok, kind != .simulator, let bytes = gattBefore,
+                                 bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
+            Int(bytes[2])
+        } else {
+            nil
+        }
+        if let slot = savedSlot, kind == .ble, bleSessionDeviceId == id,
+           confirmedBle.presets.indices.contains(slot) {
+            confirmedBle.presets[slot] = PresetSlot()
+        }
         guard activeTransportKind == kind, activeDeviceId == id else { return result }
 
-        telemetry = result.telemetry
-        if !result.telemetry.isSleeping && result.state.power && result.telemetry.sleepRemainingSecs == 0 {
-            clearLocalFade()
-        }
-        applyIncomingState(result.state)
-        if activeTransportKind == .simulator,
-           let refreshedPresets = simTransport.readPresets() {
-            presets = refreshedPresets
+        if let slot = savedSlot, sent.presets.indices.contains(slot) {
+            // Protocol v1 opcode 0x0B = SavePreset { slot }; only invalidate when the command
+            // actually executed (not inspect-only `ble preset save ...` where `gattBefore == nil`).
+            sent.presets[slot] = PresetSlot()
+            showPendingEdits()
         }
 
         consoleHistory.append(
@@ -908,19 +1078,6 @@ public final class BulbViewModel: ObservableObject {
             consoleHistory.removeFirst(consoleHistory.count - 60)
         }
         return result
-    }
-
-    private static func fallbackPresets() -> [PresetSlot] {
-        [
-            PresetSlot(occupied: true, mode: .solid(color: .warmWhite), brightness: 215),
-            PresetSlot(occupied: true, mode: .builtin(pattern: .fire, params: BulbCoreBridge.defaultPatternParams(for: .fire)), brightness: 230),
-            PresetSlot(occupied: true, mode: .builtin(pattern: .candle, params: BulbCoreBridge.defaultPatternParams(for: .candle)), brightness: 205),
-            PresetSlot(occupied: true, mode: .builtin(pattern: .christmas, params: BulbCoreBridge.defaultPatternParams(for: .christmas)), brightness: 225),
-            PresetSlot(occupied: true, mode: .builtin(pattern: .aurora, params: BulbCoreBridge.defaultPatternParams(for: .aurora)), brightness: 210),
-            PresetSlot(occupied: true, mode: .builtin(pattern: .snowfall, params: BulbCoreBridge.defaultPatternParams(for: .snowfall)), brightness: 210),
-            PresetSlot(occupied: false),
-            PresetSlot(occupied: false),
-        ]
     }
 }
 

@@ -312,23 +312,11 @@ impl BulbDevice {
         {
             let previous = settings(state);
             let mut bulb = VirtualBulb::default();
-            bulb.state = *state;
-            bulb.presets = *presets;
-            bulb.is_sleeping = telemetry.is_sleeping;
-            bulb.sleep_remaining_ms = u64::from(telemetry.sleep_remaining_secs) * 1000;
-            bulb.clock_synced = telemetry.clock_synced;
-            bulb.local_minute_of_day = telemetry.local_minute_of_day;
-
+            bulb.load_reports(*state, telemetry, *presets);
             bulb.apply_command(cmd);
-
-            // Battery readings still come only from the remote bulb.
-            let next = bulb.telemetry();
             *state = bulb.state;
             *presets = bulb.presets;
-            telemetry.is_sleeping = next.is_sleeping;
-            telemetry.sleep_remaining_secs = next.sleep_remaining_secs;
-            telemetry.clock_synced = next.clock_synced;
-            telemetry.local_minute_of_day = next.local_minute_of_day;
+            bulb.update_telemetry(telemetry);
             if bulb.identify_remaining_ms > 0 {
                 *identify_until_ms = now_ms + bulb.identify_remaining_ms as f64;
             }
