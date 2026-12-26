@@ -254,14 +254,27 @@ final class BluetoothTests: XCTestCase {
         mantel.drop()
         try await until("The app should let go") { !vm.readyForCommands }
         try await showsNothing(of: mantel)
+        said()
+        XCTAssertTrue(vm.canReconnectBluetooth)
         try mantel.change("pattern aurora")
         let looked = mantel.hold("read state")
-        pick(mantel)
+        let before = mantel.accepted.count
+        vm.reconnectBluetooth()
         try await until("The app shouldn't show what the bulb did last time") { vm.transportLabel == "Reading bulb…" }
+        XCTAssertFalse(vm.canReconnectBluetooth)
         XCTAssertFalse(vm.readyForCommands)
         looked()
         try await shows(mantel)
         XCTAssertEqual(vm.activeBuiltinPattern, .aurora)
+        XCTAssertEqual(mantel.accepted.count, before + 1, "Reconnect should send only the clock")
+        XCTAssertFalse(vm.canReconnectBluetooth)
+        said()
+        vm.disconnectBLEDevice()
+        try await isFree(mantel)
+        XCTAssertFalse(vm.canReconnectBluetooth)
+        vm.reconnectBluetooth()
+        try await isFree(mantel)
+        XCTAssertEqual(vm.transportLabel, "Simulator")
     }
 
     func testBulbThatDropsOutDuringACommand() async throws {

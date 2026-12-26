@@ -197,9 +197,16 @@ public struct BulbRootView: View {
             }
             .frame(maxWidth: .infinity)
         } else {
-            Button("Choose a bulb") { sheet = .bulbs }
-                .buttonStyle(ControlButtonStyle())
-                .frame(maxWidth: .infinity)
+            VStack(spacing: 12) {
+                if viewModel.canReconnectBluetooth {
+                    Button("Reconnect Bluetooth") { viewModel.reconnectBluetooth() }
+                        .buttonStyle(ControlButtonStyle())
+                        .frame(maxWidth: .infinity)
+                }
+                Button("Choose a bulb") { sheet = .bulbs }
+                    .buttonStyle(ControlButtonStyle())
+                    .frame(maxWidth: .infinity)
+            }
         }
     }
 
