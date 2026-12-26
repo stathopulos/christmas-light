@@ -238,6 +238,24 @@
       await showsBulb("Fire");
     },
 
+    async "explain a paused schedule and set the time without changing it"() {
+      await changeBulb("sleep schedule 17:00 22:00");
+      click("btn-timer");
+      const warning = element("schedule-paused");
+      check(warning.hidden, "A running schedule should not need the clock");
+      await fetch("/lose-clock", { method: "POST" });
+      await report();
+      await until(() => !warning.hidden, "Explain why the schedule is paused");
+      const schedule = (await bulb()).state.sleep.schedule;
+      click("sync-clock");
+      await until(async () => warning.hidden && (await bulb()).telemetry.clock_synced,
+        "Hide the warning after the clock is set");
+      check(JSON.stringify((await bulb()).state.sleep.schedule) === JSON.stringify(schedule),
+        "Setting the time changed the schedule");
+      element("timer").close();
+      await changeBulb("sleep schedule off");
+    },
+
     async "change the light"() {
       click("btn-power");
       await until(async () => !(await bulb()).state.power, "The bulb should turn off");
