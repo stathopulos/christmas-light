@@ -1,6 +1,6 @@
 //! Browser bindings and input handling for the light controller.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
     index_to_designator, BuiltinPattern, BulbName, Command, CustomPattern, Hsv, LightMode,
@@ -44,6 +44,7 @@ pub struct AppController {
     last_status: Option<(u8, bool, bool, u32, bool)>,
     toast_until_ms: f64,
     last_device_list: String,
+    paused_ble: BTreeMap<String, (String, Function)>,
     last_device: String,
     slider_touch: Option<SliderTouch>,
     // Preserve the knob positions through RGB quantization, even at zero value.
@@ -81,6 +82,7 @@ impl AppController {
             last_status: None,
             toast_until_ms: 0.0,
             last_device_list: String::new(),
+            paused_ble: BTreeMap::new(),
             last_device: String::new(),
             slider_touch: None,
             hsv_edit: None,
@@ -694,6 +696,11 @@ impl AppController {
             }
             html.push_str("</div>");
         }
+        for (id, (name, _)) in &self.paused_ble {
+            let id = escape_attr(id);
+            let name = escape_html(name);
+            html.push_str(&format!(r#"<div class="device-row"><button data-reconnect="{id}"><span>{name}<small>Reconnect Bluetooth</small></span></button></div>"#));
+        }
         if html != self.last_device_list {
             self.el("device-list").set_inner_html(&html);
             self.last_device_list = html;
@@ -756,6 +763,10 @@ impl AppController {
             self.close();
         } else if let Some(id) = button.get_attribute("data-disconnect") {
             bridge::disconnect_ble(&id);
+        } else if let Some(id) = button.get_attribute("data-reconnect") {
+            if let Some((_, reconnect)) = self.paused_ble.get(&id) {
+                let _ = reconnect.call0(&JsValue::NULL);
+            }
         }
         match id.as_str() {
             "btn-device" => self.open("devices"),
@@ -1337,6 +1348,7 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         let app_c = Rc::clone(app);
         let cb = Closure::<dyn FnMut(String, String)>::new(move |id: String, name: String| {
             let mut ctrl = app_c.borrow_mut();
+            ctrl.paused_ble.remove(&id);
             ctrl.model.on_ble_connected(&id, &name);
             let (local_min, unix_secs) = browser_clock();
             ctrl.send_command(Command::SyncClock {
@@ -1350,15 +1362,26 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         app.borrow_mut()._closures.push(cb.into_js_value());
     }
 
-    // onBleDisconnected(id)
+    // onBleDisconnected(id, reconnect?)
     {
         let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String)>::new(move |id: String| {
-            let mut ctrl = app_c.borrow_mut();
-            ctrl.model.on_ble_disconnected(&id);
-            ctrl.sync_ui();
-            ctrl.show_toast("Bluetooth disconnected");
-        });
+        let cb =
+            Closure::<dyn FnMut(String, Option<Function>)>::new(
+                move |id: String, reconnect: Option<Function>| {
+                    let mut ctrl = app_c.borrow_mut();
+                    if let Some(reconnect) = reconnect {
+                        if let Some(dev) = ctrl.model.devices.iter().find(|dev| {
+                            dev.transport() == TransportKind::Ble && dev.remote_id == id
+                        }) {
+                            let name = dev.state().name.as_str().to_owned();
+                            ctrl.paused_ble.insert(id.clone(), (name, reconnect));
+                            ctrl.show_toast("Bluetooth paused. Reconnect from the bulb list.");
+                        }
+                    }
+                    ctrl.model.on_ble_disconnected(&id);
+                    ctrl.sync_ui();
+                },
+            );
         let _ = Reflect::set(&cbs, &JsValue::from_str("onBleDisconnected"), cb.as_ref());
         app.borrow_mut()._closures.push(cb.into_js_value());
     }

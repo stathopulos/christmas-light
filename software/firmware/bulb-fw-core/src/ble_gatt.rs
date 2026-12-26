@@ -56,6 +56,9 @@ const L2CAP_CHANNELS_MAX: usize = 0;
 /// How often to look for changes that a client should hear about.
 const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
+/// Release the only client slot after ten minutes without a client read or write.
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 #[gatt_server]
 struct BulbGattServer {
     bulb: BulbService,
@@ -1347,6 +1350,8 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
     let replies: Channel<NoopRawMutex, Reply<'_, P>, 1> = Channel::new();
     let notify_now: Signal<NoopRawMutex, ()> = Signal::new();
 
+    let idle_at = Cell::new(Instant::now() + CLIENT_IDLE_TIMEOUT);
+
     // Receive incoming ATT events independently from outbound reply/notification sends so a full
     // outbound queue while sending a reply never stalls Write-Without-Response bursts and incoming
     // writes never cancel or starve Telemetry/Frame notifications.
@@ -1358,6 +1363,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                 GattConnectionEvent::Disconnected { .. } => break,
                 GattConnectionEvent::Gatt { event } => match event {
                     GattEvent::Read(read_ev) => {
+                        idle_at.set(Instant::now() + CLIENT_IDLE_TIMEOUT);
                         // Refresh only the requested characteristic right before a fresh read, and
                         // never between the parts of an in-progress long read.
                         let (handle, offset) = match read_ev.payload().incoming() {
@@ -1431,6 +1437,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         }
                     }
                     GattEvent::Write(write_ev) => {
+                        idle_at.set(Instant::now() + CLIENT_IDLE_TIMEOUT);
                         let handle = write_ev.handle();
                         let is_command =
                             matches!(write_ev.payload().incoming(), AttClient::Command(_));
@@ -1499,6 +1506,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                             attribute_type,
                         }) = incoming
                         {
+                            idle_at.set(Instant::now() + CLIENT_IDLE_TIMEOUT);
                             let by_type_cap = conn.raw().att_mtu().saturating_sub(4);
                             if attribute_type == Uuid::from(characteristic::DEVICE_NAME) {
                                 // Android reads the device name by its type.
@@ -1585,7 +1593,14 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
         }
     };
 
-    select(events_fut, outbound_fut).await;
+    // Keep the timeout independent of outbound backpressure. Recheck the deadline on
+    // wake so bursts of writes need neither a new timer nor a wakeup for each packet.
+    let idle_fut = async {
+        while Instant::now() < idle_at.get() {
+            Timer::at(idle_at.get()).await;
+        }
+    };
+    select3(events_fut, outbound_fut, idle_fut).await;
 }
 
 /// Push at most one dirty characteristic in round-robin order (`next_notify`), returning `true` if
