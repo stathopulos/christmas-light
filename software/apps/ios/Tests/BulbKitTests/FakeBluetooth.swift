@@ -141,6 +141,10 @@ final class FakeBulb: BluetoothPeripheral {
     var diagnostics: Data?
     var updateStatus = Data()
     var updateWrites: [Data] = []
+    var onUpdateRead: (() -> Data)?
+    var onUpdateWrite: ((Data) -> Error?)?
+    var maxWriteWithResponse = 128
+    var maxWriteWithoutResponse = 128
     /// Whether iOS answers what was still waiting when the connection was lost. It may or may not.
     var answersLostWrites = false
     /// The commands that the bulb accepted.
@@ -282,7 +286,7 @@ final class FakeBulb: BluetoothPeripheral {
 
     private func value(_ name: String) throws -> Data {
         switch name {
-        case "update": return updateStatus
+        case "update": return onUpdateRead?() ?? updateStatus
         case "diagnostics": return diagnostics ?? Data()
         case "state": return try bulb.readStateGatt()
         case "telemetry": return try bulb.readTelemetryGatt()
@@ -385,14 +389,19 @@ final class FakeBulb: BluetoothPeripheral {
         }
     }
 
-    func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int { 128 }
+    func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int {
+        type == .withResponse ? maxWriteWithResponse : maxWriteWithoutResponse
+    }
 
     func writeValue(_ data: Data, for characteristic: CBCharacteristic, type: CBCharacteristicWriteType) {
         let target = name(characteristic)
         if type == .withResponse {
             if target == "update" {
                 send("write update") { error in
-                    if error == nil { self.updateWrites.append(data) }
+                    let error = error ?? {
+                        self.updateWrites.append(data)
+                        return self.onUpdateWrite?(data)
+                    }()
                     self.tell { $0.didWriteValue(self, for: characteristic, error: error) }
                 }
                 return

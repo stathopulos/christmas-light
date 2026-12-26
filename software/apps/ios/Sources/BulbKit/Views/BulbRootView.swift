@@ -3,6 +3,7 @@ import SwiftUI
 public struct BulbRootView: View {
     @StateObject private var viewModel: BulbViewModel
     @State private var firmware = false
+    @State private var firmwareDeviceId = ""
     @State private var sheet: Sheet?
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -76,7 +77,7 @@ public struct BulbRootView: View {
         .background(BulbTheme.surface.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .sheet(isPresented: $firmware) {
-            FirmwareView(transport: viewModel.bleTransport, deviceID: viewModel.activeDeviceId)
+            FirmwareView(viewModel: viewModel, deviceID: firmwareDeviceId)
         }
         .sheet(item: $sheet) { selection in
             BulbSheet(viewModel: viewModel, selection: selection)
@@ -95,7 +96,7 @@ public struct BulbRootView: View {
             }
         }
         .alert("Bulb unavailable", isPresented: Binding(
-            get: { sheet == nil && viewModel.lastError != nil },
+            get: { sheet == nil && !firmware && viewModel.lastError != nil },
             set: { if !$0 { viewModel.lastError = nil } }
         )) {
             Button("OK", role: .cancel) {}
@@ -235,7 +236,11 @@ public struct BulbRootView: View {
         VStack(spacing: 8) {
             Divider()
             if viewModel.activeTransportKind == .ble {
-                Button("Update firmware") { firmware = true }
+                Button("Update firmware") {
+                    viewModel.prepareForFirmwareUpdate()
+                    firmwareDeviceId = viewModel.activeDeviceId
+                    firmware = true
+                }
             }
             let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
             layout {

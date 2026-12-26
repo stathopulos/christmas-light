@@ -339,9 +339,15 @@ public final class CoreBluetoothTransport: BulbTransport {
         updateID = nil
     }
 
-    func reconnectUpdate() async throws {
+    @discardableResult
+    func reconnectUpdate() async throws -> Int {
         guard let updateID else { throw CancellationError() }
         try await openConnection(deviceId: updateID)
+        guard let peripheral, updateChar != nil, self.updateID == activeDeviceId,
+              peripheral.state == .connected else {
+            throw BulbTransportError.notConnected
+        }
+        return updateLimit(peripheral)
     }
 
     func updateRequest(_ bytes: Data?) async throws -> Data {

@@ -912,6 +912,11 @@ public final class BulbViewModel: ObservableObject {
         pendingWrites.removeAll()
     }
 
+    func prepareForFirmwareUpdate() {
+        cancelPendingWrites()
+        showPendingEdits()
+    }
+
     public func selectSimDevice(_ id: String) {
         switchToSimDevice(id, cancelPendingConnection: true)
     }

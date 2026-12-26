@@ -17,13 +17,18 @@ from `bulb-core`.
 
 Connect to the claimed bulb over Bluetooth and tap **Update firmware**. In Files,
 choose the trusted release’s `app.bin` and the encrypted OpenSSH private key from
-the CLI claim. Enter its passphrase and tap **Check firmware**. Check the bulb ID
-and both versions before approving installation or a downgrade.
+the CLI claim. Enter its passphrase and tap **Check firmware**. The app verifies
+the image, claim status, and packet size before showing the review screen. Check
+the bulb ID and both versions before approving installation or a numeric `x.y.z`
+downgrade (matching the CLI version comparison).
 
-Leave the app open and the bulb powered through restart and confirmation. Cancel
-or backgrounding stops the session. Once installation has begun, cancellation
-cannot undo a confirmation that already reached the bulb. If the result is
-uncertain, allow five minutes for rollback and reconnect to check the version.
+Leave the app open and the bulb powered through restart and confirmation. Each
+post-reboot reconnect attempt and GATT read or write is bounded so a stalled link
+drops and retries within the 90-second reconnect window instead of aborting early.
+Cancel or backgrounding stops the session. Once installation has begun, cancellation
+cannot undo a confirmation that already reached the bulb. A confirmed rollback is
+reported directly; if the outcome is uncertain after a timeout, disconnect, or
+refusal, allow five minutes for rollback and reconnect to check the version.
 After the update, dismiss the sheet and tap **Reconnect Bluetooth** for controls.
 
 ## Before writing
@@ -53,15 +58,20 @@ Call `send(&link, &image, |bytes| Ok(signer.sign(bytes)), progress).await`.
 Progress reports bytes against `image.bytes().len()`. The sender handles challenge,
 chunk sizing, lost data replies and installation. A successful send still needs confirmation.
 
-Close the original link. The CLI waits three seconds between connection attempts and allows
-90 seconds for reconnection. Reopen the **same device** by its stable identifier, even when
-several have the same name. Rediscover Update and call
-`confirm(&link, &image, sleep, |bytes| Ok(signer.sign(bytes)))`. Supply an async delay taking
-`Duration` and wrap the whole future, including reads and writes, in a `CONFIRM_TIMEOUT`
-deadline (60 seconds). The sender checks the image ID and trial ownership, handles busy replies
-and recognizes an already kept image.
+Close the original link. The CLI and iPhone wait three seconds between connection attempts
+and allow 90 seconds for reconnection. Bound each reconnect attempt and individual GATT
+read/write so a stalled post-reboot link drops and retries within the reconnect window
+instead of blocking until the outer deadline. Reopen the **same device** by its stable
+identifier, even when several have the same name, refresh the connection's `write_limit`,
+rediscover Update and call `confirm(&link, &image, sleep, |bytes| Ok(signer.sign(bytes)))`.
+Supply an async delay taking `Duration` and wrap each confirmation attempt, including reads
+and writes, in a `CONFIRM_TIMEOUT` deadline (60 seconds). The sender checks the image ID
+and trial ownership, handles busy replies and recognizes an already kept image.
 
-Retry transient connection failures within the reconnect window. Treat `Error::Command` and
+Retry transient connection failures within the reconnect window, but surface persistent
+packet-size errors rather than spinning to timeout. Treat `Error::Command` and
 `Error::Update` as terminal. On cancellation or timeout, stop pending operations and release
-the connection. Report an uncertain result if confirmation might have reached the bulb.
-An unconfirmed trial rolls back within five minutes. Never confirm a different image.
+the connection. Report a definitive rollback (`Error::Command`) directly; report an
+uncertain result only when confirmation might have reached the bulb or a trial remains
+unconfirmed (cancellation, timeout, transport loss, or a post-reboot refusal). An unconfirmed
+trial rolls back within five minutes. Never confirm a different image.
