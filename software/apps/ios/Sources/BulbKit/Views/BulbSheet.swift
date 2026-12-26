@@ -97,7 +97,7 @@ private struct BulbPicker: View {
         }
         Button {
             switch viewModel.bleStatus {
-            case .connecting: viewModel.cancelConnection()
+            case .connecting: viewModel.cancelConnection(for: .ble)
             case .scanning: viewModel.stopBLEScan()
             default: viewModel.startBLEScan()
             }
@@ -127,7 +127,7 @@ private struct BulbPicker: View {
                 Button {
                     switch viewModel.wsStatus {
                     case .connected: viewModel.disconnectWSHub()
-                    case .connecting: viewModel.cancelConnection()
+                    case .connecting: viewModel.cancelConnection(for: .wsHub)
                     default: viewModel.connectWSHub()
                     }
                 } label: {
@@ -234,7 +234,7 @@ private struct SettingsView: View {
                 get: { viewModel.telemetry.charging },
                 set: { charging in
                     viewModel.simTransport.bulb()?.setCharging(charging)
-                    viewModel.telemetry.charging = charging
+                    viewModel.simTransport.stepTick(deltaMs: 0)
                 }
             ))
         }
