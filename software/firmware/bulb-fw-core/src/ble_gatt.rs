@@ -448,7 +448,7 @@ impl HciState {
 /// outgoing HCI writes, and wakes the peripheral task whenever a matching HCI event arrives or a
 /// write completes so shutdown waits for real controller completions instead of arbitrary packets.
 struct OneByOne<'a, T> {
-    inner: T,
+    inner: &'a T,
     state: &'a HciState,
 }
 
@@ -830,7 +830,7 @@ async fn run_radio<T, H>(
 {
     let hci = HciState::new();
     let controller: ExternalController<_, 20> = ExternalController::new(OneByOne {
-        inner: connector,
+        inner: &connector,
         state: &hci,
     });
     let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
@@ -840,14 +840,6 @@ async fn run_radio<T, H>(
         .build();
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
-
-    let runner_fut = async {
-        loop {
-            if let Err(err) = runner.run().await {
-                log::warn!("BLE runner error: {:?}", err);
-            }
-        }
-    };
 
     let peripheral_fut = async {
         let adv_data = build_adv_data();
@@ -1030,7 +1022,55 @@ async fn run_radio<T, H>(
         }
     };
 
-    select(runner_fut, peripheral_fut).await;
+    if let Either::First(result) = select(runner.run(), peripheral_fut).await {
+        // The host no longer delivers disconnect events. End the GATT session (including
+        // any Bluetooth update) before replacing the stack, even if sleep is now due.
+        log::warn!("BLE runner stopped: {:?}", result);
+        app.lock().await.set_ble_connection_state(false, false);
+        if !matches!(
+            select(
+                reset_controller(&connector, &hci),
+                Timer::after(RADIO_RECOVERY_TIMEOUT)
+            )
+            .await,
+            Either::First(true)
+        ) {
+            log::warn!("BLE reset failed; requesting controlled restart");
+            app.lock().await.request_radio_restart();
+            core::future::pending::<()>().await;
+        }
+    }
+}
+
+/// With both host tasks stopped, use a fresh command slot to reset the live controller.
+/// Only a successful Reset completion proves advertising and all links have stopped.
+/// Never overlap a cancelled transport write or mistake an older reset for ours.
+async fn reset_controller<T: Transport>(connector: &T, hci: &HciState) -> bool
+where
+    T::Error: From<ReadHciError<Infallible>>,
+{
+    use bt_hci::cmd::{controller_baseband::Reset, SyncCmd};
+    use bt_hci::controller::Controller as _;
+
+    if hci.writes_in_flight.get() != 0 || hci.pending_cmds.borrow().contains(&HCI_OP_RESET) {
+        return false;
+    }
+    let controller: ExternalController<_, 1> = ExternalController::new(OneByOne {
+        inner: connector,
+        state: hci,
+    });
+    let drain = async {
+        let Ok(mut buf) = controller.alloc_buf() else {
+            return;
+        };
+        while controller.read(&mut buf).await.is_ok() {
+            yield_now().await;
+        }
+    };
+    matches!(
+        select(Reset::new().exec(&controller), drain).await,
+        Either::First(Ok(()))
+    ) && hci.is_quiesced()
 }
 
 /// Turn away every client that connects while another one is being served.

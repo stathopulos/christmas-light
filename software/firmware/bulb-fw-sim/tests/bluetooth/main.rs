@@ -1195,3 +1195,47 @@ fn refused_vanished_second_client_does_not_reboot_awake_bulb() {
         third.disconnect();
     });
 }
+
+/// #43. Fail one read inside the virtual controller while a client is connected.
+#[test]
+fn controller_read_error_releases_live_link_and_restarts_advertising() {
+    simulate(|sim| async move {
+        let first = sim.client(1);
+        let bulb = first.connect_and_subscribe().await;
+        first
+            .command(&bulb, Command::SetBrightness { brightness: 122 })
+            .await;
+        assert_eq!(sim.state().await.brightness, 122);
+        sim.radio.fail_one_controller_read();
+        Timer::after(SECOND).await;
+
+        let next = sim.client(2);
+        assert!(!first.is_connected());
+        assert!(!sim.radio.was_cut_off());
+        assert!(next.scan(SECOND * 5).await.is_some());
+        assert!(!sim.firmware(|app| app.ble_stats().connected).await);
+        assert_eq!(sim.firmware(|app| app.hal().reboot_count).await, 0);
+        let bulb = with_timeout(SECOND * 5, next.connect_and_subscribe())
+            .await
+            .unwrap();
+        next.command(&bulb, Command::SetBrightness { brightness: 121 })
+            .await;
+        assert_eq!(sim.state().await.brightness, 121);
+    });
+}
+
+#[test]
+fn runner_error_during_stalled_write_keeps_controller_until_reboot() {
+    simulate(|sim| async move {
+        assert!(sim.client(1).scan(SECOND).await.is_some());
+        sim.radio.stall_adv_stop_write();
+        sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
+        Timer::after(SECOND * 6).await;
+        assert_eq!(sim.firmware(|app| app.hal().reboot_count).await, 0);
+        sim.radio.fail_one_controller_read();
+        Timer::after(SECOND).await;
+        assert!(sim.radio.is_on());
+        assert!(!sim.radio.was_cut_off());
+        assert!(sim.firmware(|app| app.hal().reboot_count).await > 0);
+    });
+}
