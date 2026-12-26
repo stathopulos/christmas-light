@@ -39,6 +39,8 @@ Power safety: default 5 V LED rail cap is `450 mA` (`< 0.5 A` matching 26–28 A
 
 ## 2. BLE GATT Service & Characteristics
 
+The bulb serves one client at a time. After ten minutes without a client read or write, it disconnects so someone else can connect and the bulb can sleep. Receiving notifications does not extend the session. Reconnect on a user action, resubscribe and read the current state before enabling controls. Discard pending writes from the previous session.
+
 - **Protocol Version**: `0x01` (leading byte of every Command, State, and Telemetry payload)
 - **Byte Order**: Little-Endian for multi-byte integers (`u16`, `u32`, `u64`)
 
