@@ -8,6 +8,9 @@
 let
   inherit (pkgs.lib) fileset;
   device = ../firmware/bulb-fw-esp32c3;
+  # The Git version of trouble-host includes a README from outside its own directory. An empty one
+  # will do, because it is only documentation.
+  addReadme = "touch $out/README.md";
   src = fileset.toSource {
     root = ../.;
     fileset = fileset.unions [
@@ -25,7 +28,15 @@ let
     version = (builtins.fromTOML (builtins.readFile (device + "/Cargo.toml"))).package.version;
     # Copy the locked sources into the sandbox. The device never consumes a prebuilt target directory.
     cargoRoot = "firmware/bulb-fw-esp32c3";
-    cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = device + "/Cargo.lock"; };
+    cargoDeps =
+      (pkgs.rustPlatform.importCargoLock {
+        lockFile = device + "/Cargo.lock";
+        # The commits in the lockfile pin the Git dependencies.
+        allowBuiltinFetchGit = true;
+      }).overrideAttrs
+        (old: {
+          buildCommand = old.buildCommand + "\n" + addReadme;
+        });
     nativeBuildInputs = [
       toolchain
       pkgs.rustPlatform.cargoSetupHook
@@ -74,12 +85,12 @@ let
         installPhase = ''
           mkdir -p "$out"
           cp "$CARGO_TARGET_DIR/riscv32imc-unknown-none-elf/release/bulb-fw-esp32c3" "$out/firmware.elf"
-          cp partitions.csv "$out/"
+          cp partitions.csv bootloader/bootloader.bin "$out/"
           cd "$out"
-          flags=(save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv)
+          flags=(save-image --chip esp32c3 --flash-size 4mb --partition-table partitions.csv --bootloader bootloader.bin)
           espflash "''${flags[@]}" --merge firmware.elf merged.bin
           espflash "''${flags[@]}" firmware.elf app.bin
-          sha256sum firmware.elf app.bin merged.bin partitions.csv > SHA256SUMS
+          sha256sum firmware.elf app.bin merged.bin partitions.csv bootloader.bin > SHA256SUMS
         '';
       }
     );
@@ -98,6 +109,10 @@ let
       fileset = hostFiles;
     };
     cargoLock = ../firmware/Cargo.lock;
+    cargoVendorDir = rust.vendorCargoDeps {
+      cargoLock = ../firmware/Cargo.lock;
+      overrideVendorGitCheckout = _: crates: crates.overrideAttrs { postInstall = addReadme; };
+    };
     version = (builtins.fromTOML (builtins.readFile ../firmware/Cargo.toml)).workspace.package.version;
     postUnpack = ''sourceRoot="$sourceRoot/firmware"'';
     cargoExtraArgs = "--frozen --workspace --all-features";
@@ -161,7 +176,7 @@ rec {
       # Only the workspace is instrumented, so the prebuilt dependencies still fit.
       CARGO_LLVM_COV_TARGET_DIR = "target";
       cargoLlvmCovExtraArgs = "--lcov --output-path $out/coverage --remap-path-prefix";
-      # The boards are only in the source of `pcb` below.
+      # The boards are only in the source of `pcb` above.
       cargoNextestExtraArgs = "--no-fail-fast --exclude bulb-fw-pcb";
     }
   );

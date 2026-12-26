@@ -8,8 +8,8 @@ use bulb_core::{
 };
 use bulb_fw_core::{
     build_adv_data, build_scan_response, parse_advertising_packets, BoardHal, ResetReason,
-    SleepMode, WakeEvent, ADV_FLAGS_LE_ONLY, BLE_SLEEP_FLUSH_GRACE_MS, BOOST_SETTLE_MS,
-    BOOST_SHUTDOWN_DWELL_MS, MAX_LEGACY_ADV_LEN, SAVE_DEBOUNCE_MS,
+    SleepMode, ADV_FLAGS_LE_ONLY, BOOST_SETTLE_MS, BOOST_SHUTDOWN_DWELL_MS, MAX_LEGACY_ADV_LEN,
+    SAVE_DEBOUNCE_MS,
 };
 use bulb_fw_sim::{FlashFault, VirtualBoard};
 use serde_json::json;
@@ -395,50 +395,50 @@ pub fn run_virtual_tests() -> TestReport {
         }),
         run_case(
             "SLP-01",
-            "Rev A GPIO9 light-sleep policy & BLE grace flush",
+            "Light sleep between wake windows & SW1 wake",
             || {
                 let mut board = VirtualBoard::new();
-                board.advance(20, 4);
-                board.app.set_ble_connection_state(true, false);
-                board.app.hal_mut().next_light_sleep_wake = WakeEvent::Button;
+                board.advance(1_000, 4);
+                if !board.connect_ble() {
+                    return Err("an awake bulb does not advertise".into());
+                }
                 board
                     .send_ble_command(&Command::SleepNow { fade_out_secs: 0 })
                     .map_err(|e| e.to_string())?;
+                board.advance(1_000, 10);
+                if board.app.hal().light_sleep_ms > 0 {
+                    return Err("light sleep cut off a connected client".into());
+                }
 
-                // Within BLE grace window (< 250ms), chip must NOT have entered sleep yet
-                board.advance(100, 10);
-                if !board.app.hal().sleep_log.is_empty() {
-                    return Err("entered sleep before BLE flush grace window expired".into());
+                // The radio and the USB console hold wake locks until the firmware stops them.
+                board.disconnect_ble();
+                board.advance(350_000, 20);
+                let asleep_percent = board.app.hal().light_sleep_ms / 3_500;
+                if asleep_percent < 80 {
+                    return Err(format!("in light sleep {asleep_percent}% of the time"));
                 }
-                // Past BLE grace window -> enters Light sleep (for GPIO9 SW1 wake) and wakes on button
-                board.advance(BLE_SLEEP_FLUSH_GRACE_MS, 25);
-                let rec = board
-                    .app
-                    .hal()
-                    .sleep_log
-                    .first()
-                    .ok_or("never entered sleep after grace window")?;
-                if !matches!(
-                    rec.mode,
-                    SleepMode::Light {
-                        wake_on_button: true,
-                        ..
-                    }
-                ) {
-                    return Err(format!(
-                        "expected Light sleep for GPIO9 button wake, got {:?}",
-                        rec.mode
-                    ));
+                let connected = (0..40).any(|_| {
+                    board.advance(1_000, 20);
+                    board.connect_ble()
+                });
+                if !connected {
+                    return Err("no wake window within 40 s".into());
                 }
+                board.disconnect_ble();
+                board.advance(10_000, 20);
+                if !board.is_light_sleeping() {
+                    return Err("did not sleep again after a connection".into());
+                }
+                board.app.hal_mut().button_pressed = true;
+                board.advance(100, 4);
+                board.app.hal_mut().button_pressed = false;
+                board.advance(100, 4);
                 if board.app.is_sleeping() {
-                    return Err("WakeEvent::Button did not wake bulb".into());
+                    return Err("SW1 did not wake the bulb".into());
                 }
                 Ok((
-                    format!(
-                        "BLE flush grace={}ms honored; GPIO9 Light sleep & button wake verified",
-                        BLE_SLEEP_FLUSH_GRACE_MS
-                    ),
-                    None,
+                    format!("in light sleep {asleep_percent}% of the time; SW1 & BLE window wake"),
+                    Some(json!({ "asleep_percent": asleep_percent })),
                 ))
             },
         ),
@@ -447,7 +447,6 @@ pub fn run_virtual_tests() -> TestReport {
             "Simulated 6-hour schedule and flash wear test",
             || {
                 let mut board = VirtualBoard::new();
-                board.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
                 board.advance(20, 4);
                 board
                     .send_ble_command(&Command::SyncClock {

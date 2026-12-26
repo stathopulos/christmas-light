@@ -9,6 +9,24 @@ use bulb_testkit::sim::{bulb, check_invariants};
 use bulb_testkit::strategies::*;
 use proptest::prelude::*;
 
+#[test]
+fn status_explains_why_a_schedule_will_not_run_even_during_a_countdown() {
+    use bulb_core::text_cmd::format_status;
+
+    let mut state = BulbState::default();
+    let mut telemetry = DeviceTelemetry::default();
+    let warning = "daily schedule paused until you set the clock";
+    assert!(!format_status(&state, &telemetry).contains(warning));
+    state.sleep.schedule.enabled = true;
+    assert!(format_status(&state, &telemetry).contains(warning));
+    telemetry.sleep_remaining_secs = 42;
+    let status = format_status(&state, &telemetry);
+    assert!(status.contains("sleep_in=42s"));
+    assert!(status.contains(warning));
+    telemetry.clock_synced = true;
+    assert!(!format_status(&state, &telemetry).contains(warning));
+}
+
 fn channels(c: Rgbw) -> [u8; 4] {
     [c.r, c.g, c.b, c.w]
 }

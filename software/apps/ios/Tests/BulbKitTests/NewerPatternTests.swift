@@ -95,6 +95,40 @@ final class NewerPatternTests: XCTestCase {
     }
 
     @MainActor
+    func testWsStaleNotifyBeforeRecallResponseDoesNotCacheStalePreset() async throws {
+        let hub = try NewerHub(json: #"{"kind":"solid","color":{"r":255,"g":200,"b":100,"w":0}}"#, bytes: [])
+        hub.playsNewerMode = false
+        try hub.bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setBrightness(brightness: 200)))
+        try hub.bulb.writeGatt(try BulbCoreBridge.encodeCommand(.savePreset(slot: 0)))
+        try hub.bulb.writeGatt(try BulbCoreBridge.encodeCommand(.setBrightness(brightness: 40)))
+
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.connectWSHub(url: await hub.start())
+        try await wait("initial WS state") { vm.readyForCommands && vm.state.brightness == 40 }
+
+        hub.holdReplies = true
+        vm.recallPreset(0)
+        try await wait("recall write reached hub") { hub.heldWrites.count == 1 }
+
+        // A stale periodic hub broadcast without matching req_id must not clear awaitsUnknownPreset,
+        // nor may re-selecting the same WS device clear pendingWriteReqIds.
+        hub.sendState(reqId: nil)
+        vm.selectWSDevice("b1")
+        try await Task.sleep(for: .milliseconds(40))
+
+        vm.savePreset(1)
+        XCTAssertFalse(vm.presets[1].occupied, "Stale pre-recall state must not be cached in preset slot")
+        try await wait("save write reached hub") { hub.heldWrites.count == 2 }
+
+        hub.flushHeldWrites()
+        try await wait("recalled brightness arrives") { vm.state.brightness == 200 && !vm.wsTransport.hasPendingWrite }
+        vm.savePreset(2)
+        XCTAssertTrue(vm.presets[2].occupied)
+        XCTAssertEqual(vm.presets[2].brightness, 200)
+        vm.disconnectWSHub()
+    }
+
+    @MainActor
     private func wait(_ what: String, until condition: () -> Bool) async throws {
         for _ in 0..<500 where !condition() {
             try await Task.sleep(for: .milliseconds(10))
@@ -110,7 +144,9 @@ final class NewerPatternTests: XCTestCase {
 @MainActor
 private final class NewerHub {
     let bulb = RustVirtualBulb(name: "Porch")
-    private(set) var playsNewerMode = true
+    var playsNewerMode = true
+    var holdReplies = false
+    private(set) var heldWrites: [(Data, UInt64?)] = []
     private(set) var received: [Data] = []
     private let json: String
     private let bytes: [UInt8]
@@ -139,12 +175,18 @@ private final class NewerHub {
         return "ws://127.0.0.1:\(listener.port!.rawValue)/ws"
     }
 
-    func sendState() {
+    func sendState(reqId: UInt64? = nil) {
         guard var packet = try? bulb.readStateGatt() else { return }
         // The mode follows the version, power and brightness. The simulator's own is a solid color.
         if playsNewerMode { packet.replaceSubrange(3..<8, with: bytes) }
         let hex = BulbCoreBridge.dataToHex(packet)
-        send(#"{"type":"gatt_notify","device_id":"b1","char":"state","hex":"\#(hex)"}"#)
+        let reqField = reqId.map { #","req_id":\#($0)"# } ?? ""
+        send(#"{"type":"gatt_notify","device_id":"b1","char":"state","hex":"\#(hex)"\#(reqField)}"#)
+    }
+
+    private struct Incoming: Decodable {
+        let hex: String?
+        let req_id: UInt64?
     }
 
     private func accept(_ connection: NWConnection) {
@@ -167,17 +209,34 @@ private final class NewerHub {
         connection?.send(content: Data(text.utf8), contentContext: context, completion: .idempotent)
     }
 
+    func flushHeldWrites() {
+        holdReplies = false
+        let queued = heldWrites
+        heldWrites.removeAll()
+        for (packet, reqId) in queued {
+            applyWrite(packet, reqId: reqId)
+        }
+    }
+
+    private func applyWrite(_ packet: Data, reqId: UInt64?) {
+        try? bulb.writeGatt(packet)
+        // Opcodes that set a color, a pattern or a custom pattern.
+        if [3, 4, 5].contains(packet[1]) { playsNewerMode = false }
+        sendState(reqId: reqId)
+    }
+
     private func receive(from connection: NWConnection) {
         connection.receiveMessage { [weak self] data, _, _, error in
             MainActor.assumeIsolated {
                 guard let self, let data, error == nil else { return }
-                let message = (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
-                if let packet = message["hex"].flatMap(BulbCoreBridge.hexToData) {
+                if let message = try? JSONDecoder().decode(Incoming.self, from: data),
+                   let packet = message.hex.flatMap(BulbCoreBridge.hexToData) {
                     self.received.append(packet)
-                    try? self.bulb.writeGatt(packet)
-                    // Opcodes that set a color, a pattern or a custom pattern.
-                    if [3, 4, 5].contains(packet[1]) { self.playsNewerMode = false }
-                    self.sendState()
+                    if self.holdReplies {
+                        self.heldWrites.append((packet, message.req_id))
+                    } else {
+                        self.applyWrite(packet, reqId: message.req_id)
+                    }
                 }
                 self.receive(from: connection)
             }

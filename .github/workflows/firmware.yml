@@ -37,6 +37,7 @@ jobs:
   firmware:
     name: ESP32-C3 reproducibility and emulation
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     outputs:
       build: ${{ steps.export.outputs.build }}
     steps:

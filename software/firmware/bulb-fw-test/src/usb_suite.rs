@@ -78,6 +78,11 @@ impl SerialConsole {
     }
 }
 
+/// Send one console command to the board on `port`.
+pub fn query(port: &str, cmd: &str) -> Result<String, String> {
+    SerialConsole::open(port, 115_200)?.exec(cmd, 1_200)
+}
+
 fn parse_button_response(resp: &str) -> Option<(bool, u32)> {
     let line = resp.lines().find(|l| l.trim_start().starts_with("OK "))?;
     let mut raw_pressed = None;

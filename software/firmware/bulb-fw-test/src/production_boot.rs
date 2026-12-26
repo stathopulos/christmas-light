@@ -23,18 +23,20 @@ use std::{
 
 use bulb_core::hardware::pins;
 use bulb_core::{Rgbw, LED_COUNT};
-use bulb_fw_core::{decode_and_verify_spi_waveform, NorFlash, StorageManager};
+use bulb_fw_core::{
+    decode_and_verify_spi_waveform, CrashRecord, NorFlash, StorageManager, CRASH_RECORD_BYTES,
+};
 use bulb_fw_sim::VirtualNorFlash;
 
-use crate::elf_audit;
 use crate::qemu_suite::{prepare_4mb_flash_image, validate_bootloader_log, TempFileGuard};
+use crate::{crash_report, elf_audit};
 
 /// Espressif's closed-source radio calibration. It adjusts analog circuits until measurements of
 /// them look right, and there is nothing to measure here. It is the only code that is skipped.
 const RF_CALIBRATION: &str = "register_chipv7_phy";
 const READY_BANNER: &str = "[christmas-bulb] ESP32-C3 Rev A ready";
-/// First line that `esp-backtrace` prints for a panic or a CPU exception.
-const PANIC_BANNER: &str = "= PANIC =";
+/// Where the firmware saves why it crashed. It then resets the chip.
+const CRASH_RECORD: &str = "bulb_fw_esp32c3::crash::RECORD";
 /// Four seconds of the main loop, with several battery samples and the first save to flash.
 const LIT_FRAMES: u32 = 240;
 /// The `bulb_cfg` partition, where that save goes.
@@ -46,8 +48,6 @@ const STOP_LIMIT: u32 = 100_000;
 const QUIET_LIMIT: Duration = Duration::from_secs(90);
 /// Overall wall-clock cap so a standby or slow-tick regression cannot hang CI for hours.
 const TOTAL_LIMIT: Duration = Duration::from_secs(180);
-/// The panic handler never pauses for this long, and loops forever after its backtrace.
-const PANIC_PAUSE: Duration = Duration::from_secs(2);
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 
 const RESET_VECTOR: u32 = 0x4000_0000;
@@ -285,10 +285,6 @@ impl Board {
         self.lit_frames >= LIT_FRAMES && self.advertising && self.console.contains(READY_BANNER)
     }
 
-    fn panicked(&self) -> bool {
-        self.console.contains(PANIC_BANNER)
-    }
-
     fn progress(&mut self) -> String {
         let not = |done| if done { "" } else { "not " };
         format!(
@@ -356,7 +352,10 @@ impl Access {
 }
 
 /// Function addresses and names, in order, from the ELF that belongs to the image.
-struct Symbols(Vec<(u32, String)>);
+struct Symbols {
+    functions: Vec<(u32, String)>,
+    crash_record: Option<u32>,
+}
 
 impl Symbols {
     fn load(elf: &Path) -> Result<Self, String> {
@@ -382,19 +381,28 @@ impl Symbols {
         };
         let mut functions: Vec<_> = nm.lines().filter_map(function).collect();
         functions.sort();
-        Self(functions)
+        let crash_record = nm
+            .lines()
+            .find_map(|line| line.strip_suffix(CRASH_RECORD)?.split(' ').next())
+            .and_then(|address| u32::from_str_radix(address, 16).ok());
+        Self {
+            functions,
+            crash_record,
+        }
     }
 
     fn address(&self, name: &str) -> Result<u32, String> {
-        self.0
+        self.functions
             .iter()
             .find_map(|(address, symbol)| (symbol == name).then_some(*address))
             .ok_or_else(|| format!("firmware.elf has no function {name}"))
     }
 
     fn describe(&self, address: u32) -> String {
-        let after = self.0.partition_point(|(start, _)| *start <= address);
-        match self.0[..after].last() {
+        let after = self
+            .functions
+            .partition_point(|(start, _)| *start <= address);
+        match self.functions[..after].last() {
             _ if (0x4000_0000..0x4006_0000).contains(&address) => format!("{address:#x} in ROM"),
             Some((start, name)) => format!("{address:#x} {name}+{:#x}", address - start),
             None => format!("{address:#x}"),
@@ -637,6 +645,21 @@ impl Emulator {
         Ok(read)
     }
 
+    /// What the firmware saved about its own crash before it reset the chip.
+    fn crash(&mut self, symbols: &Symbols, elf: &Path) -> Result<Option<String>, String> {
+        let address = symbols
+            .crash_record
+            .ok_or_else(|| format!("firmware.elf has no {CRASH_RECORD}"))?;
+        let raw = self.memory(address, CRASH_RECORD_BYTES as u32)?;
+        let record = raw
+            .try_into()
+            .ok()
+            .and_then(|raw| CrashRecord::decode(&raw));
+        record
+            .map(|record| crash_report::one_line(&record.to_string(), elf))
+            .transpose()
+    }
+
     /// The current function and its callers, found through the frame pointers.
     fn backtrace(&mut self, registers: &Registers, symbols: &Symbols) -> String {
         let mut returns = vec![registers[RA]];
@@ -699,29 +722,11 @@ fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// The panic message on one line, with names for the addresses in its backtrace.
-fn describe_panic(console: &str, symbols: &Symbols) -> String {
-    let message = console.split(PANIC_BANNER).last().unwrap_or_default();
-    let mut lines: Vec<_> = message
-        .lines()
-        .map(|line| line.trim_matches(['=', ' ', '\r']))
-        .filter(|line| !line.is_empty() && !line.starts_with('\u{1b}'))
-        .map(|line| {
-            let address = line.strip_prefix("0x");
-            match address.and_then(|hex| u32::from_str_radix(hex, 16).ok()) {
-                Some(address) => symbols.describe(address),
-                None => line.to_string(),
-            }
-        })
-        .collect();
-    lines.dedup();
-    lines.join(" | ")
-}
-
 /// Run `merged.bin` from the `firmware` directory until its main loop has lit the LEDs for
 /// [`LIT_FRAMES`]. A panic, exception, reset or hang before that is an error.
 pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
-    let symbols = Symbols::load(&firmware.join("firmware.elf"))?;
+    let elf = firmware.join("firmware.elf");
+    let symbols = Symbols::load(&elf)?;
     let entry = symbols.address("_start")?;
     let rf_calibration = symbols.address(RF_CALIBRATION)?;
 
@@ -765,12 +770,7 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
         }
         stops += 1;
         qemu.send("c")?;
-        let step_limit = if board.panicked() {
-            PANIC_PAUSE
-        } else {
-            QUIET_LIMIT
-        };
-        let limit = step_limit.min(remaining);
+        let limit = QUIET_LIMIT.min(remaining);
         let Some(stop) = qemu.receive(limit)? else {
             // Only ever interrupt QEMU to give up. If the firmware reaches a watched register at
             // the same moment, QEMU 9.2 aborts when it is told to go on.
@@ -782,7 +782,7 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
                     TOTAL_LIMIT.as_secs()
                 )
             } else {
-                format!("it hung for {} s", step_limit.as_secs())
+                format!("it hung for {} s", QUIET_LIMIT.as_secs())
             };
             break (Some(problem), qemu.registers()?);
         };
@@ -797,6 +797,9 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
             qemu.set_register(A0, 0)?;
             qemu.set_register(PC, registers[RA])?;
         } else if at == RESET_VECTOR {
+            if let Some(crash) = qemu.crash(&symbols, &elf)? {
+                return Err(format!("the firmware crashed: {crash}"));
+            }
             let problem = match qemu.word(RESET_REASON)? & 0x3F {
                 WATCHDOG_RESET => "the watchdog reset the chip".to_string(),
                 reason => format!("the chip was reset for reason {reason:#x}"),
@@ -809,10 +812,6 @@ pub fn run(qemu_bin: &Path, firmware: &Path) -> Result<String, String> {
             return Err(format!("stopped for an unknown reason ({stop}) at {at}"));
         }
     };
-    if board.panicked() {
-        let panic = describe_panic(&board.console, &symbols);
-        return Err(format!("the firmware panicked: {panic}"));
-    }
     if let Some(problem) = problem {
         let progress = board.progress();
         let calls = qemu.backtrace(&registers, &symbols);
@@ -1052,18 +1051,17 @@ mod tests {
     }
 
     #[test]
-    fn panics_are_reported_with_function_names() {
+    fn finds_functions_and_the_crash_record() {
         let symbols = Symbols::parse(
-            "42010090 T _start\n42011000 t bulb::board::init\n42011008 t .Lhi\n3fc80000 b HEAP\n",
+            "42010090 T _start\n42011000 t bulb::board::init\n42011008 t .Lhi\n3fc80000 b HEAP\n\
+             50000200 b bulb_fw_esp32c3::crash::RECORD\n",
         );
         assert_eq!(symbols.address("_start"), Ok(0x4201_0090));
         assert!(symbols.address("HEAP").is_err());
-        let console = "\u{1b}[31m\r\n\r\n==== PANIC ====\r\npanicked at src/main.rs:1:1:\r\noh no\
-                       \r\n\u{1b}[0m\r\n\r\nBacktrace:\r\n\r\n0x42011010\r\n0x40001000\r\n\r\n";
         assert_eq!(
-            describe_panic(console, &symbols),
-            "panicked at src/main.rs:1:1: | oh no | Backtrace: | \
-             0x42011010 bulb::board::init+0x10 | 0x40001000 in ROM"
+            symbols.describe(0x4201_1010),
+            "0x42011010 bulb::board::init+0x10"
         );
+        assert_eq!(symbols.crash_record, Some(0x5000_0200));
     }
 }

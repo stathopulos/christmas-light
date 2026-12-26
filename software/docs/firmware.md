@@ -8,11 +8,11 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 
 | Path | Target | Purpose |
 | --- | --- | --- |
-| `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, BLE advertising/GATT adapter, and serial console commands. |
-| `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host 0.7`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
+| `firmware/bulb-fw-core` | `#![no_std]` (host + `riscv32imc`) | Firmware state machine, HAL traits, 3.2 MHz SPI+DMA encoder for SKC6812RGBW LEDs, battery ADC filter and fuel gauge, `SW1` button debouncer and gestures, TPS61023 boost enable sequence, dual-sector NOR flash store, Bluetooth server, and serial console commands. |
+| `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
 | `firmware/bulb-fw-pcb` | Host tests | Reads the KiCad files in `pcb/` and [compares them with the firmware](#check-the-firmware-against-the-boards). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
-| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
+| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `crash`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
 
 These tools run automated firmware, simulator, QEMU, and basic board checks. They are not a full hardware validation test.
 
@@ -51,22 +51,128 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 `hw batt` prints the level and what the gauge has learned.
 
 ### 4. Dual-Sector NOR Flash Storage (`bulb_cfg`)
-- `partitions.csv` sets aside a 64 KiB `bulb_cfg` partition at `0x3F0000` in the 4 MiB flash. This leaves 3.875 MiB for the `factory` app.
+- `partitions.csv` sets aside a 64 KiB `bulb_cfg` partition at `0x3F0000` in the 4 MiB flash. Two app slots of 1.875 MiB each hold the running firmware and room for [an update](#updates-over-bluetooth).
 - `StorageManager` writes 1024-byte CRC32 records across two 4 KiB sectors (4 slots per sector). It erases the other sector only before wrapping, so a power loss during write or erase keeps the previous valid record.
 - Deep-sleep metadata (sleep state, low-battery latch, wall clock, sub-minute ms, and fuel gauge) lives in CRC32-checked RTC-FAST RAM (`#[esp_hal::ram(unstable(rtc_fast, persistent))]`) so 30 s wake cycles do not wear flash.
 - Saves are delayed by 2 seconds (`SAVE_DEBOUNCE_MS`) so slider drags do not wear flash.
 - Going back to older firmware keeps the settings, even if newer firmware saved a [light mode that the older one can't play](protocol.md#new-patterns-and-light-modes). If the bulb was playing it, it turns warm white. If it is in a preset, the preset acts as an empty one, but its bytes stay in flash. It works again after an update, unless you save over it.
 
+#### Clock and daily schedule
+
+Every app sets the time when it connects. The daily schedule needs it.
+
+| Restart | Time and schedule |
+| --- | --- |
+| `reboot`, crash, watchdog, new firmware, reset over USB, wake from deep sleep | Go on, including schedule times that passed meanwhile |
+| `SW2`, which switches the chip off, or no power | Stop until an app connects |
+| Brownout, RTC or super watchdog | Stop, unless the RTC timer went on |
+
+Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the time and the count of the RTC timer in RTC memory, which does not wear out. After a restart, the timer shows how long ago that was. If its oscillator were off by 5%, a `reboot` would move the clock by up to 0.15 seconds and a hang by up to 0.65. `diag state` has the time as `clock_ms`, in milliseconds since midnight.
+
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.
+- [The server](../firmware/bulb-fw-core/src/ble_gatt.rs) works with any HCI controller, so the [Bluetooth tests](#bluetooth-tests) run the same code as the bulb.
+- Serves one client at a time and is not visible to others until that one leaves.
+- `trouble-host` is pinned to a commit on its main branch, because anyone in range can crash its releases up to 0.8. Once a later release has the fixes, use it in [Cargo.toml](../firmware/bulb-fw-core/Cargo.toml) and remove what [firmware.nix](../nix/firmware.nix) does for Git dependencies.
 - Legacy advertising sends AD flags (`0x06`) and the 128-bit `SERVICE_UUID` (21 B <= 31 B).
 - The scan response sends the UTF-8 `BulbName` (<= 26 B) and updates after `SetName`.
-- Before sleep with a connected BLE client, `FirmwareApp` waits `250 ms` (`BLE_SLEEP_FLUSH_GRACE_MS`) so the ATT write reply and `is_sleeping = true` notification finish sending.
 
 ### 6. Sleep Policy and `SW1` (`IO9`)
-- On ESP32-C3, only `GPIO0..=GPIO5` can wake the chip from Deep Sleep. `SW1` is on `GPIO9` with no external pull-up, so the firmware enables `Pull::Up`.
-- When `wake_on_button = true`, the power policy requests **Light Sleep** (`GPIO9` low-level wake + RTC timer wake). Because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` and `esp-radio 1.0.0-rc.0`, `enter_sleep()` refuses hardware light sleep while those locks are held and normal sleep currently runs as active-idle standby (with the 5 V boost rail off and BLE advertising paused outside periodic wake windows). True light-sleep standby current will be enabled only after wake-lock release is validated on Rev A hardware.
-- On low battery (`<= low_battery_mv`) or when `wake_on_button = false`, the firmware uses **Deep Sleep** (~45–50 µA target, RTC timer or `SW2` reset wake).
+
+A dark bulb that nobody uses switches its radio and USB console off and light-sleeps. Every 30 s it wakes for 5 s, so that apps and computers find it. A connected app, a computer or a press of `SW1` keeps it awake. [standby.rs](../firmware/bulb-fw-core/src/standby.rs) has the rule.
+
+| | Goes to sleep | Wakes for 5 s |
+| --- | --- | --- |
+| Switched off | 5 minutes after it was last used | every 30 s |
+| Asleep | 5 s after it was last used | every `sleep blewake` seconds, at least every 10 minutes |
+
+- **Why it stops the radio and USB:** the ESP32-C3 refuses light sleep while `BleConnector` or `UsbSerialJtag` exists. Plugging in a computer can't wake it either, so the port takes up to 35 s to appear.
+- **`SW1`** ends light sleep, but not deep sleep, because `GPIO9` isn't an RTC pin. It has no external pull-up, so the firmware enables `Pull::Up`. With `sleep button off`, a sleeping bulb ignores every press except the factory reset after 8 seconds.
+- **`sleep blewake off`** hides a sleeping bulb from apps. It still wakes every 10 minutes for a computer and to measure its battery.
+- **Low battery** (`<= low_battery_mv`) leads to **deep sleep** (~45–50 µA target, RTC timer or `SW2` reset wake). Waking from it is a restart.
+- **If the radio stays silent** for 3 s although it should advertise, the chip restarts.
+
+### 7. Crash Records
+
+When the firmware crashes, it saves what happened, turns the LED power off and restarts at once. Saved settings are kept.
+
+| `hw crash` | What happened | What is saved |
+| --- | --- | --- |
+| `panic` | The firmware noticed an error | Location, message and backtrace |
+| `exception` | The processor stopped, for example on a bad address or a stack overflow | Kind, address and backtrace |
+| `hang` | The main loop did not run for 10 seconds | Where the processor was, and backtrace |
+
+Each record also has the time since the start, the number of crashes in a row and the build ID, which is the SHA-256 of `firmware.elf`.
+
+To read it, connect the bulb over USB-C and pass the directory with the `firmware.elf` it was running. The tool prints the functions and lines that led to the crash, and refuses any other build.
+
+```sh
+nix run .#fw-test -- crash result
+```
+
+Or send `hw crash` on the [serial console](#flashing-and-serial-console), save the reply and add `--log <file>`. Closing the port or restarting the bulb does not lose the record. It stays until `hw crash clear` or a newer crash.
+
+- **Where it is kept:** the crash itself only writes to RTC memory, which survives a reset. The next start copies the record to the third sector of `bulb_cfg`. People take the batteries out or press `SW2` before they look for a cable, and both clear RTC memory. A factory reset keeps the record.
+- **Repeated crashes:** the first two restart at once. If they keep coming within a minute of starting, the bulb waits 10 seconds before the next try, then twice as long each time, up to 10 minutes. It looks dead meanwhile: the LEDs are off, and neither Bluetooth nor the console answers. Press and release `SW1` to start it now. `SW2` or removing all power also resets the count.
+- **A setting that crashes the bulb:** it is saved, so it survives a restart, and also new firmware from the web installer or `flash-and-test`. If the bulb runs for 8 seconds, hold `SW1` that long for a factory reset. Otherwise connect USB-C and erase the settings with `espflash erase-region 0x3F0000 0x2000`. This keeps the crash record.
+- **Hangs:** if the processor was idle, something never woke the main loop, and the record cannot tell what. If interrupts were off, the watchdog resets the chip a second later and only the kind and an approximate time are left.
+- **ROM code:** functions in the chip's ROM, such as `memcpy`, have no names, so look at the function below them, which called them. If one ROM function calls another, the caller of the first is missing.
+- **After the restart:** the light is on or off as before, and the [clock and schedule](#clock-and-daily-schedule) go on.
+- **Not recorded:** a crash while flash is being written looks like a hang without a backtrace, because the code that saves records is in flash itself.
+
+`hw info` reports `reset=crash` after a panic or an exception, and `reset=watchdog` after a hang. `diag selfcheck` has the kind in `last_crash`, which does not fail the check.
+
+The code is in [crash.rs](../firmware/bulb-fw-core/src/crash.rs) and its [device part](../firmware/bulb-fw-esp32c3/src/crash.rs).
+
+## Updates over Bluetooth
+
+> [!WARNING]
+> This has worked on one Rev A board, also with broken firmware. Nobody has cut its power during an
+> update yet. Don't claim a bulb that is closed up before the
+> [open checks of step 9](board-test.md#step-9-updates-over-bluetooth) have passed.
+
+A bulb only takes updates from its owner. To become the owner, connect the bulb over USB once.
+Whoever can plug in a cable can replace the firmware anyway, so the cable is proof enough.
+
+```sh
+bulb owner claim                        # with the bulb on a USB cable
+bulb --transport ble update result/     # from then on, without one
+```
+
+`result/` is a [production image](#production-images) or an unpacked download. An update takes about
+two and a half minutes. The bulb stays lit during the transfer, restarts, and keeps the new firmware
+once `bulb` has reached it again. Until somebody claims a bulb, it refuses every update.
+
+**Your key.** The first claim makes a key pair. The bulb gets the public half. The private half
+stays in `~/.christmas-bulb-owner.key`, a standard OpenSSH key file encrypted with a password that
+you choose. Nothing secret ever goes over Bluetooth or to the bulb. One key works for all your bulbs.
+
+| To | Do this |
+| --- | --- |
+| Use another computer | Copy the key file there, or anywhere else and pass `--key` |
+| Change the password | `ssh-keygen -p -f ~/.christmas-bulb-owner.key` |
+| Pass a bulb on | `bulb owner release` over USB, or hold `SW1` for 8 seconds |
+| Recover from a lost key or password | Move the old key file away, then `bulb owner claim --replace` over USB |
+| See who owns a bulb | `bulb owner status` over USB |
+
+A claim survives updates, USB installs and losing power. A factory reset ends it, so that whoever
+had the bulb before can't change its firmware any more. A damaged claim counts as none.
+
+**Older firmware and replays.** Each signature covers a random number that the bulb makes for that
+update, so somebody who records an update can't send it again later. The owner can go back to an
+older version on purpose with `--allow-older`.
+
+**If the new firmware is broken.** The image goes to the app slot that isn't running. Its first 256
+bytes are written last, after the signature and SHA-256 were checked, so the bootloader never sees
+unchecked data as firmware. The bootloader then starts the new image once. If it crashes, hangs,
+loses power or can't be reached over Bluetooth before `bulb` confirms it, the next start is the
+previous firmware again. That needs [our own build of the bootloader](../firmware/bulb-fw-esp32c3/bootloader/README.md),
+because the one in `espflash` leaves this feature out. Firmware on trial doesn't save settings, in
+case the previous version can't read them.
+
+**Limits.** The bulb needs 20% charge or USB power. The LEDs skip up to three frames for every 4 KiB,
+when flash is erased, and stop for about half a second before the restart. Anybody in range can
+still connect and send junk, as with any other command, but can't erase or start anything.
 
 ## Production images
 
@@ -79,8 +185,9 @@ nix build -L --no-update-lock-file .#firmware
 ```
 
 The `result` link points to an immutable directory. It contains `firmware.elf`
-with debug information, `app.bin` for the factory partition at `0x10000`,
-`merged.bin` for a full 4 MiB flash, `partitions.csv` and `SHA256SUMS`.
+with debug information, `app.bin` for the first app slot at `0x10000` and for
+[updates](#updates-over-bluetooth), `merged.bin` for a full 4 MiB flash, `bootloader.bin`,
+`partitions.csv` and `SHA256SUMS`.
 You can also download the [CI artifact](builds.md#download-builds), which CI
 tested on an emulated chip.
 
@@ -186,9 +293,11 @@ tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
 Espressif QEMU boots the exact production image until its main loop has lit the
 LEDs for 240 frames, with [some gaps](#what-ci-never-runs-in-the-production-image).
 A separate `--no-default-features --features qemu` image exercises UART
-commands and flash persistence across reset, and runs the
-[benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
-cannot emulate. Physical RF, power and LED behavior
+commands and flash persistence across reset, crashes on purpose to check the
+[crash records](#7-crash-records), and runs the [benchmarks](benchmarks.md). It also
+takes firmware updates over the serial console: good ones, damaged ones, ones that
+crash or hang, and nine that lose power on the way.
+The diagnostic build stubs peripherals that QEMU cannot emulate. Physical RF, power and LED behavior
 still need a [bench test](board-test.md).
 
 For fast local iterations on Linux or macOS, use the firmware shell.
@@ -198,6 +307,7 @@ nix develop .#firmware
 cd firmware
 cargo test --locked --workspace --all-features
 cargo fw virtual
+cargo fw update-test --every-cut  # Needs Espressif's QEMU. Cuts the power at 22 moments.
 cargo fw sim-server
 ```
 
@@ -207,6 +317,43 @@ In a second terminal in `software/`, control the simulator.
 nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
 curl -s http://127.0.0.1:9754/api/hardware
 ```
+
+### Bluetooth tests
+
+[These tests](../firmware/bulb-fw-sim/tests/bluetooth/main.rs) run the device's
+Bluetooth server on the simulated board. The server talks HCI to a small virtual
+controller, and the clients on the other end share no code with it. The clock is
+simulated too, so the whole suite takes a few seconds and gives the same result on
+every run. It is part of the first command above. To run it alone, use
+`cargo test -p bulb-fw-sim --test bluetooth` in `firmware/`.
+
+Anyone in range can connect to the bulb. One of the tests plays strangers who send
+broken messages, stop answering, vanish or bring a second client along, and checks
+that the next client is served.
+
+A virtual link can't show
+
+- the ESP32-C3's own Bluetooth controller and its driver, or how they share the
+  processor with the LEDs and flash
+- radio timing, range and interference, or power use
+- how a given phone or computer behaves, such as what it caches and which
+  connection settings it picks
+- the device's startup and main loop. The tests have a short loop of their own.
+
+Check those on [a board](board-test.md#step-6-ble-tests-and-33-v-supply-droop-check)
+and with the apps.
+
+### Check the firmware against the boards
+
+The firmware's pins, LED order and grid, battery divider, charger settings and LED rail voltage are constants in [hardware.rs](../crates/bulb-core/src/hardware.rs). A [test](../firmware/bulb-fw-pcb/tests/boards.rs) compares them with the committed `.kicad_pcb` files. Run it in `firmware/` after editing either side.
+
+```sh
+cargo test --locked -p bulb-fw-pcb
+```
+
+To move a pin, change its number in `hardware.rs`. The device firmware then does not compile until `main.rs` passes the new pin.
+
+The test reads part values and the nets on the pads. It cannot see missing copper, the wires between the two boards, which way up the LED board sits in the bulb, or a schematic symbol whose pin names differ from the real part. `C15`, `R14` and the LED current limits are not compared either.
 
 ### What CI never runs in the production image
 
@@ -246,18 +393,6 @@ pin routing set up correctly, and none of the timing is real. The virtual board
 and the QEMU build test the shared logic behind most of this list. The hardware
 side needs a [board](board-test.md).
 
-### Check the firmware against the boards
-
-The firmware's pins, LED order and grid, battery divider, charger settings and LED rail voltage are constants in [hardware.rs](../crates/bulb-core/src/hardware.rs). A [test](../firmware/bulb-fw-pcb/tests/boards.rs) compares them with the committed `.kicad_pcb` files. Run it in `firmware/` after editing either side.
-
-```sh
-cargo test --locked -p bulb-fw-pcb
-```
-
-To move a pin, change its number in `hardware.rs`. The device firmware then does not compile until `main.rs` passes the new pin.
-
-The test reads part values and the nets on the pads. It cannot see missing copper, the wires between the two boards, which way up the LED board sits in the bulb, or a schematic symbol whose pin names differ from the real part. `C15`, `R14` and the LED current limits are not compared either.
-
 ## Flashing and Serial Console
 
 For first power-up, follow the [board test sequence](board-test.md).
@@ -275,13 +410,17 @@ nix run .#fw-test -- ports
 nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
-The tool uses the selected ELF and partition table. It stops at the first test if
+The tool uses the selected ELF, bootloader and partition table. It stops at the first test if
 the board does not report the build ID of that ELF, and saves the ID in its
 USB reports. `--skip-flash` tests the installed firmware instead, and still saves
 the bulb's settings. Add the directory to require that build. Firmware from
 before build IDs always fails the first test. With several boards connected,
 choose one with `--port`. Writing `merged.bin` at address zero replaces the whole
-flash, including saved settings.
+flash, including saved settings and the owner.
+
+A USB install writes the first app slot. If you run `espflash` yourself, pass the bundle's
+`--bootloader`, and `--erase-parts otadata`. Otherwise a bulb that last updated over Bluetooth
+keeps starting that firmware from its second slot. The web installer and the tools here do this.
 
 For a local development image, run `nix develop .#firmware`, then
 `cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
@@ -302,8 +441,11 @@ hw led <off|red|green|blue|white|walk|resume|raw idx r g b [w]>
 hw button                                Current SW1 (IO9) state and press count
 hw flash <info|save|verify|erase|factory-reset>
 hw ble                                   BLE link and GATT command counters
-hw sleep <status|light [s]|deep [s]>     Sleep status and manual sleep test
+hw sleep <status|light [s]|deep [s]>     Sleep totals since boot and manual sleep test
 hw perf                                  Heap and stack use, frame times since the last call
+hw crash [clear]                         What stopped the firmware last time, or forget it
+owner [claim <key> [replace]|release]    Who may update this bulb over Bluetooth
+update [hex]                             Update status, or one message of the update protocol
 diag selfcheck                           JSON firmware self-check (prefixed DIAG_JSON)
 diag state                               JSON live state snapshot (prefixed DIAG_JSON)
 reboot                                   Flush NOR flash and reset the chip

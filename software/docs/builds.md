@@ -44,6 +44,7 @@ bulb sim-server
 The hub listens on loopback. On your laptop, use
 `ssh -L 9753:127.0.0.1:9753 user@vps` and connect to `ws://127.0.0.1:9753/ws`.
 Use `nix run .#headless -- sim-server` for a temporary instance.
+`bulb update` installs new firmware on [a bulb that you own](firmware.md#updates-over-bluetooth).
 The Nix CLI packages depend on their store closures. Use the downloadable
 archives below to run outside Nix.
 
@@ -213,6 +214,9 @@ cases with `PROPTEST_CASES=5000 cargo nextest run --workspace` here and in
 for both workspaces. Start there when adding a command, field or mode. The
 Swift copy is in
 [ProtocolPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ProtocolPropertyTests.swift).
+[ViewModelPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ViewModelPropertyTests.swift)
+checks that what the iPhone app shows after a tap is what the bulb then does.
+For more cases there, use `BULB_TEST_CASES=2000 swift test --package-path apps/ios`.
 
 A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the
@@ -270,6 +274,9 @@ For iOS use an Apple silicon Mac with Xcode and rustup outside the Nix shell.
 Run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`. CI uses
 macOS 26 and Xcode 26.6. `cargo xtask ios` builds the XCFramework and
 `cargo xtask check-ios` also runs Swift tests and builds the simulator app.
+Those tests connect the app to a simulated bulb through a
+[fake Bluetooth radio](../apps/ios/Tests/BulbKitTests/FakeBluetooth.swift), so they
+need neither an iPhone nor a bulb.
 
 ### Download builds
 
@@ -288,7 +295,7 @@ Downloads expire after 14 days. To identify firmware later, use its
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
 | `firmware-coverage.lcov` | Firmware job. Coverage of the firmware logic, board simulator and test tool |
 | `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
-| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
+| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, bootloader, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |
 | `bulb-apple.tar.gz` | BulbFFI XCFramework and unsigned debug app for the Apple silicon iOS Simulator |
 

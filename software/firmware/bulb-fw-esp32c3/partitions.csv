@@ -1,6 +1,11 @@
 # ESP32-C3-MINI-1-N4 (4 MiB flash) partition table for Rechargeable RGB Christmas Bulb
+# Updates go to the ota slot that is not running, and otadata picks the one that starts. USB installs
+# write ota_0 and must erase otadata. Don't move nvs, owner or bulb_cfg, which hold saved data.
 # Name,   Type, SubType,   Offset,   Size,     Flags
 nvs,      data, nvs,       0x9000,   0x6000,
 phy_init, data, phy,       0xf000,   0x1000,
-factory,  app,  factory,   0x10000,  0x3E0000,
+ota_0,    app,  ota_0,     0x10000,  0x1E0000,
+ota_1,    app,  ota_1,     0x1F0000, 0x1E0000,
+otadata,  data, ota,       0x3D0000, 0x2000,
+owner,    data, undefined, 0x3D2000, 0x2000,
 bulb_cfg, data, undefined, 0x3F0000, 0x10000,

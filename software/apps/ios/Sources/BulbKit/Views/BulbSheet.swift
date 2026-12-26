@@ -97,7 +97,7 @@ private struct BulbPicker: View {
         }
         Button {
             switch viewModel.bleStatus {
-            case .connecting: viewModel.cancelConnection()
+            case .connecting: viewModel.cancelConnection(for: .ble)
             case .scanning: viewModel.stopBLEScan()
             default: viewModel.startBLEScan()
             }
@@ -109,6 +109,10 @@ private struct BulbPicker: View {
         .onDisappear {
             viewModel.cancelConnection()
             if viewModel.isScanningBLE { viewModel.stopBLEScan() }
+        }
+        if viewModel.isScanningBLE {
+            Text("A bulb that is off or asleep can take 35 seconds to show up. Press its button to skip the wait.")
+                .font(.subheadline).foregroundStyle(BulbTheme.muted)
         }
 
         Divider()
@@ -127,7 +131,7 @@ private struct BulbPicker: View {
                 Button {
                     switch viewModel.wsStatus {
                     case .connected: viewModel.disconnectWSHub()
-                    case .connecting: viewModel.cancelConnection()
+                    case .connecting: viewModel.cancelConnection(for: .wsHub)
                     default: viewModel.connectWSHub()
                     }
                 } label: {
@@ -234,7 +238,7 @@ private struct SettingsView: View {
                 get: { viewModel.telemetry.charging },
                 set: { charging in
                     viewModel.simTransport.bulb()?.setCharging(charging)
-                    viewModel.telemetry.charging = charging
+                    viewModel.simTransport.stepTick(deltaMs: 0)
                 }
             ))
         }

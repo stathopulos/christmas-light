@@ -3,12 +3,16 @@
 mod bench_suite;
 mod ble_suite;
 mod build_id;
+mod crash_report;
+mod crash_suite;
 mod elf_audit;
 mod flash_and_test;
 mod perf_check;
 mod production_boot;
 mod qemu_suite;
+mod reboot_suite;
 mod report;
+mod update_suite;
 mod usb_suite;
 mod verify;
 mod virtual_suite;
@@ -74,7 +78,8 @@ enum Commands {
 
     /// Audit and flash an existing firmware bundle, then test a physical Rev A board.
     FlashAndTest {
-        /// Directory containing firmware.elf and partitions.csv. The board must report its build ID.
+        /// Directory containing firmware.elf, bootloader.bin and partitions.csv. The board must report
+        /// its build ID.
         #[arg(required_unless_present = "skip_flash")]
         firmware: Option<PathBuf>,
         /// Destination for JSON and Markdown reports.
@@ -112,6 +117,9 @@ enum Commands {
         /// Directory with the production `firmware.elf` and `merged.bin`, to also boot that image.
         #[arg(long)]
         firmware: Option<PathBuf>,
+        /// The ELF file that the QEMU image was made from, to also run the crash tests.
+        #[arg(long)]
+        elf: Option<PathBuf>,
         /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
@@ -119,6 +127,19 @@ enum Commands {
         json_report: Option<PathBuf>,
         #[arg(long)]
         md_report: Option<PathBuf>,
+    },
+
+    /// Update an emulated ESP32-C3 with good, bad and interrupted images.
+    UpdateTest {
+        /// Merged image built with the QEMU feature. Built from this checkout by default.
+        #[arg(long)]
+        qemu_image: Option<PathBuf>,
+        /// Espressif QEMU executable (also accepts ESP_QEMU_BIN or PATH).
+        #[arg(long)]
+        qemu_bin: Option<PathBuf>,
+        /// Cut the power at more moments than `verify` does.
+        #[arg(long)]
+        every_cut: bool,
     },
 
     /// Run live USB Serial/JTAG tests against a physical Rev A board.
@@ -141,6 +162,18 @@ enum Commands {
         md_report: Option<PathBuf>,
     },
 
+    /// Show what last crashed a bulb, with function names from the firmware it was running.
+    Crash {
+        /// Directory containing the firmware.elf that crashed. Another build is refused.
+        firmware: PathBuf,
+        /// Serial port of the bulb (auto-detected if omitted).
+        #[arg(long)]
+        port: Option<String>,
+        /// Read saved `hw crash` output from this file instead of a bulb.
+        #[arg(long, conflicts_with = "port")]
+        log: Option<PathBuf>,
+    },
+
     /// Run automated BLE GATT tests (real BLE or `--ws-url` against virtual firmware).
     Ble {
         /// Optional BLE device name or ID filter.
@@ -149,8 +182,8 @@ enum Commands {
         /// Optional WebSocket bridge URL (dry-run against `bulb-fw-test sim-server` without BLE hardware).
         #[arg(long)]
         ws_url: Option<String>,
-        /// BLE scan timeout in seconds.
-        #[arg(long, default_value_t = 6)]
+        /// BLE scan timeout in seconds. A bulb that is off or asleep can take 35.
+        #[arg(long, default_value_t = 40)]
         timeout: u64,
         #[arg(long)]
         json_report: Option<PathBuf>,
@@ -248,6 +281,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Commands::Qemu {
             merged_bin,
             firmware,
+            elf,
             qemu_bin,
             json_report,
             md_report,
@@ -256,6 +290,26 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, firmware.as_deref())?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
+            let mut passed = report.passed;
+            if let Some(elf) = elf {
+                let report = crash_suite::run_crash_tests(&bin, &merged_bin, &elf);
+                report.print_table();
+                passed &= report.passed;
+            }
+            Ok(passed)
+        }
+        Commands::UpdateTest {
+            qemu_image,
+            qemu_bin,
+            every_cut,
+        } => {
+            let bin = qemu_suite::find_esp_qemu(qemu_bin.as_deref())?;
+            let image = match qemu_image {
+                Some(image) => image,
+                None => bench_suite::build_qemu_image()?,
+            };
+            let report = update_suite::run(&bin, &image, every_cut).await?;
+            report.print_table();
             Ok(report.passed)
         }
         Commands::Usb {
@@ -271,6 +325,22 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
+        }
+        Commands::Crash {
+            firmware,
+            port,
+            log,
+        } => {
+            let output = match (log, port) {
+                (Some(log), _) => std::fs::read_to_string(log)?,
+                (None, Some(port)) => usb_suite::query(&port, "hw crash")?,
+                (None, None) => {
+                    let port = flash_and_test::find_port()?.ok_or("no bulb found on USB")?;
+                    usb_suite::query(&port, "hw crash")?
+                }
+            };
+            crash_report::print(&output, &firmware)?;
+            Ok(true)
         }
         Commands::Ble {
             device,

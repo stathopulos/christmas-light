@@ -26,22 +26,28 @@ pub struct FlashAndTestOptions {
     pub run_ble: bool,
 }
 
-/// Build the argument vector for `espflash flash`.
-pub fn build_espflash_args(partitions_csv: &Path, elf: &Path, port: Option<&str>) -> Vec<String> {
+/// Build the argument vector for `espflash flash`. Erasing `otadata` starts the app that this
+/// writes, even if the bulb last updated itself into the other slot.
+pub fn build_espflash_args(firmware: &Path, port: Option<&str>) -> Vec<String> {
+    let file = |name| firmware.join(name).to_string_lossy().into_owned();
     let mut args = vec![
         "flash".to_string(),
         "--chip".to_string(),
         "esp32c3".to_string(),
         "--flash-size".to_string(),
         "4mb".to_string(),
+        "--bootloader".to_string(),
+        file("bootloader.bin"),
         "--partition-table".to_string(),
-        partitions_csv.to_string_lossy().into_owned(),
+        file("partitions.csv"),
+        "--erase-parts".to_string(),
+        "otadata".to_string(),
     ];
     if let Some(p) = port {
         args.push("--port".to_string());
         args.push(p.to_string());
     }
-    args.push(elf.to_string_lossy().into_owned());
+    args.push(file("firmware.elf"));
     args
 }
 
@@ -85,6 +91,11 @@ pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Result<Option<String>, S
     Ok(None)
 }
 
+/// Look for a connected board.
+pub fn find_port() -> Result<Option<String>, String> {
+    select_esp32c3_port(&serialport::available_ports().unwrap_or_default())
+}
+
 /// Run the full physical board test flow (ELF audit -> flash -> USB test -> optional BLE test).
 pub async fn run_flash_and_test(
     opts: &FlashAndTestOptions,
@@ -97,7 +108,7 @@ pub async fn run_flash_and_test(
     // Flash and test the same board.
     let port = match &opts.port {
         Some(p) => Some(p.clone()),
-        None => select_esp32c3_port(&serialport::available_ports().unwrap_or_default())?,
+        None => find_port()?,
     };
     if port.is_none() && expected_build.is_some() {
         return Err("no ESP32-C3 found on USB. Run `bulb-fw-test ports` and pass --port".into());
@@ -105,7 +116,6 @@ pub async fn run_flash_and_test(
 
     if let Some(firmware) = firmware.filter(|_| !opts.skip_flash) {
         let elf = firmware.join("firmware.elf");
-        let partitions = firmware.join("partitions.csv");
         println!("==> Auditing ELF footprint before flashing...");
         let elf_report = elf_audit::run_elf_audit(&elf)?;
         elf_report.print_table();
@@ -116,7 +126,7 @@ pub async fn run_flash_and_test(
         println!(
             "==> Flashing ESP32-C3 via USB-C (hold SW1 + tap SW2 if board does not auto-enter bootloader)..."
         );
-        let flash_args = build_espflash_args(&partitions, &elf, port.as_deref());
+        let flash_args = build_espflash_args(firmware, port.as_deref());
         let status = Command::new("espflash")
             .args(&flash_args)
             .env("ESPFLASH_SKIP_UPDATE_CHECK", "true")
@@ -159,7 +169,7 @@ pub async fn run_flash_and_test(
             "==> Running live BLE GATT tests on the bulb with the strongest signal. Keep others off..."
         );
         // No build ID in this report. Bluetooth does not tell, and another bulb may have answered.
-        let ble_report = ble_suite::run_ble_tests(None, None, 6).await?;
+        let ble_report = ble_suite::run_ble_tests(None, None, 40).await?;
         ble_report.print_table();
         ble_report.write_outputs(
             Some(&opts.report_dir.join(format!("ble-test-{stamp}.json"))),
@@ -247,11 +257,7 @@ mod tests {
 
     #[test]
     fn builds_expected_espflash_args() {
-        let args = build_espflash_args(
-            Path::new("partitions.csv"),
-            Path::new("bulb-fw-esp32c3"),
-            Some("/dev/cu.usbmodem1101"),
-        );
+        let args = build_espflash_args(Path::new("release"), Some("/dev/cu.usbmodem1101"));
         assert_eq!(
             args,
             vec![
@@ -260,11 +266,15 @@ mod tests {
                 "esp32c3",
                 "--flash-size",
                 "4mb",
+                "--bootloader",
+                "release/bootloader.bin",
                 "--partition-table",
-                "partitions.csv",
+                "release/partitions.csv",
+                "--erase-parts",
+                "otadata",
                 "--port",
                 "/dev/cu.usbmodem1101",
-                "bulb-fw-esp32c3"
+                "release/firmware.elf"
             ]
         );
     }

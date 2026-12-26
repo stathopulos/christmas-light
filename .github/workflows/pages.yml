@@ -38,6 +38,7 @@ jobs:
     name: Web controller and installer
     # Chrome for Testing needs user namespaces for its sandbox outside the system install path.
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     outputs:
       firmware: ${{ steps.tested.outputs.firmware }}
       build_id: ${{ steps.tested.outputs.build_id }}
