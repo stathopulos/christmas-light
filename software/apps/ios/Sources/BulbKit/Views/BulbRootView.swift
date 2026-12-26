@@ -78,10 +78,17 @@ public struct BulbRootView: View {
             BulbSheet(viewModel: viewModel, selection: selection)
                 .presentationDragIndicator(.visible)
         }
-        .onChange(of: viewModel.activeDeviceId) { _, _ in sheet = nil }
-        .onChange(of: viewModel.activeTransportKind) { _, _ in sheet = nil }
+        .onChange(of: viewModel.activeDeviceId) { _, _ in
+            if sheet != .bulbs || !viewModel.isConnectingRemote { sheet = nil }
+        }
+        .onChange(of: viewModel.activeTransportKind) { _, _ in
+            if sheet != .bulbs || !viewModel.isConnectingRemote { sheet = nil }
+        }
         .onChange(of: viewModel.readyForCommands) { _, ready in
-            if (ready && sheet == .bulbs) || (!ready && sheet != .bulbs) { sheet = nil }
+            if (ready && sheet == .bulbs && !viewModel.isConnectingRemote)
+                || (!ready && sheet != .bulbs) {
+                sheet = nil
+            }
         }
         .alert("Bulb unavailable", isPresented: Binding(
             get: { sheet == nil && viewModel.lastError != nil },
@@ -190,9 +197,16 @@ public struct BulbRootView: View {
             }
             .frame(maxWidth: .infinity)
         } else {
-            Button("Choose a bulb") { sheet = .bulbs }
-                .buttonStyle(ControlButtonStyle())
-                .frame(maxWidth: .infinity)
+            VStack(spacing: 12) {
+                if viewModel.canReconnectBluetooth {
+                    Button("Reconnect Bluetooth") { viewModel.reconnectBluetooth() }
+                        .buttonStyle(ControlButtonStyle())
+                        .frame(maxWidth: .infinity)
+                }
+                Button("Choose a bulb") { sheet = .bulbs }
+                    .buttonStyle(ControlButtonStyle())
+                    .frame(maxWidth: .infinity)
+            }
         }
     }
 
@@ -237,8 +251,9 @@ extension BulbViewModel {
         switch activeTransportKind {
         case .simulator: return "Simulator"
         case .ble:
-            if !bleTransport.isConnected { return "Disconnected" }
-            return readyForCommands ? "Bluetooth" : "Reading bulb…"
+            if bleTransport.isConnected { return readyForCommands ? "Bluetooth" : "Reading bulb…" }
+            if bleTransport.status == .connecting { return "Reading bulb…" }
+            return "Disconnected"
         case .wsHub:
             if !wsTransport.isConnected { return "Disconnected" }
             return readyForCommands ? "Simulator hub" : "Waiting for bulbs…"

@@ -301,7 +301,7 @@ final class BulbKitTests: XCTestCase {
 
         vm.savePreset(7)
         try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(vm.simTransport.readPresets()?[7].mode, vm.state.mode)
+        XCTAssertEqual(try vm.simTransport.bulb()?.presets()[7].mode, vm.state.mode)
         XCTAssertEqual(vm.state.activePreset, 7)
 
         // Switching pattern during a local fade-out clears the fade overlay cleanly
@@ -434,6 +434,19 @@ final class BulbKitTests: XCTestCase {
     }
 
     @MainActor
+    func testScheduleWarningFollowsAcknowledgedTime() async {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        XCTAssertFalse(vm.scheduleNeedsClock)
+        let sleep = SleepConfig(timerMins: 1, schedule: DailySchedule(enabled: true))
+        await vm.sendCommandNow(.setSleepConfig(sleep: sleep))
+        XCTAssertTrue(vm.scheduleNeedsClock)
+        await vm.sendCommandNow(.syncClock(localMinuteOfDay: 18 * 60, unixSecs: 1_700_000_000))
+        XCTAssertTrue(vm.telemetry.clockSynced)
+        XCTAssertFalse(vm.scheduleNeedsClock)
+        XCTAssertEqual(vm.state.sleep.schedule, sleep.schedule)
+    }
+
+    @MainActor
     func testTimerSupersedesQueuedFadeSettings() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
         vm.setFadeOutSecs(12)
@@ -447,10 +460,179 @@ final class BulbKitTests: XCTestCase {
     @MainActor
     func testTimerFadeMatchesSimulatedFrame() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
+        let now = Date()
+        vm.now = { now }
         await vm.sendCommandNow(.setSleepConfig(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 10)))
         vm.simTransport.stepTick(deltaMs: 65_000)
         let bulb = try XCTUnwrap(vm.simTransport.bulb())
-        XCTAssertEqual(vm.renderFrame(), bulb.renderFrame(timeMs: 65_000))
+        XCTAssertEqual(vm.renderFrame(at: now), bulb.renderFrame(timeMs: 65_000))
+    }
+
+    @MainActor
+    func testEchoesFollowBrightnessAndRepeatedPresets() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        // A late echo of the first level must not undo the second.
+        vm.setBrightness(40, debounced: false)
+        let late = vm.state
+        vm.setBrightness(90, debounced: false)
+        vm.simTransport.onStateUpdate?(late)
+        XCTAssertEqual(vm.state.brightness, 90)
+
+        // Tapping a preset twice must not hide what someone else does next.
+        vm.recallPreset(1)
+        vm.recallPreset(1)
+        try await Task.sleep(for: .milliseconds(20))
+        _ = await vm.runTextCommand("brightness 10%")
+        XCTAssertEqual(vm.state.brightness, 26)
+    }
+
+    /// A view model for a remote bulb. The test sends the bulb's reports and moves the clock.
+    @MainActor
+    private final class Remote {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        var seconds = 100.0
+
+        init(_ state: BulbState = BulbState(), _ telemetry: DeviceTelemetry = DeviceTelemetry()) {
+            vm.now = { [unowned self, start = vm.clockStart] in start.addingTimeInterval(self.seconds) }
+            vm.activeTransportKind = .wsHub
+            report(state)
+            report(telemetry)
+        }
+
+        var level: UInt8 { vm.renderFrame(at: vm.now())[0].w }
+        func report(_ state: BulbState) { vm.wsTransport.onStateUpdate?(state) }
+        func report(_ telemetry: DeviceTelemetry) { vm.wsTransport.onTelemetryUpdate?(telemetry) }
+
+        /// Do something in the app, and let its command go out.
+        func tap(_ action: (BulbViewModel) -> Void) async throws {
+            action(vm)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// Reports take a while, so ones from before a tap still arrive after it.
+    @MainActor
+    func testLateReportsDoNotUndoATap() async throws {
+        let asleep = DeviceTelemetry(isSleeping: true)
+        let bulb = Remote(BulbState(power: false, sleep: SleepConfig(timerMins: 1)), asleep)
+        try await bulb.tap { $0.wake() }
+        bulb.seconds += 1 // Longer than usual, but the bulb hasn't answered.
+        bulb.report(asleep)
+        XCTAssertFalse(bulb.vm.telemetry.isSleeping)
+        XCTAssertEqual(bulb.vm.telemetry.sleepRemainingSecs, 60)
+        bulb.report(bulb.vm.state)
+        bulb.report(asleep) // The bulb has answered, so this one is new.
+        XCTAssertTrue(bulb.vm.telemetry.isSleeping)
+    }
+
+    /// The bulb can join the reports of quick edits into one.
+    @MainActor
+    func testEditsThatEndWhereTheyStartedAreConfirmed() async throws {
+        let bulb = Remote(BulbState(brightness: 110))
+        try await bulb.tap { $0.setBrightness(111, debounced: false) }
+        let between = bulb.vm.state
+        try await bulb.tap { $0.setBrightness(110, debounced: false) }
+        bulb.report(BulbState(brightness: 110))
+        bulb.seconds += 1
+        bulb.report(DeviceTelemetry(batteryPct: 10))
+        XCTAssertEqual(bulb.vm.telemetry.batteryPct, 10)
+
+        // That report may have been from before the edits, with the others still on their way.
+        bulb.report(between)
+        XCTAssertEqual(bulb.vm.state.brightness, 110)
+        bulb.report(BulbState(brightness: 110))
+        XCTAssertEqual(bulb.vm.state.brightness, 110)
+    }
+
+    @MainActor
+    func testALostCommandDoesNotFreezeTheScreen() async throws {
+        let bulb = Remote()
+        try await bulb.tap { $0.setBrightness(9, debounced: false) }
+        bulb.seconds += 3
+        bulb.report(DeviceTelemetry(batteryPct: 10))
+        XCTAssertEqual(bulb.vm.telemetry.batteryPct, 10)
+        bulb.report(BulbState())
+        XCTAssertEqual(bulb.vm.state.brightness, BulbState().brightness)
+    }
+
+    @MainActor
+    func testSwitchingBulbsRightAfterATapShowsTheNewOne() throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        let other = try XCTUnwrap(vm.simTransport.bulb(for: "sim-2"))
+        other.setCharging(true)
+        vm.wake()
+        vm.selectSimDevice("sim-2")
+        XCTAssertEqual(vm.presets, try other.presets())
+        XCTAssertEqual(vm.telemetry, try other.telemetry())
+    }
+
+    /// The bulb doesn't report fades. Its countdown shows when something else has woken it.
+    @MainActor
+    func testAFadeEndsWhenSomethingElseWakesTheBulb() async throws {
+        // After so many seconds of a 90 second fade, with a sleep timer of so many minutes.
+        for (elapsed, timer) in [(10.0, 0), (10, 1), (10, 30), (89, 0), (89, 1), (89, 30)] {
+            let bulb = Remote(BulbState(sleep: SleepConfig(timerMins: UInt16(timer), fadeOutSecs: 90)))
+            let lit = bulb.level
+            try await bulb.tap { $0.sleepNow() }
+            bulb.seconds += elapsed
+            bulb.report(DeviceTelemetry(sleepRemainingSecs: UInt32(90 - elapsed)))
+            XCTAssertLessThan(bulb.level, lit)
+            bulb.report(DeviceTelemetry(sleepRemainingSecs: UInt32(timer * 60)))
+            XCTAssertEqual(bulb.level, lit, "woken after \(elapsed) s with \(timer) min")
+        }
+    }
+
+    @MainActor
+    func testIdentifyEndsWhenTheBulbFallsAsleep() async throws {
+        let bulb = Remote()
+        let lit = bulb.level
+        try await bulb.tap { $0.identify() }
+        bulb.seconds += 1
+        bulb.report(DeviceTelemetry(isSleeping: true))
+        try await bulb.tap { $0.wake() }
+        XCTAssertFalse(bulb.vm.animatesPreview)
+        XCTAssertEqual(bulb.level, lit)
+    }
+
+    /// Slot 7 is empty as far as the app knows, but a remote bulb may have something in it.
+    @MainActor
+    func testSavingAnUnknownPresetDoesNotGuessWhatIsInIt() async throws {
+        let bulb = Remote()
+        try await bulb.tap { $0.recallPreset(6) }
+        try await bulb.tap { $0.savePreset(0) }
+        XCTAssertFalse(bulb.vm.presets[0].occupied)
+        bulb.report(BulbState(mode: .solid(color: .black), activePreset: 0))
+        try await bulb.tap { $0.savePreset(1) }
+        XCTAssertEqual(bulb.vm.presets[1], PresetSlot(occupied: true, mode: .solid(color: .black)))
+    }
+
+    @MainActor
+    func testAFadeDoesNotFollowTheSimulatorsSteps() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        var clock = vm.clockStart.addingTimeInterval(100)
+        vm.now = { clock }
+        await vm.sendCommandNow(.sleepNow(fadeOutSecs: 5))
+        clock += 0.1
+        let before = vm.renderFrame(at: clock)
+        vm.simTransport.stepTick(deltaMs: 250)
+        XCTAssertEqual(vm.renderFrame(at: clock), before)
+    }
+
+    @MainActor
+    func testDragOnASleepingBulbIgnoresReportsFromBeforeIt() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        await vm.sendCommandNow(.sleepNow(fadeOutSecs: 0))
+        vm.setKelvin(3000)
+        vm.simTransport.stepTick(deltaMs: 250) // Reports a bulb that is still asleep.
+        XCTAssertTrue(vm.state.power)
+        XCTAssertFalse(vm.telemetry.isSleeping)
+        XCTAssertNotEqual(vm.renderFrame()[0], .black)
+
+        // Only the last value of a drag is sent, and zero doesn't wake the bulb.
+        vm.selectSimDevice("sim-1")
+        vm.setBrightness(80)
+        vm.setBrightness(0)
+        XCTAssertTrue(vm.telemetry.isSleeping)
     }
 
     func testFfiErrorHandlingAndHexCodec() {

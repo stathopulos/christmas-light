@@ -164,6 +164,16 @@ public enum BulbCoreBridge {
         return Data(buffer.prefix(Int(written)))
     }
 
+    /// What `snapshot` becomes once the bulb has handled `command`, according to Rust.
+    static func apply(_ command: BulbCommand, to snapshot: BulbSnapshot, nowMs: UInt64) throws -> BulbSnapshot {
+        let packet = [UInt8](try encodeCommand(command))
+        let json = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
+        guard let result = takeOwnedString(bulb_snapshot_apply_json(json, nowMs, packet, packet.count)) else {
+            throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)
+        }
+        return try decodeJSON(BulbSnapshot.self, from: result)
+    }
+
     // MARK: 60fps Pattern Engine & Color Utilities
 
     /// Render a 9-LED frame from `BulbState` at `timeMs` in daisy-chain wire order (`0..8` = LED9..LED1).
@@ -305,6 +315,39 @@ public enum BulbCoreBridge {
     }
 }
 
+// MARK: - BulbSnapshot
+
+/// A bulb as the app knows it: its last reports, and the fade and identify flash that reports leave
+/// out. Times are on the preview clock, and zero when there is no fade or flash.
+struct BulbSnapshot: Codable, Equatable, Sendable {
+    var state = BulbState()
+    var telemetry = DeviceTelemetry()
+    var presets = Array(repeating: PresetSlot(), count: BulbHardware.presetCount)
+    var fadeUntilMs: UInt64 = 0
+    var fadeTotalMs: UInt64 = 0
+    var identifyUntilMs: UInt64 = 0
+
+    private enum CodingKeys: String, CodingKey {
+        case state, telemetry, presets
+        case fadeUntilMs = "fade_until_ms"
+        case fadeTotalMs = "fade_total_ms"
+        case identifyUntilMs = "identify_until_ms"
+    }
+
+    /// Like `VirtualBulb::current_fade_scale`.
+    func fadeScale(atMs ms: UInt64) -> UInt8 {
+        if telemetry.isSleeping { return 0 }
+        guard fadeTotalMs > 0 else { return 255 }
+        let remaining = fadeUntilMs > ms ? fadeUntilMs - ms : 0
+        return UInt8(min(remaining * 255 / fadeTotalMs, 255))
+    }
+
+    mutating func clearFade() {
+        fadeUntilMs = 0
+        fadeTotalMs = 0
+    }
+}
+
 // MARK: - RustVirtualBulb (Opaque Handle Wrapper)
 
 /// Safe, thread-safe Swift wrapper around Rust's opaque `BulbSim` (`bulb_core::VirtualBulb`).
@@ -386,12 +429,6 @@ public final class RustVirtualBulb: @unchecked Sendable {
         return BulbCoreBridge.unpackFrameBytes(raw)
     }
 
-    var fadeScale: UInt8 {
-        lock.lock()
-        defer { lock.unlock() }
-        return UInt8(clamping: bulb_sim_fade_scale(pointer))
-    }
-
     /// Advance the simulator clock, sleep timers, fade-out, schedule, and battery model.
     public func tick(deltaMs: UInt64) {
         lock.lock()
@@ -448,6 +485,16 @@ public final class RustVirtualBulb: @unchecked Sendable {
             throw BulbCoreError.nullOrInvalidUtf8
         }
         return try BulbCoreBridge.decodeJSON([PresetSlot].self, from: json)
+    }
+
+    /// Everything about the simulator at once, with times relative to `nowMs`.
+    func snapshot(nowMs: UInt64) throws -> BulbSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let json = BulbCoreBridge.takeOwnedString(bulb_sim_snapshot_json(pointer, nowMs)) else {
+            throw BulbCoreError.nullOrInvalidUtf8
+        }
+        return try BulbCoreBridge.decodeJSON(BulbSnapshot.self, from: json)
     }
 
     /// Execute any shared `bulb_core::text_cmd` line against this simulator.
