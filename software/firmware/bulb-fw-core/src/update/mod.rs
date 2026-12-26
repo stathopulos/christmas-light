@@ -134,6 +134,7 @@ impl Updater {
 
     /// Keep standby light sleep from pausing Bluetooth and USB while an update is underway,
     /// restarting, or on trial.
+    #[inline]
     pub fn keeps_awake(&self) -> bool {
         self.on_trial() || self.transfer.is_some() || self.restart_at_ms.is_some()
     }
