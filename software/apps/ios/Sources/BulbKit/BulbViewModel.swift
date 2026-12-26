@@ -864,6 +864,10 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setName(name: trimmed))
     }
 
+    var scheduleNeedsClock: Bool {
+        state.sleep.schedule.enabled && !telemetry.clockSynced
+    }
+
     public func syncClockNow() {
         let now = Date()
         let comps = Calendar.current.dateComponents([.hour, .minute], from: now)

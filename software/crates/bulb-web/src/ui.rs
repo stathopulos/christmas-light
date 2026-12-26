@@ -41,7 +41,7 @@ pub struct AppController {
     last_frame: Option<[[Rgbw; LED_COUNT]; 2]>,
     last_frame_ms: f64,
     last_sync_ms: f64,
-    last_status: Option<(u8, bool, bool, u32, bool)>,
+    last_status: Option<(u8, bool, bool, u32, bool, bool)>,
     toast_until_ms: f64,
     last_device_list: String,
     last_device: String,
@@ -187,6 +187,14 @@ impl AppController {
         el.set_class_name("show");
     }
 
+    fn sync_clock(&mut self) {
+        let (local_minute_of_day, unix_secs) = browser_clock();
+        self.send_command(Command::SyncClock {
+            local_minute_of_day,
+            unix_secs,
+        });
+    }
+
     fn send_command(&mut self, cmd: Command) {
         let now = now_ms(&self.window);
         match self.model.dispatch_command(cmd, now) {
@@ -212,7 +220,7 @@ impl AppController {
         result
     }
 
-    fn status(&self) -> (u8, bool, bool, u32, bool) {
+    fn status(&self) -> (u8, bool, bool, u32, bool, bool) {
         let t = self.model.active_telemetry();
         (
             t.battery_pct,
@@ -220,6 +228,7 @@ impl AppController {
             t.is_sleeping,
             t.sleep_remaining_secs,
             self.model.active_state().power,
+            t.clock_synced,
         )
     }
 
@@ -403,6 +412,8 @@ impl AppController {
                     );
                     let schedule = state.sleep.schedule;
                     self.checked("schedule", schedule.enabled);
+                    self.el("schedule-paused")
+                        .set_hidden(!schedule.enabled || tel.clock_synced);
                     self.el("times").set_hidden(!schedule.enabled);
                     for (id, time) in [
                         ("in-sched-on", schedule.on_minute),
@@ -857,15 +868,12 @@ impl AppController {
                 });
                 self.close();
             }
+            "sync-clock" => self.sync_clock(),
             "schedule" => {
                 let mut sleep = state.sleep;
                 sleep.schedule.enabled = !sleep.schedule.enabled;
                 if sleep.schedule.enabled {
-                    let (local_minute_of_day, unix_secs) = browser_clock();
-                    self.send_command(Command::SyncClock {
-                        local_minute_of_day,
-                        unix_secs,
-                    });
+                    self.sync_clock();
                 }
                 self.send_command(Command::SetSleepConfig { sleep });
             }

@@ -434,6 +434,19 @@ final class BulbKitTests: XCTestCase {
     }
 
     @MainActor
+    func testScheduleWarningFollowsAcknowledgedTime() async {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        XCTAssertFalse(vm.scheduleNeedsClock)
+        let sleep = SleepConfig(timerMins: 1, schedule: DailySchedule(enabled: true))
+        await vm.sendCommandNow(.setSleepConfig(sleep: sleep))
+        XCTAssertTrue(vm.scheduleNeedsClock)
+        await vm.sendCommandNow(.syncClock(localMinuteOfDay: 18 * 60, unixSecs: 1_700_000_000))
+        XCTAssertTrue(vm.telemetry.clockSynced)
+        XCTAssertFalse(vm.scheduleNeedsClock)
+        XCTAssertEqual(vm.state.sleep.schedule, sleep.schedule)
+    }
+
+    @MainActor
     func testTimerSupersedesQueuedFadeSettings() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
         vm.setFadeOutSecs(12)
