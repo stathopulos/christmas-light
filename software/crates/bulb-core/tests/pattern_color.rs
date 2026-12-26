@@ -3,6 +3,41 @@
 //!
 //! These tests check user-visible properties (smoothness, loop seams, parameter effects,
 //! non-blackout guarantees, and perceptual color behavior) without mirroring internal formulas.
+//!
+//! ## Mutation-testing note (`bulb-core` `color.rs` & `pattern.rs`)
+//!
+//! Audited with `cargo-mutants --no-config --profile mutants --jobs 3 --timeout 25`:
+//! - `crates/bulb-core/src/color.rs` (404 mutants, `--lib --tests`):
+//!   - Baseline run: 378 caught, 16 missed, 10 unviable, 0 timeouts.
+//!   - Targeted re-check after adding `to_hsv().h < 360` and non-warm `picker_preview()` identity
+//!     assertions: closed both real behavioral survivors (`color.rs:237:26`, `color.rs:275:40`),
+//!     leaving 14 unresolved survivors: 12 mathematically equivalent boundary/bitwise mutations
+//!     (`from_kelvin` clamp `</>`, `bulb_hsv` `b > r`/`b > g`, `to_hsv` min/max `</>`,
+//!     `from_hex` `|`->`^`, `to_srgb_preview` `> 255`) and 2 +/-1 rounding-bias mutations in
+//!     `bulb_hsv` (`span / 2`, `width / 2`).
+//! - `crates/bulb-core/src/pattern.rs` (473 mutants, `--lib --test pattern_color`):
+//!   - Baseline run: 374 caught, 89 missed, 10 timeouts (all 10 timeouts are `i += 1` -> `i *= 1`
+//!     infinite loops in `while` loops).
+//!   - Targeted re-check after adding deterministic power/brightness/fade blackout checks, sleep
+//!     fade floor boundary, Fire ember-vs-tip margin, Candle peak brightness and wick/tip geometry,
+//!     Breathe 3-ring radial phase lag, Twinkle `intensity = 255` monotonicity, Rainbow 2D diagonal,
+//!     `intensity = 255` spread, and ~17.4 min long-uptime wrap seam, Christmas `t = 0` primary
+//!     start, Snowfall column variation, Ripple phase lag, and Paint3x3 `Breathe`/`Shimmer`
+//!     contrast: closed 21 high-value behavioral survivors across those functions.
+//!   - Remaining unresolved survivors (68) fall into four benign categories:
+//!     1. Equivalent/defensive checks (`render_frame:103:50`, `116:59`, `render_twinkle:241:57`,
+//!        `render_rainbow:266:61`, `render_christmas:309:26`, `314:20`, `render_custom:376:27`,
+//!        `378:47`).
+//!     2. PRNG bit-mixing internals (`hash32`, `render_fire`, `render_candle`, `render_twinkle`,
+//!        `render_custom` Sparkle/Shimmer seed hashes).
+//!     3. Aesthetic wave/noise frequency weights and phase inversions (`render_fire` gust/flicker
+//!        rates and symmetric noise sign, `render_candle` draft/local noise rates, `render_breathe`
+//!        and `PaintMotion::Breathe` `& 0xFF` -> `^ 0xFF`, `render_aurora` coupled x/y wave weights,
+//!        `render_snowfall` `x * 12` -> `x + 12`, `render_custom` Ripple denominator `count * 5`).
+//!     4. Loop-counter infinite-loop timeouts (`+= 1` -> `*= 1`, 10 mutants).
+//! - Limitations: focused runs used `--no-config` on `bulb-core` tests only (excluding `bulb-client`,
+//!   `bulb-ffi`, and `bulb-web` test packages) and did not mutate `hardware.rs` directly; current-limit
+//!   hue preservation is verified behaviorally here alongside `tests/behavior.rs` and `tests/properties/render.rs`.
 
 use bulb_core::hardware::{CENTER_LED_INDEX, MIN_POWER_LIMIT_MA, PERIMETER_CW};
 use bulb_core::pattern::{scaled_time, sin8, tri8};
@@ -257,6 +292,7 @@ fn hsv_wheel_is_smooth_across_sectors_and_wrap_seam() {
     for (s, v) in [(255u8, 255u8), (180, 220), (120, 160)] {
         for h in (0..360u16).step_by(5) {
             let back = Rgbw::from_hsv(h, s, v).to_hsv();
+            assert!(back.h < 360, "to_hsv returned out-of-range hue: {back:?}");
             assert!(
                 hue_distance(h, back.h) <= 3,
                 "HSV roundtrip hue mismatch at ({h},{s},{v}) -> {back:?}"
@@ -265,6 +301,14 @@ fn hsv_wheel_is_smooth_across_sectors_and_wrap_seam() {
             assert_eq!(back.v, v);
         }
     }
+    assert_eq!(
+        Rgbw::rgb(255, 0, 0).to_hsv(),
+        Hsv {
+            h: 0,
+            s: 255,
+            v: 255
+        }
+    );
 
     // Neutral gray / black and warm-white preview readback.
     assert_eq!(Rgbw::BLACK.to_hsv(), Hsv { h: 0, s: 0, v: 0 });
@@ -366,6 +410,11 @@ fn previews_preserve_warm_calibration_cool_tints_and_smoothness() {
     let (_, raw_g, _) = orange.to_srgb_preview();
     let (pr, pg, pb) = orange.picker_preview();
     assert!(pr == 255 && pg > raw_g + 60 && pb == 0);
+
+    // Non-warm RGB colors with no white channel pass through picker_preview untouched.
+    for (r, g, b) in [(255, 10, 50), (10, 255, 50), (18, 120, 255), (210, 24, 240)] {
+        assert_eq!(Rgbw::rgb(r, g, b).picker_preview(), (r, g, b));
+    }
 
     // Cool whites remain distinct (blue doesn't clip away the temperature difference).
     let k4500 = Rgbw::from_kelvin(4_500).picker_preview();
@@ -623,6 +672,36 @@ fn render_frame_handles_power_brightness_fade_and_identify() {
     );
     assert_eq!(bp_solid, [color; LED_COUNT]);
 
+    // Off, zero brightness, or zero fade each independently turn all LEDs black.
+    assert_eq!(
+        PatternEngine::render_frame(
+            &BulbState {
+                power: false,
+                ..solid
+            },
+            0,
+            false,
+            255
+        ),
+        [Rgbw::BLACK; LED_COUNT]
+    );
+    assert_eq!(
+        PatternEngine::render_frame(
+            &BulbState {
+                brightness: 0,
+                ..solid
+            },
+            0,
+            false,
+            255
+        ),
+        [Rgbw::BLACK; LED_COUNT]
+    );
+    assert_eq!(
+        PatternEngine::render_frame(&solid, 0, false, 0),
+        [Rgbw::BLACK; LED_COUNT]
+    );
+
     // Low-brightness non-blackout floor: brightness=1 stays faintly lit when active,
     // while deep sleep fade (fade_scale <= 12) can still reach pure black.
     let dim_state = BulbState {
@@ -634,8 +713,14 @@ fn render_frame_handles_power_brightness_fade_and_identify() {
         frame_sum(&dim_frame) > 0,
         "brightness=1 blacked out prematurely"
     );
-    let very_low_fade = PatternEngine::render_frame(&dim_state, 0, false, 10);
-    assert_eq!(very_low_fade, [Rgbw::BLACK; LED_COUNT]);
+    assert!(
+        frame_sum(&PatternEngine::render_frame(&dim_state, 0, false, 13)) > 0,
+        "fade_scale=13 should stay above sleep blackout floor"
+    );
+    assert_eq!(
+        PatternEngine::render_frame(&dim_state, 0, false, 12),
+        [Rgbw::BLACK; LED_COUNT]
+    );
 
     // Brightness and fade_scale are monotonic, and brightness=128 is perceptually dimmer than half.
     let mut prev_sum = 0;
@@ -824,12 +909,12 @@ fn fire_and_candle_intensity_and_spatial_structure() {
         }
     }
     assert!(
-        bot_g > top_g,
-        "fire embers (bottom) should average hotter than tips (top)"
+        bot_g * 4 > top_g * 5,
+        "fire embers (bottom) should average noticeably hotter than tips (top): bot={bot_g}, top={top_g}"
     );
     assert!(col_diff_seen, "fire columns should flicker independently");
 
-    // Candle: intensity deepens flicker; center LED5 wick glows hotter than corners.
+    // Candle: intensity deepens flicker, peaks stay bright, and wick (center > top-mid > sides/corners) glows hotter.
     let candle_base = BuiltinPattern::Candle.default_params();
     let candle_range = |intensity: u8| {
         let params = PatternParams {
@@ -848,16 +933,38 @@ fn fire_and_candle_intensity_and_spatial_structure() {
     assert!(candle_range(255) > candle_range(0) * 2);
 
     let mut center_w = 0u32;
+    let mut top_mid_w = 0u32;
+    let mut top_corner_w = 0u32;
+    let mut bot_mid_w = 0u32;
+    let mut side_w = 0u32;
     let mut corner_w = 0u32;
+    let mut max_red = 0u8;
+    let top_mid_idx = xy_to_index(1, 0).unwrap();
+    let top_corner_idx = xy_to_index(0, 0).unwrap();
+    let bot_mid_idx = xy_to_index(1, 2).unwrap();
+    let side_idx = xy_to_index(0, 1).unwrap();
     let corner_idx = xy_to_index(0, 2).unwrap();
     for t in (0..6_000).step_by(50) {
         let frame = render_builtin_frame(BuiltinPattern::Candle, candle_base, t);
+        max_red = max_red.max(frame[CENTER_LED_INDEX].r);
         center_w += u32::from(frame[CENTER_LED_INDEX].w);
+        top_mid_w += u32::from(frame[top_mid_idx].w);
+        top_corner_w += u32::from(frame[top_corner_idx].w);
+        bot_mid_w += u32::from(frame[bot_mid_idx].w);
+        side_w += u32::from(frame[side_idx].w);
         corner_w += u32::from(frame[corner_idx].w);
     }
     assert!(
-        center_w > corner_w,
-        "candle wick (center) should blend warmer/brighter than corner"
+        max_red >= 220,
+        "candle should reach bright peaks, not stay dimly inverted (max_red={max_red})"
+    );
+    assert!(
+        center_w > top_mid_w
+            && top_mid_w > top_corner_w
+            && top_mid_w > bot_mid_w
+            && top_mid_w > side_w
+            && top_mid_w > corner_w,
+        "candle wick (center={center_w}) and top tip ({top_mid_w}) should outglow top_corner ({top_corner_w}), bot_mid ({bot_mid_w}), side ({side_w}), and corner ({corner_w})"
     );
 }
 
@@ -874,21 +981,33 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
     assert_eq!(flat_a, [breathe_base.primary; LED_COUNT]);
     assert_eq!(flat_a, flat_b);
 
-    let mut radial_diff_seen = false;
+    let mut max_radial_diff = 0u8;
+    let mut three_ring_phase_seen = false;
     let mut b_lo = u32::MAX;
     let mut b_hi = 0u32;
+    let edge_indices = [(1, 0), (0, 1), (2, 1), (1, 2)].map(|(x, y)| xy_to_index(x, y).unwrap());
+    let corner_indices = [(0, 0), (2, 0), (0, 2), (2, 2)].map(|(x, y)| xy_to_index(x, y).unwrap());
     for t in (0..6_000).step_by(40) {
         let f = render_builtin_frame(BuiltinPattern::Breathe, breathe_base, t);
         b_lo = b_lo.min(frame_sum(&f));
         b_hi = b_hi.max(frame_sum(&f));
-        if f[CENTER_LED_INDEX] != f[xy_to_index(0, 0).unwrap()] {
-            radial_diff_seen = true;
+        let center = f[CENTER_LED_INDEX];
+        let edge = f[edge_indices[0]];
+        let corner = f[corner_indices[0]];
+        assert!(edge_indices.iter().all(|&i| f[i] == edge));
+        assert!(corner_indices.iter().all(|&i| f[i] == corner));
+        max_radial_diff = max_radial_diff.max(max_channel_diff(center, corner));
+        if center != edge && edge != corner {
+            three_ring_phase_seen = true;
         }
     }
     assert!(b_hi > b_lo * 3, "breathe should pulse visibly");
-    assert!(radial_diff_seen, "breathe should have radial phase offset");
+    assert!(
+        three_ring_phase_seen && max_radial_diff >= 20,
+        "breathe should have clear radial phase offset (max_radial_diff={max_radial_diff})"
+    );
 
-    // Twinkle: higher intensity fires more stars across a window; stars are asynchronous.
+    // Twinkle: higher intensity monotonically fires more stars up to 255; stars are asynchronous.
     let twinkle_base = BuiltinPattern::Twinkle.default_params();
     let count_star_samples = |intensity: u8| -> usize {
         let params = PatternParams {
@@ -902,9 +1021,12 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
         }
         hits
     };
+    let stars_low = count_star_samples(0);
+    let stars_mid = count_star_samples(128);
+    let stars_max = count_star_samples(255);
     assert!(
-        count_star_samples(240) > count_star_samples(0),
-        "higher twinkle intensity should produce more star flashes"
+        stars_max > stars_mid && stars_mid > stars_low,
+        "twinkle star density should rise with intensity: low={stars_low}, mid={stars_mid}, max={stars_max}"
     );
     let async_seen = (0..6_000).step_by(50).any(|t| {
         let f = render_builtin_frame(BuiltinPattern::Twinkle, twinkle_base, t);
@@ -915,7 +1037,8 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
         "twinkle stars should be asynchronous across LEDs"
     );
 
-    // Rainbow: visits red, green, blue; intensity=0 is uniform; high intensity spreads diagonally.
+    // Rainbow: visits red, green, blue; intensity=0 is uniform; high/max intensity spreads diagonally;
+    // stays smooth across long-uptime u16 wrap boundaries.
     let rb_base = BuiltinPattern::Rainbow.default_params();
     let rb_uniform = render_builtin_frame(
         BuiltinPattern::Rainbow,
@@ -926,18 +1049,43 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
         1_000,
     );
     assert!(rb_uniform.iter().all(|&p| p == rb_uniform[0]));
-    let rb_spread = render_builtin_frame(
-        BuiltinPattern::Rainbow,
-        PatternParams {
-            intensity: 200,
-            ..rb_base
-        },
-        1_000,
-    );
-    assert_ne!(
-        rb_spread[xy_to_index(0, 0).unwrap()],
-        rb_spread[xy_to_index(2, 2).unwrap()]
-    );
+    for intensity in [200u8, 255] {
+        let rb_spread = render_builtin_frame(
+            BuiltinPattern::Rainbow,
+            PatternParams {
+                intensity,
+                ..rb_base
+            },
+            1_000,
+        );
+        // Diagonal 2D gradient: both top row and left column vary, while anti-diagonals match.
+        let tl = rb_spread[xy_to_index(0, 0).unwrap()];
+        let tm = rb_spread[xy_to_index(1, 0).unwrap()];
+        let tr = rb_spread[xy_to_index(2, 0).unwrap()];
+        let ml = rb_spread[xy_to_index(0, 1).unwrap()];
+        let bl = rb_spread[xy_to_index(0, 2).unwrap()];
+        let br = rb_spread[xy_to_index(2, 2).unwrap()];
+        assert_ne!(tl, tm);
+        assert_ne!(tm, tr);
+        assert_ne!(tl, ml);
+        assert_ne!(ml, bl);
+        assert_ne!(tl, br);
+        assert_eq!(tm, ml);
+    }
+    // Check long-uptime smoothness around t_scaled = 65176 * 16 (~17.4 minutes at 1x speed).
+    let rb_1x = PatternParams {
+        speed: 116,
+        ..rb_base
+    };
+    let mut prev_rb = render_builtin_frame(BuiltinPattern::Rainbow, rb_1x, 1_042_720);
+    for t in (1_042_736..=1_043_200).step_by(16) {
+        let cur = render_builtin_frame(BuiltinPattern::Rainbow, rb_1x, t);
+        assert!(
+            max_frame_diff(&prev_rb, &cur) <= 20,
+            "rainbow jumped across long-uptime seam at {t}ms"
+        );
+        prev_rb = cur;
+    }
     let mut saw_red = false;
     let mut saw_green = false;
     let mut saw_blue = false;
@@ -958,15 +1106,31 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
         "rainbow should visit all primaries"
     );
 
-    // Aurora: drifts through blue midpoint; higher intensity deepens shimmer variation.
+    // Aurora: drifts through blue midpoint, varies across both axes, and intensity deepens shimmer.
     let aurora_base = BuiltinPattern::Aurora.default_params();
-    let saw_blue_bridge = (0..14_000).step_by(50).any(|t| {
-        let p = render_builtin_frame(BuiltinPattern::Aurora, aurora_base, t)[CENTER_LED_INDEX];
-        p.b > 120 && p.b > p.r && p.b > p.g
-    });
+    let mut saw_blue_bridge = false;
+    let mut aurora_x_diff = false;
+    let mut aurora_y_diff = false;
+    for t in (0..14_000).step_by(50) {
+        let frame = render_builtin_frame(BuiltinPattern::Aurora, aurora_base, t);
+        let p = frame[CENTER_LED_INDEX];
+        if p.b > 120 && p.b > p.r && p.b > p.g {
+            saw_blue_bridge = true;
+        }
+        if frame[xy_to_index(0, 1).unwrap()] != frame[xy_to_index(2, 1).unwrap()] {
+            aurora_x_diff = true;
+        }
+        if frame[xy_to_index(1, 0).unwrap()] != frame[xy_to_index(1, 2).unwrap()] {
+            aurora_y_diff = true;
+        }
+    }
     assert!(
         saw_blue_bridge,
         "aurora should pass through blue between primary and secondary"
+    );
+    assert!(
+        aurora_x_diff && aurora_y_diff,
+        "aurora should vary across both rows and columns"
     );
     let aurora_shimmer_contrast = |intensity: u8| -> u32 {
         let params = PatternParams {
@@ -984,7 +1148,14 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
     };
     assert!(aurora_shimmer_contrast(255) > aurora_shimmer_contrast(0));
 
-    // Snowfall: intensity=0 stays pure sky (w=0); high intensity falls from top row to bottom row.
+    // Christmas starts by holding primary color at t=0.
+    let xmas_base = BuiltinPattern::Christmas.default_params();
+    assert_eq!(
+        render_builtin_frame(BuiltinPattern::Christmas, xmas_base, 0),
+        [xmas_base.primary; LED_COUNT]
+    );
+
+    // Snowfall: intensity=0 stays pure sky (w=0); high intensity falls top-to-bottom with column spread.
     let snow_base = BuiltinPattern::Snowfall.default_params();
     let clear_sky = PatternParams {
         intensity: 0,
@@ -994,14 +1165,12 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
         let f = render_builtin_frame(BuiltinPattern::Snowfall, clear_sky, t);
         assert!(f.iter().all(|&p| p == f[0] && p.w == 0 && p.b > 0));
     }
-    // Find first peak of snow (white channel) in middle column at top row vs bottom row.
     let top_mid = xy_to_index(1, 0).unwrap();
     let bot_mid = xy_to_index(1, 2).unwrap();
     let top_peak_t = (0..4_000u64)
         .step_by(20)
         .max_by_key(|&t| render_builtin_frame(BuiltinPattern::Snowfall, snow_base, t)[top_mid].w)
         .unwrap();
-    // Shortly after top peaks, bottom row should still be rising (snow falls downward).
     let bot_at_top_peak =
         render_builtin_frame(BuiltinPattern::Snowfall, snow_base, top_peak_t)[bot_mid].w;
     let bot_later =
@@ -1010,6 +1179,11 @@ fn breathe_twinkle_rainbow_aurora_and_snowfall_parameters_work() {
         bot_later > bot_at_top_peak,
         "snowfall should travel downward from top row to bottom row"
     );
+    let snow_col_diff = (0..4_000u64).step_by(40).any(|t| {
+        let f = render_builtin_frame(BuiltinPattern::Snowfall, snow_base, t);
+        f[xy_to_index(0, 1).unwrap()] != f[xy_to_index(2, 1).unwrap()]
+    });
+    assert!(snow_col_diff, "snowfall should vary subtly across columns");
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,6 +1294,10 @@ fn custom_sequence_loop_seams_timing_transitions_and_no_blackouts() {
     );
     assert_ne!(rf[CENTER_LED_INDEX], edges[0]);
     assert_ne!(edges[0], corners[0]);
+    assert!(
+        max_channel_diff(rf[CENTER_LED_INDEX], corners[0]) >= 40,
+        "ripple should create a clearly visible radial phase lag"
+    );
 
     // Sparkle: spatially varied across LEDs.
     let sparkle_state = full_state(LightMode::Custom {
@@ -1236,9 +1414,12 @@ fn custom_paint_motions_preserve_layout_smoothness_and_rotation_seam() {
         hi = hi.max(cur[0].r);
         prev = cur;
     }
-    assert!(lo >= 45 && hi >= 195, "paint breathe range was {lo}..={hi}");
+    assert!(
+        (45..=80).contains(&lo) && hi >= 195,
+        "paint breathe should dip visibly without blacking out (range was {lo}..={hi})"
+    );
 
-    // Shimmer: independent per-LED smooth modulation with non-blackout floor.
+    // Shimmer: independent per-LED smooth modulation with non-blackout floor and visible contrast.
     let shimmer_state = full_state(LightMode::Custom {
         custom: CustomPattern::Paint3x3 {
             leds: uniform_leds,
@@ -1248,6 +1429,8 @@ fn custom_paint_motions_preserve_layout_smoothness_and_rotation_seam() {
     });
     let mut prev = PatternEngine::render_frame(&shimmer_state, 0, false, 255);
     let mut spatial_diff = false;
+    let mut shim_lo = u8::MAX;
+    let mut shim_hi = 0u8;
     for t in (16..=4_000).step_by(16) {
         let cur = PatternEngine::render_frame(&shimmer_state, t, false, 255);
         assert!(max_frame_diff(&prev, &cur) <= 30);
@@ -1255,14 +1438,18 @@ fn custom_paint_motions_preserve_layout_smoothness_and_rotation_seam() {
             cur.iter().all(|p| p.r >= 100),
             "paint shimmer dipped too low"
         );
+        for p in cur {
+            shim_lo = shim_lo.min(p.r);
+            shim_hi = shim_hi.max(p.r);
+        }
         if cur.iter().any(|&p| p != cur[0]) {
             spatial_diff = true;
         }
         prev = cur;
     }
     assert!(
-        spatial_diff,
-        "paint shimmer should vary independently per LED"
+        spatial_diff && shim_hi - shim_lo >= 40,
+        "paint shimmer should vary visibly and independently (range {shim_lo}..={shim_hi})"
     );
 
     // Rotate: center LED5 stays stationary while perimeter rotates clockwise cleanly across seam.
