@@ -49,6 +49,12 @@ public enum BulbCoreError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+struct BulbDiagnostics: Decodable, Equatable {
+    let recovery: Bool
+    let token: String?
+    let record: String?
+}
+
 // MARK: - BulbCoreBridge
 
 /// Thin, safe Swift bridge over the compiled Rust `BulbFFI` static XCFramework.
@@ -76,6 +82,18 @@ public enum BulbCoreBridge {
 
     public static var frameUUID: String {
         String(cString: bulb_char_frame_uuid())
+    }
+
+    static var diagnosticsUUID: String {
+        String(cString: bulb_char_diagnostics_uuid())
+    }
+
+    static func decodeDiagnostics(_ data: Data) -> BulbDiagnostics? {
+        let ptr = data.withUnsafeBytes { bytes in
+            bulb_decode_diagnostics_json(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+        }
+        guard let json = takeOwnedString(ptr) else { return nil }
+        return try? decodeJSON(BulbDiagnostics.self, from: json)
     }
 
     // MARK: Binary BLE GATT Codec

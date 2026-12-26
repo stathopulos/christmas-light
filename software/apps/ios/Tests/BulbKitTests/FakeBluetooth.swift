@@ -102,6 +102,7 @@ final class FakeBulb: BluetoothPeripheral {
         "command": CBUUID(string: BulbCoreBridge.commandUUID),
         "state": CBUUID(string: BulbCoreBridge.stateUUID),
         "telemetry": CBUUID(string: BulbCoreBridge.telemetryUUID),
+        "diagnostics": CBUUID(string: BulbCoreBridge.diagnosticsUUID),
         "frame": CBUUID(string: BulbCoreBridge.frameUUID),
     ]
     static let lost = CBError(.peripheralDisconnected)
@@ -136,6 +137,7 @@ final class FakeBulb: BluetoothPeripheral {
     var before: [String: Step] = [:]
     /// What this bulb doesn't have, by name.
     var missing: Set<String> = []
+    var diagnostics: Data?
     /// Whether iOS answers what was still waiting when the connection was lost. It may or may not.
     var answersLostWrites = false
     /// The commands that the bulb accepted.
@@ -277,6 +279,7 @@ final class FakeBulb: BluetoothPeripheral {
 
     private func value(_ name: String) throws -> Data {
         switch name {
+        case "diagnostics": return diagnostics ?? Data()
         case "state": return try bulb.readStateGatt()
         case "telemetry": return try bulb.readTelemetryGatt()
         default: throw CBATTError(.readNotPermitted)
@@ -337,12 +340,13 @@ final class FakeBulb: BluetoothPeripheral {
         send("find characteristics") { error in
             if error == nil {
                 let found = Self.characteristics
+                    .filter { $0.key != "diagnostics" || self.diagnostics != nil }
                     .filter { characteristicUUIDs?.contains($0.value) != false && !self.missing.contains($0.key) }
                     .map { name, uuid in
                         let writes = name == "command"
                         return CBMutableCharacteristic(
                             type: uuid,
-                            properties: writes ? [.write, .writeWithoutResponse] : [.read, .notify],
+                            properties: writes ? [.write, .writeWithoutResponse] : (name == "diagnostics" ? [.read] : [.read, .notify]),
                             value: nil,
                             permissions: writes ? .writeable : .readable
                         )
