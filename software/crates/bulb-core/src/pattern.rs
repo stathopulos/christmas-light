@@ -6,10 +6,12 @@
 
 use crate::color::{gamma8, Rgbw};
 use crate::hardware::{
-    apply_power_limit, index_to_xy, CENTER_LED_INDEX, LED_COORDS, LED_COUNT, PERIMETER_CW,
+    apply_power_limit, estimate_led_current_ma, index_to_xy, CENTER_LED_INDEX, LED_COORDS,
+    LED_COUNT, PERIMETER_CW,
 };
 use crate::state::{
-    BuiltinPattern, BulbState, CustomPattern, LightMode, PaintMotion, PatternParams, TransitionMode,
+    BuiltinPattern, BulbState, CustomPattern, CustomStop, LightMode, PaintMotion, PatternParams,
+    TransitionMode,
 };
 
 /// 64-entry quarter-wave sine LUT (`0..=127`) for smooth `sin8` (`0..=255`).
@@ -128,6 +130,50 @@ impl PatternEngine {
         apply_power_limit(&mut frame, state.power_limit_ma);
         frame
     }
+
+    /// Mean LED current (mA on the 5 V rail) of the current mode over a whole animation.
+    ///
+    /// Unlike the current of one frame, it stays the same while a pattern moves or a sleep fade
+    /// runs, and is right as soon as the mode changes. Runtime estimates need both.
+    pub fn average_led_current_ma(state: &BulbState) -> u16 {
+        const SAMPLES: u64 = 16;
+        /// Speed at which `scaled_time` runs in real time.
+        const UNIT_SPEED: u8 = 116;
+
+        // Speed stretches an animation without changing its mean, so use the same one for all.
+        let mut state = *state;
+        let mut window_ms = 60_000;
+        match &mut state.mode {
+            LightMode::Solid { .. } | LightMode::Unknown => {}
+            LightMode::Builtin { params, .. } => params.speed = UNIT_SPEED,
+            LightMode::Custom { custom } => match custom {
+                CustomPattern::Sequence {
+                    stops, len, speed, ..
+                } => {
+                    *speed = UNIT_SPEED;
+                    // One whole loop, so that every stop counts for its own duration.
+                    window_ms = sequence_ms(&stops[..(*len as usize).clamp(1, stops.len())]);
+                }
+                CustomPattern::Paint3x3 { speed, .. } => *speed = UNIT_SPEED,
+            },
+        }
+        let sum: u32 = (0..SAMPLES)
+            .map(|i| {
+                let time_ms = (2 * i + 1) * window_ms / (2 * SAMPLES);
+                let frame = Self::render_frame(&state, time_ms, false, 255);
+                u32::from(estimate_led_current_ma(&frame))
+            })
+            .sum();
+        (sum / SAMPLES as u32) as u16
+    }
+}
+
+/// Length of one loop of a custom sequence, before speed scaling.
+fn sequence_ms(stops: &[CustomStop]) -> u64 {
+    stops
+        .iter()
+        .map(|stop| u64::from(stop.duration_ds.max(1)) * 100)
+        .sum()
 }
 
 fn render_builtin(
@@ -343,15 +389,7 @@ fn render_custom(custom: &CustomPattern, time_ms: u64) -> [Rgbw; LED_COUNT] {
             speed,
         } => {
             let count = (len as usize).clamp(1, stops.len());
-            let mut total_ms: u64 = 0;
-            let mut i = 0;
-            while i < count {
-                total_ms += (stops[i].duration_ds.max(1) as u64) * 100;
-                i += 1;
-            }
-            if total_ms == 0 {
-                return [stops[0].color; LED_COUNT];
-            }
+            let total_ms = sequence_ms(&stops[..count]);
 
             let t = scaled_time(time_ms, speed);
             let mut frame = [Rgbw::BLACK; LED_COUNT];

@@ -2,7 +2,7 @@
 //!
 //! Mutation testing (see docs/builds.md) found these. The breaks passed every other test.
 
-use bulb_core::hardware::MIN_POWER_LIMIT_MA;
+use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::text_cmd::execute_text_on_sim;
 use bulb_core::*;
 use bulb_testkit::sim::{bulb, check_invariants};
@@ -92,13 +92,18 @@ proptest! {
     /// The limit protects the LED wiring. Dimming further than it asks for would look broken.
     #[test]
     fn the_power_limit_keeps_the_color_and_most_of_the_light(
-        frame in frame(), limit in MIN_POWER_LIMIT_MA..=720,
+        frame in frame(), limit in MIN_POWER_LIMIT_MA..=MAX_POWER_LIMIT_MA,
     ) {
         let before = estimate_led_current_ma(&frame);
         let mut limited = frame;
         apply_power_limit(&mut limited, limit);
-        // The LEDs draw 9 mA even when dark. All channels share what is left.
-        let share = if before > limit { f64::from(limit - 9) / f64::from(before - 9) } else { 1.0 };
+        // The LEDs draw 2.7 mA even when dark. All channels share what is left.
+        let dark = 2.7;
+        let share = if before > limit {
+            (f64::from(limit) - dark) / (f64::from(before) - dark)
+        } else {
+            1.0
+        };
         for (b, a) in frame.into_iter().flat_map(channels).zip(limited.into_iter().flat_map(channels)) {
             let ideal = f64::from(b) * share;
             prop_assert!((ideal - f64::from(a)).abs() <= 2.0, "{b} became {a}, not {ideal:.1}");

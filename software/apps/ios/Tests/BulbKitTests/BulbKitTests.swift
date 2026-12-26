@@ -49,7 +49,7 @@ final class BulbKitTests: XCTestCase {
             .setName(name: "Porch Star"),
             .setBrightness(brightness: 185),
             .setSolidColor(color: customColor),
-            .setPowerLimit(limitMa: 380),
+            .setPowerLimit(limitMa: 280),
             .setBatteryCapacity(capacityMah: 6000),
             .syncClock(localMinuteOfDay: 19 * 60 + 30, unixSecs: 1_766_174_400),
         ] {
@@ -64,13 +64,23 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(decodedState.name, "Porch Star")
         XCTAssertEqual(decodedState.brightness, 185)
         XCTAssertEqual(decodedState.mode, .solid(color: customColor))
-        XCTAssertEqual(decodedState.powerLimitMa, 380)
+        XCTAssertEqual(decodedState.powerLimitMa, 280)
         XCTAssertEqual(decodedState.batteryCapacityMah, 6000)
         XCTAssertTrue(decodedState.power)
 
         let telBytes = try bulb.readTelemetryGatt()
-        XCTAssertEqual(telBytes.count, 23, "Telemetry GATT packet is exactly 23 bytes per protocol.md")
+        XCTAssertEqual(telBytes.count, 27, "Telemetry GATT packet is exactly 27 bytes per protocol.md")
         let decodedTel = try BulbCoreBridge.decodeTelemetry(telBytes)
+        XCTAssertNil(decodedTel.fullInMins)
+        XCTAssertEqual(decodedTel.batteryTime.label, "Estimated runtime")
+        bulb.setCharging(true)
+        let charging = try BulbCoreBridge.decodeTelemetry(try bulb.readTelemetryGatt())
+        XCTAssertEqual(charging.chargeMa, 1500)
+        XCTAssertEqual(charging.batteryTime.label, "Time to full")
+        // Firmware from before the charging fields sends 23 bytes.
+        let older = try BulbCoreBridge.decodeTelemetry(try bulb.readTelemetryGatt().prefix(23))
+        XCTAssertEqual(older.batteryTime.value, "—")
+        bulb.setCharging(false)
         XCTAssertTrue(decodedTel.clockSynced)
         XCTAssertEqual(decodedTel.localMinuteOfDay, 19 * 60 + 30)
         XCTAssertEqual(decodedTel.hwRev, 1)

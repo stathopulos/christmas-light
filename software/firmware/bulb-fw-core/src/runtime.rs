@@ -5,10 +5,12 @@
 //! IO4 RC-filtered battery ADC monitor, IO9 `SW1` debouncer/gestures, A/B CRC32 NOR flash store,
 //! BLE advertising/GATT snapshot manager, and USB Serial/JTAG board test/diagnostic console.
 
+use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::{
     apply_power_limit, decode_command, decode_state, encode_command, encode_frame, encode_state,
-    encode_telemetry, estimate_led_current_ma, BulbState, Command, DeviceTelemetry, PresetSlot,
-    ProtocolError, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN, PRESET_COUNT,
+    encode_telemetry, estimate_led_current_ma, BulbState, Command, DeviceTelemetry, LightMode,
+    PatternEngine, PresetSlot, ProtocolError, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN,
+    PRESET_COUNT,
 };
 
 use crate::adc::{
@@ -127,6 +129,18 @@ enum BleWakeWindow {
 /// 800,000 writes the two sectors last for.
 const BATTERY_SAVE_STEP_PCT: u8 = 10;
 
+/// Everything the mean LED current depends on: power, brightness, current limit and mode.
+type MeasuredMode = (bool, u8, u16, LightMode);
+
+fn measured_mode(state: &BulbState) -> MeasuredMode {
+    (
+        state.power,
+        state.brightness,
+        state.power_limit_ma,
+        state.mode,
+    )
+}
+
 /// Main firmware controller driving the Rev A ESP32-C3 Christmas Bulb.
 pub struct FirmwareApp<H: BoardHal> {
     hal: H,
@@ -159,6 +173,10 @@ pub struct FirmwareApp<H: BoardHal> {
     force_frame_tx: bool,
     /// Battery level in the last flash record.
     saved_battery_pct: u8,
+    /// The charger had finished at the last sample, so that is already on its way to flash.
+    charge_finished: bool,
+    /// Light mode whose mean LED current the battery monitor has.
+    measured_mode: MeasuredMode,
     /// The time until the next step was spent in hardware light sleep.
     light_slept: bool,
 }
@@ -191,6 +209,11 @@ impl<H: BoardHal> FirmwareApp<H> {
         let (boot_count, adc_gain_permille, clean_prev_shutdown, saved_gauge) =
             if let Some(cfg) = persisted {
                 bulb.state = cfg.state;
+                // Older firmware counted more current for the same light and allowed up to 720 mA.
+                bulb.state.power_limit_ma = bulb
+                    .state
+                    .power_limit_ma
+                    .clamp(MIN_POWER_LIMIT_MA, MAX_POWER_LIMIT_MA);
                 bulb.presets = cfg.presets;
                 (
                     cfg.boot_count.saturating_add(1),
@@ -219,6 +242,8 @@ impl<H: BoardHal> FirmwareApp<H> {
         } else if let Some(gauge) = &saved_gauge {
             battery.restore_gauge(capacity_mah, gauge, None);
         }
+        let measured_mode = measured_mode(&bulb.state);
+        battery.set_mode_led_ma(PatternEngine::average_led_current_ma(&bulb.state));
         let mut adc_errors = 0u32;
         let adc_sample = hal.read_vbatt_adc_mv();
         let usb = hal.is_usb_connected();
@@ -341,6 +366,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             reboot_requested: false,
             force_frame_tx: true,
             saved_battery_pct,
+            charge_finished: false,
+            measured_mode,
             light_slept: false,
         };
         app.refresh_gatt_state();
@@ -522,9 +549,12 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Return canonical live [`DeviceTelemetry`] with firmware version & Rev A hardware revision.
     pub fn telemetry(&self) -> DeviceTelemetry {
-        let mut t = self.bulb.telemetry();
+        let mut t = self.bulb.telemetry_without_battery_estimates();
         let battery = self.battery_reading();
         t.battery_pct = battery.battery_pct;
+        let gauge = self.battery.gauge();
+        t.charge_ma = gauge.on_usb_power().then(|| gauge.charge_current_ma());
+        t.full_in_mins = self.battery.full_in_mins();
         if !t.is_sleeping {
             t.estimated_runtime_mins = battery.runtime_mins;
         }
@@ -675,6 +705,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn sample_adc_now(&mut self, now_ms: u64) -> BatteryReading {
         let adc_sample = self.hal.read_vbatt_adc_mv();
         let usb = self.hal.is_usb_connected();
+        self.refresh_mode_load();
         match adc_sample {
             Ok(adc_mv) => {
                 let reading = self.battery.push_sample(
@@ -685,13 +716,18 @@ impl<H: BoardHal> FirmwareApp<H> {
                 );
                 self.bulb.set_battery_mv(reading.battery_mv);
                 self.bulb.set_charging(reading.charging_detected);
-                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT {
+                // A finished charge also tells the gauge what "full" is, which a reset must not undo.
+                let finished = self.battery.gauge().charge_finished();
+                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT
+                    || (finished && !self.charge_finished)
+                {
                     self.saved_battery_pct = reading.battery_pct;
                     // A save that is already pending includes the gauge. Don't postpone it.
                     if !self.storage.stats().dirty {
                         self.storage.mark_dirty(now_ms);
                     }
                 }
+                self.charge_finished = finished;
                 self.refresh_gatt_telemetry();
                 reading
             }
@@ -700,6 +736,17 @@ impl<H: BoardHal> FirmwareApp<H> {
                 self.battery.record_sample_error(now_ms);
                 self.battery.reading(usb)
             }
+        }
+    }
+
+    /// Tell the battery monitor what the light mode draws. This renders a whole animation, so do
+    /// it only for a mode that is new.
+    fn refresh_mode_load(&mut self) {
+        let mode = measured_mode(&self.bulb.state);
+        if self.measured_mode != mode {
+            self.measured_mode = mode;
+            self.battery
+                .set_mode_led_ma(PatternEngine::average_led_current_ma(&self.bulb.state));
         }
     }
 

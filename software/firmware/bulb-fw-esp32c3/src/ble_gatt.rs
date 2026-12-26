@@ -10,7 +10,7 @@
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`bulb_fw_core::build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`bulb_fw_core::build_scan_response`).
 
-use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN};
+use bulb_core::{MAX_NAME_LEN, MAX_PACKET_LEN, TELEMETRY_LEN};
 use bulb_fw_core::{build_adv_data, build_scan_response};
 use embassy_futures::join::join;
 use embassy_futures::select::{select, Either};
@@ -44,7 +44,7 @@ struct BulbService {
     state: Vec<u8, MAX_PACKET_LEN>,
 
     #[characteristic(uuid = "c1050004-b01b-4c48-9a54-786d61730001", read, notify)]
-    telemetry: [u8; 23],
+    telemetry: [u8; TELEMETRY_LEN],
 
     #[characteristic(uuid = "c1050005-b01b-4c48-9a54-786d61730001", read, notify)]
     frame: Vec<u8, 36>,

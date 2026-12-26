@@ -805,7 +805,7 @@ fn cli_clock_sync_sleep_extensions_blank_device_and_watch_edge_cases() {
     assert!(out.status.success());
     let watch_out = String::from_utf8(out.stdout).unwrap();
     assert!(watch_out.contains("(LED "));
-    assert!(watch_out.contains("/450mA)"));
+    assert!(watch_out.contains("/370mA)"));
     assert!(watch_out.contains("Clock: 18:30"));
     assert!(watch_out.contains("Preset: #2"));
     assert!(watch_out.contains("FW: v0.1.0"));

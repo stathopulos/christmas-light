@@ -373,9 +373,10 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let gauge = app.fuel_gauge();
         let _ = writeln!(
             out,
-            "OK pct={} runtime_min={} usb_power={} charge_ma={} pack_mohm={} capacity_mah={} rated_mah={}",
+            "OK pct={} runtime_min={} full_min={} usb_power={} charge_ma={} pack_mohm={} capacity_mah={} rated_mah={}",
             reading.battery_pct,
             reading.runtime_mins,
+            gauge.full_in_mins().map_or(-1, i32::from),
             reading.charging_detected,
             gauge.charge_current_ma(),
             gauge.resistance_mohm(),

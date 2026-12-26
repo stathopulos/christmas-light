@@ -208,7 +208,7 @@ pub fn run_virtual_tests() -> TestReport {
                 None,
             ))
         }),
-        run_case("LED-03", "450mA LED rail current cap enforcement", || {
+        run_case("LED-03", "LED rail current cap enforcement", || {
             let mut board = VirtualBoard::new();
             board.advance(20, 4);
             board
@@ -219,14 +219,17 @@ pub fn run_virtual_tests() -> TestReport {
                     color: Rgbw::new(255, 255, 255, 255),
                 })
                 .map_err(|e| e.to_string())?;
+            board
+                .send_ble_command(&Command::SetPowerLimit { limit_ma: 200 })
+                .map_err(|e| e.to_string())?;
             board.advance(25, 5);
             let ma = estimate_led_current_ma(&board.app.hal().physical_leds());
-            if ma > 450 {
-                return Err(format!("5V LED draw {ma} mA exceeded 450 mA cap"));
+            if !(190..=200).contains(&ma) {
+                return Err(format!("5V LED draw is {ma} mA with a 200 mA cap"));
             }
             Ok((
-                format!("worst-case full RGBW capped at {ma} mA <= 450 mA"),
-                Some(json!({"capped_5v_ma": ma, "limit_ma": 450})),
+                format!("worst-case full RGBW capped at {ma} mA <= 200 mA"),
+                Some(json!({"capped_5v_ma": ma, "limit_ma": 200})),
             ))
         }),
         run_case(

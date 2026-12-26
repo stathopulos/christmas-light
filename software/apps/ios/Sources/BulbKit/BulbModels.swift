@@ -10,9 +10,9 @@ public enum BulbHardware {
     public static let gridHeight: Int = 3
     public static let maxCustomStops: Int = 8
     public static let presetCount: Int = 8
-    public static let defaultPowerLimitMa: UInt16 = 450
+    public static let defaultPowerLimitMa: UInt16 = 370
     public static let minPowerLimitMa: UInt16 = 50
-    public static let maxPowerLimitMa: UInt16 = 720
+    public static let maxPowerLimitMa: UInt16 = 370
     public static let defaultBatteryCapacityMah: UInt16 = 5000
     public static let defaultLowBatteryMv: UInt16 = 3200
     public static let centerLedIndex: Int = 4
@@ -655,6 +655,10 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
     public var fwMinor: UInt8
     public var fwPatch: UInt8
     public var hwRev: UInt8
+    /// Current into the battery while on USB power. `nil` on battery, or if not reported.
+    public var chargeMa: UInt16?
+    /// Minutes until the battery is full, `0` once it is. `nil` on battery, or if not known.
+    public var fullInMins: UInt16?
 
     public init(
         batteryMv: UInt16 = 4050,
@@ -670,7 +674,9 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
         fwMajor: UInt8 = 0,
         fwMinor: UInt8 = 1,
         fwPatch: UInt8 = 0,
-        hwRev: UInt8 = 1
+        hwRev: UInt8 = 1,
+        chargeMa: UInt16? = nil,
+        fullInMins: UInt16? = nil
     ) {
         self.batteryMv = batteryMv
         self.batteryPct = batteryPct
@@ -686,6 +692,8 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
         self.fwMinor = fwMinor
         self.fwPatch = fwPatch
         self.hwRev = hwRev
+        self.chargeMa = chargeMa
+        self.fullInMins = fullInMins
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -703,6 +711,31 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
         case fwMinor = "fw_minor"
         case fwPatch = "fw_patch"
         case hwRev = "hw_rev"
+        case chargeMa = "charge_ma"
+        case fullInMins = "full_in_mins"
+    }
+
+    /// Label and value for how long the battery lasts, or takes to fill up while on USB power.
+    /// Matches `bulb_core::text_cmd::battery_time`.
+    public var batteryTime: (label: String, value: String) {
+        if charging {
+            guard let fullInMins else { return ("Time to full", "—") }
+            if fullInMins == 0 { return ("Time to full", "Full") }
+            let current = chargeMa.map { " (\($0) mA)" } ?? ""
+            return ("Time to full", "~\(Self.format(minutes: fullInMins))\(current)")
+        }
+        if isSleeping || estimatedRuntimeMins == .max { return ("Estimated runtime", "—") }
+        return ("Estimated runtime", "~\(Self.format(minutes: estimatedRuntimeMins))")
+    }
+
+    /// Format an estimated time without more precision than it has: `45m`, `1h 40m`, `17h`, `7 days`.
+    static func format(minutes: UInt16) -> String {
+        let minutes = Int(minutes)
+        let tens = (minutes + 5) / 10
+        let hours = (minutes + 30) / 60
+        if minutes < 60 { return "\(minutes)m" }
+        if tens < 60 { return tens % 6 == 0 ? "\(tens / 6)h" : "\(tens / 6)h \(tens % 6)0m" }
+        return hours < 48 ? "\(hours)h" : "\((hours + 12) / 24) days"
     }
 
     /// SF Symbol matching battery charge level & charging status.

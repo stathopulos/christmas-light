@@ -68,12 +68,6 @@ impl VirtualBoard {
 
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
     pub fn reboot(self, reason: ResetReason) -> Self {
-        let ocv_uv = self.app.hal().battery_ocv_uv;
-        let usb_vbus = self.app.hal().usb_vbus_present;
-        let usb_host = self.app.hal().usb_host_attached;
-        let cap = self.app.hal().battery_capacity_mah;
-        let charge_ma = self.app.hal().charge_current_ma;
-        let mohm = self.app.hal().battery_internal_mohm;
         let rtc_retention = if matches!(
             reason,
             ResetReason::DeepSleepWakeTimer
@@ -91,12 +85,11 @@ impl VirtualBoard {
         let mut hal = VirtualPcbHal::new(flash);
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
-        hal.battery_capacity_mah = cap;
-        hal.charge_current_ma = charge_ma;
-        hal.battery_internal_mohm = mohm;
-        hal.usb_vbus_present = usb_vbus;
-        hal.usb_host_attached = usb_host;
-        hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);
+        let asleep_ms = match (reason, rtc_retention) {
+            (ResetReason::DeepSleepWakeTimer, Some(retained)) => retained.sleep_duration_ms,
+            _ => 0,
+        };
+        hal.keep_power_from(self.app.hal(), asleep_ms);
         Self::boot_with_hal(hal, now)
     }
 

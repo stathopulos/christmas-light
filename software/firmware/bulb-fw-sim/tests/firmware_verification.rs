@@ -11,9 +11,9 @@ use bulb_core::{
     DailySchedule, LightMode, Rgbw, SleepConfig, TransitionMode, LED_COUNT, MAX_CUSTOM_STOPS,
 };
 use bulb_fw_core::{
-    encode_frame_spi, BoardHal, BoostOverride, FlashError, ResetReason, SleepMode, WakeEvent,
-    BLE_SLEEP_FLUSH_GRACE_MS, BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS,
-    SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
+    encode_frame_spi, BoardHal, BoostOverride, FlashError, ResetReason, SleepMode, StorageManager,
+    WakeEvent, BLE_SLEEP_FLUSH_GRACE_MS, BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS,
+    CONSOLE_SLEEP_FLUSH_GRACE_MS, SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
 };
 use bulb_fw_sim::{FlashFault, HardwareViolation, VirtualBoard, VirtualNorFlash, VirtualPcbHal};
 
@@ -117,7 +117,7 @@ fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
         Command::SavePreset { slot: 6 },
         Command::RecallPreset { slot: 1 },
         Command::Identify,
-        Command::SetPowerLimit { limit_ma: 400 },
+        Command::SetPowerLimit { limit_ma: 300 },
         Command::SetBatteryCapacity { capacity_mah: 6000 },
         Command::RequestState,
         Command::SleepNow { fade_out_secs: 0 },
@@ -131,7 +131,7 @@ fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
 
     let decoded_state = board.read_ble_state().unwrap();
     assert_eq!(decoded_state.name.as_str(), "Front Porch Giant Bulb");
-    assert_eq!(decoded_state.power_limit_ma, 400);
+    assert_eq!(decoded_state.power_limit_ma, 300);
     assert_eq!(decoded_state.battery_capacity_mah, 6000);
 
     let malformed: &[&[u8]] = &[
@@ -153,6 +153,22 @@ fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
         malformed.len()
     );
     assert!(board.app.hal().violations.is_empty());
+}
+
+/// Older firmware allowed 720 mA, because it counted up to 2.5 times the real current.
+#[test]
+fn a_saved_current_limit_moves_into_the_current_range() {
+    for (saved, expected) in [(720, 370), (450, 370), (200, 200)] {
+        let mut board = VirtualBoard::new();
+        board.app.flush_storage_now(true).unwrap();
+        let mut storage = StorageManager::new();
+        let flash = board.app.hal_mut().flash();
+        let mut config = storage.load(flash).unwrap().unwrap();
+        config.state.power_limit_ma = saved;
+        storage.save(flash, &config).unwrap();
+        let board = board.reboot(ResetReason::PowerOn);
+        assert_eq!(board.app.state().power_limit_ma, expected);
+    }
 }
 
 #[test]

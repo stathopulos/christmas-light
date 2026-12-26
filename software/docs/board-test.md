@@ -89,7 +89,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    color 255 255 255 255
    diag state
    ```
-   Check that `led_5v_ma <= 450` and that measured 5 V rail current is `<= 500 mA`.
+   Check that `led_5v_ma` is 367 and that the measured 5 V rail current is within about 10% of that.
 4. Optional oscilloscope check on `J4` (`/Dout`): check for a clean 5 V signal from `U2` (`SN74LV1T34`), `T0H ≈ 312 ns`, `T1H ≈ 625 ns`, and a LOW reset gap `>= 300 µs` while BLE is active.
 
 ## Step 5: Battery, Charger, and ADC Calibration
@@ -111,7 +111,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    - Disconnect the bench supply and USB-C.
    - Connect a partly discharged Li-ion cell (`~3.7 V`) to `J1`/`J2`. Plug in USB-C (`5 V`) and release `TP5` (`/CH_EN`) so `R7` pulls it LOW.
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
-   - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps.
+   - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps. While charging, the time to full should appear within a minute and then count down.
    - After a full charge, check that the level is 100% and that the cell measures about `4.1 V`. `VSET` is open, so `4.2 V` is not expected.
 5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
    ```bash
@@ -135,7 +135,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 
 1. Disconnect USB-C and measure battery current in series with `J1` (`+BATT`):
    - **Solid warm white (default)**: ~150–450 mA (depends on brightness)
-   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~25–45 mA
+   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~60–90 mA
    - **Normal sleep (`wake_on_button = true`)**: currently active-idle standby (5 V boost rail off, BLE advertising paused outside wake windows) because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` / `esp-radio 1.0.0-rc.0`. Do not expect sub-milliamp light sleep until wake-lock release is validated on Rev A hardware.
    - **Deep sleep (`wake_on_button = false` or low battery)**: target `< 80 µA`
 2. Check `SW1` button actions:

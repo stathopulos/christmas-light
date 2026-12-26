@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
 use bulb_client::{BulbController, BulbError, TransportKind};
-use bulb_core::text_cmd::format_mode_brief;
+use bulb_core::text_cmd::{battery_time, format_mode_brief};
 use bulb_core::{
     estimate_led_current_ma, index_to_designator, xy_to_index, BulbState, DeviceTelemetry, Rgbw,
     GRID_HEIGHT, GRID_WIDTH, LED_COUNT,
@@ -170,7 +170,7 @@ pub fn render_dashboard(
     let bri_pct = ((state.brightness as u16 * 100 + 127) / 255) as u8;
     let mode_str = format_mode_brief(&state.mode);
     let batt_bar = format_battery_bar(telemetry.battery_pct, telemetry.charging, plain);
-    let runtime_str = format_runtime(telemetry.estimated_runtime_mins, telemetry.is_sleeping);
+    let (time_label, time) = battery_time(telemetry);
     let sleep_str = format_sleep_status(state, telemetry);
     let clock_str = if telemetry.clock_synced {
         format!(
@@ -193,7 +193,7 @@ pub fn render_dashboard(
         state.brightness
     );
     let line2 = format!(
-        "  Batt: {batt_bar} {:>3}% ({}mV)  |  Draw: {:>3}mA (LED {:>3}/{}mA)  |  Est: {runtime_str}",
+        "  Batt: {batt_bar} {:>3}% ({}mV)  |  Draw: {:>3}mA (LED {:>3}/{}mA)  |  {time_label}: {time}",
         telemetry.battery_pct,
         telemetry.battery_mv,
         telemetry.estimated_ma,
@@ -351,19 +351,6 @@ fn format_battery_bar(pct: u8, charging: bool, plain: bool) -> String {
             "#".repeat(filled),
             "-".repeat(empty)
         )
-    }
-}
-
-fn format_runtime(mins: u16, is_sleeping: bool) -> String {
-    if is_sleeping || mins == u16::MAX {
-        return "SLEEP".to_string();
-    }
-    let h = mins / 60;
-    let m = mins % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else {
-        format!("{m}m")
     }
 }
 

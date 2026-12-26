@@ -218,7 +218,7 @@ private struct SettingsView: View {
         Divider()
         Group {
             LabeledContent("Battery", value: String(format: "%d%% · %.2f V", telemetry.batteryPct, Double(telemetry.batteryMv) / 1000))
-            LabeledContent("Estimated runtime", value: runtime)
+            LabeledContent(telemetry.batteryTime.label, value: telemetry.batteryTime.value)
             LabeledContent("Current draw", value: "\(telemetry.estimatedMa) mA")
         }
         .font(.subheadline)
@@ -254,11 +254,5 @@ private struct SettingsView: View {
         guard validName else { return }
         viewModel.setName(name)
         dismiss()
-    }
-
-    private var runtime: String {
-        let minutes = Int(viewModel.telemetry.estimatedRuntimeMins)
-        if viewModel.telemetry.isSleeping || minutes == UInt16.max { return "—" }
-        return minutes >= 60 ? "~\((minutes + 30) / 60)h" : "~\(minutes)m"
     }
 }

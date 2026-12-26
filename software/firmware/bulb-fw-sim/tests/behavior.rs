@@ -630,13 +630,14 @@ fn a_calibration_applies_at_once_and_after_a_reboot() {
     }
 }
 
-/// LEDs pull the voltage of an old pack down by 0.2 V at once. The level must not follow it.
+/// LEDs pull the voltage of a pack with bad contacts down by 0.15 V at once. The level must not follow it.
 #[test]
 fn switching_the_light_on_does_not_drop_the_level() {
     let mut board = VirtualBoard::new();
     board.app.hal_mut().battery_internal_mohm = 300;
     board.app.hal_mut().set_battery_ocv_mv(3_800);
     let mut board = board.reboot(ResetReason::PowerOn);
+    send(&mut board, &[Command::SetBrightness { brightness: 255 }]);
     let light = |board: &mut VirtualBoard, color, secs| {
         send(board, &[Command::SetSolidColor { color }]);
         // The real frame rate, because the load is averaged over every frame.
@@ -664,10 +665,14 @@ fn switching_the_light_on_does_not_drop_the_level() {
 fn a_long_sleep_after_a_charge_does_not_change_the_level() {
     let mut board = VirtualBoard::new();
     board.app.hal_mut().set_battery_ocv_mv(3_700);
-    board.app.hal_mut().usb_vbus_present = true;
     let mut board = board.reboot(ResetReason::PowerOn);
-    board.advance(3_600_000, 100);
+    board.advance(60_000, 100);
+    board.app.hal_mut().usb_vbus_present = true;
+    // Still at the full charge current, which unsettles the cells most.
+    board.advance(1_800_000, 100);
     board.app.hal_mut().usb_vbus_present = false;
+    // The bulb wakes up dark, so compare the voltage without the load of the LEDs.
+    send(&mut board, &[Command::SetPower { on: false }]);
     board.advance(60_000, 100);
     let before = board.app.telemetry();
     let sleep = SleepConfig {

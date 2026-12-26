@@ -178,7 +178,7 @@ pub fn shell() -> String {
         sequence_speed = range("seq-speed", "Sequence speed", 0, 255, 1),
         paint_speed = range("paint-speed", "Motion speed", 0, 255, 1),
         fade = range("fade", "Fade out", 0, 600, 5),
-        power_limit = range("power-cap", "Current limit", 50, 720, 10),
+        power_limit = range("power-cap", "Current limit", 50, 370, 10),
         whites = whites,
         patterns = patterns,
         stops = stops,

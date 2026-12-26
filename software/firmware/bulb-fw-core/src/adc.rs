@@ -12,7 +12,8 @@
 //! runtime and USB power detection come from the [`FuelGauge`], which sees every raw sample.
 
 use bulb_core::{
-    adc_mv_to_battery_mv, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA, DEFAULT_BATTERY_CAPACITY_MAH,
+    adc_mv_to_battery_mv, BOOST_EFFICIENCY_PCT, CONTROLLER_ACTIVE_MA, CONTROLLER_SLEEP_UA,
+    DEFAULT_BATTERY_CAPACITY_MAH,
 };
 
 use crate::gauge::{FuelGauge, GaugeCheckpoint, GaugeSample};
@@ -32,14 +33,12 @@ pub const BATT_PLAUSIBLE_MIN_MV: u16 = 2_400;
 pub const BATT_PLAUSIBLE_MAX_MV: u16 = 4_350;
 
 /// Battery-side efficiency of the `TPS61023` boost converter that feeds the LEDs.
-const BOOST_EFFICIENCY: f32 = 0.88;
+const BOOST_EFFICIENCY: f32 = BOOST_EFFICIENCY_PCT as f32 / 100.0;
 const LED_RAIL_V: f32 = bulb_core::hardware::LED_RAIL_MV as f32 / 1000.0;
 const ACTIVE_A: f32 = CONTROLLER_ACTIVE_MA as f32 / 1000.0;
 const SLEEP_A: f32 = CONTROLLER_SLEEP_UA as f32 / 1_000_000.0;
 /// Time constant (ms) of `C15`, which averages the load seen by one ADC sample.
 const ADC_FILTER_MS: f32 = 50.0;
-/// Averaging time (s) of the load behind the runtime estimate, longer than one pattern cycle.
-const RUNTIME_LOAD_TAU_S: f32 = 10.0;
 
 /// Filtered battery telemetry snapshot produced by [`BatteryMonitor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +49,7 @@ pub struct BatteryReading {
     pub battery_mv: u16,
     /// Charge left before the low-battery cutoff (0..=100%), from the [`FuelGauge`].
     pub battery_pct: u8,
-    /// Minutes of battery power left at the recent average load.
+    /// Minutes of battery power left in the current light mode.
     pub runtime_mins: u16,
     /// USB powers the bulb: a host is attached, or the voltage shows that a charger is.
     pub charging_detected: bool,
@@ -83,9 +82,11 @@ pub struct BatteryMonitor {
     elapsed_ms: f32,
     /// Load as filtered by `C15`, for the next sample.
     load_a: f32,
-    /// Slow average load for the runtime estimate.
-    average_load_a: f32,
+    /// Mean LED current (mA on the 5 V rail) of the current light mode.
+    mode_led_ma: u16,
     runtime_mins: u16,
+    /// From [`FuelGauge::full_in_mins`], which is too slow to call for every reader.
+    full_in_mins: Option<u16>,
     last_sample_ms: Option<u64>,
     last_sample_ok: bool,
     sample_count: u32,
@@ -113,8 +114,9 @@ impl BatteryMonitor {
             drawn_a_ms: 0.0,
             elapsed_ms: 0.0,
             load_a: ACTIVE_A,
-            average_load_a: ACTIVE_A,
+            mode_led_ma: 0,
             runtime_mins: 0,
+            full_in_mins: None,
             last_sample_ms: None,
             last_sample_ok: false,
             sample_count: 0,
@@ -135,6 +137,11 @@ impl BatteryMonitor {
 
     pub const fn gauge(&self) -> &FuelGauge {
         &self.gauge
+    }
+
+    /// Minutes until the charger stops, as of the last sample.
+    pub const fn full_in_mins(&self) -> Option<u16> {
+        self.full_in_mins
     }
 
     /// Start with an unknown pack of this rated capacity.
@@ -167,10 +174,19 @@ impl BatteryMonitor {
 
     /// Account for `ms` of running with the LEDs drawing `led_ma` from the 5 V rail.
     pub fn record_load(&mut self, led_ma: u16, ms: u64) {
+        self.record_current(self.battery_load_a(led_ma), ms);
+    }
+
+    /// Set the mean LED current of the light mode, which the runtime estimate is for.
+    pub fn set_mode_led_ma(&mut self, led_ma: u16) {
+        self.mode_led_ma = led_ma;
+    }
+
+    /// Battery current while the LEDs draw `led_ma` from the 5 V rail.
+    fn battery_load_a(&self, led_ma: u16) -> f32 {
         // The boost converter draws constant power, so its current rises as the battery empties.
         let battery_v = (self.ema_fp4 as f32 / 16_000.0).max(2.5);
-        let led_a = f32::from(led_ma) / 1000.0 * LED_RAIL_V / (BOOST_EFFICIENCY * battery_v);
-        self.record_current(ACTIVE_A + led_a, ms);
+        ACTIVE_A + f32::from(led_ma) / 1000.0 * LED_RAIL_V / (BOOST_EFFICIENCY * battery_v)
     }
 
     /// Account for `ms` of hardware sleep.
@@ -259,8 +275,6 @@ impl BatteryMonitor {
         } else {
             self.load_a
         };
-        self.average_load_a +=
-            (mean_load_a - self.average_load_a) * elapsed_s / (elapsed_s + RUNTIME_LOAD_TAU_S);
         self.drawn_a_ms = 0.0;
         self.elapsed_ms = 0.0;
         let sample = GaugeSample {
@@ -271,7 +285,10 @@ impl BatteryMonitor {
             usb_host,
         };
         self.gauge.update(&sample, low_battery_mv);
-        self.runtime_mins = self.gauge.runtime_mins(low_battery_mv, self.average_load_a);
+        self.runtime_mins = self
+            .gauge
+            .runtime_mins(low_battery_mv, self.battery_load_a(self.mode_led_ma));
+        self.full_in_mins = self.gauge.full_in_mins();
     }
 
     /// Return the latest reading without taking a new sample.

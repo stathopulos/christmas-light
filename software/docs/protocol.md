@@ -35,7 +35,7 @@ Data enters `J2` (`/data_in`) at `LED9` and snakes through a 3×3 serpentine gri
 | `7` | `LED2` | `(0, 1)` | Mid-Left |
 | `8` | `LED1` | `(0, 0)` | Top-Left |
 
-Power safety: default 5 V LED rail cap is `450 mA` (`< 0.5 A` matching 26–28 AWG LED board wire).
+Power safety: all nine LEDs at full color and white draw `367 mA` from the 5 V rail (8 mA for each color channel, 16.5 mA for white), which 26–28 AWG LED board wire can carry (`< 0.5 A`). The default cap of `370 mA` dims nothing.
 
 ## 2. BLE GATT Service & Characteristics
 
@@ -47,8 +47,28 @@ Power safety: default 5 V LED rail cap is `450 mA` (`< 0.5 A` matching 26–28 A
 | Service | `c1050001-b01b-4c48-9a54-786d61730001` | Primary | — |
 | Command | `c1050002-b01b-4c48-9a54-786d61730001` | Write, WriteWithoutResponse | `[ver:u8][op:u8][body...]` (≤ 60 B) |
 | State | `c1050003-b01b-4c48-9a54-786d61730001` | Read, Notify | Full `BulbState` snapshot (≤ 100 B) |
-| Telemetry | `c1050004-b01b-4c48-9a54-786d61730001` | Read, Notify | 23-byte `DeviceTelemetry` |
+| Telemetry | `c1050004-b01b-4c48-9a54-786d61730001` | Read, Notify | 27-byte [`DeviceTelemetry`](#telemetry) |
 | Frame (debug) | `c1050005-b01b-4c48-9a54-786d61730001` | Read, Notify | 36-byte `[r,g,b,w] × 9` |
+
+### Telemetry
+
+| Offset | Field | Meaning |
+| :---: | --- | --- |
+| `0` | `ver: u8` | Protocol version |
+| `1` | `battery_mv: u16` | Battery voltage |
+| `3` | `battery_pct: u8` | Charge left before the low-battery cutoff |
+| `4` | `flags: u8` | Bit 0: on USB power, bit 1: sleeping, bit 2: clock synced |
+| `5` | `estimated_ma: u16` | Draw of the frame shown right now |
+| `7` | `estimated_runtime_mins: u16` | Time left on battery in the current light mode, `0xFFFF` while asleep |
+| `9` | `uptime_secs: u32` | Time since boot |
+| `13` | `sleep_remaining_secs: u32` | Time until the sleep timer or fade ends |
+| `17` | `local_minute_of_day: u16` | Bulb clock |
+| `19` | `fw_major, fw_minor, fw_patch, hw_rev: u8` | Versions |
+| `23` | `charge_ma: u16` | Estimated current into the battery on USB power, or `0xFFFF` |
+| `25` | `full_in_mins: u16` | Time until the battery is full, `0` once it is, or `0xFFFF` if on battery or not known yet |
+
+Older firmware stops after `hw_rev`, at 23 bytes. Clients must accept both lengths and
+ignore bytes after the fields they know.
 
 ### Command Opcodes
 
@@ -67,7 +87,7 @@ Power safety: default 5 V LED rail cap is `450 mA` (`< 0.5 A` matching 26–28 A
 | `0x0B` | `SavePreset` | `slot: u8` (`0..7`) |
 | `0x0C` | `RecallPreset` | `slot: u8` (`0..7`) |
 | `0x0D` | `Identify` | _(empty)_ |
-| `0x0E` | `SetPowerLimit` | `limit_ma: u16` (`50..720`) |
+| `0x0E` | `SetPowerLimit` | `limit_ma: u16` (`50..370`) |
 | `0x0F` | `SetBatteryCapacity` | `capacity_mah: u16` (`500..30000`) |
 | `0x10` | `RequestState` | _(empty)_ |
 

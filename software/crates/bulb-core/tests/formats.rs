@@ -222,6 +222,8 @@ fn telemetry(charging: bool, is_sleeping: bool, clock_synced: bool) -> DeviceTel
         fw_major: 2,
         fw_minor: 7,
         fw_patch: 13,
+        charge_ma: charging.then_some(0x0612),
+        full_in_mins: charging.then_some(0x0047),
         ..DeviceTelemetry::default()
     }
 }

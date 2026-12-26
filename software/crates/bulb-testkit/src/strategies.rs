@@ -11,7 +11,7 @@ use bulb_core::{
     DeviceTelemetry, LightMode, PaintMotion, PatternParams, PresetSlot, Rgbw, SleepConfig,
     TransitionMode, LED_COUNT, MAX_CUSTOM_STOPS, PRESET_COUNT,
 };
-use proptest::array::{uniform8, uniform9};
+use proptest::array::{uniform2, uniform8, uniform9};
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
@@ -270,8 +270,10 @@ pub fn telemetry() -> impl Strategy<Value = DeviceTelemetry> {
         any::<(u16, u8, u16, u16, u32, u32, u16)>(),
         any::<[bool; 3]>(),
         any::<[u8; 4]>(),
+        // The largest value means "unknown" on the wire.
+        uniform2(option::of(0..u16::MAX)),
     )
-        .prop_map(|(numbers, flags, versions)| DeviceTelemetry {
+        .prop_map(|(numbers, flags, versions, battery)| DeviceTelemetry {
             battery_mv: numbers.0,
             battery_pct: numbers.1,
             estimated_ma: numbers.2,
@@ -286,5 +288,7 @@ pub fn telemetry() -> impl Strategy<Value = DeviceTelemetry> {
             fw_minor: versions[1],
             fw_patch: versions[2],
             hw_rev: versions[3],
+            charge_ma: battery[0],
+            full_in_mins: battery[1],
         })
 }

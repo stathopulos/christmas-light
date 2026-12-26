@@ -21,15 +21,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::nor_flash::VirtualNorFlash;
 
-/// Open-circuit voltage (mV) at every 5% of charge for one NMC cell (Mohtat 2020). The fuel gauge
-/// assumes a different curve, as it would for real cells.
+/// Open-circuit voltage (mV) at every 5% of charge of the Samsung 50E on the Rev A test board, from a
+/// recorded discharge between 85% and 28% and published data outside of it (Popp 2024). The fuel
+/// gauge assumes a different curve.
 const CELL_OCV_MV: [u32; 21] = [
-    3167, 3462, 3511, 3540, 3585, 3620, 3639, 3654, 3671, 3691, 3716, 3745, 3797, 3840, 3880, 3923,
-    3971, 4022, 4077, 4136, 4200,
+    2650, 3031, 3246, 3356, 3464, 3520, 3575, 3615, 3658, 3691, 3734, 3793, 3839, 3893, 3927, 3977,
+    4036, 4080, 4105, 4147, 4185,
 ];
-/// Slow polarization of the cell: time constant (s) and share of the resistive drop.
-const POLARIZATION_TAU_S: f64 = 1200.0;
-const POLARIZATION_RATIO: f64 = 0.5;
+/// Slow polarization of the cell: time constant (s) and the resistance it adds in the end (ohm).
+const POLARIZATION_TAU_S: f64 = 2000.0;
+const POLARIZATION_OHM: f64 = 0.05;
 /// Voltage below the regulation voltage at which `BQ25302` starts a new charge.
 const RECHARGE_BELOW_MV: f64 = 160.0;
 
@@ -179,7 +180,7 @@ impl VirtualPcbHal {
             asleep: false,
             charge_current_ma: CHARGE_CURRENT_MA,
             battery_capacity_mah: 5_000,
-            battery_internal_mohm: 120,
+            battery_internal_mohm: 170,
             adc_offset_mv: 0,
             adc_noise_mv: 0,
             c15_voltage_mv: 2_025.0,
@@ -230,6 +231,23 @@ impl VirtualPcbHal {
         self.battery_ocv_uv_rem = 0;
         self.polarization_mv = 0.0;
         self.c15_voltage_mv = (self.battery_terminal_mv() as f64) / 2.0;
+    }
+
+    /// Continue with the battery and supply of `old`, which a reset of the controller leaves alone.
+    /// The cells settle for the `asleep_ms` since then.
+    pub fn keep_power_from(&mut self, old: &Self, asleep_ms: u32) {
+        self.battery_ocv_uv = old.battery_ocv_uv;
+        self.polarization_mv =
+            old.polarization_mv * (-f64::from(asleep_ms) / 1000.0 / POLARIZATION_TAU_S).exp();
+        self.charge_finished = old.charge_finished;
+        self.battery_capacity_mah = old.battery_capacity_mah;
+        self.battery_internal_mohm = old.battery_internal_mohm;
+        self.charge_current_ma = old.charge_current_ma;
+        self.usb_vbus_present = old.usb_vbus_present;
+        self.last_usb_vbus_present = old.usb_vbus_present;
+        self.usb_host_attached = old.usb_host_attached;
+        // The filter in front of the ADC settles while the controller boots.
+        self.c15_voltage_mv = f64::from(self.battery_terminal_mv()) / 2.0;
     }
 
     /// Battery voltage without the drop across its resistance.
@@ -329,8 +347,7 @@ impl VirtualPcbHal {
         } else {
             self.battery_ocv_uv.saturating_sub(delta_uv).max(2_200_000)
         };
-        let settled_mv = -current_ua / 1000.0 * f64::from(self.battery_internal_mohm) / 1000.0
-            * POLARIZATION_RATIO;
+        let settled_mv = -current_ua / 1000.0 * POLARIZATION_OHM;
         self.polarization_mv += (settled_mv - self.polarization_mv)
             * (1.0 - (-(delta_ms as f64) / 1000.0 / POLARIZATION_TAU_S).exp());
 

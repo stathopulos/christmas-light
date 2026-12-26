@@ -1,5 +1,6 @@
 //! Installing this firmware over a later one, which saved light modes that this one can't play.
 
+use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::protocol::decode_mode;
 use bulb_core::{Command, LightMode, PresetSlot, Rgbw, PRESET_COUNT};
 use bulb_fw_core::storage::crc32;
@@ -101,6 +102,7 @@ proptest! {
 
         // It can't play the newer mode, so it falls back to one that it can.
         let mut expected = config.state;
+        expected.power_limit_ma = expected.power_limit_ma.clamp(MIN_POWER_LIMIT_MA, MAX_POWER_LIMIT_MA);
         if playing.is_some() {
             expected.mode = LightMode::default();
             expected.active_preset = None;
