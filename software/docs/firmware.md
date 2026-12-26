@@ -12,7 +12,7 @@ The `firmware/` directory holds the draft bare-metal Rust firmware for the Rev A
 | `firmware/bulb-fw-esp32c3` | `riscv32imc-unknown-none-elf` | ESP32-C3 binary built with `esp-hal 1.3`, `esp-rtos 0.5`, `esp-radio 1.0-rc`, `trouble-host`, `esp-bootloader-esp-idf 0.7`, and Embassy async tasks. Includes `partitions.csv` and `--features qemu` for Espressif QEMU (`qemu-system-riscv32 -M esp32c3`). |
 | `firmware/bulb-fw-pcb` | Host tests | Reads the KiCad files in `pcb/` and [compares them with the firmware](#check-the-firmware-against-the-boards). |
 | `firmware/bulb-fw-sim` | Host native | Simulator for the Rev A board (`VirtualPcbHal`). Models NOR flash with power-loss fault injection, decodes SKC6812RGBW pulse timings, checks boost enable order, exposes a `bulb-client` WebSocket bridge, and runs integration tests and a 24-hour simulated run. |
-| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
+| `firmware/bulb-fw-test` | Host native CLI | Test runner (`verify`, `bench`, `flash-and-test`, `virtual`, `qemu`, `usb`, `crash`, `ble`, `elf-audit`, `sim-server`, `ports`). Prints tables and writes JSON and Markdown reports. |
 
 These tools run automated firmware, simulator, QEMU, and basic board checks. They are not a full hardware validation test.
 
@@ -57,6 +57,18 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 - Saves are delayed by 2 seconds (`SAVE_DEBOUNCE_MS`) so slider drags do not wear flash.
 - Going back to older firmware keeps the settings, even if newer firmware saved a [light mode that the older one can't play](protocol.md#new-patterns-and-light-modes). If the bulb was playing it, it turns warm white. If it is in a preset, the preset acts as an empty one, but its bytes stay in flash. It works again after an update, unless you save over it.
 
+#### Clock and daily schedule
+
+Every app sets the time when it connects. The daily schedule needs it.
+
+| Restart | Time and schedule |
+| --- | --- |
+| `reboot`, crash, watchdog, new firmware, reset over USB, wake from deep sleep | Go on, including schedule times that passed meanwhile |
+| `SW2`, which switches the chip off, or no power | Stop until an app connects |
+| Brownout, RTC or super watchdog | Stop, unless the RTC timer went on |
+
+Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the time and the count of the RTC timer in RTC memory, which does not wear out. After a restart, the timer shows how long ago that was. If its oscillator were off by 5%, a `reboot` would move the clock by up to 0.15 seconds and a hang by up to 0.65. `diag state` has the time as `clock_ms`, in milliseconds since midnight.
+
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.
 - [The server](../firmware/bulb-fw-core/src/ble_gatt.rs) works with any HCI controller, so the [Bluetooth tests](#bluetooth-tests) run the same code as the bulb.
@@ -79,6 +91,38 @@ A dark bulb that nobody uses switches its radio and USB console off and light-sl
 - **`sleep blewake off`** hides a sleeping bulb from apps. It still wakes every 10 minutes for a computer and to measure its battery.
 - **Low battery** (`<= low_battery_mv`) leads to **deep sleep** (~45–50 µA target, RTC timer or `SW2` reset wake). Waking from it is a restart.
 - **If the radio stays silent** for 3 s although it should advertise, the chip restarts.
+
+### 7. Crash Records
+
+When the firmware crashes, it saves what happened, turns the LED power off and restarts at once. Saved settings are kept.
+
+| `hw crash` | What happened | What is saved |
+| --- | --- | --- |
+| `panic` | The firmware noticed an error | Location, message and backtrace |
+| `exception` | The processor stopped, for example on a bad address or a stack overflow | Kind, address and backtrace |
+| `hang` | The main loop did not run for 10 seconds | Where the processor was, and backtrace |
+
+Each record also has the time since the start, the number of crashes in a row and the build ID, which is the SHA-256 of `firmware.elf`.
+
+To read it, connect the bulb over USB-C and pass the directory with the `firmware.elf` it was running. The tool prints the functions and lines that led to the crash, and refuses any other build.
+
+```sh
+nix run .#fw-test -- crash result
+```
+
+Or send `hw crash` on the [serial console](#flashing-and-serial-console), save the reply and add `--log <file>`. Closing the port or restarting the bulb does not lose the record. It stays until `hw crash clear` or a newer crash.
+
+- **Where it is kept:** the crash itself only writes to RTC memory, which survives a reset. The next start copies the record to the third sector of `bulb_cfg`. People take the batteries out or press `SW2` before they look for a cable, and both clear RTC memory. A factory reset keeps the record.
+- **Repeated crashes:** the first two restart at once. If they keep coming within a minute of starting, the bulb waits 10 seconds before the next try, then twice as long each time, up to 10 minutes. It looks dead meanwhile: the LEDs are off, and neither Bluetooth nor the console answers. Press and release `SW1` to start it now. `SW2` or removing all power also resets the count.
+- **A setting that crashes the bulb:** it is saved, so it survives a restart, and also new firmware from the web installer or `flash-and-test`. If the bulb runs for 8 seconds, hold `SW1` that long for a factory reset. Otherwise connect USB-C and erase the settings with `espflash erase-region 0x3F0000 0x2000`. This keeps the crash record.
+- **Hangs:** if the processor was idle, something never woke the main loop, and the record cannot tell what. If interrupts were off, the watchdog resets the chip a second later and only the kind and an approximate time are left.
+- **ROM code:** functions in the chip's ROM, such as `memcpy`, have no names, so look at the function below them, which called them. If one ROM function calls another, the caller of the first is missing.
+- **After the restart:** the light is on or off as before, and the [clock and schedule](#clock-and-daily-schedule) go on.
+- **Not recorded:** a crash while flash is being written looks like a hang without a backtrace, because the code that saves records is in flash itself.
+
+`hw info` reports `reset=crash` after a panic or an exception, and `reset=watchdog` after a hang. `diag selfcheck` has the kind in `last_crash`, which does not fail the check.
+
+The code is in [crash.rs](../firmware/bulb-fw-core/src/crash.rs) and its [device part](../firmware/bulb-fw-esp32c3/src/crash.rs).
 
 ## Production images
 
@@ -153,8 +197,8 @@ checks that `app.bin` matches the merged image, audits the production ELF,
 tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
 Espressif QEMU loads the production image through ROM and the bootloader.
 A separate `--no-default-features --features qemu` image exercises UART
-commands and flash persistence across reset, and runs the
-[benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
+commands and flash persistence across reset, crashes on purpose to check the
+[crash records](#7-crash-records), and runs the [benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
 cannot emulate. Physical RF, power and LED behavior
 still need a [bench test](board-test.md).
 
@@ -252,6 +296,7 @@ hw flash <info|save|verify|erase|factory-reset>
 hw ble                                   BLE link and GATT command counters
 hw sleep <status|light [s]|deep [s]>     Sleep totals since boot and manual sleep test
 hw perf                                  Heap and stack use, frame times since the last call
+hw crash [clear]                         What stopped the firmware last time, or forget it
 diag selfcheck                           JSON firmware self-check (prefixed DIAG_JSON)
 diag state                               JSON live state snapshot (prefixed DIAG_JSON)
 reboot                                   Flush NOR flash and reset the chip

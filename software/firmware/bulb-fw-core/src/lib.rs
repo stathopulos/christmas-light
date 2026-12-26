@@ -15,7 +15,9 @@ pub mod ble;
 #[cfg(feature = "ble")]
 pub mod ble_gatt;
 pub mod button;
+pub mod clock;
 pub mod console;
+pub mod crash;
 pub mod gauge;
 pub mod hal;
 pub mod power;
@@ -32,6 +34,7 @@ pub use ble::{
 };
 pub use button::{ButtonEvent, ButtonStateMachine};
 pub use console::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
+pub use crash::{CrashKind, CrashRecord, CRASH_RECORD_BYTES};
 pub use gauge::{FuelGauge, GaugeCheckpoint, GaugeSample, GAUGE_CHECKPOINT_BYTES};
 pub use hal::{
     BoardHal, FlashError, HalError, MemoryStats, NorFlash, ResetReason, SleepMode, SleepRetention,

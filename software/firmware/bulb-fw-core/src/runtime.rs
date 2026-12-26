@@ -20,6 +20,8 @@ use crate::ble::{
     ADV_FLAGS_LE_ONLY,
 };
 use crate::button::{ButtonEvent, ButtonStateMachine};
+use crate::clock::{KeptClock, CLOCK_NOTE_INTERVAL_MS};
+use crate::crash::{self, CrashRecord};
 use crate::gauge::FuelGauge;
 use crate::hal::{
     BoardHal, FlashError, ResetReason, SleepMode, SleepRetention, WakeEvent, FW_VERSION_MAJOR,
@@ -134,6 +136,7 @@ pub struct FirmwareApp<H: BoardHal> {
     test_led_override: Option<TestLedMode>,
     boot_count: u32,
     clean_prev_shutdown: bool,
+    last_crash: Option<CrashRecord>,
     last_tick_ms: u64,
     last_frame_tx_ms: Option<u64>,
     last_telemetry_ms: u64,
@@ -159,6 +162,8 @@ pub struct FirmwareApp<H: BoardHal> {
     light_sleeps: u32,
     light_sleep_ms: u64,
     clock_sub_minute_ms: u16,
+    /// When the clock was last saved for after a restart, and whether the bulb was lit.
+    clock_noted: Option<(u64, bool)>,
     reboot_requested: bool,
     force_frame_tx: bool,
     /// Battery level in the last flash record.
@@ -179,6 +184,13 @@ impl<H: BoardHal> FirmwareApp<H> {
         hal.set_led_data_idle_low();
         hal.set_boost_enable(false);
 
+        // Before anything that takes time, because this is the clock at `now_ms`.
+        let kept_clock = hal.load_clock();
+        if kept_clock.is_none() {
+            // What is wrong now must not look right after the next restart.
+            hal.save_clock(None);
+        }
+
         let mut storage = StorageManager::new();
         let mut flash_errors = 0u32;
         let persisted = match storage.load(hal.flash()) {
@@ -188,6 +200,9 @@ impl<H: BoardHal> FirmwareApp<H> {
                 None
             }
         };
+
+        let (last_crash, copied) = crash::recover(&mut hal);
+        flash_errors += u32::from(copied.is_err());
 
         let mut bulb = VirtualBulb::default();
         let reset_reason = hal.reset_reason();
@@ -301,6 +316,12 @@ impl<H: BoardHal> FirmwareApp<H> {
             hal.save_sleep_retention(None);
         }
 
+        if let Some((clock, away_ms)) =
+            kept_clock.filter(|_| reset_reason != ResetReason::DeepSleepWakeTimer)
+        {
+            clock_sub_minute_ms = clock.resume(&mut bulb, away_ms);
+        }
+
         // Persist incremented boot_count lazily on normal boots only when boot scan succeeded
         // (never burn flash wear on periodic deep-sleep timer wakes, and never write after a failed scan).
         if storage.is_initialized()
@@ -322,6 +343,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             test_led_override: None,
             boot_count,
             clean_prev_shutdown,
+            last_crash,
             last_tick_ms: now_ms,
             last_frame_tx_ms: None,
             last_telemetry_ms: now_ms,
@@ -341,11 +363,14 @@ impl<H: BoardHal> FirmwareApp<H> {
             light_sleeps: 0,
             light_sleep_ms: 0,
             clock_sub_minute_ms,
+            clock_noted: None,
             reboot_requested: false,
             force_frame_tx: true,
             saved_battery_pct,
             light_slept: false,
         };
+        // Starting the radio can crash before the first step.
+        app.note_clock(now_ms);
         app.refresh_gatt_state();
         app.refresh_gatt_telemetry();
         app.refresh_gatt_frame_at(now_ms);
@@ -384,6 +409,19 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     pub fn reset_reason(&self) -> ResetReason {
         self.hal.reset_reason()
+    }
+
+    /// The last crash that nobody has cleared, even if the bulb lost power since.
+    pub fn last_crash(&self) -> Option<&CrashRecord> {
+        self.last_crash.as_ref()
+    }
+
+    pub fn clear_last_crash(&mut self) -> Result<(), FlashError> {
+        crash::clear(&mut self.hal).inspect_err(|_| {
+            self.flash_errors = self.flash_errors.saturating_add(1);
+        })?;
+        self.last_crash = None;
+        Ok(())
     }
 
     pub fn boost_enabled(&self) -> bool {
@@ -631,6 +669,7 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         if let Command::SyncClock { unix_secs, .. } = cmd {
             self.clock_sub_minute_ms = ((unix_secs % 60) * 1000) as u16;
+            self.clock_noted = None;
         }
         // Clear low-voltage cutoff only on USB attachment or explicit threshold reconfiguration,
         // never on repeated Wake / SetPower(true) while the cell is still depleted.
@@ -669,6 +708,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.refresh_gatt_state();
         self.refresh_gatt_telemetry();
         self.refresh_gatt_frame_at(now_ms);
+        self.note_clock(now_ms);
     }
 
     /// Immediately sample `IO4` (`/VBATT_ADC`) and update filtered battery telemetry.
@@ -921,6 +961,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             self.refresh_gatt_state();
             self.force_frame_tx = true;
         }
+
+        self.note_clock(now_ms);
 
         // 4. Advance TPS61023 5 V boost power sequencer (low-battery cutoff overrides all manual overrides)
         let need_leds = self.needs_led_rail();
@@ -1279,6 +1321,28 @@ impl<H: BoardHal> FirmwareApp<H> {
             }
         }
         true
+    }
+
+    /// Local time in milliseconds since midnight, if the bulb knows it.
+    pub fn clock_ms_of_day(&self) -> Option<u32> {
+        self.bulb.clock_synced.then(|| {
+            u32::from(self.bulb.local_minute_of_day) * 60_000 + u32::from(self.clock_sub_minute_ms)
+        })
+    }
+
+    /// Save the clock for after a restart, if it is time to or the light was switched.
+    fn note_clock(&mut self, now_ms: u64) {
+        let Some(ms_of_day) = self.clock_ms_of_day() else {
+            return;
+        };
+        // A restart ends a fade-out, so the bulb must come back dark.
+        let lit = self.bulb.state.power && self.bulb.fade_remaining_ms == 0;
+        if self.clock_noted.is_none_or(|(at_ms, was_lit)| {
+            lit != was_lit || now_ms.saturating_sub(at_ms) >= CLOCK_NOTE_INTERVAL_MS
+        }) {
+            self.hal.save_clock(Some(KeptClock { ms_of_day, lit }));
+            self.clock_noted = Some((now_ms, lit));
+        }
     }
 
     fn build_persisted_config(&self, clean_shutdown: bool) -> PersistedConfig {

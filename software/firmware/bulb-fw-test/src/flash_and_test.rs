@@ -71,6 +71,11 @@ pub fn select_esp32c3_port(ports: &[SerialPortInfo]) -> Option<String> {
         .map(|p| p.port_name.clone())
 }
 
+/// Look for a connected board.
+pub fn find_port() -> Option<String> {
+    select_esp32c3_port(&serialport::available_ports().unwrap_or_default())
+}
+
 /// Run the full physical board test flow (ELF audit -> flash -> USB test -> optional BLE test).
 pub async fn run_flash_and_test(
     opts: &FlashAndTestOptions,
@@ -106,10 +111,7 @@ pub async fn run_flash_and_test(
 
     let port = match &opts.port {
         Some(p) => Some(p.clone()),
-        None => {
-            let ports = serialport::available_ports().unwrap_or_default();
-            select_esp32c3_port(&ports)
-        }
+        None => find_port(),
     };
 
     let mut all_passed = true;

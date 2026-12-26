@@ -58,6 +58,11 @@ Run the `nix` commands from the `software/` directory. Do the steps in order. Th
 3. Check that:
    - `hw info` reports the expected firmware version, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
+4. Check that a [restart keeps the clock](firmware.md#clock-and-daily-schedule). The emulator has no RTC timer. `clock_ms` in `diag state` is the time in milliseconds since midnight.
+   - It is `null` after connecting power. Send `clock 12:00` when a watch shows a full minute, then `reboot` ten times. It should be less than a second off the watch.
+   - Send `off`, `sleep schedule 17:00 23:00` and `clock 16:59`. Wait 59 seconds and send `reboot`. Afterwards `status` should say `[ON]`.
+   - Flash the firmware again. The time should still be right.
+   - Press `SW2`. The time should be `null`.
 
 Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guided USB checks with the battery or bench supply and LED board connected. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
 
@@ -154,6 +159,17 @@ A sleeping bulb switches its radio and USB port off and on about 2,500 times a d
 4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
 5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset.
 
+## Step 8: Crash Records
+
+The emulator checks [crash records](firmware.md#7-crash-records), but it does not have the LED power, USB or the stack overflow detection of the real chip. The production firmware has no command that crashes it, so use a scratch build that panics on a button press, for example.
+
+1. Light the LEDs, cause a panic and watch them. They should go dark, and the bulb should be back within a second or two with the same settings.
+2. Measure `J3` (`+5V`) during the restart. See [note 4](#rev-a-notes-for-rev-b).
+3. Check that the serial monitor shows the record after the restart, and that `nix run .#fw-test -- crash <dir>` names the function.
+4. Repeat with an endless loop and with a function that calls itself until the stack is full. The record should say `hang` after 10 seconds, and `exception` with `stack` in the message.
+5. Crash it three times in a row. The third restart should wait 10 seconds with `J3` below 0.2 V, and pressing and releasing `SW1` should end the wait without switching the light off.
+6. Press `SW2`, then remove all power. `hw crash` should still have the record. Then send `hw crash clear`.
+
 ## Rev A Notes for Rev B
 
 These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
@@ -161,3 +177,4 @@ These items came up while checking the Rev A KiCad netlist. The firmware works a
 1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. The firmware uses [Light Sleep](firmware.md#6-sleep-policy-and-sw1-io9) instead, which draws more and has to stop the radio and the USB console first. For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
 2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware [infers charging](firmware.md#battery-level) from USB host presence and how the battery voltage responds to the load. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
 3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.
+4. **`IO6` (`BOOST_EN`) has a pull-up after every reset**: It is also the JTAG pin `MTCK`, which the ESP32-C3 pulls up with about 45 kΩ until the firmware sets the pin. Against `R14` (100 kΩ to GND) that is about 2.3 V, and `U5` (`TPS61023`) turns on at 1.2 V or less. So the 5 V rail is probably on for the first moments of every start. The LEDs should stay dark, because they power up dark. For Rev B, use 3.3 kΩ for `R14`, which gives about 0.23 V, or a pin without a pull-up at reset. The converter is only sure to be off at 0.35 V or less, so 10 kΩ (0.6 V) is not enough.
