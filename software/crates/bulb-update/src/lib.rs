@@ -1,0 +1,256 @@
+//! Sending a firmware update to a bulb. `docs/protocol.md` describes the exchange.
+//!
+//! The private key stays with the caller, who only gets asked to sign the bytes from
+//! [`ImageInfo::signed_bytes`] and [`bulb_core::update::confirm_signed_bytes`].
+
+use std::time::Duration;
+
+use bulb_core::update::{
+    confirm_signed_bytes, ImageInfo, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest,
+    UpdateStatus, BEGIN_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN, NONCE_LEN, SIGNATURE_LEN,
+};
+use sha2::{Digest, Sha256};
+
+#[cfg(feature = "owner")]
+pub mod owner;
+
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error<E> {
+    #[error("{0}")]
+    Adapter(E),
+    #[error("{0}")]
+    Command(String),
+    #[error("{0}")]
+    Transport(String),
+    #[error("update refused: {0}")]
+    Update(UpdateError),
+}
+
+/// One ordered connection. Futures may borrow local, non-Send browser objects.
+/// Wrap platform errors in Error::Adapter and decoded refusals in Error::Update.
+#[allow(async_fn_in_trait)]
+pub trait UpdateTransport {
+    type Error;
+    /// Write with response, waiting for the bulb to handle the request.
+    async fn write_update(&self, message: &[u8]) -> Result<(), Error<Self::Error>>;
+    async fn read_update(&self) -> Result<Vec<u8>, Error<Self::Error>>;
+}
+
+/// Name of the firmware crate, which its app descriptor carries.
+const PROJECT: &str = "bulb-fw-esp32c3";
+/// Chip ID of the ESP32-C3 in `esp_image_header_t`.
+const ESP32C3: u16 = 5;
+/// Attempts at the same data before giving up.
+const RETRIES: u32 = 3;
+
+/// An `app.bin` with a matching chip, project and trailing SHA-256 digest.
+/// The digest detects corruption and does not authenticate the publisher.
+#[derive(Debug, Clone)]
+pub struct FirmwareImage {
+    bytes: Vec<u8>,
+    version: String,
+}
+
+impl FirmwareImage {
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+        let invalid = |why: &str| format!("this isn't a firmware image: {why}");
+        let field = |at: usize, len: usize| {
+            bytes
+                .get(at..at + len)
+                .ok_or_else(|| invalid("it is too short"))
+        };
+        if field(0, 1)? != [0xE9] {
+            return Err(invalid("use app.bin from the firmware download"));
+        }
+        if field(12, 2)? != ESP32C3.to_le_bytes() {
+            return Err(invalid("it is for another chip"));
+        }
+        // The image ends with its own SHA-256, so a cut or padded file fails here. That also
+        // refuses `merged.bin`.
+        let hashed = bytes.len().saturating_sub(32);
+        if Sha256::digest(&bytes[..hashed])[..] != bytes[hashed..] {
+            return Err(invalid("it is damaged, or it isn't app.bin"));
+        }
+        // `esp_app_desc_t` follows the image and segment headers.
+        let text = |raw: &[u8]| {
+            String::from_utf8_lossy(raw.split(|&b| b == 0).next().unwrap_or_default()).into_owned()
+        };
+        if text(field(80, 32)?) != PROJECT {
+            return Err(invalid("it isn't for this bulb"));
+        }
+        let version = text(field(48, 32)?);
+        Ok(Self { bytes, version })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn info(&self) -> ImageInfo {
+        ImageInfo {
+            len: self.bytes.len() as u32,
+            digest: Sha256::digest(&self.bytes).into(),
+        }
+    }
+}
+
+pub async fn read_status<T: UpdateTransport>(
+    transport: &T,
+) -> Result<UpdateStatus, Error<T::Error>> {
+    let raw = transport.read_update().await?;
+    UpdateStatus::decode(&raw)
+        .ok_or_else(|| Error::Transport("unreadable update status from the bulb".into()))
+}
+
+/// Write one message. If the bulb refuses it, ask why.
+async fn request<T: UpdateTransport>(
+    transport: &T,
+    request: UpdateRequest<'_>,
+) -> Result<(), Error<T::Error>> {
+    let mut message = [0; MAX_UPDATE_LEN];
+    let len = request
+        .encode(&mut message)
+        .ok_or_else(|| Error::Transport("update message too long".into()))?;
+    let Err(err) = transport.write_update(&message[..len]).await else {
+        return Ok(());
+    };
+    match read_status(transport).await {
+        Ok(UpdateStatus {
+            error: Some(reason),
+            ..
+        }) => Err(Error::Update(reason)),
+        _ => Err(err),
+    }
+}
+
+/// Send `image`, signed by `sign`, and tell the bulb to restart into it. Follow up with
+/// [`confirm`] on a new connection, or the bulb goes back to its previous firmware.
+pub async fn send<T: UpdateTransport>(
+    transport: &T,
+    image: &FirmwareImage,
+    sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+    mut progress: impl FnMut(usize),
+) -> Result<(), Error<T::Error>> {
+    request(transport, UpdateRequest::Challenge).await?;
+    let status = read_status(transport).await?;
+    if !status.claimed {
+        return Err(Error::Update(UpdateError::Unclaimed));
+    }
+    let step = usize::from(status.max_data).min((MAX_UPDATE_LEN - DATA_HEADER_LEN) & !3) & !3;
+    if step + DATA_HEADER_LEN < BEGIN_LEN {
+        return Err(Error::Transport(
+            "this connection's packets are too small for an update".into(),
+        ));
+    }
+
+    let info = image.info();
+    let signature = sign(&info.signed_bytes(&status.nonce))?;
+    let begin = UpdateRequest::Begin {
+        image: info,
+        signature: &signature,
+    };
+    request(transport, begin).await?;
+
+    let mut sent = 0;
+    let mut failures = 0;
+    while sent < image.bytes.len() {
+        let bytes = &image.bytes[sent..image.bytes.len().min(sent + step)];
+        let offset = sent as u32;
+        match request(transport, UpdateRequest::Data { offset, bytes }).await {
+            Ok(()) => {
+                sent += bytes.len();
+                failures = 0;
+            }
+            Err(err) => {
+                // Either the message or its reply got lost, and the bulb knows which.
+                failures += 1;
+                let status = read_status(transport).await?;
+                if failures > RETRIES || status.phase != UpdatePhase::Receiving {
+                    return Err(err);
+                }
+                sent = status.received as usize;
+            }
+        }
+        progress(sent);
+    }
+    request(transport, UpdateRequest::Install).await
+}
+
+/// Ask a bulb that restarted into `image` to keep it, signing the trial confirmation nonce with
+/// the owner's key. Bound the entire future with [`CONFIRM_TIMEOUT`], including I/O.
+/// Supply a runtime timer for `sleep`. Only a claimed trial can be signed.
+pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
+    transport: &T,
+    image: &FirmwareImage,
+    mut sleep: impl FnMut(Duration) -> F,
+    mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+) -> Result<(), Error<T::Error>> {
+    let image_id = image.info().id();
+    let mut cached_sig: Option<([u8; NONCE_LEN], [u8; SIGNATURE_LEN])> = None;
+
+    loop {
+        let status = read_status(transport).await?;
+        let ours = status.image_id == image_id;
+        match (status.phase, status.outcome) {
+            (UpdatePhase::Trial, _) if ours => {
+                if !status.claimed {
+                    return Err(Error::Update(UpdateError::Unclaimed));
+                }
+                let signature = match cached_sig {
+                    Some((nonce, sig)) if status.nonce == nonce && nonce != [0; NONCE_LEN] => sig,
+                    _ => {
+                        request(transport, UpdateRequest::Challenge).await?;
+                        let challenged = read_status(transport).await?;
+                        if !challenged.claimed {
+                            return Err(Error::Update(UpdateError::Unclaimed));
+                        }
+                        if challenged.phase == UpdatePhase::Idle
+                            && challenged.outcome == UpdateOutcome::Kept
+                            && challenged.image_id == image_id
+                        {
+                            return Ok(());
+                        }
+                        if challenged.phase != UpdatePhase::Trial || challenged.image_id != image_id
+                        {
+                            return Err(Error::Command(
+                                "the new firmware didn't start, so the bulb went back to the \
+                                     previous one"
+                                    .into(),
+                            ));
+                        }
+                        let sig = sign(&confirm_signed_bytes(&challenged.nonce, &image_id))?;
+                        cached_sig = Some((challenged.nonce, sig));
+                        sig
+                    }
+                };
+                match request(
+                    transport,
+                    UpdateRequest::Confirm {
+                        signature: &signature,
+                    },
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(Error::Update(UpdateError::Busy)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            (UpdatePhase::Idle, UpdateOutcome::Kept) if ours => return Ok(()),
+            (UpdatePhase::Restarting, _) if ours => {}
+            _ => {
+                return Err(Error::Command(
+                    "the new firmware didn't start, so the bulb went back to the previous one"
+                        .into(),
+                ))
+            }
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}

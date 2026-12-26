@@ -77,6 +77,7 @@ let
     ../Cargo.toml
     ../crates/bulb-core
     ../crates/bulb-client
+    ../crates/bulb-update
     ../crates/bulb-testkit
     (fileset.difference ../firmware device)
   ];
