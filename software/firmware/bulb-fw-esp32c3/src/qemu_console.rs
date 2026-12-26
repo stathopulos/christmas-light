@@ -1,12 +1,13 @@
 //! UART0 interactive & diagnostic console used only under `--features qemu` with Espressif's
 //! open-source `qemu-system-riscv32 -M esp32c3` emulator (`-serial stdio` or `-serial tcp:...`).
 
+use bulb_core::Command;
 use bulb_fw_core::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::uart::{UartRx, UartTx};
 use esp_hal::Async;
 
-use crate::SharedApp;
+use crate::{crash_test, SharedApp};
 
 /// Serve the portable `bulb-fw-core` diagnostic console over QEMU's emulated `UART0`.
 pub async fn run_uart_console(
@@ -38,7 +39,30 @@ pub async fn run_uart_console(
                             let _ = write_all(&mut tx, resp.as_str().as_bytes()).await;
                             continue;
                         }
+                        if let Some(kind) = line.strip_prefix("crash-test") {
+                            if kind.trim() == "stall" {
+                                crash_test::stall(app).await;
+                            }
+                            let usage = crash_test::run(kind.trim());
+                            let _ = write_all(&mut tx, usage.as_bytes()).await;
+                            continue;
+                        }
                         let now_ms = Instant::now().as_millis();
+                        // The tests don't have the time to wait for a full minute.
+                        let secs = line.strip_prefix("clock-secs ").map(str::parse::<u64>);
+                        let line = if let Some(Ok(unix_secs)) = secs {
+                            let local_minute_of_day = (unix_secs / 60) as u16;
+                            app.lock().await.apply_command(
+                                Command::SyncClock {
+                                    local_minute_of_day,
+                                    unix_secs,
+                                },
+                                now_ms,
+                            );
+                            "info"
+                        } else {
+                            line
+                        };
                         let should_reboot = {
                             let mut guard = app.lock().await;
                             execute_console_line(&mut guard, line, now_ms, &mut resp);

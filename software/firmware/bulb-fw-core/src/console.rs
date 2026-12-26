@@ -219,6 +219,10 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
     );
     let _ = writeln!(
         out,
+        "  hw crash [clear]                - What stopped the firmware last time, or forget it"
+    );
+    let _ = writeln!(
+        out,
         "  diag selfcheck                   - Machine-readable JSON firmware/HW self-check"
     );
     let _ = writeln!(out, "  diag state                       - Machine-readable JSON state + telemetry + pin snapshot");
@@ -434,6 +438,8 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         }
         let _ = writeln!(out);
         true
+    } else if sub.eq_ignore_ascii_case("crash") {
+        handle_hw_crash(app, parts, out)
     } else {
         let _ = writeln!(out, "ERR unknown hw subcommand '{sub}' (try 'hw help')");
         false
@@ -637,6 +643,36 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
     }
 }
 
+fn handle_hw_crash<'a, H: BoardHal, W: core::fmt::Write>(
+    app: &mut FirmwareApp<H>,
+    mut parts: impl Iterator<Item = &'a str>,
+    out: &mut W,
+) -> bool {
+    match parts.next() {
+        None => {
+            let _ = match app.last_crash() {
+                Some(crash) => writeln!(out, "OK {crash}"),
+                None => writeln!(out, "OK crash=none"),
+            };
+            true
+        }
+        Some(arg) if arg.eq_ignore_ascii_case("clear") => match app.clear_last_crash() {
+            Ok(()) => {
+                let _ = writeln!(out, "OK crash_cleared");
+                true
+            }
+            Err(e) => {
+                let _ = writeln!(out, "ERR crash_clear={e:?}");
+                false
+            }
+        },
+        Some(_) => {
+            let _ = writeln!(out, "ERR usage: hw crash [clear]");
+            false
+        }
+    }
+}
+
 fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
     app: &mut FirmwareApp<H>,
     mut parts: impl Iterator<Item = &'a str>,
@@ -648,7 +684,7 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let report = app.run_selfcheck(now_ms);
         let _ = writeln!(
             out,
-            "DIAG_JSON {{\"kind\":\"selfcheck\",\"pass\":{},\"fw\":\"{}.{}.{}\",\"hw_rev\":{},\"boot_count\":{},\"reset\":\"{}\",\"adc_mv\":{},\"battery_mv\":{},\"adc_plausible\":{},\"led_encoder_ok\":{},\"protocol_ok\":{},\"power_limit_ok\":{},\"storage_ok\":{},\"adv_packet_ok\":{},\"tx_errs\":{},\"adc_errs\":{},\"flash_errs\":{}}}",
+            "DIAG_JSON {{\"kind\":\"selfcheck\",\"pass\":{},\"fw\":\"{}.{}.{}\",\"hw_rev\":{},\"boot_count\":{},\"reset\":\"{}\",\"adc_mv\":{},\"battery_mv\":{},\"adc_plausible\":{},\"led_encoder_ok\":{},\"protocol_ok\":{},\"power_limit_ok\":{},\"storage_ok\":{},\"adv_packet_ok\":{},\"tx_errs\":{},\"adc_errs\":{},\"flash_errs\":{},\"last_crash\":\"{}\"}}",
             report.all_passed(),
             FW_VERSION_MAJOR,
             FW_VERSION_MINOR,
@@ -667,6 +703,8 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             app.led_tx_errors(),
             app.adc_errors(),
             app.flash_errors(),
+            app.last_crash()
+                .map_or("none", |crash| crash.kind.as_str()),
         );
         report.all_passed()
     } else if sub.eq_ignore_ascii_case("state") {
@@ -675,9 +713,14 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let ble = app.ble_stats();
         let frame = app.last_rendered_frame();
         let led_5v_ma = estimate_led_current_ma(&frame);
+        let clock_ms = app.clock_ms_of_day();
+        let clock_ms: &dyn core::fmt::Display = match &clock_ms {
+            Some(ms) => ms,
+            None => &"null",
+        };
         let _ = writeln!(
             out,
-            "DIAG_JSON {{\"kind\":\"state\",\"power\":{},\"brightness\":{},\"sleeping\":{},\"boost_en\":{},\"battery_mv\":{},\"battery_pct\":{},\"charging\":{},\"led_5v_ma\":{},\"power_limit_ma\":{},\"max_power_limit_ma\":{},\"uptime_s\":{},\"boot_count\":{},\"flash_seq\":{},\"ble_connected\":{},\"ble_cmds\":{},\"frames_tx\":{},\"button_presses\":{}}}",
+            "DIAG_JSON {{\"kind\":\"state\",\"power\":{},\"brightness\":{},\"sleeping\":{},\"boost_en\":{},\"battery_mv\":{},\"battery_pct\":{},\"charging\":{},\"led_5v_ma\":{},\"power_limit_ma\":{},\"max_power_limit_ma\":{},\"uptime_s\":{},\"boot_count\":{},\"flash_seq\":{},\"ble_connected\":{},\"ble_cmds\":{},\"frames_tx\":{},\"button_presses\":{},\"clock_ms\":{}}}",
             app.state().power,
             app.state().brightness,
             t.is_sleeping,
@@ -695,6 +738,7 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
             ble.commands_received,
             app.frames_transmitted(),
             app.button_press_count(),
+            clock_ms,
         );
         true
     } else {

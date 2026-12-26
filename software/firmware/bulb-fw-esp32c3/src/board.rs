@@ -9,9 +9,11 @@
 //! - `IO18 / IO19`       -> Native USB Serial/JTAG (owned by `usb_console` task)
 
 use bulb_core::hardware::pins;
+use bulb_fw_core::clock::{ClockNote, KeptClock};
 use bulb_fw_core::{
-    corrected_slow_clock_period, BoardHal, HalError, MemoryStats, ResetReason, SleepMode,
-    SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES, WAKE_INTERVAL_MS,
+    corrected_slow_clock_period, BoardHal, CrashRecord, HalError, MemoryStats, ResetReason,
+    SleepMode, SleepRetention, WakeEvent, SK6812_SPI_BUF_LEN, SLEEP_RETENTION_BYTES,
+    WAKE_INTERVAL_MS,
 };
 #[cfg(not(feature = "qemu"))]
 use bulb_fw_core::{UsbSofTracker, SK6812_SPI_HZ};
@@ -35,16 +37,15 @@ use esp_hal::system::{software_reset, Cpu};
 #[cfg(not(feature = "qemu"))]
 use esp_hal::time::Rate;
 use esp_hal::time::{Duration, Instant};
-use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
+use esp_hal::timer::timg::{TimerGroup, Wdt};
 #[cfg(not(feature = "qemu"))]
 use esp_hal::{dma_rx_buffer, dma_tx_buffer, Blocking};
 
+use crate::crash;
 use crate::flash_store::EspFlashStore;
 use crate::pads::Io;
 use crate::stack;
 
-/// Hardware watchdog timeout (seconds). Main loop feeds at ~60 Hz.
-const WDT_TIMEOUT_SECS: u64 = 10;
 /// Long enough to compare the slow clock with the crystal to 0.01%.
 const SLOW_CLOCK_MEASUREMENT: Duration = Duration::from_millis(100);
 /// Fallback deep-sleep RTC timer (24 h) so `LowPower::sleep_deep` always has a valid wakeup source.
@@ -54,6 +55,11 @@ const DEEP_SLEEP_FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
 /// Survives deep sleep and software resets without wearing SPI NOR flash.
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut RTC_SLEEP_RETENTION: [u8; SLEEP_RETENTION_BYTES] = [0; SLEEP_RETENTION_BYTES];
+
+/// [`ClockNote::memory`], at a fixed address in RTC-FAST RAM that `kept_clock.x` sets. The checksum
+/// is in `RTC_CNTL_STORE0`, which ESP-IDF, the ROM and `esp-hal` leave free.
+#[link_section = ".kept_clock"]
+static mut KEPT_CLOCK: [u32; 3] = [0; 3];
 
 /// Battery ADC pin wrapper: prefers ESP32-C3 eFuse curve calibration and falls back to linear
 /// scaling (`raw * 2500 / 4095`) on uncalibrated boards.
@@ -153,8 +159,7 @@ impl<'d> Esp32C3Board<'d> {
         // Hardware watchdog on TIMG1 so field hangs auto-recover
         let timg1 = TimerGroup::new(timg1);
         let mut wdt = timg1.wdt;
-        wdt.set_timeout(MwdtStage::Stage0, Duration::from_secs(WDT_TIMEOUT_SECS));
-        wdt.enable();
+        crash::arm_watchdog(&mut wdt);
 
         // Sample the raw SOF interrupt flag before clearing so an already-enumerated USB host
         // is detected immediately on boot.
@@ -199,8 +204,7 @@ impl<'d> Esp32C3Board<'d> {
 
         let timg1 = TimerGroup::new(timg1);
         let mut wdt = timg1.wdt;
-        wdt.set_timeout(MwdtStage::Stage0, Duration::from_secs(WDT_TIMEOUT_SECS));
-        wdt.enable();
+        crash::arm_watchdog(&mut wdt);
 
         Self {
             boost_en,
@@ -245,6 +249,36 @@ impl<'d> Esp32C3Board<'d> {
     fn poll_usb_sof(&mut self) {
         self.usb_sof.observe(take_usb_sof_flag(), now_millis());
     }
+}
+
+/// Time between two counts of the RTC timer in microseconds, with 19 fractional bits. `esp-hal`
+/// measures it at every start and keeps it in this register, as the ROM and ESP-IDF do.
+fn slow_clock_period() -> u32 {
+    LPWR::regs().store1().read().bits()
+}
+
+/// Count of the RTC timer. `esp-hal` only gives the time that it calculates from this, which jumps
+/// when the period is measured again.
+#[cfg(not(feature = "qemu"))]
+fn rtc_ticks() -> u64 {
+    critical_section::with(|_| {
+        let rtc = LPWR::regs();
+        // As in `esp-hal`: the request has to last for a whole period, or the count is an old one.
+        for _ in 0..10 {
+            rtc.time_update().write(|w| w.time_update().set_bit());
+            esp_hal::rom::ets_delay_us(1);
+        }
+        let high = rtc.time_high0().read().timer_value0_high().bits();
+        let low = rtc.time_low0().read().timer_value0_low().bits();
+        (u64::from(high) << 32) | u64::from(low)
+    })
+}
+
+/// QEMU has no RTC timer. Unlike on the chip, its system timer counts on through a reset.
+#[cfg(feature = "qemu")]
+fn rtc_ticks() -> u64 {
+    let now_us = Instant::now().duration_since_epoch().as_micros();
+    (now_us << 19) / u64::from(slow_clock_period())
 }
 
 #[cfg(not(feature = "qemu"))]
@@ -366,7 +400,31 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
         #[cfg(not(feature = "qemu"))]
         self.poll_usb_sof();
         self.wdt.feed();
+        crash::note_fed();
         self.correct_slow_clock();
+    }
+
+    fn load_clock(&self) -> Option<(KeptClock, u64)> {
+        let note = critical_section::with(|_| ClockNote {
+            // SAFETY: Single-core ESP32-C3 accessed exclusively inside a critical section.
+            memory: unsafe { core::ptr::read_volatile(core::ptr::addr_of!(KEPT_CLOCK)) },
+            checksum: LPWR::regs().store0().read().bits(),
+        });
+        note.read(rtc_ticks(), slow_clock_period())
+    }
+
+    fn save_clock(&mut self, clock: Option<KeptClock>) {
+        let note = clock.map_or_else(ClockNote::default, |clock| {
+            ClockNote::new(clock, rtc_ticks())
+        });
+        critical_section::with(|_| {
+            // SAFETY: Single-core ESP32-C3 accessed exclusively inside a critical section.
+            unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(KEPT_CLOCK), note.memory) };
+            // SAFETY: The register only holds this number.
+            LPWR::regs()
+                .store0()
+                .write(|w| unsafe { w.bits(note.checksum) });
+        });
     }
 
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
@@ -389,7 +447,7 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
                 // watchdog pauses instead, and catches a hang while the chip wakes up.
                 self.wdt.disable();
                 let rwdt = &mut self.rtc.rwdt;
-                rwdt.set_timeout(RwdtStage::Stage0, Duration::from_secs(WDT_TIMEOUT_SECS));
+                rwdt.set_timeout(RwdtStage::Stage0, crash::HANG_TIMEOUT);
                 rwdt.enable();
                 rwdt.feed();
                 // GPIO9 is a digital pad on ESP32-C3 (not an RTC pad); listening on LowLevel
@@ -404,8 +462,7 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
                 self.button_sw1.unlisten();
                 self.low_power.clear_wakeup_deadline();
 
-                self.wdt.enable();
-                self.wdt.feed();
+                crash::arm_watchdog(&mut self.wdt);
                 self.rtc.rwdt.disable();
                 self.woke_at = Some(critical_section::with(|_| {
                     (Instant::now(), self.rtc.time_since_power_up())
@@ -456,13 +513,24 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
         });
     }
 
+    fn crash_record(&self) -> Option<CrashRecord> {
+        crash::load()
+    }
+
+    fn clear_crash_record(&mut self) {
+        crash::clear();
+    }
+
     fn request_reboot(&mut self) {
         self.boost_en.set_low();
         software_reset();
     }
 }
 
-fn map_reset_reason() -> ResetReason {
+pub fn map_reset_reason() -> ResetReason {
+    if let Some(reason) = crash::reset_reason() {
+        return reason;
+    }
     let wake = wakeup_cause();
     if wake.contains(WakeupSource::Timer) {
         return ResetReason::DeepSleepWakeTimer;
