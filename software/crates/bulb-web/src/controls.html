@@ -179,6 +179,10 @@
   <button class="full" id="sleep-now">Sleep now</button>
   <div class="section">
     <button id="schedule" class="row" role="switch">Daily schedule<span class="toggle"></span></button>
+    <div id="schedule-paused" hidden>
+      <p role="status">The daily schedule is paused until the bulb knows the time.</p>
+      <button class="soft" id="sync-clock">Set time from this device</button>
+    </div>
     <div id="times">
       <label class="row">Turn on<input id="in-sched-on" type="time" required></label>
       <label class="row">Turn off<input id="in-sched-off" type="time" required></label>
