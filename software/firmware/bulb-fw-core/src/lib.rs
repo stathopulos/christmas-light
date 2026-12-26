@@ -12,6 +12,8 @@ extern crate alloc;
 
 pub mod adc;
 pub mod ble;
+#[cfg(feature = "ble")]
+pub mod ble_gatt;
 pub mod button;
 pub mod console;
 pub mod gauge;
