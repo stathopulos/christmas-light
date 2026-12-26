@@ -824,7 +824,7 @@ final class BluetoothTests: XCTestCase {
         let releaseNotify = mantel.hold("notify state")
         vm.setBrightness(160, debounced: false)
         try await until("Write should be acknowledged while notify is held") {
-            mantel.accepted.count == beforeCount + 1 && mantel.before.isEmpty
+            mantel.accepted.count == beforeCount + 1 && mantel.before.isEmpty && radio.waitingEvents == 0
         }
         XCTAssertTrue(vm.bleTransport.hasPendingWrites, "Post-write state notification has not arrived yet")
         vm.selectSimDevice("sim-1")
@@ -834,8 +834,8 @@ final class BluetoothTests: XCTestCase {
         let beforeSave = mantel.accepted.count
         vm.savePreset(0)
         XCTAssertFalse(vm.presets[0].occupied, "Must not cache preset before post-write state notification arrives")
-        try await until("Withheld save should be received before switching away") {
-            mantel.accepted.count == beforeSave + 1
+        try await until("Withheld save should be acknowledged before switching away") {
+            mantel.accepted.count == beforeSave + 1 && radio.waitingEvents == 0
         }
         // Withheld preset must not reappear from confirmedBle on another transport roundtrip either.
         vm.selectSimDevice("sim-1")
