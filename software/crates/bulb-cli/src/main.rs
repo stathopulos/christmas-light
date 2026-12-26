@@ -605,14 +605,7 @@ fn crash_output(
     since: Option<&str>,
     json_mode: bool,
 ) -> String {
-    use bulb_core::diagnostics::MAX_DIAGNOSTICS_LEN;
-    let token = status.crash.as_ref().map(|c| {
-        if c.event_id == [0; 8] {
-            bulb_client::encode_hex(&status.encode(&mut [0; MAX_DIAGNOSTICS_LEN])[2..])
-        } else {
-            bulb_client::encode_hex(&c.event_id)
-        }
-    });
+    let token = status.token();
     let new = token.is_some() && token.as_deref() != since;
     let record = status.crash.as_ref().map(ToString::to_string);
     if json_mode {

@@ -26,6 +26,20 @@ pub struct CrashReport {
 }
 
 impl Diagnostics {
+    /// Key for a locally acknowledged report, scoped to one bulb by the caller.
+    /// Legacy reports lack an event ID. Canonicalize them to ignore new extension
+    /// bytes, and leave out the version and the independently changing recovery bit.
+    #[cfg(feature = "alloc")]
+    pub fn token(&self) -> Option<alloc::string::String> {
+        use crate::text_cmd::bytes_to_hex;
+        let crash = self.crash.as_ref()?;
+        Some(if crash.event_id == [0; 8] {
+            bytes_to_hex(&self.encode(&mut [0; MAX_DIAGNOSTICS_LEN])[2..])
+        } else {
+            bytes_to_hex(&crash.event_id)
+        })
+    }
+
     pub fn encode<'a>(&self, out: &'a mut [u8; MAX_DIAGNOSTICS_LEN]) -> &'a [u8] {
         out[..3].copy_from_slice(&[1, self.recovery.into(), 0]);
         let Some(c) = &self.crash else {
