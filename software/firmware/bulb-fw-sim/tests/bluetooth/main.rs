@@ -68,6 +68,13 @@ fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
         phone.connect().await;
         let services = phone.discover().await;
         let bulb = services.iter().find(|s| s.uuid == SERVICE_UUID).unwrap();
+        assert_eq!(
+            bulb.characteristics
+                .iter()
+                .map(|c| c.handle)
+                .collect::<Vec<_>>(),
+            [9, 11, 14, 17, 20]
+        );
         let characteristics: Vec<_> = bulb
             .characteristics
             .iter()

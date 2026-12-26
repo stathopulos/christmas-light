@@ -161,7 +161,11 @@ async fn main(spawner: Spawner) -> ! {
         let mut bd_addr = [
             mac_be[5], mac_be[4], mac_be[3], mac_be[2], mac_be[1], mac_be[0],
         ];
-        bd_addr[5] |= 0xC0; // Static random address requires top 2 MSB bits of OUI byte set
+        // Bits 7 and 6 select a static random address. The factory unicast MAC has
+        // bit 0 clear. Set it once for the USB upgrade from the old, cacheable GATT
+        // table, so clients discover Service Changed even if they cached that table.
+        // Keep this address stable across all subsequent Bluetooth updates.
+        bd_addr[5] |= 0xC1;
 
         // 9. Start ESP32-C3 BLE 5.0 controller + trouble-host GATT peripheral server
         run_ble_peripheral(EspRadio(peripherals.BT), app, &BLE_ADV_CTRL, bd_addr).await
