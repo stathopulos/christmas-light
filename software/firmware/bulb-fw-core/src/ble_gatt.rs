@@ -59,6 +59,16 @@ const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 #[gatt_server]
 struct BulbGattServer {
     bulb: BulbService,
+    _gatt: GenericAttributeService,
+}
+
+// The database is fixed for the lifetime of a connection. Firmware changes require a
+// reboot and we do not bond, so there is no peer to notify of an in-session change.
+// Advertising Service Changed tells unbonded clients to rediscover on reconnect.
+#[gatt_service(uuid = service::GATT)]
+struct GenericAttributeService {
+    #[characteristic(uuid = characteristic::SERVICE_CHANGED, indicate)]
+    service_changed: [u8; 4],
 }
 
 #[gatt_service(uuid = uuid_be_to_le(SERVICE_UUID_BYTES))]
@@ -564,14 +574,19 @@ pub async fn run_ble_peripheral<R: Radio, H: BoardHal>(
                 &mut name_store,
             )
             .build();
+        // Keep the bulb service at handle 7. The old empty GATT service took handle 6.
         gap.add_characteristic_ro(
             characteristic::APPEARANCE,
             &appearance::light_fixtures::GENERIC_LIGHT_FIXTURES,
+        )
+        .add_descriptor_ro(
+            descriptors::CHARACTERISTIC_USER_DESCRIPTION,
+            PermissionLevel::Allowed,
+            "Light fixture",
         );
         gap.build();
         ch
     };
-    table.add_service(Service::new(service::GATT));
     let server = BulbGattServer::new(table);
 
     // Seed initial characteristic values from booted FirmwareApp

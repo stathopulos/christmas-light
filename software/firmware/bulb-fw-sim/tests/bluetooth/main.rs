@@ -89,6 +89,37 @@ fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
 }
 
 #[test]
+fn service_changed_is_indicate_only_and_subscriptions_do_not_cross_connections() {
+    simulate(|sim| async move {
+        let client = sim.client(1);
+        client.connect().await;
+        let services = client.discover().await;
+        let mut gatt = services.iter().filter(|s| s.uuid == "1801");
+        let changes = &gatt.next().expect("GATT service").characteristics;
+        assert!(gatt.next().is_none());
+        assert_eq!(changes.len(), 1);
+        let change = &changes[0];
+        assert_eq!(change.uuid, "2a05");
+        assert_eq!(change.properties, 0x20); // Indicate
+        assert!(client.read(change).await.is_err());
+        assert!(client.write(change, &[1, 0, 0xff, 0xff]).await.is_err());
+        let [lo, hi] = change.settings.expect("CCCD").to_le_bytes();
+        let read = [0x0a, lo, hi];
+        assert_eq!(client.request(&read).await.unwrap(), [0, 0]);
+        assert_eq!(
+            client.request(&[0x12, lo, hi, 2, 0]).await.unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(client.request(&read).await.unwrap(), [2, 0]);
+        client.disconnect();
+        Timer::after(SECOND).await;
+        let next = sim.client(2);
+        next.connect().await;
+        assert_eq!(next.request(&read).await.unwrap(), [0, 0]);
+    });
+}
+
+#[test]
 fn every_command_changes_the_bulb_and_the_client_hears_about_it() {
     let sleep = SleepConfig {
         timer_mins: 90,
@@ -676,8 +707,14 @@ fn a_client_that_connects_as_advertising_stops_is_served() {
             phone.connect_at_the_last_moment();
             sim.apply(command).await;
             Timer::after(after).await;
-            let bulb = with_timeout(SECOND, phone.find_bulb()).await;
-            let bulb = bulb.expect("the bulb ignores its client");
+            // A full discovery at MTU 23 now spans more than a second of connection
+            // intervals. Check the first reply separately so a silent link still fails fast.
+            let name = with_timeout(SECOND, phone.read_by_uuid(0x2A00))
+                .await
+                .expect("the bulb ignores its client")
+                .unwrap();
+            assert_eq!(name, b"Tree");
+            let bulb = with_timeout(SECOND * 2, phone.find_bulb()).await.unwrap();
             assert_eq!(tablet.scan(SECOND).await, None);
             phone.command(&bulb, Command::Wake).await;
             phone.disconnect();
