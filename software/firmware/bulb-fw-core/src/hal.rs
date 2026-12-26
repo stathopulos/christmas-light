@@ -270,6 +270,11 @@ pub trait BoardHal {
     /// Reset/boot reason recorded at startup.
     fn reset_reason(&self) -> ResetReason;
 
+    /// SHA-256 of the running firmware's ELF file, on boards that have one.
+    fn build_id(&self) -> Option<&[u8; 32]> {
+        None
+    }
+
     /// Measure heap and stack use, on boards that can.
     fn memory_stats(&self) -> Option<MemoryStats> {
         None

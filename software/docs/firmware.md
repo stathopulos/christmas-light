@@ -70,61 +70,105 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 
 ## Production images
 
-Use [Nix](builds.md#quick-start) on **x86-64 Linux** for releases. From the
-`software/` directory, run the following on a local machine, VPS or CI runner.
+Build releases with [Nix](builds.md#quick-start) from the `software/` directory.
+Apple silicon Macs, ARM Linux and x86-64 Linux all produce the same bytes.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
-(cd result && sha256sum --check SHA256SUMS)
+(cd result && sha256sum --check SHA256SUMS)   # on macOS: shasum -a 256 -c SHA256SUMS
 ```
 
 The `result` link points to an immutable directory. It contains `firmware.elf`
 with debug information, `app.bin` for the factory partition at `0x10000`,
 `merged.bin` for a full 4 MiB flash, `partitions.csv` and `SHA256SUMS`.
-For another host, download the [CI artifact](builds.md#download-builds) or
-copy the contents of this directory. Flashing and local development can run
-on a different machine from the release build.
+You can also download the [CI artifact](builds.md#download-builds), which CI
+tested on an emulated chip.
+
+### Find the commit behind a build
+
+Different builds share a version number, so the firmware also reports a build ID,
+the SHA-256 of its `firmware.elf`.
+
+1. Send `hw info` on the [serial console](#flashing-and-serial-console) and copy
+   the 64 characters after `build_id=`. USB test reports contain the ID too, and
+   the web installer shows the start of it.
+2. Find it in [builds.txt](https://github.com/stathopulos/christmas-light/blob/builds/builds.txt).
+   Each line has a build ID, its commit and the date of that commit.
+3. To check the list, build that commit [on any computer](#reproduce-a-ci-build).
+   `sha256sum result/firmware.elf` (on macOS: `shasum -a 256 result/firmware.elf`)
+   must print the same ID.
+
+Firmware CI adds a line for each new build of `main` that passes. Commits that
+don't change the firmware build the same ID, so only the first one is listed. An
+ID that is missing comes from a pull request, a branch or someone's computer. The
+ID covers the application, not the bootloader or partition table.
+
+The list is a file on the `builds` branch. CI only adds to it with an ordinary
+`git push`, which Git refuses if the existing list is not included.
 
 ### Reproduce a CI build
 
-Check out the commit recorded in the download's `BUILDINFO`. For pull
-requests, GitHub builds a temporary merge commit. If that commit is no
-longer available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'`
-matches the recorded tree. Leave the [flake lock](../flake.lock) and
-Cargo lockfiles unchanged. Use sandboxed Nix on x86-64 Linux with the
-standard `/nix/store` and `/build` paths. Run these commands in the checkout's `software/` directory.
+CI publishes its x86-64 Linux build. Checking it on another kind of computer, such
+as a Mac, also catches faults that one computer would repeat in every build.
+
+1. Check out the commit from [builds.txt](#find-the-commit-behind-a-build), or the
+   one in the `source` line of the download's `BUILDINFO`. For pull requests,
+   GitHub builds a temporary merge commit. If it is no longer available, use a
+   clean checkout whose `git rev-parse 'HEAD^{tree}'` matches the `tree` line.
+   Don't change the lockfiles.
+2. Build the firmware in the checkout's `software/` directory and print its hash.
+   The last line of `BUILDINFO` must be the same.
+
+   ```sh
+   nix build -L --no-update-lock-file .#firmware
+   nix hash path "$(readlink -f result)"
+   ```
+
+3. Compare the downloaded files with yours. Only `BUILDINFO` and `test-reports`
+   may be listed, because they are not part of the build.
+
+   ```sh
+   diff -r result /path/to/extracted-artifact
+   ```
+
+To check the [web installer](https://stathopulos.github.io/christmas-light/flash/),
+compare the image it offers with your own build of `main`. No output from `cmp`
+means they match.
 
 ```sh
-nix build -L --no-update-lock-file .#firmware
-nix build -L --no-link --rebuild .#firmware
-nix path-info --derivation .#firmware
-nix hash path "$(readlink -f result)"
+nix build -L --no-update-lock-file .#flasher --out-link result-flasher
+curl -fsS https://stathopulos.github.io/christmas-light/flash/firmware.bin | cmp - result-flasher/firmware.bin
 ```
 
-The first command can use the Nix cache. [`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html)
-executes the whole [device build](../nix/firmware.nix) again and compares
-the output tree, including file contents and executable bits. Every run starts
-with locked, vendored crate sources and a fresh Cargo target directory. The
-fixed sandbox path also stabilizes Cargo's identifiers for `bulb-core` and
-`bulb-fw-core`, which live outside the device workspace. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml)
-fixes the application descriptor timestamp at the Unix epoch.
+### How builds stay identical
 
-Compare the last two lines with `BUILDINFO`. To check the download on Linux,
-set `artifact` to the extracted directory. Use your local build's file list
-so a missing entry in the download cannot hide a mismatched file.
+[Firmware CI](../../.github/workflows/firmware.yml) builds the image on x86-64
+Linux, ARM Linux and an Apple silicon Mac, and fails if any file differs. It also
+builds twice on x86-64 Linux with
+[`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html).
+Run `nix build -L --no-link --rebuild .#firmware` to do that yourself.
 
-```sh
-artifact=/path/to/extracted-artifact
-(cd "$artifact" && sha256sum --check -) < result/SHA256SUMS &&
-  cmp result/SHA256SUMS "$artifact/SHA256SUMS"
-```
+Every build starts with locked, vendored crate sources and an empty Cargo target
+directory. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml) sets
+the timestamp in the application descriptor to the Unix epoch. The
+[Nix build](../nix/firmware.nix) replaces what would identify the computer:
+
+- **Cargo's hashes** contain the host platform and the build directory. They end up
+  in symbol names and decide the order of code in the image. A small `rustc`
+  wrapper replaces both.
+- **Source paths** in panic messages and debug info start with `/src` for this
+  `software/` directory, `/cargo` for crates and `/rust` for the standard library.
+- **The linker's version** in the ELF names the Rust release. By default it also
+  says where the linker was built, which differs between Rust for Linux and macOS.
+
+A plain `cargo build` does none of this, so its images differ between computers.
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible
-output. A checksum alone cannot identify the source revision. The build
-identity comes from the locked inputs and the derivation. When releasing a new
-version, update `firmware/Cargo.toml`, `firmware/bulb-fw-esp32c3/Cargo.toml` and
-both lockfiles together. The device rejects a version that disagrees with BLE
-and serial telemetry.
+output. The commit is not in the image either, because then every commit would
+change it. A [list](#find-the-commit-behind-a-build) links the two. When
+releasing a new version, update `firmware/Cargo.toml`,
+`firmware/bulb-fw-esp32c3/Cargo.toml` and both lockfiles together. The device
+rejects a version that disagrees with BLE and serial telemetry.
 
 ## Running Automated Tests (No Hardware Needed)
 
@@ -139,7 +183,8 @@ The first command checks formatting, the `no_std` matrix, Clippy, unit tests
 and the simulator. The second writes JSON and Markdown to `test-reports/`. It
 checks that `app.bin` matches the merged image, audits the production ELF,
 tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
-Espressif QEMU loads the production image through ROM and the bootloader.
+Espressif QEMU boots the exact production image until its main loop has lit the
+LEDs for 240 frames, with [some gaps](#what-ci-never-runs-in-the-production-image).
 A separate `--no-default-features --features qemu` image exercises UART
 commands and flash persistence across reset, and runs the
 [benchmarks](benchmarks.md). The diagnostic build stubs peripherals that QEMU
@@ -162,6 +207,44 @@ In a second terminal in `software/`, control the simulator.
 nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fire
 curl -s http://127.0.0.1:9754/api/hardware
 ```
+
+### What CI never runs in the production image
+
+QEMU has no working model of the LED output, battery ADC, USB console, pins or
+Bluetooth core. [production_boot.rs](../firmware/bulb-fw-test/src/production_boot.rs)
+attaches as a debugger and answers for their registers, so the image needs no
+test code. The check (`QEMU-01`) passes once the console says it is ready,
+Bluetooth starts advertising, 240 LED frames with valid timing are sent while the
+5 V supply is on, and the boot count is saved to flash. A panic, CPU exception,
+reset or hang before that fails it, and the report says where the firmware was.
+
+After upgrading `esp-hal`, `esp-radio` or another driver, the firmware may wait
+for a register that nothing answers. The report then names the last such register
+it read and the value it got. Find out from the driver or the ESP32-C3 manual what
+the chip would return, and add that to `Board` in `production_boot.rs`. Registers
+outside the blocks in `MODELLED` need their block added there first.
+
+These parts of the production image still never run in CI:
+
+- **Radio calibration.** Espressif's closed-source `register_chipv7_phy` is
+  skipped, because it tunes analog circuits that do not exist here.
+- **Bluetooth after advertising is scheduled.** The modelled core never raises
+  an interrupt, so nothing is sent or received. That leaves out connections,
+  reads, writes, notifications, and pausing or renaming the advertising.
+- **USB console input.** The ready message is sent, but no computer is attached
+  and no command arrives.
+- **Everything after the first four seconds, or that needs an event.** Changing
+  or reloading settings, the button, sleep and wake, low battery, reboot and
+  factory reset.
+- **The ADC without factory calibration**, which only a module with blank eFuses
+  would use.
+- **The stack guard.** QEMU lacks the debug hardware behind it, so a stack
+  overflow only fails the check if it breaks something else.
+
+The models also cannot tell whether a peripheral has its clock, interrupts and
+pin routing set up correctly, and none of the timing is real. The virtual board
+and the QEMU build test the shared logic behind most of this list. The hardware
+side needs a [board](board-test.md).
 
 ### Check the firmware against the boards
 
@@ -192,19 +275,25 @@ nix run .#fw-test -- ports
 nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
-The tool uses the selected ELF and partition table. `--skip-flash` runs tests
-on the installed firmware and takes no image directory. Writing `merged.bin`
-at address zero replaces the whole flash, including saved settings.
+The tool uses the selected ELF and partition table. It stops at the first test if
+the board does not report the build ID of that ELF, and saves the ID in its
+USB reports. `--skip-flash` tests the installed firmware instead, and still saves
+the bulb's settings. Add the directory to require that build. Firmware from
+before build IDs always fails the first test. With several boards connected,
+choose one with `--port`. Writing `merged.bin` at address zero replaces the whole
+flash, including saved settings.
 
 For a local development image, run `nix develop .#firmware`, then
 `cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
 This builds, flashes and opens the serial monitor using the local toolchain.
-Only the sandboxed x86-64 Linux release path has a byte comparison.
+Only the Nix build gives [identical bytes](#how-builds-stay-identical) everywhere.
+Versions of `espflash` before 4.4 leave out the build ID, and the board then
+prints `build_id=none`.
 
 On the USB Serial/JTAG console (`IO18`/`IO19`), you can run `bulb_core::text_cmd` commands (`status`, `color warm`, `pattern fire`, `frame`, `sleep ...`) plus these firmware commands:
 
 ```text
-hw info                                  Firmware/HW rev, boot count, reset reason, pins
+hw info                                  Version, build ID, HW rev, boot count, reset reason, pins
 hw pins                                  Current IO4/IO6/IO7/IO9 pin and rail snapshot
 hw boost <on|off|auto>                   Manual TPS61023 5 V boost override
 hw adc [cal <850..1150>]                 Read IO4 VBATT_ADC or set calibration trim

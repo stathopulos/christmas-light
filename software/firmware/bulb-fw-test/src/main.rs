@@ -2,9 +2,11 @@
 
 mod bench_suite;
 mod ble_suite;
+mod build_id;
 mod elf_audit;
 mod flash_and_test;
 mod perf_check;
+mod production_boot;
 mod qemu_suite;
 mod report;
 mod usb_suite;
@@ -34,7 +36,7 @@ fn require_explicit_images_for_verification_and_flashing() {
     assert!(Cli::try_parse_from(["fw", "flash-and-test"]).is_err());
     assert!(Cli::try_parse_from(["fw", "flash-and-test", "release"]).is_ok());
     assert!(Cli::try_parse_from(["fw", "flash-and-test", "--skip-flash"]).is_ok());
-    assert!(Cli::try_parse_from(["fw", "flash-and-test", "release", "--skip-flash"]).is_err());
+    assert!(Cli::try_parse_from(["fw", "flash-and-test", "release", "--skip-flash"]).is_ok());
 }
 
 #[derive(Debug, Subcommand)]
@@ -72,8 +74,8 @@ enum Commands {
 
     /// Audit and flash an existing firmware bundle, then test a physical Rev A board.
     FlashAndTest {
-        /// Directory containing firmware.elf and partitions.csv.
-        #[arg(required_unless_present = "skip_flash", conflicts_with = "skip_flash")]
+        /// Directory containing firmware.elf and partitions.csv. The board must report its build ID.
+        #[arg(required_unless_present = "skip_flash")]
         firmware: Option<PathBuf>,
         /// Destination for JSON and Markdown reports.
         #[arg(long, default_value = "test-reports")]
@@ -81,7 +83,7 @@ enum Commands {
         /// Optional explicit serial port path (auto-detects Espressif VID 0x303A if omitted).
         #[arg(long)]
         port: Option<String>,
-        /// Test an already flashed board without writing to it.
+        /// Test the installed firmware instead of flashing. The tests still save settings.
         #[arg(long)]
         skip_flash: bool,
         /// Enable guided interactive prompts for DMM, LED visual, and SW1 checks.
@@ -107,9 +109,9 @@ enum Commands {
         /// Path to the 4 MiB merged flash image built with the QEMU feature.
         #[arg(long)]
         merged_bin: PathBuf,
-        /// Optional path to the production `merged.bin` for ROM and partition boot verification.
+        /// Directory with the production `firmware.elf` and `merged.bin`, to also boot that image.
         #[arg(long)]
-        prod_merged_bin: Option<PathBuf>,
+        firmware: Option<PathBuf>,
         /// Explicit path to Espressif's `qemu-system-riscv32` binary (or set `ESP_QEMU_BIN`).
         #[arg(long)]
         qemu_bin: Option<PathBuf>,
@@ -127,6 +129,9 @@ enum Commands {
         /// Baud rate (ESP32-C3 USB Serial/JTAG ignores baud, defaults to 115200).
         #[arg(long, default_value_t = 115_200)]
         baud: u32,
+        /// Directory containing the firmware.elf that the board should run.
+        #[arg(long)]
+        firmware: Option<PathBuf>,
         /// Enable guided interactive prompts for DMM + LED visual + button checks.
         #[arg(long)]
         interactive: bool,
@@ -217,12 +222,13 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             firmware,
             report_dir,
             port,
-            skip_flash: _,
+            skip_flash,
             interactive,
             ble,
         } => {
             flash_and_test::run_flash_and_test(&flash_and_test::FlashAndTestOptions {
                 firmware,
+                skip_flash,
                 report_dir,
                 port,
                 interactive,
@@ -241,13 +247,13 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::Qemu {
             merged_bin,
-            prod_merged_bin,
+            firmware,
             qemu_bin,
             json_report,
             md_report,
         } => {
             let bin = qemu_suite::find_esp_qemu(qemu_bin.as_deref())?;
-            let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, prod_merged_bin.as_deref())?;
+            let report = qemu_suite::run_qemu_tests(&bin, &merged_bin, firmware.as_deref())?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
@@ -255,11 +261,13 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Commands::Usb {
             port,
             baud,
+            firmware,
             interactive,
             json_report,
             md_report,
         } => {
-            let report = usb_suite::run_usb_tests(&port, baud, interactive)?;
+            let expected = firmware.as_deref().map(build_id::of_bundle).transpose()?;
+            let report = usb_suite::run_usb_tests(&port, baud, interactive, expected.as_deref())?;
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)

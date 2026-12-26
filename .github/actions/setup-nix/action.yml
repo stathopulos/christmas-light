@@ -4,6 +4,9 @@ inputs:
   dependency-hash:
     description: Override the main Cargo workspace hash for builds with separate dependencies.
     required: false
+  cache:
+    description: Set to false to leave the repository's limited cache space to other jobs.
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -14,7 +17,8 @@ runs:
           sandbox = true
           max-jobs = 2
           cores = 2
-    - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+    - if: inputs.cache == 'true'
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
       with:
         primary-key: >-
           nix-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{
