@@ -266,15 +266,9 @@ mod tests {
     #[test]
     fn rejects_disturbances_and_limits_total_poll_time() {
         let t = Instant::now();
-        let changes: [fn(&mut Sample); 6] = [
-            |s| s.state.boot_count += 1,
-            |s| s.state.ble_cmds += 1,
-            |s| s.state.uptime_s += 2,
-            |s| s.state.clock_ms += 500,
-            |s| s.end += Duration::from_secs(1),
-            |s| s.state.clock_ms = 0,
-        ];
-        for change in changes {
+        let disturbed = "possible restart, BLE command or clock resync";
+        let stalled = "clock stalled or slow USB response";
+        let check = |change: fn(&mut Sample), expected: &str| {
             let mut last = sample_at(t + Duration::from_millis(960), 20, 100);
             change(&mut last);
             let mut reads = [
@@ -283,8 +277,35 @@ mod tests {
                 last,
             ]
             .into_iter();
-            assert!(bracket_tick(|| Ok(reads.next().unwrap())).is_err());
-        }
+            assert_eq!(
+                bracket_tick(|| Ok(reads.next().unwrap())).unwrap_err(),
+                expected
+            );
+        };
+        check(|s| s.state.boot_count += 1, disturbed);
+        check(|s| s.state.ble_cmds += 1, disturbed);
+        check(|s| s.state.uptime_s += 2, disturbed);
+        check(|s| s.state.clock_ms += 500, "clock jumped");
+        check(|s| s.end += Duration::from_secs(1), stalled);
+        check(|s| s.state.clock_ms = 0, stalled);
+    }
+
+    #[test]
+    fn stops_polling_on_disconnection_or_an_overdue_first_reply() {
+        let t = Instant::now();
+        let mut reads = [Ok(sample_at(t, 0, 100)), Err("disconnected".into())].into_iter();
+        assert_eq!(
+            bracket_tick(|| reads.next().unwrap()).unwrap_err(),
+            "disconnected"
+        );
+
+        let mut slow = sample_at(t, 0, 100);
+        slow.end = t + Duration::from_secs(1);
+        let mut only = Some(slow);
+        assert_eq!(
+            bracket_tick(|| Ok(only.take().unwrap())).unwrap_err(),
+            "clock stalled or slow USB response"
+        );
     }
 
     #[test]
@@ -351,21 +372,25 @@ mod tests {
         assert!(board.console_cmd("sleep now fade=0").0);
         board.advance(55_000, 20);
 
-        let mut last = Instant::now();
+        let tick = bulb_fw_core::STANDBY_POLL_INTERVAL_MS;
+        let mut last_tick = Instant::now();
         let mut scheduled = false;
-        let reads = ["hw sleep", "diag state", "diag state"];
-        for expected in reads.into_iter().chain(["hw sleep light 10"]).chain(reads) {
+        let mut serve = |expected: &str, cached: bool| {
             let mut line = String::new();
             console.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), expected);
-            let now = Instant::now();
-            let elapsed = now.duration_since(last);
+            let elapsed_ms = last_tick.elapsed().as_millis() as u64;
             if scheduled {
-                assert!(elapsed >= Duration::from_secs(10));
+                assert!(elapsed_ms >= 10_000);
             }
-            board.advance(elapsed.as_millis() as u64, 20);
+            // Only whole standby ticks update the cached clock. Keep sub-tick
+            // time so repeated 1 ms polls eventually see the same tick advance.
+            if !cached && elapsed_ms >= tick {
+                let step = elapsed_ms / tick * tick;
+                board.advance(step, tick);
+                last_tick += Duration::from_millis(step);
+            }
             scheduled = expected == "hw sleep light 10";
-            last = now;
             assert!(!board.is_light_sleeping());
             let (ok, response) = board.console_cmd(expected);
             assert!(ok, "{response}");
@@ -378,6 +403,18 @@ mod tests {
                 // An exclusive open succeeds only after the client has closed.
                 drop(open(&slave.name().unwrap(), baud).unwrap());
             }
+            response
+        };
+        for endpoint in 0..2 {
+            if endpoint == 1 {
+                serve("hw sleep light 10", false);
+            }
+            serve("hw sleep", false);
+            let mut clock = |cached| State::parse(&serve("diag state", cached)).unwrap().clock_ms;
+            let initial = clock(false);
+            // Guarantee one unchanged reply, then follow the actual poll cadence.
+            assert_eq!(clock(true), initial);
+            while clock(false) == initial {}
         }
         client.join().unwrap();
     }
