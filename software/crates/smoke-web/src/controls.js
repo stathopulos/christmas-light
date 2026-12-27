@@ -48,5 +48,10 @@ window.addEventListener("TrunkApplicationStarted", () => {
     const { r, g, b, w } = loop.stops[index].color;
     check(r === 255 && g === 128 && b === 0 && w === 12, "RGBW step did not survive recall");
   }
+  click("btn-settings");
+  const batteryTime = () => element("battery-time-label").textContent + ": " + element("battery-time").textContent;
+  check(/^Estimated runtime: ~\d/.test(batteryTime()), batteryTime());
+  click("sim-charge");
+  check(/^Time to full: ~.*\(1500 mA\)$/.test(batteryTime()), batteryTime());
   document.body.dataset.smoke = "passed";
 });

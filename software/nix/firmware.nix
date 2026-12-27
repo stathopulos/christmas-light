@@ -44,6 +44,18 @@ let
     dontFixup = true;
     strictDeps = true;
   };
+  # Cargo runs this in place of rustc. Cargo's hashes contain the host platform and the build
+  # directory, and they decide symbol names and the order of code in the image.
+  rustc = pkgs.writeShellScript "firmware-rustc" ''
+    set -o pipefail
+    if [[ $2 == -vV ]]; then
+      # Goes into file names, which rustc sorts crates by. Cargo leaves the host out for crates that
+      # run on the bulb, but not for the build scripts and macros they depend on.
+      "$@" | sed 's/^host: .*/host: x86_64-unknown-linux-gnu/'
+    else
+      exec "''${@/#metadata=*/metadata=$CARGO_PKG_NAME-$CARGO_PKG_VERSION}"
+    fi
+  '';
   image =
     qemu:
     pkgs.stdenv.mkDerivation (
@@ -53,12 +65,22 @@ let
         nativeBuildInputs = deviceArgs.nativeBuildInputs ++ [ pkgs.espflash ];
         # Keep debug info without retaining the compiler or source trees in the firmware closure.
         allowedReferences = [ ];
-        env.ESPFLASH_SKIP_UPDATE_CHECK = "true";
+        env = {
+          ESPFLASH_SKIP_UPDATE_CHECK = "true";
+          RUSTC_WRAPPER = rustc;
+          # Goes into the ELF. The default contains a path or URL from the machine that built the linker.
+          LLD_VERSION = "Linker: LLD from Rust ${toolchain.version}";
+        };
         buildPhase = ''
           export CARGO_TARGET_DIR="$NIX_BUILD_TOP/target"
           cd "$cargoRoot"
           cargo build --frozen --release ${pkgs.lib.optionalString qemu "--no-default-features --features qemu"} \
-            --config 'build.rustflags = ["--remap-path-prefix=${toolchain}=/rust"]'
+            --config "build.rustflags = [
+              '--remap-path-prefix=${toolchain}=/rust',
+              '--remap-path-prefix=$NIX_BUILD_TOP/source=/src',
+              '--remap-path-prefix=$NIX_BUILD_TOP/cargo-vendor-dir=/cargo',
+              '--remap-path-prefix=$NIX_BUILD_TOP/target=/target',
+            ]"
         '';
         installPhase = ''
           mkdir -p "$out"

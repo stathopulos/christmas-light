@@ -5,10 +5,12 @@
 //! IO4 RC-filtered battery ADC monitor, IO9 `SW1` debouncer/gestures, A/B CRC32 NOR flash store,
 //! BLE advertising/GATT snapshot manager, and USB Serial/JTAG board test/diagnostic console.
 
+use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::{
     apply_power_limit, decode_command, decode_state, encode_command, encode_frame, encode_state,
-    encode_telemetry, estimate_led_current_ma, BulbState, Command, DeviceTelemetry, PresetSlot,
-    ProtocolError, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN, PRESET_COUNT,
+    encode_telemetry, estimate_led_current_ma, BulbState, Command, DeviceTelemetry, LightMode,
+    PatternEngine, PresetSlot, ProtocolError, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN,
+    PRESET_COUNT,
 };
 
 use crate::adc::{
@@ -124,6 +126,18 @@ impl SelfCheckReport {
 /// 800,000 writes the two sectors last for.
 const BATTERY_SAVE_STEP_PCT: u8 = 10;
 
+/// Everything the mean LED current depends on: power, brightness, current limit and mode.
+type MeasuredMode = (bool, u8, u16, LightMode);
+
+fn measured_mode(state: &BulbState) -> MeasuredMode {
+    (
+        state.power,
+        state.brightness,
+        state.power_limit_ma,
+        state.mode,
+    )
+}
+
 /// Main firmware controller driving the Rev A ESP32-C3 Christmas Bulb.
 pub struct FirmwareApp<H: BoardHal> {
     pub(crate) hal: H,
@@ -138,8 +152,6 @@ pub struct FirmwareApp<H: BoardHal> {
     boot_count: u32,
     clean_prev_shutdown: bool,
     last_crash: Option<CrashRecord>,
-    crash_id: [u8; 8],
-    recovery: bool,
     last_tick_ms: u64,
     last_frame_tx_ms: Option<u64>,
     last_telemetry_ms: u64,
@@ -171,6 +183,10 @@ pub struct FirmwareApp<H: BoardHal> {
     force_frame_tx: bool,
     /// Battery level in the last flash record.
     saved_battery_pct: u8,
+    /// The charger had finished at the last sample, so that is already on its way to flash.
+    charge_finished: bool,
+    /// Light mode whose mean LED current the battery monitor has.
+    measured_mode: MeasuredMode,
     /// The time until the next step was spent in light sleep.
     light_slept: bool,
     pub(crate) update: Updater,
@@ -197,30 +213,28 @@ impl<H: BoardHal> FirmwareApp<H> {
 
         let mut storage = StorageManager::new();
         let mut flash_errors = 0u32;
-        let rtc = hal.crash_record();
-        let recovery = crash::needs_recovery(hal.reset_reason(), rtc.as_ref());
-        // Skip even decoding suspect settings. Leaving the store uninitialized
-        // disables dirty tracking and every save path until an explicit erase.
-        let persisted = if recovery {
-            None
-        } else {
-            match storage.load(hal.flash()) {
-                Ok(cfg) => cfg,
-                Err(_) => {
-                    flash_errors += 1;
-                    None
-                }
+        let persisted = match storage.load(hal.flash()) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                flash_errors += 1;
+                None
             }
         };
 
-        let history = crash::recover(&mut hal, rtc);
-        flash_errors += u32::from(history.error);
+        let (last_crash, copied) = crash::recover(&mut hal);
+        flash_errors += u32::from(copied.is_err());
+
         let mut bulb = VirtualBulb::default();
         let reset_reason = hal.reset_reason();
 
         let (boot_count, adc_gain_permille, clean_prev_shutdown, saved_gauge) =
             if let Some(cfg) = persisted {
                 bulb.state = cfg.state;
+                // Older firmware counted more current for the same light and allowed up to 720 mA.
+                bulb.state.power_limit_ma = bulb
+                    .state
+                    .power_limit_ma
+                    .clamp(MIN_POWER_LIMIT_MA, MAX_POWER_LIMIT_MA);
                 bulb.presets = cfg.presets;
                 (
                     cfg.boot_count.saturating_add(1),
@@ -245,10 +259,14 @@ impl<H: BoardHal> FirmwareApp<H> {
         if let Some(ret) = retained.filter(|ret| ret.battery.is_some()) {
             if let Some(gauge) = &ret.battery {
                 battery.restore_gauge(capacity_mah, gauge, Some(ret.sleep_duration_ms));
+                battery.resume_stop_timer(ret.stop_timer);
             }
         } else if let Some(gauge) = &saved_gauge {
             battery.restore_gauge(capacity_mah, gauge, None);
         }
+        let charge_finished = battery.gauge().charge_finished();
+        let measured_mode = measured_mode(&bulb.state);
+        battery.set_mode_led_ma(PatternEngine::average_led_current_ma(&bulb.state));
         let mut adc_errors = 0u32;
         let adc_sample = hal.read_vbatt_adc_mv();
         let usb = hal.is_usb_connected();
@@ -328,7 +346,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
 
         if let Some((clock, away_ms)) =
-            kept_clock.filter(|_| !recovery && reset_reason != ResetReason::DeepSleepWakeTimer)
+            kept_clock.filter(|_| reset_reason != ResetReason::DeepSleepWakeTimer)
         {
             clock_sub_minute_ms = clock.resume(&mut bulb, away_ms);
         }
@@ -355,9 +373,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             test_led_override: None,
             boot_count,
             clean_prev_shutdown,
-            last_crash: history.record,
-            crash_id: history.event_id,
-            recovery,
+            last_crash,
             last_tick_ms: now_ms,
             last_frame_tx_ms: None,
             last_telemetry_ms: now_ms,
@@ -381,6 +397,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             reboot_requested: false,
             force_frame_tx: true,
             saved_battery_pct,
+            charge_finished,
+            measured_mode,
             light_slept: false,
             update,
         };
@@ -429,13 +447,6 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// The last crash that nobody has cleared, even if the bulb lost power since.
     pub fn last_crash(&self) -> Option<&CrashRecord> {
         self.last_crash.as_ref()
-    }
-
-    pub fn diagnostics(&self) -> bulb_core::diagnostics::Diagnostics {
-        bulb_core::diagnostics::Diagnostics {
-            recovery: self.recovery,
-            crash: self.last_crash().map(|c| c.public_report(self.crash_id)),
-        }
     }
 
     pub fn clear_last_crash(&mut self) -> Result<(), FlashError> {
@@ -601,9 +612,12 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Return canonical live [`DeviceTelemetry`] with firmware version & Rev A hardware revision.
     pub fn telemetry(&self) -> DeviceTelemetry {
-        let mut t = self.bulb.telemetry();
+        let mut t = self.bulb.telemetry_without_battery_estimates();
         let battery = self.battery_reading();
         t.battery_pct = battery.battery_pct;
+        let gauge = self.battery.gauge();
+        t.charge_ma = gauge.reported_charge_ma();
+        t.full_in_mins = self.battery.full_in_mins();
         if !t.is_sleeping {
             t.estimated_runtime_mins = battery.runtime_mins;
         }
@@ -743,6 +757,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn sample_adc_now(&mut self, now_ms: u64) -> BatteryReading {
         let adc_sample = self.hal.read_vbatt_adc_mv();
         let usb = self.hal.is_usb_connected();
+        self.refresh_mode_load();
         match adc_sample {
             Ok(adc_mv) => {
                 let reading = self.battery.push_sample(
@@ -753,13 +768,18 @@ impl<H: BoardHal> FirmwareApp<H> {
                 );
                 self.bulb.set_battery_mv(reading.battery_mv);
                 self.bulb.set_charging(reading.charging_detected);
-                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT {
+                // A finished charge also tells the gauge what "full" is, which a reset must not undo.
+                let finished = self.battery.gauge().charge_finished();
+                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT
+                    || (finished && !self.charge_finished)
+                {
                     self.saved_battery_pct = reading.battery_pct;
                     // A save that is already pending includes the gauge. Don't postpone it.
                     if !self.storage.stats().dirty {
                         self.storage.mark_dirty(now_ms);
                     }
                 }
+                self.charge_finished = finished;
                 self.refresh_gatt_telemetry();
                 reading
             }
@@ -771,11 +791,19 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
     }
 
+    /// Tell the battery monitor what the light mode draws. This renders a whole animation, so do
+    /// it only for a mode that is new.
+    fn refresh_mode_load(&mut self) {
+        let mode = measured_mode(&self.bulb.state);
+        if self.measured_mode != mode {
+            self.measured_mode = mode;
+            self.battery
+                .set_mode_led_ma(PatternEngine::average_led_current_ma(&self.bulb.state));
+        }
+    }
+
     /// Flush the current configuration immediately to NOR flash.
     pub fn flush_storage_now(&mut self, clean_shutdown: bool) -> Result<u32, FlashError> {
-        if self.recovery {
-            return Err(FlashError::NotInitialized);
-        }
         let cfg = self.build_persisted_config(clean_shutdown);
         match self.storage.save(self.hal.flash(), &cfg) {
             Ok(seq) => Ok(seq),
@@ -813,7 +841,6 @@ impl<H: BoardHal> FirmwareApp<H> {
     pub fn erase_storage_all(&mut self) -> Result<(), FlashError> {
         match self.storage.erase_all(self.hal.flash()) {
             Ok(()) => {
-                self.recovery = false;
                 for slot in &mut self.bulb.presets {
                     if slot.mode == bulb_core::LightMode::Unknown {
                         *slot = bulb_core::PresetSlot::default();
@@ -1150,11 +1177,12 @@ impl<H: BoardHal> FirmwareApp<H> {
                 let retention = SleepRetention {
                     is_sleeping: true,
                     low_battery_cutoff,
-                    clock_synced: !self.recovery && self.bulb.clock_synced,
+                    clock_synced: self.bulb.clock_synced,
                     local_minute_of_day: self.bulb.local_minute_of_day,
                     sub_minute_ms: self.clock_sub_minute_ms,
                     sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
-                    battery: (!self.recovery).then(|| self.battery.gauge().checkpoint()),
+                    stop_timer: self.battery.gauge().stop_timer(),
+                    battery: Some(self.battery.gauge().checkpoint()),
                 };
                 self.hal.save_sleep_retention(Some(retention));
                 self.deep_sleep_test = None;
@@ -1376,9 +1404,6 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Save the clock for after a restart, if it is time to or the light was switched.
     fn note_clock(&mut self, now_ms: u64) {
-        if self.recovery {
-            return;
-        }
         let Some(ms_of_day) = self.clock_ms_of_day() else {
             return;
         };

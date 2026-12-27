@@ -58,8 +58,20 @@ proptest! {
     #[test]
     fn telemetry_and_frames_survive_the_wire(telemetry in telemetry(), frame in frame()) {
         let packet = bytes(|buf| encode_telemetry(&telemetry, buf));
-        prop_assert_eq!(packet.len(), 23);
+        prop_assert_eq!(packet.len(), TELEMETRY_LEN);
         prop_assert_eq!(decode_telemetry(&packet), Ok(telemetry));
+        for cut in 0..packet.len() {
+            // Firmware from before the charging fields stops after 23 bytes.
+            let old = DeviceTelemetry {
+                charge_ma: None,
+                full_in_mins: None,
+                ..telemetry
+            };
+            let expected = if cut == 23 { Ok(old) } else { Err(ProtocolError::UnexpectedEof) };
+            prop_assert_eq!(decode_telemetry(&packet[..cut]), expected);
+        }
+        let newer = [&packet[..], &[1, 2, 3]].concat();
+        prop_assert_eq!(decode_telemetry(&newer), Ok(telemetry));
 
         let packet = bytes(|buf| encode_frame(&frame, buf));
         prop_assert_eq!(packet.len(), 36);

@@ -104,11 +104,12 @@ in
       }
     );
     fw-test = firmware.runner;
+    firmware = firmware.production;
+    inherit flasher;
   }
   // lib.optionalAttrs canonical {
-    inherit flasher site;
+    inherit site;
     esp-qemu = firmware.qemu;
-    firmware = firmware.production;
     verify-firmware = firmware.verify;
   };
 
