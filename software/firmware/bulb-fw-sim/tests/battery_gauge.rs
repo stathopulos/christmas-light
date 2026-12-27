@@ -738,15 +738,50 @@ fn standby_step(board: &mut VirtualBoard) {
     board.advance(step, step);
 }
 
+fn full_dark_board(interval: Option<u16>, noise_mv: u16) -> VirtualBoard {
+    let mut board = lit_board(3800);
+    board.app.hal_mut().adc_noise_mv = noise_mv;
+    board.app.hal_mut().usb_vbus_present = true;
+    board.advance(5 * 3_600_000, 1000);
+    dark(&mut board, interval);
+    board.advance(700_000, 1000);
+    assert!(board.is_light_sleeping());
+    assert!(!board.app.hal().usb_host_attached);
+    assert!(board.app.fuel_gauge().charge_finished());
+    board
+}
+
+#[test]
+fn sparse_wakes_distinguish_unplugging_from_a_finished_wall_charger() {
+    // On this 170 mohm pack waking costs about 12 mV on battery. One sample
+    // can be noisier than that. Allow two dozen windows to accumulate evidence.
+    for interval in [300, 0] {
+        for attached in [false, true] {
+            let mut board = full_dark_board(Some(interval), 8);
+            board.app.hal_mut().usb_vbus_present = attached;
+            let mut wakes = 0;
+            let start = board.now_ms();
+            while board.now_ms() - start < 24 * 3_600_000 {
+                if board.is_light_sleeping() {
+                    wakes += 1;
+                }
+                standby_step(&mut board);
+                if attached || wakes > 24 {
+                    let t = board.app.telemetry();
+                    assert_eq!(t.charging, attached, "{interval}s, wake {wakes}");
+                    assert_eq!(t.full_in_mins, attached.then_some(0));
+                    assert_eq!(t.charge_ma, attached.then_some(0));
+                }
+            }
+            assert!(wakes > 24);
+        }
+    }
+}
+
 #[test]
 fn unplugging_a_full_dark_bulb_eventually_clears_usb() {
     for interval in [Some(300), Some(0), None] {
-        let mut board = lit_board(3800);
-        board.app.hal_mut().usb_vbus_present = true;
-        board.advance(5 * 3_600_000, 1000);
-        dark(&mut board, interval);
-        board.advance(700_000, 1000);
-        assert!(board.is_light_sleeping());
+        let mut board = full_dark_board(interval, 0);
         let full = board.app.telemetry();
         assert_eq!((full.battery_pct, full.full_in_mins), (100, Some(0)));
         assert_eq!(full.estimated_runtime_mins == u16::MAX, interval.is_some());

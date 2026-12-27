@@ -580,7 +580,18 @@ impl FuelGauge {
                 (explains && new.1 > best.1).then_some(new)
             };
             if supply != self.leader {
-                best = better(switched, -SWITCH_COST, &best).unwrap_or(best);
+                // A full bulb could have been unplugged at any point in sleep.
+                // For a rare event, the odds grow with the number of missed sample
+                // periods. Apply that prior only to a new transition, never to an
+                // existing battery history or to the voltage evidence itself.
+                let mut score = -SWITCH_COST;
+                if supply == BATTERY && self.charge_finished() && sample.elapsed_s > SAMPLE_S {
+                    let gap = sample
+                        .elapsed_s
+                        .min(crate::MAX_WAKE_INTERVAL_MS as f32 / 1000.0);
+                    score += ln(gap / SAMPLE_S);
+                }
+                best = better(switched, score, &best).unwrap_or(best);
             } else if supply == BATTERY {
                 // The rest voltage stays the same, so the charge did not change either. This cannot be
                 // better, and need not be tried, unless the sample fits badly.
