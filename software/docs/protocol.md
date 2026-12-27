@@ -167,7 +167,8 @@ With no record the last two are null and `new` is false. Without `--since`, any 
 
 The Update characteristic takes a new firmware image from the bulb's owner. Its handle stays the same when new characteristics are appended. The messages are in
 [`bulb_core::update`](../crates/bulb-core/src/update.rs), and
-[`bulb_client::update`](../crates/bulb-client/src/update.rs) sends them.
+[`bulb-update`](../crates/bulb-update/src/lib.rs) sends them.
+See the [integration notes](update-sender.md) for local key import, transport adapters and trial confirmation.
 
 | Write | Message | Body after `[ver=1:u8][op:u8]` |
 | :---: | --- | --- |

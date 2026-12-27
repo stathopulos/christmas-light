@@ -8,6 +8,7 @@ on:
     paths:
       - 'software/crates/bulb-core/src/**'
       - 'software/crates/bulb-client/src/**'
+      - 'software/crates/bulb-update/src/**'
       - 'software/firmware/bulb-fw-core/src/**'
       - '.github/workflows/mutants.yml'
 
@@ -34,6 +35,7 @@ jobs:
             pathspecs: |-
               crates/bulb-core/src/*.rs
               crates/bulb-client/src/*.rs
+              crates/bulb-update/src/*.rs
               :!crates/bulb-client/src/ble.rs
           - name: Changed lines in the firmware
             workspace: software/firmware
