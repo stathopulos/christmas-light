@@ -305,6 +305,7 @@ dependencies = [
 name = "bulb-fw-core"
 version = "0.1.0"
 dependencies = [
+ "bt-hci",
  "bt-hci-transport",
  "bulb-core",
  "ed25519-dalek",
