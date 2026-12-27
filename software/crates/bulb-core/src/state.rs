@@ -574,6 +574,12 @@ pub struct DeviceTelemetry {
     pub charging: bool,
     pub estimated_ma: u16,
     pub estimated_runtime_mins: u16,
+    /// Runtime after disconnecting in standby. Only then does u16::MAX mean at least 45 days.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "core::ops::Not::not")
+    )]
+    pub standby_runtime: bool,
     pub uptime_secs: u32,
     pub sleep_remaining_secs: u32,
     pub is_sleeping: bool,
@@ -597,6 +603,7 @@ impl Default for DeviceTelemetry {
             charging: false,
             estimated_ma: 165,
             estimated_runtime_mins: 1650,
+            standby_runtime: false,
             uptime_secs: 0,
             sleep_remaining_secs: 0,
             is_sleeping: false,

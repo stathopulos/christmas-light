@@ -912,6 +912,11 @@ public final class BulbViewModel: ObservableObject {
         pendingWrites.removeAll()
     }
 
+    func prepareForFirmwareUpdate() {
+        cancelPendingWrites()
+        showPendingEdits()
+    }
+
     public func selectSimDevice(_ id: String) {
         switchToSimDevice(id, cancelPendingConnection: true)
     }
@@ -1038,7 +1043,7 @@ public final class BulbViewModel: ObservableObject {
     // selected bulb so the user can reopen exactly that session without another scan.
     var canReconnectBluetooth: Bool {
         activeTransportKind == .ble && bleStatus == .disconnected && !isConnectingRemote
-            && bleDevices.contains { $0.id == activeDeviceId }
+            && (bleDevices.contains { $0.id == activeDeviceId } || UUID(uuidString: activeDeviceId) != nil)
     }
 
     func reconnectBluetooth() {

@@ -12,6 +12,7 @@ mod production_boot;
 mod qemu_suite;
 mod reboot_suite;
 mod report;
+mod sleep_drift;
 mod update_suite;
 mod usb_suite;
 mod verify;
@@ -140,6 +141,16 @@ enum Commands {
         /// Cut the power at more moments than `verify` does.
         #[arg(long)]
         every_cut: bool,
+    },
+
+    /// Estimate clock drift on an already sleeping, clock-synced Rev A bulb over USB.
+    SleepDrift {
+        /// Stable serial path that will reappear after light sleep.
+        #[arg(long)]
+        port: String,
+        /// Time to ignore USB, in seconds (10 seconds to 12 hours).
+        #[arg(long, default_value_t = 10800, value_parser = clap::value_parser!(u64).range(10..=43200))]
+        seconds: u64,
     },
 
     /// Run live USB Serial/JTAG tests against a physical Rev A board.
@@ -367,6 +378,10 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::SimServer { host, port } => {
             bulb_fw_sim::run_firmware_sim_server(&host, port).await?;
+            Ok(true)
+        }
+        Commands::SleepDrift { port, seconds } => {
+            sleep_drift::run(&port, seconds)?;
             Ok(true)
         }
         Commands::Ports => {

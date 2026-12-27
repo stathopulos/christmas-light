@@ -268,7 +268,7 @@ pub fn presets() -> impl Strategy<Value = [PresetSlot; PRESET_COUNT]> {
 pub fn telemetry() -> impl Strategy<Value = DeviceTelemetry> {
     (
         any::<(u16, u8, u16, u16, u32, u32, u16)>(),
-        any::<[bool; 3]>(),
+        any::<[bool; 4]>(),
         any::<[u8; 4]>(),
         // The largest value means "unknown" on the wire.
         uniform2(option::of(0..u16::MAX)),
@@ -284,6 +284,7 @@ pub fn telemetry() -> impl Strategy<Value = DeviceTelemetry> {
             charging: flags[0],
             is_sleeping: flags[1],
             clock_synced: flags[2],
+            standby_runtime: flags[3],
             fw_major: versions[0],
             fw_minor: versions[1],
             fw_patch: versions[2],

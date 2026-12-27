@@ -202,6 +202,17 @@ char *bulb_sim_snapshot_json(const BulbSim *sim, uint64_t now_ms);
  * Free with `bulb_string_free`. */
 char *bulb_sim_exec_text_cmd(BulbSim *sim, const char *line);
 
+/* Exclusive, sequential use. Inputs borrowed only during the call. Start on a worker.
+ * Step once with success and no bytes, then once per completed action (reads supply
+ * status bytes; reconnect may pass a 4-byte little-endian write limit). Free JSON
+ * with bulb_string_free. Drop on cancellation or completion. */
+typedef struct BulbUpdate BulbUpdate;
+BulbUpdate *bulb_update_start(const uint8_t *image, size_t image_len,
+    const uint8_t *key, size_t key_len, const uint8_t *password, size_t password_len,
+    size_t write_limit);
+char *bulb_update_step(BulbUpdate *session, bool success, const uint8_t *data, size_t len);
+void bulb_update_free(BulbUpdate *session);
+
 #ifdef __cplusplus
 }
 #endif

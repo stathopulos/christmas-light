@@ -90,10 +90,20 @@ pub async fn send(
     sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
     progress: impl FnMut(usize),
 ) -> Result<(), BulbError> {
-    bulb_update::send(
+    send_with_status(transport, image, |_, bytes| sign(bytes), progress).await
+}
+
+/// Like [`send`], with the challenge status available for review before signing.
+pub async fn send_with_status(
+    transport: &dyn UpdateTransport,
+    image: &FirmwareImage,
+    sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
+    progress: impl FnMut(usize),
+) -> Result<(), BulbError> {
+    bulb_update::send_with_status(
         &Native(transport),
         &image.0,
-        |bytes| sign(bytes).map_err(wrap),
+        |status, bytes| sign(status, bytes).map_err(wrap),
         progress,
     )
     .await

@@ -384,9 +384,12 @@ version = "0.1.0"
 dependencies = [
  "bulb-core",
  "bulb-testkit",
+ "bulb-update",
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
+ "ssh-key",
 ]
 
 [[package]]

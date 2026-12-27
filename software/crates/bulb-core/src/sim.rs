@@ -310,6 +310,7 @@ impl VirtualBulb {
             charging: self.charging,
             estimated_ma,
             estimated_runtime_mins: u16::MAX,
+            standby_runtime: false,
             uptime_secs: (self.uptime_ms / 1000) as u32,
             sleep_remaining_secs: sleep_rem_ms.div_ceil(1000) as u32,
             is_sleeping: self.is_sleeping,

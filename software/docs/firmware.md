@@ -44,9 +44,11 @@ Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops 
 - **What it tracks:** charge, slow voltage settling, resistance of the pack, contacts and wiring, charge current, and how fast the pack really empties. The last one covers both a wrong capacity setting and errors in the load model.
 - **Load:** the LEDs draw 8 mA per color channel and 16.5 mA per white channel at full level, so 367 mA from 5 V with everything on. The controller draws 70 mA. A Rev A board agrees with these numbers within about 5%.
 - **Pack setup:** any 1S lithium-ion pack works. Setting the rated capacity (`batterycap <mAh>`) gives it a better start, and it learns the rest within a few hours of use. Cell type is not a setting because the common 3.7 V chemistries are close enough. `VSET` is open on Rev A, so the charger is wrong for LiFePO4 cells.
-- **USB power:** Rev A cannot read the charger. The gauge compares "on battery" with "on USB power" and reports whichever explains the voltage better. An attached computer settles the question. Unplugging a bulb with dark or steady LEDs can go unnoticed, especially near full, so it may show as charging for a few hours or until a pattern runs. A full bulb that stays plugged in with dark or steady LEDs can also show as on battery.
+- **USB power:** Rev A cannot read the charger. The gauge compares "on battery" with "on USB power" and reports whichever explains the voltage better. An attached computer settles the question. Unplugging a bulb with dark or steady LEDs can go unnoticed, especially near full, so it may show as charging for a few hours or until a pattern runs. A full bulb that stays plugged in with dark or steady LEDs can also show as on battery. On the virtual board with a quiet ADC, unplugging a full pack during light sleep gave the first hourly battery reading at hour 2 with five-minute wakes and hour 3 with Bluetooth wake disabled. Until then the gauge still reported full with zero charge current. These times depend on the pack, voltage resolution and sampling.
 - **0% and 100%:** 0% is the low-battery cutoff (`sleep lowbatt`). 100% is where the charger stops, about 4.1 V.
 - **Runtime:** it is for the light mode as a whole, averaged over its animation, so it changes with the mode and not with every pulse or during a sleep fade.
+- **Standby after disconnect** assumes the bulb stays dark without further use or scheduled changes. Switched off, it stays awake for five minutes and then alternates 30 seconds asleep with five seconds awake. Sleep mode starts with five seconds awake and uses the configured interval between windows, up to ten minutes even with BLE wake disabled. The gauge uses the active load for voltage sag at cutoff and the cycle average for slow polarization and discharge. The current readout still describes the current frame.
+- **Standby accuracy** depends on the estimated 70 mA active draw from the discharge recording and an assumed 250 µA in light sleep. That gives about 10.2 mA over the regular off cycle, 1.39 mA with five-minute sleep intervals and 0.83 mA with ten-minute intervals. In the [virtual board tests](../firmware/bulb-fw-sim/tests/battery_gauge.rs) with a 500 mAh pack, predicted times ran about 11–12% long. Real standby current still needs a meter. Self-discharge and future use are outside the model. Standby estimates saturate at `runtime_min=65535` (“45+ days”).
 - **Time to full:** the charge current stays level until the cells reach the charge voltage, then falls. The gauge works out how far along that is from the voltage and the current it infers, not from the level. It is a rough number: in simulation it is typically 20 to 40% off, and one reading in ten is twice as long as it should be, mostly near the end. It can be off by 2x if `batterycap` is wrong and the gauge does not know the pack yet. Current and time stay unknown while the estimated current is below termination or its standard deviation exceeds either 350 mA or 35% of the estimate. Starting on USB without a previous battery reading also requires a 30 mV rise in filtered voltage. A full pack at startup can therefore show USB power with no time estimate. A confirmed stop reports zero current and zero minutes.
 - **Memory:** the estimate survives deep sleep in RTC RAM. The first low-current sample starts a timer. After 60 seconds of low current the gauge records full and allows the voltage to settle for the remainder of the first hour. Timed wakes retain this progress. Flash gets a copy with every settings save, when the level has moved 10 points, and when charging finishes. After a power loss the first sample decides whether the copy still fits. If not, the gauge reads the level from the voltage, as swapped cells need. A higher voltage can also mean a charger, so it weighs both. Fuller cells can pass for charging for a few minutes, or longer if the copy was saved on the charger and the LEDs are dark or steady. New cells that start out on a charger can show as on battery, with too high a level, until they are nearly full.
 - **Battery contacts:** the resistance can jump when a contact in the holder moves. The gauge expects that when the bulb is plugged in, and recognizes it on battery once two samples in a row agree. After such a jump, the charge current is uncertain, and the level can lag by 10 to 15 points during the next charge.
@@ -178,7 +180,9 @@ had the bulb before can't change its firmware any more. A damaged claim counts a
 
 **Older firmware and replays.** Each signature covers a random number that the bulb makes for that
 update, so somebody who records an update can't send it again later. The owner can go back to an
-older version on purpose with `--allow-older`.
+older version on purpose with `--allow-older`. Before sending, `bulb update` shows both versions,
+for example `Updating firmware from 0.1.0 to 0.1.1.` It reports success only after confirmation.
+You can reinstall the same version.
 
 **If the new firmware is broken.** The image goes to the app slot that isn't running. Its first 256
 bytes are written last, after the signature and SHA-256 were checked, so the bootloader never sees
@@ -290,10 +294,41 @@ A plain `cargo build` does none of this, so its images differ between computers.
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible
 output. The commit is not in the image either, because then every commit would
-change it. A [list](#find-the-commit-behind-a-build) links the two. When
-releasing a new version, update `firmware/Cargo.toml`,
-`firmware/bulb-fw-esp32c3/Cargo.toml` and both lockfiles together. The device
-rejects a version that disagrees with BLE and serial telemetry.
+change it. A [list](#find-the-commit-behind-a-build) links the two.
+
+## When to raise the firmware version
+
+If a pull request changes any byte of the production `app.bin` or `merged.bin`,
+raise the version in that pull request. This includes bootloader, partition,
+dependency and toolchain changes that affect the installed bytes. Leave it
+alone for identical images, even if the commit, reports or debug files differ.
+
+Use the next patch number for fixes, minor for new features and major for
+incompatible changes. Use three decimal numbers from 0 to 255 without suffixes
+because the bulb reports three bytes. Edit `workspace.package.version` in
+`firmware/Cargo.toml` and `package.version` in `firmware/bulb-fw-esp32c3/Cargo.toml`.
+The device build checks that the image version matches BLE and serial telemetry.
+From `software/`, refresh and commit both firmware lockfiles alongside the
+manifests. The top-level workspace has its own version.
+
+```sh
+(cd firmware && cargo metadata --format-version 1 > /dev/null)
+(cd firmware/bulb-fw-esp32c3 && cargo metadata --format-version 1 > /dev/null)
+```
+
+Firmware CI builds the proposed merge and its exact `main` parent separately
+with each checkout's locked Nix inputs. It reads the version from each app
+image. If another change lands first, update the branch before merging.
+Rerunning an old check still compares the same two commits. Requiring branches
+to be up to date in the `main` rules can enforce this step.
+
+On pushes to `main`, CI compares against the previous tip before listing a
+build for the installer. To compare two production output directories locally,
+run this from `software/`.
+
+```sh
+python3 ../.github/scripts/firmware_version.py /path/to/main/result ./result
+```
 
 ## Running Automated Tests (No Hardware Needed)
 

@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "bulb-fw-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bt-hci",
  "bt-hci-transport",
@@ -323,14 +323,14 @@ dependencies = [
 
 [[package]]
 name = "bulb-fw-pcb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bulb-core",
 ]
 
 [[package]]
 name = "bulb-fw-sim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "bulb-fw-test"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "addr2line",
  "async-trait",
