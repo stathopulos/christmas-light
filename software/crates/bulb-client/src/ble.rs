@@ -22,7 +22,7 @@ use crate::update::UpdateTransport;
 
 const BLE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const BLE_SETTLE_WINDOW: Duration = Duration::from_millis(400);
-/// Bluetooth itself gives up on a connection when a reply takes this long.
+/// Per-operation budget after connection setup.
 const BLE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 type BleRank = (bool, u8, i16);
@@ -302,6 +302,7 @@ pub async fn connect_ble(
     };
 
     Ok(BtleplugTransport {
+        replies: GattReplies::default(),
         peripheral,
         owns_connection,
         info: Mutex::new(info),
@@ -321,8 +322,66 @@ async fn disconnect_peripheral(peripheral: &Peripheral) -> Result<(), BulbError>
         .map_err(|e| BulbError::Ble(format!("BLE disconnect failed: {e}")))
 }
 
+enum GattOperation {
+    Read(&'static str),
+    CommandWrite(usize),
+    UpdateWrite,
+}
+
+impl GattOperation {
+    fn timeout_error(&self) -> BulbError {
+        let message = match self {
+            Self::Read(name) => format!("{name} read timed out. Reconnect to the bulb"),
+            Self::CommandWrite(_) => "GATT command write timed out. The bulb may have applied \
+                the command. Reconnect and check its state before retrying"
+                .into(),
+            Self::UpdateWrite => {
+                "GATT update write timed out. Reconnect to check the update status".into()
+            }
+        };
+        BulbError::Ble(message)
+    }
+}
+
+// CoreBluetooth in btleplug 0.11 queues callbacks per characteristic. Dropping
+// a future doesn't remove its slot, so a later request could lose its reply.
+// Serialize requests and leave the transport blocked on timeout or cancellation.
+#[derive(Default)]
+struct GattReplies {
+    blocked: tokio::sync::Mutex<bool>,
+}
+
+impl GattReplies {
+    async fn wait<T>(
+        &self,
+        operation: GattOperation,
+        request: impl std::future::Future<Output = btleplug::Result<T>>,
+    ) -> Result<T, BulbError> {
+        let mut blocked = self.blocked.lock().await;
+        if *blocked {
+            return Err(BulbError::Ble(
+                "previous GATT operation did not complete. Reconnect to the bulb".into(),
+            ));
+        }
+        *blocked = true;
+        let result = tokio::time::timeout(BLE_REPLY_TIMEOUT, request)
+            .await
+            .map_err(|_| operation.timeout_error())?;
+        *blocked = false;
+        result.map_err(|e| match operation {
+            GattOperation::Read(name) => BulbError::Ble(format!("{name} read failed: {e}")),
+            GattOperation::CommandWrite(len) => command_write_error(len, e),
+            GattOperation::UpdateWrite => BulbError::Ble(format!("GATT update write failed: {e}")),
+        })
+    }
+}
+
 /// BLE GATT transport backed by `btleplug`.
+///
+/// After a GATT timeout or cancellation in flight, disconnect and create a new
+/// transport. An unacknowledged command may already have taken effect.
 pub struct BtleplugTransport {
+    replies: GattReplies,
     peripheral: Peripheral,
     owns_connection: bool,
     info: Mutex<BulbDeviceInfo>,
@@ -354,10 +413,13 @@ impl BtleplugTransport {
         else {
             return Ok(None);
         };
-        let bytes = tokio::time::timeout(BLE_REPLY_TIMEOUT, self.peripheral.read(&ch))
-            .await
-            .map_err(|_| BulbError::Ble("diagnostics read timed out".into()))?
-            .map_err(|e| BulbError::Ble(format!("diagnostics read failed: {e}")))?;
+        let bytes = self
+            .replies
+            .wait(
+                GattOperation::Read("diagnostics"),
+                self.peripheral.read(&ch),
+            )
+            .await?;
         Diagnostics::decode(&bytes)
             .map(Some)
             .ok_or_else(|| BulbError::Ble("invalid or unsupported diagnostics".into()))
@@ -384,35 +446,29 @@ impl UpdateTransport for BtleplugTransport {
         let write = self
             .peripheral
             .write(self.update_char()?, message, WriteType::WithResponse);
-        tokio::time::timeout(BLE_REPLY_TIMEOUT, write)
-            .await
-            .map_err(|_| BulbError::Ble("the bulb stopped answering during the update".into()))?
-            .map_err(|e| BulbError::Ble(format!("GATT update write failed: {e}")))
+        self.replies.wait(GattOperation::UpdateWrite, write).await
     }
 
     async fn read_update(&self) -> Result<Vec<u8>, BulbError> {
         let read = self.peripheral.read(self.update_char()?);
-        tokio::time::timeout(BLE_REPLY_TIMEOUT, read)
+        self.replies
+            .wait(GattOperation::Read("GATT update"), read)
             .await
-            .map_err(|_| BulbError::Ble("the bulb didn't report its update status".into()))?
-            .map_err(|e| BulbError::Ble(format!("GATT update read failed: {e}")))
     }
 }
 
 // A backend may report the default MTU even when longer writes work. Always
 // try the whole command first. The bulb doesn't support queued writes.
-fn command_write_result(len: usize, result: btleplug::Result<()>) -> Result<(), BulbError> {
-    result.map_err(|e| {
-        if len > 20 {
-            BulbError::Ble(format!(
-                "GATT command write failed: {e}. This {len}-byte command needs an ATT MTU of at least {}. \
-                 The default MTU allows only 20 bytes. Try a shorter command or reconnect with a larger MTU.",
-                len + 3
-            ))
-        } else {
-            BulbError::Ble(format!("GATT command write failed: {e}"))
-        }
-    })
+fn command_write_error(len: usize, e: btleplug::Error) -> BulbError {
+    if len > 20 {
+        BulbError::Ble(format!(
+            "GATT command write failed: {e}. This {len}-byte command needs an ATT MTU of at least {}. \
+             The default MTU allows only 20 bytes. Try a shorter command or reconnect with a larger MTU.",
+            len + 3
+        ))
+    } else {
+        BulbError::Ble(format!("GATT command write failed: {e}"))
+    }
 }
 
 #[async_trait]
@@ -430,19 +486,22 @@ impl BulbTransport for BtleplugTransport {
         } else {
             WriteType::WithoutResponse
         };
-        let result = self
-            .peripheral
-            .write(&self.cmd_char, payload, write_type)
-            .await;
-        command_write_result(payload.len(), result)
+        self.replies
+            .wait(
+                GattOperation::CommandWrite(payload.len()),
+                self.peripheral.write(&self.cmd_char, payload, write_type),
+            )
+            .await
     }
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
         let bytes = self
-            .peripheral
-            .read(&self.state_char)
-            .await
-            .map_err(|e| BulbError::Ble(format!("GATT state read failed: {e}")))?;
+            .replies
+            .wait(
+                GattOperation::Read("GATT state"),
+                self.peripheral.read(&self.state_char),
+            )
+            .await?;
         if let Ok(state) = decode_state(&bytes) {
             if let Ok(mut info) = self.info.lock() {
                 info.name = state.name.to_string();
@@ -452,10 +511,12 @@ impl BulbTransport for BtleplugTransport {
     }
 
     async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
-        self.peripheral
-            .read(&self.telemetry_char)
+        self.replies
+            .wait(
+                GattOperation::Read("GATT telemetry"),
+                self.peripheral.read(&self.telemetry_char),
+            )
             .await
-            .map_err(|e| BulbError::Ble(format!("GATT telemetry read failed: {e}")))
     }
 
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
@@ -464,10 +525,9 @@ impl BulbTransport for BtleplugTransport {
                 "device does not expose frame characteristic {CHAR_FRAME_UUID}"
             ))
         })?;
-        self.peripheral
-            .read(ch)
+        self.replies
+            .wait(GattOperation::Read("GATT frame"), self.peripheral.read(ch))
             .await
-            .map_err(|e| BulbError::Ble(format!("GATT frame read failed: {e}")))
     }
 
     async fn disconnect(&self) -> Result<(), BulbError> {
@@ -480,17 +540,93 @@ impl BulbTransport for BtleplugTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_write_result, rank_ble_candidate};
+    use super::{rank_ble_candidate, GattOperation, GattReplies, BLE_REPLY_TIMEOUT};
+    use std::future::pending;
 
-    #[test]
-    fn only_failed_long_commands_get_an_mtu_hint() {
-        assert!(command_write_result(21, Ok(())).is_ok());
-        let failed = || Err(btleplug::Error::RuntimeError("write rejected".into()));
-        let short = command_write_result(20, failed()).unwrap_err().to_string();
+    #[tokio::test(start_paused = true)]
+    async fn read_replies_are_bounded_and_identify_the_characteristic() {
+        for name in ["GATT state", "GATT telemetry", "GATT frame"] {
+            let replies = GattReplies::default();
+            let bytes = replies
+                .wait(GattOperation::Read(name), async { Ok(vec![42]) })
+                .await
+                .unwrap();
+            assert_eq!(bytes, [42]);
+            let start = tokio::time::Instant::now();
+            let error = replies
+                .wait::<Vec<u8>>(GattOperation::Read(name), pending())
+                .await
+                .unwrap_err();
+            assert_eq!(start.elapsed(), BLE_REPLY_TIMEOUT);
+            assert!(error
+                .to_string()
+                .contains(&format!("{name} read timed out")));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_write_is_uncertain_and_blocks_queued_requests() {
+        let replies = GattReplies::default();
+        let mut attempts = 0;
+        let write = replies.wait::<()>(GattOperation::CommandWrite(21), async {
+            attempts += 1;
+            pending().await
+        });
+        let read = replies.wait::<()>(GattOperation::Read("GATT state"), async {
+            panic!("queued request reached the backend")
+        });
+        let (write, read) = tokio::join!(biased; write, read);
+        assert_eq!(attempts, 1);
+        let error = write.unwrap_err().to_string();
+        assert!(error.contains("command write timed out"));
+        assert!(error.contains("may have applied"));
+        assert!(error.contains("check its state"));
+        assert!(!error.contains("MTU"));
+        assert!(read.unwrap_err().to_string().contains("Reconnect"));
+        replies
+            .wait::<()>(GattOperation::CommandWrite(21), async {
+                panic!("retried on a blocked transport")
+            })
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_in_flight_read_also_requires_reconnection() {
+        use futures::FutureExt;
+
+        let replies = GattReplies::default();
+        let read = replies.wait::<Vec<u8>>(GattOperation::Read("GATT frame"), pending());
+        assert!(read.now_or_never().is_none());
+        let error = replies
+            .wait(GattOperation::UpdateWrite, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Reconnect"));
+    }
+
+    #[tokio::test]
+    async fn only_failed_long_commands_get_an_mtu_hint() {
+        let replies = GattReplies::default();
+        replies
+            .wait(GattOperation::CommandWrite(21), async { Ok(()) })
+            .await
+            .unwrap();
+        let failed =
+            || async { Err::<(), _>(btleplug::Error::RuntimeError("write rejected".into())) };
+        let short = replies
+            .wait(GattOperation::CommandWrite(20), failed())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(short.contains("write rejected"));
         assert!(!short.contains("MTU"));
 
-        let long = command_write_result(21, failed()).unwrap_err().to_string();
+        let long = replies
+            .wait(GattOperation::CommandWrite(21), failed())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(long.contains("write rejected"));
         assert!(long.contains("21-byte"));
         assert!(long.contains("MTU of at least 24"));
