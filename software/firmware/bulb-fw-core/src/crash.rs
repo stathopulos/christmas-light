@@ -6,8 +6,9 @@
 
 use core::fmt::{self, Write};
 
-use crate::hal::{BoardHal, FlashError, NorFlash};
+use crate::hal::{BoardHal, FlashError, NorFlash, ResetReason};
 use crate::storage::{crc32, MIN_STORAGE_BYTES};
+use bulb_core::diagnostics::CrashReport;
 
 /// Printed at the start that follows a crash, before the record.
 pub const RESTART_NOTICE: &str = "[christmas-bulb] restarted after a crash:";
@@ -311,45 +312,121 @@ impl PressWatch {
     }
 }
 
-/// Find the last crash, and copy it to flash if it is new. A flash error does not hide a record
-/// that is still in RTC memory.
-///
-/// Flash keeps it when the batteries are removed or the reset button is pressed, which people try
-/// first when a bulb misbehaves.
-pub(crate) fn recover<H: BoardHal>(hal: &mut H) -> (Option<CrashRecord>, Result<(), FlashError>) {
-    let saved = load(hal.flash());
-    match (hal.crash_record(), saved) {
-        (Some(new), saved) if saved != Ok(Some(new)) => (Some(new), save(hal.flash(), &new)),
-        (Some(new), _) => (Some(new), Ok(())),
-        (None, Ok(saved)) => (saved, Ok(())),
-        (None, Err(err)) => (None, Err(err)),
+impl CrashRecord {
+    pub(crate) fn public_report(&self, event_id: [u8; 8]) -> CrashReport {
+        let mut frames = [0; MAX_CRASH_FRAMES];
+        for (dst, &pc) in frames.iter_mut().zip(self.frames()) {
+            // Corrupted frame chains can point into data. Only expose plausible
+            // instruction addresses, preserving the position of interrupted PC and ra.
+            if matches!(pc, 0x4000_0000..0x4006_0000 | 0x4037_0000..0x403e_0000 | 0x4200_0000..0x4280_0000)
+            {
+                *dst = pc;
+            }
+        }
+        CrashReport {
+            kind: self.kind as u8,
+            in_a_row: self.in_a_row,
+            uptime_ms: self.uptime_ms,
+            build_id: self.build_id,
+            frames,
+            count: self.frame_count,
+            event_id,
+        }
+    }
+}
+
+pub(crate) struct History {
+    pub record: Option<CrashRecord>,
+    pub event_id: [u8; 8],
+    pub error: bool,
+}
+
+/// Only the record responsible for this reset can trigger recovery. Old records
+/// in flash or retained across a deliberate restart are for display only.
+pub(crate) fn needs_recovery(reason: ResetReason, rtc: Option<&CrashRecord>) -> bool {
+    matches!(reason, ResetReason::Crash | ResetReason::Watchdog)
+        && rtc.is_some_and(|record| record.in_a_row > QUICK_RESTARTS)
+}
+
+/// Keep the latest crash in flash even after the batteries are removed.
+pub(crate) fn recover<H: BoardHal>(hal: &mut H, rtc: Option<CrashRecord>) -> History {
+    let mut event_id = [0; 8];
+    let saved = load(hal.flash(), &mut event_id);
+    let Some(record) = rtc else {
+        return History {
+            record: saved.unwrap_or_default(),
+            event_id,
+            error: saved.is_err(),
+        };
+    };
+    let fresh = matches!(
+        hal.reset_reason(),
+        ResetReason::Crash | ResetReason::Watchdog
+    );
+    let mut error = false;
+    if fresh || saved != Ok(Some(record)) {
+        // Even identical crashes on different boots must be distinguishable.
+        event_id = [0; 8];
+        if let Some(source) = hal.update_hal() {
+            source.fill_random(&mut event_id);
+        }
+        error = save(hal.flash(), &record, event_id).is_err();
+    }
+    History {
+        record: Some(record),
+        event_id,
+        error,
     }
 }
 
 /// Forget the crash everywhere.
 pub(crate) fn clear<H: BoardHal>(hal: &mut H) -> Result<(), FlashError> {
     hal.clear_crash_record();
-    match load(hal.flash()) {
+    match load(hal.flash(), &mut [0; 8]) {
         Ok(None) => Ok(()),
         _ => hal.flash().erase_sector(FLASH_SECTOR),
     }
 }
 
-fn load<F: NorFlash>(flash: &mut F) -> Result<Option<CrashRecord>, FlashError> {
+fn load<F: NorFlash>(
+    flash: &mut F,
+    event_id: &mut [u8; 8],
+) -> Result<Option<CrashRecord>, FlashError> {
     if flash.capacity() < (FLASH_SECTOR + 1) * F::SECTOR_SIZE {
         return Ok(None);
     }
     let mut raw = [0; CRASH_RECORD_BYTES];
     flash.read(FLASH_SECTOR * F::SECTOR_SIZE, &mut raw)?;
-    Ok(CrashRecord::decode(&raw))
+    let record = CrashRecord::decode(&raw);
+    if record.is_some() {
+        // Optional trailer. Older firmware leaves the rest of this sector erased.
+        let mut trailer = [0; 12];
+        flash.read(
+            FLASH_SECTOR * F::SECTOR_SIZE + CRASH_RECORD_BYTES,
+            &mut trailer,
+        )?;
+        if crc32(&trailer[..8]).to_le_bytes() == trailer[8..] {
+            event_id.copy_from_slice(&trailer[..8]);
+        }
+    }
+    Ok(record)
 }
 
-fn save<F: NorFlash>(flash: &mut F, record: &CrashRecord) -> Result<(), FlashError> {
+fn save<F: NorFlash>(
+    flash: &mut F,
+    record: &CrashRecord,
+    event_id: [u8; 8],
+) -> Result<(), FlashError> {
     if flash.capacity() < (FLASH_SECTOR + 1) * F::SECTOR_SIZE {
         return Ok(());
     }
     flash.erase_sector(FLASH_SECTOR)?;
-    flash.write(FLASH_SECTOR * F::SECTOR_SIZE, &record.encode())
+    let offset = FLASH_SECTOR * F::SECTOR_SIZE;
+    flash.write(offset, &record.encode())?;
+    let mut trailer = [0; 12];
+    trailer[..8].copy_from_slice(&event_id);
+    trailer[8..].copy_from_slice(&crc32(&event_id).to_le_bytes());
+    flash.write(offset + CRASH_RECORD_BYTES, &trailer)
 }
 
 #[cfg(test)]
