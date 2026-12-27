@@ -1,4 +1,5 @@
 import BulbFFI
+import Darwin
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -33,24 +34,217 @@ struct FirmwareAction: Decodable {
     }
 }
 
-// Created on a worker and handed off once to the main actor. No shared calls.
-final class FirmwareSession: @unchecked Sendable {
-    private let handle: OpaquePointer
+final class FileCoordinatorBox: @unchecked Sendable {
+    let coordinator = NSFileCoordinator()
+    func cancel() { coordinator.cancel() }
+}
 
-    private static func load(_ url: URL, limit: Int) throws -> Data {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        guard let data = try file.read(upToCount: limit + 1), !data.isEmpty, data.count <= limit else {
+struct FirmwareFileHooks: Sendable {
+    var startAccessing: @Sendable (URL) -> Bool = { $0.startAccessingSecurityScopedResource() }
+    var stopAccessing: @Sendable (URL) -> Void = { $0.stopAccessingSecurityScopedResource() }
+    var coordinateRead: @Sendable (URL, FileCoordinatorBox, @escaping (URL) -> Void) throws -> Void = { url, box, accessor in
+        var coordinationError: NSError?
+        box.coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError, byAccessor: accessor)
+        if let coordinationError {
+            throw coordinationError
+        }
+    }
+}
+
+enum FirmwareFileAccess {
+    static let maxImageBytes = 8 * 1024 * 1024
+    static let maxKeyBytes = 64 * 1024
+
+    /// Raw `.key` files are frequently typed as Keynote packages in iOS Files, while `.bin` and
+    /// `.json` can map to archive/text types. Include all matching types without allowing folders.
+    static var allowedContentTypes: [UTType] {
+        var types: [UTType] = [.data, .json]
+        for ext in ["bin", "key", "json"] {
+            types.append(contentsOf: UTType.types(tag: ext, tagClass: .filenameExtension, conformingTo: nil))
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
+        for identifier in ["com.apple.iwork.keynote.key", "com.apple.iwork.keynote.sffkey"] {
+            if let type = UTType(identifier) {
+                types.append(type)
+            }
+        }
+        var seen = Set<UTType>()
+        return types.filter { seen.insert($0).inserted }
+    }
+
+    static func read(_ url: URL, limit: Int, hooks: FirmwareFileHooks = FirmwareFileHooks()) async throws -> Data {
+        guard url.isFileURL else {
+            throw FirmwareFailure("Selected item is not a local file.")
+        }
+        guard limit > 0 else {
+            throw FirmwareFailure("Selected file is empty or too large.")
+        }
+        let box = FileCoordinatorBox()
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let scoped = hooks.startAccessing(url)
+            defer { if scoped { hooks.stopAccessing(url) } }
+            try rejectNonRegularLocalItemIfPresent(at: url)
+            var readResult: Result<Data, Error>?
+            do {
+                try hooks.coordinateRead(url, box) { coordinatedURL in
+                    readResult = Result {
+                        try readRegularFile(at: coordinatedURL, limit: limit)
+                    }
+                }
+            } catch {
+                try Task.checkCancellation()
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain, nsError.code == NSUserCancelledError {
+                    throw CancellationError()
+                }
+                throw FirmwareFailure("Could not open selected file: \(error.localizedDescription)")
+            }
+            try Task.checkCancellation()
+            guard let readResult else {
+                throw FirmwareFailure("Could not open selected file.")
+            }
+            return try readResult.get()
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+            box.cancel()
+        }
+    }
+
+    /// Reject already-materialized local directories, packages, and special files (such as FIFOs or
+    /// device nodes) before invoking `NSFileCoordinator`, because `NSFileCoordinator` can block
+    /// indefinitely on a named pipe. Unmaterialized provider placeholders (`ENOENT`) proceed to
+    /// coordinated access and are validated again inside `readRegularFile`.
+    private static func rejectNonRegularLocalItemIfPresent(at url: URL) throws {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        if values?.isPackage == true {
+            throw FirmwareFailure("Selected item is a package, not a regular file.")
+        }
+        if values?.isDirectory == true {
+            throw FirmwareFailure("Selected item is a folder, not a regular file.")
+        }
+        var st = stat()
+        let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return stat(path, &st)
+        }
+        if rc == 0 {
+            let fileType = st.st_mode & S_IFMT
+            if fileType == S_IFDIR {
+                throw FirmwareFailure("Selected item is a folder, not a regular file.")
+            }
+            if fileType != S_IFREG {
+                throw FirmwareFailure("Selected item is not a regular file.")
+            }
+        }
+    }
+
+    static func readRegularFile(at url: URL, limit: Int) throws -> Data {
+        guard url.isFileURL else {
+            throw FirmwareFailure("Selected item is not a local file.")
+        }
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        if values?.isPackage == true {
+            throw FirmwareFailure("Selected item is a package, not a regular file.")
+        }
+        if values?.isDirectory == true {
+            throw FirmwareFailure("Selected item is a folder, not a regular file.")
+        }
+        let resolvedValues = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        if resolvedValues?.isPackage == true {
+            throw FirmwareFailure("Selected item is a package, not a regular file.")
+        }
+        if resolvedValues?.isDirectory == true {
+            throw FirmwareFailure("Selected item is a folder, not a regular file.")
+        }
+
+        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
+            switch errno {
+            case EISDIR:
+                throw FirmwareFailure("Selected item is a folder, not a regular file.")
+            case EOPNOTSUPP, ENXIO:
+                throw FirmwareFailure("Selected item is not a regular file.")
+            default:
+                throw FirmwareFailure("Could not open selected file.")
+            }
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw FirmwareFailure("Could not inspect selected file.")
+        }
+        let fileType = st.st_mode & S_IFMT
+        guard fileType == S_IFREG else {
+            if fileType == S_IFDIR {
+                throw FirmwareFailure("Selected item is a folder, not a regular file.")
+            }
+            throw FirmwareFailure("Selected item is not a regular file.")
+        }
+        if st.st_size <= 0 || st.st_size > Int64(limit) {
+            throw FirmwareFailure("Selected file is empty or too large.")
+        }
+
+        let maxRead = limit + 1
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), limit))
+        var chunk = [UInt8](repeating: 0, count: min(65_536, maxRead))
+        while data.count < maxRead {
+            try Task.checkCancellation()
+            let remaining = maxRead - data.count
+            let toRead = min(chunk.count, remaining)
+            let count = chunk.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FirmwareFailure("Could not read selected file.")
+            }
+            if count == 0 { break }
+            data.append(contentsOf: chunk[0..<count])
+        }
+        guard !data.isEmpty, data.count <= limit else {
             throw FirmwareFailure("Selected file is empty or too large.")
         }
         return data
     }
+}
 
-    init(image: URL, key: URL, password: String, limit: Int) throws {
-        let firmware = try Self.load(image, limit: 8 * 1024 * 1024)
-        let owner = try Self.load(key, limit: 65536)
+// Created on a worker and handed off once to the main actor. No shared calls.
+final class FirmwareSession: @unchecked Sendable {
+    private let handle: OpaquePointer
+
+    static func create(
+        image: URL,
+        key: URL,
+        password: String,
+        limit: Int,
+        hooks: FirmwareFileHooks = FirmwareFileHooks()
+    ) async throws -> FirmwareSession {
+        let firmware = try await FirmwareFileAccess.read(image, limit: FirmwareFileAccess.maxImageBytes, hooks: hooks)
+        try Task.checkCancellation()
+        let owner = try await FirmwareFileAccess.read(key, limit: FirmwareFileAccess.maxKeyBytes, hooks: hooks)
+        try Task.checkCancellation()
+        return try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try FirmwareSession(firmware: firmware, owner: owner, password: password, limit: limit)
+        }.value
+    }
+
+    init(firmware: Data, owner: Data, password: String, limit: Int) throws {
         var secret = Array(password.utf8)
         defer { secret.resetBytes(in: secret.indices) }
         guard let session = firmware.withUnsafeBytes({ image in
@@ -86,13 +280,19 @@ final class FirmwareUpdate: ObservableObject {
         var delaySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     }
 
-    private struct AttemptTimedOut: Error {}
+    static let missingUpdateGuidance =
+        "This bulb's firmware does not support Bluetooth updates yet. Connect it over USB to update it first."
 
     @Published private(set) var status = ""
     @Published private(set) var review: FirmwareAction?
     @Published private(set) var sent = 0
     @Published private(set) var running = false
     @Published private(set) var awaitingApproval = false
+    @Published private(set) var transferStarted = false
+
+    var showsTransferProgress: Bool {
+        !awaitingApproval && ((transferStarted && running) || sent > 0)
+    }
 
     let configuration: Configuration
     private var task: Task<Void, Never>?
@@ -102,6 +302,7 @@ final class FirmwareUpdate: ObservableObject {
     private var trial = false
     private var cancelled = false
     private var link: CoreBluetoothTransport?
+    private var reservationToken: UInt64?
 
     init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -133,23 +334,29 @@ final class FirmwareUpdate: ObservableObject {
         review = nil
         sent = 0
         awaitingApproval = false
+        transferStarted = false
         trial = false
         deadline = nil
         cancelled = false
+        reservationToken = nil
         do {
-            let limit = try transport.reserveUpdate(id)
+            let (limit, token) = try transport.reserveUpdateSession(id)
             link = transport
+            reservationToken = token
             running = true
             status = "Checking image and unlocking key…"
             let unlock = Task.detached(priority: .userInitiated) { [password] in
                 try Task.checkCancellation()
-                return try FirmwareSession(image: image, key: key, password: password, limit: limit)
+                return try await FirmwareSession.create(image: image, key: key, password: password, limit: limit)
             }
             worker = unlock
             task = Task {
                 defer {
                     worker = nil
-                    transport.releaseUpdate(keepControls: review == nil && !Task.isCancelled)
+                    if let token = reservationToken {
+                        transport.releaseUpdate(token: token, keepControls: review == nil && !Task.isCancelled)
+                        reservationToken = nil
+                    }
                     link = nil
                     running = false
                     task = nil
@@ -175,7 +382,11 @@ final class FirmwareUpdate: ObservableObject {
                     }
                 }
             }
-        } catch { status = error.localizedDescription }
+        } catch let error as BulbTransportError where error == .characteristicMissing("Update") {
+            status = Self.missingUpdateGuidance
+        } catch {
+            status = error.localizedDescription
+        }
     }
 
     func cancel(_ reason: String = "Update cancelled.") {
@@ -187,7 +398,11 @@ final class FirmwareUpdate: ObservableObject {
         approval?.resume(throwing: CancellationError())
         approval = nil
         awaitingApproval = false
-        link?.releaseUpdate()
+        if let token = reservationToken {
+            link?.releaseUpdate(token: token)
+            reservationToken = nil
+        }
+        link = nil
     }
 
     func approve() {
@@ -196,33 +411,17 @@ final class FirmwareUpdate: ObservableObject {
         approval = nil
     }
 
-    private func withTimeout<T>(
-        until limit: ContinuousClock.Instant,
-        onTimeout: @escaping @MainActor () -> Void,
-        operation: () async throws -> T
-    ) async throws -> T {
-        var timedOut = false
-        let timer = Task { @MainActor in
-            do {
-                try await Task.sleep(until: limit, clock: .continuous)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            timedOut = true
-            onTimeout()
+    private static func reconnectUnavailableStatus(for reason: String) -> String {
+        if reason == "Bluetooth is powered off" {
+            return "Bluetooth is powered off. Turn Bluetooth on to reconnect and confirm the update."
         }
-        defer { timer.cancel() }
-        do {
-            return try await operation()
-        } catch {
-            try Task.checkCancellation()
-            if timedOut { throw AttemptTimedOut() }
-            throw error
-        }
+        return "\(reason). Waiting to reconnect after restart…"
     }
 
     private func runDelay(_ duration: Duration, until confirmDeadline: ContinuousClock.Instant?) async throws -> Bool {
+        if let confirmDeadline, ContinuousClock.now >= confirmDeadline {
+            return false
+        }
         let delaySleep = configuration.delaySleep
         let sleepTask = Task { try await delaySleep(duration) }
         var timedOut = false
@@ -290,6 +489,7 @@ final class FirmwareUpdate: ObservableObject {
                     try await withCheckedThrowingContinuation { approval = $0 }
                 }
                 try Task.checkCancellation()
+                transferStarted = true
                 #if os(iOS)
                 UIApplication.shared.isIdleTimerDisabled = true
                 #endif
@@ -310,12 +510,8 @@ final class FirmwareUpdate: ObservableObject {
                     requestLimit = ContinuousClock.now + configuration.requestTimeout
                 }
                 do {
-                    reply = try await withTimeout(until: requestLimit, onTimeout: {
-                        transport.disconnect()
-                    }) {
-                        try await transport.updateRequest(action.bytes.map { Data($0) })
-                    }
-                } catch is AttemptTimedOut {
+                    reply = try await transport.updateRequest(action.bytes.map { Data($0) }, until: requestLimit)
+                } catch is BluetoothOperationTimedOut {
                     try Task.checkCancellation()
                     if !trial {
                         throw FirmwareFailure("Bluetooth update timed out.")
@@ -350,27 +546,50 @@ final class FirmwareUpdate: ObservableObject {
                 reconnectEnd = end
                 deadline = nil
                 var reconnectedLimit: Int?
+                var lastUnavailableReason: String?
                 while true {
                     transport.disconnect()
+                    if case let .unavailable(reason) = transport.status {
+                        lastUnavailableReason = reason
+                        status = Self.reconnectUnavailableStatus(for: reason)
+                    }
                     guard ContinuousClock.now < end else {
+                        if let reason = lastUnavailableReason {
+                            throw FirmwareFailure("\(reason). Could not reconnect to this bulb.")
+                        }
                         throw FirmwareFailure(everReconnected ? "Confirmation timed out." : "Could not reconnect to this bulb.")
                     }
                     let pauseUntil = min(ContinuousClock.now + configuration.reconnectRetry, end)
                     try await Task.sleep(until: pauseUntil, clock: .continuous)
                     try Task.checkCancellation()
+                    if case let .unavailable(reason) = transport.status {
+                        lastUnavailableReason = reason
+                        status = Self.reconnectUnavailableStatus(for: reason)
+                    }
                     guard ContinuousClock.now < end else {
+                        if let reason = lastUnavailableReason {
+                            throw FirmwareFailure("\(reason). Could not reconnect to this bulb.")
+                        }
                         throw FirmwareFailure(everReconnected ? "Confirmation timed out." : "Could not reconnect to this bulb.")
                     }
                     let attemptLimit = min(ContinuousClock.now + configuration.connectTimeout, end)
                     do {
-                        reconnectedLimit = try await withTimeout(until: attemptLimit, onTimeout: {
-                            transport.disconnect()
-                        }) {
-                            try await transport.reconnectUpdate()
-                        }
+                        reconnectedLimit = try await transport.reconnectUpdate(until: attemptLimit)
+                        lastUnavailableReason = nil
                         break
+                    } catch let BulbTransportError.bluetoothUnavailable(reason) {
+                        try Task.checkCancellation()
+                        lastUnavailableReason = reason
+                        status = Self.reconnectUnavailableStatus(for: reason)
                     } catch {
                         try Task.checkCancellation()
+                        if case let .unavailable(reason) = transport.status {
+                            lastUnavailableReason = reason
+                            status = Self.reconnectUnavailableStatus(for: reason)
+                        } else {
+                            lastUnavailableReason = nil
+                            status = "Reconnecting after restart…"
+                        }
                     }
                 }
                 try Task.checkCancellation()
@@ -424,11 +643,15 @@ struct FirmwareView: View {
             && viewModel.bleTransport.activeDeviceId == deviceID
     }
 
+    private var supportsFirmwareUpdate: Bool {
+        viewModel.bleTransport.supportsFirmwareUpdate
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("Bluetooth bulb") { Text(deviceID).font(.caption.monospaced()) }
-                if !update.running && update.review == nil && isConnectedToTarget {
+                if !update.running && update.review == nil && isConnectedToTarget && supportsFirmwareUpdate {
                     Section("Choose files") {
                         Button(image?.lastPathComponent ?? "Choose trusted app.bin") {
                             selectingKey = false
@@ -459,7 +682,7 @@ struct FirmwareView: View {
                             } else {
                                 Button("Install \(version)") { update.approve() }
                             }
-                        } else if let total = info.total {
+                        } else if update.showsTransferProgress, let total = info.total {
                             ProgressView(value: Double(update.sent), total: Double(total))
                             Text("\(update.sent) of \(total) bytes").monospacedDigit()
                         }
@@ -470,6 +693,8 @@ struct FirmwareView: View {
                         Text(update.status)
                     } else if !update.running && update.review == nil && !isConnectedToTarget {
                         Text("Bulb disconnected. Dismiss this sheet and reconnect before updating.")
+                    } else if !update.running && update.review == nil && !supportsFirmwareUpdate {
+                        Text(FirmwareUpdate.missingUpdateGuidance)
                     } else {
                         Text("Only install a trusted release. The key and passphrase stay on this device.")
                     }
@@ -482,7 +707,7 @@ struct FirmwareView: View {
                 }
             }
             .navigationTitle("Firmware update")
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: FirmwareFileAccess.allowedContentTypes) { result in
                 do {
                     let url = try result.get()
                     if selectingKey { key = url } else { image = url }

@@ -15,6 +15,8 @@ final class FakeBluetooth: BluetoothCentral {
     private(set) var state = CBManagerState.unknown
     private(set) var bulbs: [FakeBulb] = []
     private(set) var isScanning = false
+    private(set) var scanCount = 0
+    private(set) var retrievedIdentifiers: [UUID] = []
     private(set) var waitingEvents = 0
     var hangUp = HangUp.reported
     var misuse: [String] = []
@@ -72,6 +74,7 @@ final class FakeBluetooth: BluetoothCentral {
     func scanForPeripherals(withServices serviceUUIDs: [CBUUID]?, options: [String: Any]?) {
         guard state == .poweredOn else { return misuse.append("scan without Bluetooth") }
         if serviceUUIDs != [FakeBulb.service] { misuse.append("scan for other devices") }
+        scanCount += 1
         isScanning = true
         bulbs.forEach(discover)
     }
@@ -79,6 +82,22 @@ final class FakeBluetooth: BluetoothCentral {
     func stopScan() {
         if state != .poweredOn { misuse.append("stop scanning without Bluetooth") }
         isScanning = false
+    }
+
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [any BluetoothPeripheral] {
+        guard state == .poweredOn else {
+            misuse.append("retrieve peripherals without Bluetooth")
+            return []
+        }
+        retrievedIdentifiers.append(contentsOf: identifiers)
+        var found: [any BluetoothPeripheral] = []
+        for id in identifiers {
+            if let bulb = bulbs.first(where: { $0.identifier == id && $0.canRetrieve }) {
+                bulb.isKnown = true
+                found.append(bulb)
+            }
+        }
+        return found
     }
 
     func connect(_ peripheral: any BluetoothPeripheral) {
@@ -128,6 +147,7 @@ final class FakeBulb: BluetoothPeripheral {
     let rssi: Int
     fileprivate(set) weak var radio: FakeBluetooth!
     fileprivate(set) var isKnown = false
+    var canRetrieve = true
     private(set) var state = CBPeripheralState.disconnected
     private(set) var services: [CBService]?
     private var link: Link?

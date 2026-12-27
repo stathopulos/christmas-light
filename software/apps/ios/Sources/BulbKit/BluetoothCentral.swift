@@ -25,6 +25,7 @@ protocol BluetoothCentral: AnyObject {
 
     func scanForPeripherals(withServices serviceUUIDs: [CBUUID]?, options: [String: Any]?)
     func stopScan()
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [any BluetoothPeripheral]
     func connect(_ peripheral: any BluetoothPeripheral)
     func cancelPeripheralConnection(_ peripheral: any BluetoothPeripheral)
 }
@@ -64,6 +65,10 @@ final class SystemBluetoothCentral: NSObject, BluetoothCentral {
 
     func stopScan() {
         manager.stopScan()
+    }
+
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [any BluetoothPeripheral] {
+        manager.retrievePeripherals(withIdentifiers: identifiers)
     }
 
     func connect(_ peripheral: any BluetoothPeripheral) {

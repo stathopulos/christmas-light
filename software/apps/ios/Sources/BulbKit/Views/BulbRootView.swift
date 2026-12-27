@@ -1,9 +1,13 @@
 import SwiftUI
 
 public struct BulbRootView: View {
+    struct FirmwareSheetTarget: Identifiable, Equatable {
+        let id = UUID()
+        let deviceID: String
+    }
+
     @StateObject private var viewModel: BulbViewModel
-    @State private var firmware = false
-    @State private var firmwareDeviceId = ""
+    @State private var firmwareTarget: FirmwareSheetTarget?
     @State private var sheet: Sheet?
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -76,8 +80,8 @@ public struct BulbRootView: View {
         }
         .background(BulbTheme.surface.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $firmware) {
-            FirmwareView(viewModel: viewModel, deviceID: firmwareDeviceId)
+        .sheet(item: $firmwareTarget) { target in
+            FirmwareView(viewModel: viewModel, deviceID: target.deviceID)
         }
         .sheet(item: $sheet) { selection in
             BulbSheet(viewModel: viewModel, selection: selection)
@@ -96,7 +100,7 @@ public struct BulbRootView: View {
             }
         }
         .alert("Bulb unavailable", isPresented: Binding(
-            get: { sheet == nil && !firmware && viewModel.lastError != nil },
+            get: { Self.shouldShowUnavailableAlert(sheet: sheet, firmwareTarget: firmwareTarget, lastError: viewModel.lastError) },
             set: { if !$0 { viewModel.lastError = nil } }
         )) {
             Button("OK", role: .cancel) {}
@@ -238,8 +242,8 @@ public struct BulbRootView: View {
             if viewModel.activeTransportKind == .ble {
                 Button("Update firmware") {
                     viewModel.prepareForFirmwareUpdate()
-                    firmwareDeviceId = viewModel.activeDeviceId
-                    firmware = true
+                    sheet = nil
+                    firmwareTarget = FirmwareSheetTarget(deviceID: viewModel.activeDeviceId)
                 }
             }
             let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
@@ -272,6 +276,14 @@ public struct BulbRootView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(selection == .timer ? "Timer" : title)
         .accessibilityValue(selection == .timer && title != "Timer" ? title : "")
+    }
+
+    static func shouldShowUnavailableAlert(
+        sheet: Sheet?,
+        firmwareTarget: FirmwareSheetTarget?,
+        lastError: String?
+    ) -> Bool {
+        sheet == nil && firmwareTarget == nil && lastError != nil
     }
 }
 
