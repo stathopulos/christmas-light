@@ -291,6 +291,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     private let serviceCBUUID = CBUUID(string: BulbCoreBridge.serviceUUID)
     private let commandCBUUID = CBUUID(string: BulbCoreBridge.commandUUID)
     private let stateCBUUID = CBUUID(string: BulbCoreBridge.stateUUID)
+    private let diagnosticsCBUUID = CBUUID(string: BulbCoreBridge.diagnosticsUUID)
     private let telemetryCBUUID = CBUUID(string: BulbCoreBridge.telemetryUUID)
 
     /// Tests put a fake bulb here. It must be set before scanning.
@@ -307,6 +308,8 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     private var commandChar: CBCharacteristic?
     private var stateChar: CBCharacteristic?
+    private var diagnosticsChar: CBCharacteristic?
+    var onDiagnostics: ((BulbDiagnostics?) -> Void)?
     private var telemetryChar: CBCharacteristic?
 
     private var wantScanWhenPoweredOn = false
@@ -536,6 +539,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     public func readState() async throws -> BulbState {
         if let peripheral, let stateChar {
             peripheral.readValue(for: stateChar)
+            if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
         }
         return latestState
     }
@@ -623,6 +627,8 @@ public final class CoreBluetoothTransport: BulbTransport {
         commandChar = nil
         stateChar = nil
         telemetryChar = nil
+        diagnosticsChar = nil
+        onDiagnostics?(nil)
         subscribedState = false
         subscribedTelemetry = false
         hasReceivedState = false
@@ -756,7 +762,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             return
         }
         peripheral.discoverCharacteristics(
-            [commandCBUUID, stateCBUUID, telemetryCBUUID],
+            [commandCBUUID, stateCBUUID, telemetryCBUUID, diagnosticsCBUUID],
             for: service
         )
     }
@@ -804,6 +810,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             self.failConnecting(BulbTransportError.notConnected)
         }
         syncLocalClockOnConnect()
+        diagnosticsChar = find(diagnosticsCBUUID)
+        if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
     }
 
     func didUpdateNotificationState(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
@@ -831,6 +839,12 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
     func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard isCurrent(peripheral) else { return }
+        // Optional reads are independent of setup and command acknowledgements.
+        if characteristic.uuid == diagnosticsCBUUID {
+            guard characteristic === diagnosticsChar else { return }
+            onDiagnostics?(error == nil ? characteristic.value.flatMap(BulbCoreBridge.decodeDiagnostics) : nil)
+            return
+        }
         let isRecovering = writes.isEmpty && (
             (characteristic.uuid == stateCBUUID && recoveringState)
                 || (characteristic.uuid == telemetryCBUUID && recoveringTelemetry)

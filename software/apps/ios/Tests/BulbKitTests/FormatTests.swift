@@ -5,6 +5,22 @@ import XCTest
 /// Packets and hub messages from earlier versions, read into the app's models.
 /// See `crates/bulb-testkit/fixtures/README.md`.
 final class FormatTests: XCTestCase {
+    func testDiagnostics() throws {
+        try forEach("diagnostics.json", "uuid") { name, id in
+            XCTAssertEqual(.string(BulbCoreBridge.diagnosticsUUID), id, name)
+        }
+        try forEach("diagnostics.json", "diagnostics") { name, packet in
+            let data = try packet.bytes()
+            let info = try XCTUnwrap(BulbCoreBridge.decodeDiagnostics(data))
+            let expected = packet["value"]
+            XCTAssertEqual(.bool(info.recovery), expected["recovery"], name)
+            XCTAssertEqual(info.record.map(JSON.string) ?? .null, expected["record"], name)
+            XCTAssertEqual(info.token.map(JSON.string) ?? .null, expected["event_id"], name)
+            XCTAssertEqual(BulbCoreBridge.decodeDiagnostics(data + Data([255, 1])), info)
+            XCTAssertNil(BulbCoreBridge.decodeDiagnostics(data.dropLast()))
+        }
+    }
+
     func testStatesAndTelemetryKeepTheirMeaning() throws {
         try forEach("bluetooth.json", "states") { name, packet in
             let state = try BulbCoreBridge.decodeState(packet.bytes())

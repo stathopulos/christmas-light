@@ -1,9 +1,45 @@
 //! Messages from earlier hubs. See `bulb-testkit/fixtures/README.md`.
 
-use bulb_testkit::fixtures::{values, with_new_fields, Report};
+use bulb_core::diagnostics::CHAR_DIAGNOSTICS_UUID;
+use bulb_testkit::fixtures::{cases, values, with_new_fields, Report};
 use serde_json::{json, Value};
 
 use crate::model::*;
+
+#[test]
+fn diagnostics_fixtures_decode_with_matching_tokens_and_extensions() {
+    for (name, uuid) in values("diagnostics.json", "uuid") {
+        assert_eq!(uuid, json!(CHAR_DIAGNOSTICS_UUID), "{name}");
+    }
+    for case in cases("diagnostics.json", "diagnostics") {
+        let info = BulbDiagnostics::decode(&case.bytes)
+            .unwrap_or_else(|| panic!("{}: expected valid diagnostics", case.name));
+        assert_eq!(
+            json!(info.recovery),
+            case.value["recovery"],
+            "{}",
+            case.name
+        );
+        assert_eq!(json!(info.record), case.value["record"], "{}", case.name);
+        assert_eq!(json!(info.token), case.value["event_id"], "{}", case.name);
+
+        let mut extended = case.bytes.clone();
+        extended.extend_from_slice(&[0xff, 0x01]);
+        assert_eq!(
+            BulbDiagnostics::decode(&extended),
+            Some(info),
+            "{}: trailing bytes",
+            case.name
+        );
+
+        assert_eq!(
+            BulbDiagnostics::decode(&case.bytes[..case.bytes.len() - 1]),
+            None,
+            "{}: truncated",
+            case.name
+        );
+    }
+}
 
 /// The app has its own types for hub messages, all of whose fields are optional.
 #[test]

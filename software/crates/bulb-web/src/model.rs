@@ -1,8 +1,12 @@
 //! Pure-Rust multi-bulb state model, GATT wire dispatch, WS envelope handling,
 //! and shared `bulb_core::text_cmd` execution.
 
+use std::collections::BTreeMap;
+
 use bulb_core::{
-    decode_command, decode_frame, decode_state, decode_telemetry, encode_command,
+    decode_command, decode_frame, decode_state, decode_telemetry,
+    diagnostics::Diagnostics,
+    encode_command,
     text_cmd::{
         bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
         parse_text_command, TextAction, TextResult, HELP_TEXT,
@@ -105,6 +109,25 @@ pub enum OutAction {
     WsTextCmd { device_id: String, line: String },
 }
 
+/// Decoded public crash and recovery status for a Bluetooth bulb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulbDiagnostics {
+    pub recovery: bool,
+    pub token: Option<String>,
+    pub record: Option<String>,
+}
+
+impl BulbDiagnostics {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let diag = Diagnostics::decode(bytes)?;
+        Some(Self {
+            recovery: diag.recovery,
+            token: diag.token(),
+            record: diag.crash.as_ref().map(ToString::to_string),
+        })
+    }
+}
+
 /// One bulb managed by the web app (either an in-WASM `VirtualBulb`, a Web BLE device,
 /// or a remote simulator exposed over `bulb sim-server` WebSocket).
 #[derive(Debug, Clone)]
@@ -114,6 +137,7 @@ pub enum BulbBackend {
         transport: TransportKind,
         state: BulbState,
         telemetry: DeviceTelemetry,
+        diagnostics: Option<BulbDiagnostics>,
         presets: [PresetSlot; PRESET_COUNT],
         identify_until_ms: f64,
         /// Last confirmed settings, then edits awaiting an echo.
@@ -155,6 +179,7 @@ impl BulbDevice {
                 transport,
                 state,
                 telemetry: DeviceTelemetry::default(),
+                diagnostics: None,
                 // GATT exposes only the active slot. Cache previews for saves we make.
                 presets: [PresetSlot::default(); PRESET_COUNT],
                 identify_until_ms: 0.0,
@@ -184,6 +209,13 @@ impl BulbDevice {
         match &self.backend {
             BulbBackend::LocalSim(sim) => sim.telemetry(),
             BulbBackend::Remote { telemetry, .. } => *telemetry,
+        }
+    }
+
+    pub fn diagnostics(&self) -> Option<&BulbDiagnostics> {
+        match &self.backend {
+            BulbBackend::LocalSim(_) => None,
+            BulbBackend::Remote { diagnostics, .. } => diagnostics.as_ref(),
         }
     }
 
@@ -386,6 +418,7 @@ pub struct AppModel {
     pub last_gatt_hex: String,
     pub cmd_history: Vec<String>,
     pub history_cursor: Option<usize>,
+    seen_crashes: BTreeMap<String, String>,
 }
 
 impl AppModel {
@@ -461,6 +494,7 @@ impl AppModel {
             last_gatt_hex: String::new(),
             cmd_history: Vec::new(),
             history_cursor: None,
+            seen_crashes: BTreeMap::new(),
         };
         model.open_active_mode();
         model
@@ -488,6 +522,53 @@ impl AppModel {
 
     pub fn active_telemetry(&self) -> DeviceTelemetry {
         self.active_device().telemetry()
+    }
+
+    pub fn active_diagnostics(&self) -> Option<&BulbDiagnostics> {
+        let dev = self.active_device();
+        if dev.transport() != TransportKind::Ble {
+            return None;
+        }
+        dev.diagnostics()
+    }
+
+    pub fn ble_diagnostics(&self, remote_id: &str) -> Option<&BulbDiagnostics> {
+        let key = format!("ble:{remote_id}");
+        self.devices
+            .iter()
+            .find(|d| d.id == key && d.transport() == TransportKind::Ble)
+            .and_then(BulbDevice::diagnostics)
+    }
+
+    pub fn seed_seen_crash(&mut self, remote_id: &str, token: String) {
+        self.seen_crashes.insert(remote_id.to_string(), token);
+    }
+
+    pub fn has_new_crash(&self) -> bool {
+        let dev = self.active_device();
+        if dev.transport() != TransportKind::Ble {
+            return false;
+        }
+        let Some(token) = dev.diagnostics().and_then(|d| d.token.as_deref()) else {
+            return false;
+        };
+        self.seen_crashes.get(&dev.remote_id).map(String::as_str) != Some(token)
+    }
+
+    /// Mark the active Bluetooth bulb's current crash report as viewed.
+    /// Returns `(remote_id, token)` when this transitions from unviewed to viewed.
+    pub fn acknowledge_active_crash(&mut self) -> Option<(String, String)> {
+        let dev = self.active_device();
+        if dev.transport() != TransportKind::Ble {
+            return None;
+        }
+        let token = dev.diagnostics()?.token.clone()?;
+        let remote_id = dev.remote_id.clone();
+        if self.seen_crashes.get(&remote_id).map(String::as_str) == Some(token.as_str()) {
+            return None;
+        }
+        self.seen_crashes.insert(remote_id.clone(), token.clone());
+        Some((remote_id, token))
     }
 
     pub fn select_device(&mut self, id: &str) -> bool {
@@ -864,6 +945,7 @@ impl AppModel {
         }
         if let BulbBackend::Remote {
             telemetry,
+            diagnostics,
             remote_frame,
             remote_frame_ms,
             ..
@@ -879,6 +961,18 @@ impl AppModel {
                     *remote_frame =
                         Some(decode_frame(bytes).map_err(|e| format!("frame decode: {e}"))?);
                     *remote_frame_ms = now_ms;
+                    return Ok(true);
+                }
+                "diagnostics" => {
+                    if transport != TransportKind::Ble {
+                        return Ok(false);
+                    }
+                    let decoded = BulbDiagnostics::decode(bytes);
+                    let clear_seen = decoded.as_ref().is_some_and(|d| d.record.is_none());
+                    *diagnostics = decoded;
+                    if clear_seen {
+                        self.seen_crashes.remove(remote_id);
+                    }
                     return Ok(true);
                 }
                 _ => return Ok(false),
@@ -1801,5 +1895,136 @@ mod tests {
         assert_eq!(parse_hhmm("25:00"), None);
         assert_eq!(format_countdown(95), "01:35");
         assert_eq!(format_countdown(3661), "1:01:01");
+    }
+
+    #[test]
+    fn ble_diagnostics_acknowledgement_clearing_and_device_isolation() {
+        let mut packet = vec![1, 0, 1, 3, 1];
+        packet.resize(53, 0);
+
+        let mut m = AppModel::new(true);
+        assert!(m.active_diagnostics().is_none());
+        assert!(!m.has_new_crash());
+
+        m.on_ble_connected("bulb-1", "Mantel");
+        assert!(m.active_diagnostics().is_none());
+        assert!(!m.has_new_crash());
+
+        assert!(m
+            .on_gatt_notify(TransportKind::Ble, "bulb-1", "diagnostics", &packet, 0.0)
+            .unwrap());
+        let diag = m.active_diagnostics().unwrap().clone();
+        assert!(!diag.recovery);
+        let token = diag.token.clone().unwrap();
+        assert!(diag
+            .record
+            .as_deref()
+            .unwrap()
+            .contains("CRASH text withheld"));
+        assert!(m.has_new_crash());
+
+        // Switching to simulator does not leak BLE diagnostics.
+        assert!(m.select_device("local-1"));
+        assert!(m.active_diagnostics().is_none());
+        assert!(!m.has_new_crash());
+        assert!(m.acknowledge_active_crash().is_none());
+
+        // Acknowledge on bulb-1 only when viewed.
+        assert!(m.select_device("ble:bulb-1"));
+        assert_eq!(
+            m.acknowledge_active_crash(),
+            Some(("bulb-1".to_string(), token.clone()))
+        );
+        assert!(!m.has_new_crash());
+        assert!(m.acknowledge_active_crash().is_none());
+
+        // Toggling only recovery bit and adding trailing bytes keeps the same crash acknowledged.
+        let mut with_recovery = packet.clone();
+        with_recovery[1] = 1;
+        with_recovery.extend_from_slice(&[0xfe, 0x02]);
+        assert!(m
+            .on_gatt_notify(
+                TransportKind::Ble,
+                "bulb-1",
+                "diagnostics",
+                &with_recovery,
+                1.0
+            )
+            .unwrap());
+        assert!(m.active_diagnostics().unwrap().recovery);
+        assert!(!m.has_new_crash());
+
+        // A second bulb with the same name still treats the identical crash packet as new.
+        m.on_ble_connected("bulb-2", "Mantel");
+        assert!(m
+            .on_gatt_notify(TransportKind::Ble, "bulb-2", "diagnostics", &packet, 2.0)
+            .unwrap());
+        assert!(m.has_new_crash());
+
+        // Malformed or unsupported packets clear live diagnostics without clearing the seen token.
+        assert!(m.select_device("ble:bulb-1"));
+        for bad in [vec![2, 0, 0], packet[..packet.len() - 1].to_vec(), vec![]] {
+            assert!(m
+                .on_gatt_notify(TransportKind::Ble, "bulb-1", "diagnostics", &bad, 3.0)
+                .unwrap());
+            assert!(m.active_diagnostics().is_none());
+            assert!(!m.has_new_crash());
+        }
+        assert!(m
+            .on_gatt_notify(TransportKind::Ble, "bulb-1", "diagnostics", &packet, 4.0)
+            .unwrap());
+        assert!(!m.has_new_crash());
+
+        // A successful no-record read clears the acknowledged token, so a future matching event is new.
+        assert!(m
+            .on_gatt_notify(TransportKind::Ble, "bulb-1", "diagnostics", &[1, 1, 0], 5.0)
+            .unwrap());
+        assert_eq!(
+            m.active_diagnostics(),
+            Some(&BulbDiagnostics {
+                recovery: true,
+                token: None,
+                record: None,
+            })
+        );
+        assert!(!m.has_new_crash());
+        assert!(m
+            .on_gatt_notify(TransportKind::Ble, "bulb-1", "diagnostics", &packet, 6.0)
+            .unwrap());
+        assert!(m.has_new_crash());
+
+        // Changing only the event ID marks a new crash after acknowledgement.
+        assert!(m.acknowledge_active_crash().is_some());
+        assert!(!m.has_new_crash());
+        let mut next_event = packet.clone();
+        next_event[4] = 2;
+        assert!(m
+            .on_gatt_notify(
+                TransportKind::Ble,
+                "bulb-1",
+                "diagnostics",
+                &next_event,
+                7.0
+            )
+            .unwrap());
+        assert!(m.has_new_crash());
+
+        // Disconnecting removes the device and its diagnostics.
+        m.on_ble_disconnected("bulb-1");
+        assert!(m.ble_diagnostics("bulb-1").is_none());
+        // Reconnecting with a seeded storage token remembers the viewed state.
+        let next_token = BulbDiagnostics::decode(&next_event).unwrap().token.unwrap();
+        m.seed_seen_crash("bulb-1", next_token);
+        m.on_ble_connected("bulb-1", "Mantel");
+        assert!(m
+            .on_gatt_notify(
+                TransportKind::Ble,
+                "bulb-1",
+                "diagnostics",
+                &next_event,
+                8.0
+            )
+            .unwrap());
+        assert!(!m.has_new_crash());
     }
 }
