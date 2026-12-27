@@ -25,7 +25,7 @@ body {
 }
 #app { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; }
 [hidden] { display: none !important; }
-button, input, summary {
+button, input, select, summary {
   font: inherit;
   color: inherit;
   background: none;
@@ -465,7 +465,7 @@ dd { text-align: right; margin: 0; color: var(--muted); }
 .device-row svg { color: var(--warm); }
 .row input { min-width: 0; }
 #times .row + .row { margin-top: 8px; }
-input[type=text], input[type=time], input[type=url] {
+input[type=text], input[type=time], input[type=url], select {
   background: #ffffff0d;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -485,6 +485,9 @@ input[type=url] { width: 100%; }
 .slots [aria-pressed=true] .swatch { outline: none; }
 .slots .empty { border: 1px dashed #999; }
 #countdown { color: var(--warm); }
+#bluetooth-wake { max-width: 58%; cursor: pointer; }
+#bluetooth-wake option { background: var(--raised); }
+#wake-hint, #timer-restart { margin: 8px 0 0; }
 #console-log, #console-hex { font: 13px/1.55 ui-monospace, monospace; overflow-wrap: anywhere; }
 #console-log { white-space: pre-wrap; overflow: auto; max-height: 44svh; min-height: 140px; }
 #console-hex { display: block; color: var(--warm); margin-bottom: 12px; }

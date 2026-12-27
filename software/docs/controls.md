@@ -21,6 +21,12 @@ Choose **Primary** or **Accent** to edit a pattern color. **Reset** restores tha
 
 For **Paint LEDs**, pick a brush, then tap a cell or fill the grid. Tap the bulb preview to inspect the nine LEDs. Colors from adjacent cells blend in the shell.
 
+## Choose how the bulb wakes
+
+Open **Sleep timer** to change **Button wake** or **Bluetooth wake**. With the default 30-second interval, the sleeping bulb is discoverable for five seconds after each 30-second wait. Shorter waits make reconnecting faster. Longer waits save battery. The bulb keeps an interval set in the [console](protocol.md#sleep-settings) until you select another one, up to a ten-minute wait.
+
+Turning off Bluetooth wake hides a sleeping bulb from apps. Leave button wake on to wake it with a press. If both are off, plan to use a daily schedule or the USB console. Allow up to ten minutes for USB to appear. Changing sleep settings restarts a running timer. A bulb switched off with the power button uses its own [standby timing](firmware.md#6-sleep-policy-and-sw1-io9).
+
 ## Try it from the CLI
 
 The same [commands](protocol.md#3-shared-text-command-interface) work in the controller console without the leading `bulb`.

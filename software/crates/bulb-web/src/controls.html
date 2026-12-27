@@ -208,6 +208,17 @@
       <label class="row">Turn off<input id="in-sched-off" type="time" required></label>
     </div>
   </div>
+  <div class="section">
+    <button id="button-wake" class="row" role="switch" aria-describedby="wake-hint">Button wake<span class="toggle"></span></button>
+    <label class="row">Bluetooth wake
+      <select id="bluetooth-wake" aria-describedby="wake-hint">
+        {wake_intervals}
+        <option id="custom-wake" value="custom" disabled hidden></option>
+      </select>
+    </label>
+    <p id="wake-hint" role="status"></p>
+    <p id="timer-restart" hidden>Changing sleep settings restarts the timer.</p>
+  </div>
 </dialog>
 
 <dialog closedby="any" id="console" aria-labelledby="console-title">

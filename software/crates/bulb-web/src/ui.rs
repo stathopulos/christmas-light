@@ -4,16 +4,16 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
     diagnostics::CHAR_DIAGNOSTICS_UUID, index_to_designator, BuiltinPattern, BulbName, Command,
-    CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, TransitionMode, CHAR_COMMAND_UUID,
-    CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT, MAX_CUSTOM_STOPS,
-    PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
+    CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, SleepConfig, TransitionMode,
+    CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT,
+    MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
 use js_sys::{Date, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     Document, Element, Event, HtmlCanvasElement, HtmlDetailsElement, HtmlDialogElement,
-    HtmlElement, HtmlInputElement, KeyboardEvent, PointerEvent, Window,
+    HtmlElement, HtmlInputElement, HtmlSelectElement, KeyboardEvent, PointerEvent, Window,
 };
 
 use bulb_core::text_cmd::battery_time;
@@ -516,6 +516,7 @@ impl AppController {
                             "Sleep now"
                         },
                     );
+                    self.sync_wake_options(state.sleep);
                     let schedule = state.sleep.schedule;
                     self.checked("schedule", schedule.enabled);
                     self.el("schedule-paused")
@@ -537,6 +538,43 @@ impl AppController {
                 _ => {}
             }
         }
+    }
+
+    fn sync_wake_options(&self, sleep: SleepConfig) {
+        self.checked("button-wake", sleep.wake_on_button);
+        let seconds = sleep.ble_wake_interval_secs;
+        let select: HtmlSelectElement = self.el("bluetooth-wake").unchecked_into();
+        // Preserve an interval set by another client. Opening the sheet should never
+        // round it to one of the suggested values or restart a running timer.
+        let custom = !view::WAKE_INTERVALS.iter().any(|&(s, _)| s == seconds);
+        self.el("custom-wake").set_hidden(!custom);
+        if custom {
+            self.text("custom-wake", &format!("{seconds} seconds"));
+            select.set_value("custom");
+        } else {
+            select.set_value(&seconds.to_string());
+        }
+        self.text("wake-hint", match seconds {
+            0 if sleep.wake_on_button => "A sleeping bulb is hidden from apps. Press its button to wake it.",
+            0 => "Both wake options are off. A sleeping bulb needs a schedule or USB to wake.",
+            601.. => "The bulb limits the wait between Bluetooth windows to 10 minutes.",
+            _ => "During sleep, the bulb is visible for 5 seconds at a time. Longer waits save battery.",
+        });
+        self.el("timer-restart").set_hidden(sleep.timer_mins == 0);
+    }
+
+    fn set_wake_options(&mut self, sleep: SleepConfig) {
+        if sleep == self.model.active_state().sleep {
+            return;
+        }
+        if !sleep.wake_on_button && sleep.ble_wake_interval_secs == 0
+            && !self.window.confirm_with_message(
+                "Turn off both wake options? Once asleep, the bulb will need a schedule or USB to wake."
+            ).unwrap_or(false)
+        {
+            return;
+        }
+        self.send_command(Command::SetSleepConfig { sleep });
     }
 
     fn sync_picker(&mut self) {
@@ -998,6 +1036,10 @@ impl AppController {
                 });
                 self.close();
             }
+            "button-wake" => self.set_wake_options(SleepConfig {
+                wake_on_button: !state.sleep.wake_on_button,
+                ..state.sleep
+            }),
             "sync-clock" => self.sync_clock(),
             "schedule" => {
                 let mut sleep = state.sleep;
@@ -1376,6 +1418,21 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
             }
         })?;
     }
+    on_event(app, &doc, "bluetooth-wake", "change", |ctrl, event| {
+        if let Some(select) = event
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlSelectElement>().ok())
+        {
+            if let Ok(seconds) = select.value().parse::<u16>() {
+                ctrl.set_wake_options(SleepConfig {
+                    ble_wake_interval_secs: seconds,
+                    ..ctrl.model.active_state().sleep
+                });
+            }
+            // Cancelled confirmation must also put the selector back.
+            ctrl.sync_ui();
+        }
+    })?;
     for kind in ["input", "change"] {
         on_event(app, &doc, "app", kind, |ctrl, event| {
             if let Some(input) = event
