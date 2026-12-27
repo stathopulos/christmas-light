@@ -161,6 +161,18 @@ A sleeping bulb switches its radio and USB port off and on about 2,500 times a d
 4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
 5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
 
+### Optional late-start BLE check on a Mac
+
+While awake, copy the exact ID from `bulb --transport ble devices`. Close other BLE apps. From `software/firmware/`, build first with `cargo fw sleep-discovery --help`. With USB unplugged, switch off the bulb or put it to sleep. Wait at least six minutes **before** starting the probe, ideally until just after a radio window closes. To simulate the unplugged wait over USB, send `hw sleep light 600`, close the console and wait six minutes. This forces the asleep case and ignores USB for ten minutes.
+
+```sh
+cargo fw sleep-discovery --device ID --timeout 40
+```
+
+Expect dark LEDs and `total_ms` ≤ 40,000 for both `off` (fixed 30 s interval) and `asleep` (default `ble_wake_s=30`). For a different enabled sleep interval, allow that interval plus 10 s. Check the reported mode and setting. `connect_ms` includes scanning and GATT setup. Total adds both complete reads and excludes disconnect. Setup and cleanup can delay exit past the deadline.
+
+The probe sends no commands or clock sync. Connecting can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. macOS can cache peripheral details, so timings cannot establish when an advertisement arrived or verify standby current.
+
 ### Optional USB standby clock check
 
 For the three-hour USB run in Step 7, you can measure drift with this command from `software/`. Use a port path that returns after USB reconnects. Start with the clock set, the bulb already sleeping and BLE disconnected. Close the serial monitor, keep the computer awake and choose a time without a scheduled wake. Leave the button and apps alone.
