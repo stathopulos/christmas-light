@@ -680,3 +680,41 @@ async fn the_status_reaches_a_client_that_asks() {
     assert!(bulb.write_update(&[]).await.is_err());
     assert_eq!(bulb.status().error, Some(UpdateError::Malformed));
 }
+
+#[tokio::test]
+async fn recovery_keeps_the_owner_and_an_update_retries_the_original_settings() {
+    let owner = key(1);
+    let bulb = Bulb::claimed_by(&owner);
+    let old = bulb.running();
+    bulb.with(|board| {
+        assert!(board.console_cmd("brightness 77").0);
+        assert!(board.console_cmd("hw flash save").0);
+    });
+    for _ in 0..3 {
+        let mut slot = bulb.0.lock().unwrap();
+        *slot = slot.take().map(|board| {
+            board.crash(bulb_fw_core::CrashRecord::new(
+                bulb_fw_core::CrashKind::Panic,
+                10,
+                [0; 32],
+            ))
+        });
+    }
+    bulb.with(|board| {
+        assert!(board.app.diagnostics().recovery);
+        assert!(board.console_cmd("brightness 12").0);
+    });
+    assert!(bulb.status().claimed);
+    let new = image(1);
+    assert_eq!(
+        bulb.offer(new.info(), &key(2)),
+        Err(UpdateError::BadSignature)
+    );
+    bulb.send(&new, &owner).await.unwrap();
+    assert_eq!(bulb.status().phase, UpdatePhase::Trial);
+    bulb.with(|board| assert_eq!(board.app.state().brightness, 77));
+    bulb.restart(ResetReason::Watchdog);
+    assert_eq!(bulb.running().bytes(), old.bytes());
+    assert!(bulb.status().claimed);
+    bulb.with(|board| assert_eq!(board.app.state().brightness, 77));
+}

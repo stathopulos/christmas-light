@@ -161,10 +161,9 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
         return handle_diag_cmd(app, parts, now_ms, out);
     }
     if head.eq_ignore_ascii_case("reboot") {
-        return match app.flush_storage_now(true) {
-            Ok(_) => {
+        return match app.schedule_reboot() {
+            Ok(()) => {
                 let _ = writeln!(out, "OK rebooting");
-                app.schedule_reboot();
                 true
             }
             Err(e) => {
