@@ -21,6 +21,7 @@ web-sys = { version = "0.3", features = [
     "Event",
     "EventTarget",
     "HtmlCanvasElement",
+    "HtmlDetailsElement",
     "HtmlDialogElement",
     "HtmlElement",
     "HtmlInputElement",
@@ -28,6 +29,7 @@ web-sys = { version = "0.3", features = [
     "Node",
     "Performance",
     "PointerEvent",
+    "Storage",
     "Window",
     "console",
 ] }
