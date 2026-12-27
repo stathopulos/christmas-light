@@ -23,7 +23,7 @@ nix run .#headless -- --state-file none status
 | Web development | `nix develop .#web` |
 | Board development and serial tools | `nix develop .#firmware` |
 | Run the checks for this system | `nix flake check -L` |
-| Build a release for the ESP32-C3 | [Firmware instructions](firmware.md#production-images) (x86-64 Linux) |
+| Build a release for the ESP32-C3 | [Firmware instructions](firmware.md#production-images) |
 
 The first build downloads tools and crates. Nix reuses them on later builds.
 Use `git add` for new source files so Nix sees them. The shells also support
@@ -74,23 +74,21 @@ Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 ## Web installer
 
 [apps/flasher](../apps/flasher/) is a static page that writes the production
-firmware to the controller over Web Serial. On x86-64 Linux, build it with the
-image it installs, then serve `result-flasher/` over HTTPS or localhost.
+firmware to the controller over Web Serial. Build it with the image it installs,
+then serve `result-flasher/` over HTTPS or localhost.
 
 ```sh
 nix build .#flasher --out-link result-flasher
 ```
-
-On another system, use the `flash` directory of the `bulb-web`
-[download](#download-builds).
 
 The [Pages workflow](../../.github/workflows/pages.yml) serves the controller with
 the installer under `flash/` (`nix build .#site`). Before a deploy it verifies
 the firmware and tests the finished site in Chrome for Testing. The test
 exercises [color, sequence and preset controls](controls.md), then installs the
 firmware from the page onto an ESP32-C3 in QEMU. Only successful runs on `main`
-can deploy the tested directory. Browser execution happens outside the Nix
-build sandbox.
+can deploy the tested directory. After a deploy, the workflow downloads the
+installer's firmware from the live site and compares it with the tested file.
+Browser execution happens outside the Nix build sandbox.
 
 ## Embed the web tools
 
@@ -258,6 +256,44 @@ On a pull request, the [mutation tests](../../.github/workflows/mutants.yml) try
 only the changed lines and stop after eight minutes. They point out survivors in
 the diff and never fail.
 
+#### Color and pattern audit (#50)
+
+The [render tests](../crates/bulb-core/tests/pattern_color/) check what changes
+on the grid and in the mixed light. For example, a single red palette isolates
+brightness. Averaging opposite sides measures shared flicker, while subtracting
+them reveals local motion. Compare changes over 60 ms for flicker and 200 ms
+for gusts. Count peaks over minutes of simulated time so the tests can tolerate
+different noise samples. These are software proxies for appearance.
+
+Focused host runs with cargo-mutants 27.1.0 against the sources at `14a8a9f`
+and the revised tests included mutations normally filtered out by CI.
+
+| Source | Total | Caught | Missed | Timeout | Unviable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| color.rs | 404 | 382 | 12 | 0 | 10 |
+| pattern.rs | 473 | 441 | 22 | 10 | 0 |
+
+From `software/`, run once per file. Use `-C --tests` in place of
+`-C --test=pattern_color` for `color.rs`.
+
+```sh
+CARGO_BUILD_JOBS=1 CARGO_PROFILE_MUTANTS_INCREMENTAL=true cargo mutants \
+  --no-config --profile mutants --jobs 3 --timeout 12 -p bulb-core \
+  -C --config=profile.mutants.package.bulb-core.opt-level=0 \
+  -C --lib -C --test=pattern_color -f crates/bulb-core/src/pattern.rs
+```
+
+- All 12 color misses preserve output at tied channels, clamp boundaries or
+  disjoint hex nibbles. Eight non-const defaults and two overflows failed to compile.
+- Eight pattern misses preserve output at the power and fade guards, Twinkle
+  endpoint, Rainbow hue wrap, Christmas fade boundaries and sequence bounds.
+  Five more exchange XOR for OR on disjoint seed bits.
+- Nine changes can alter individual frames. Five change hash mixing, one reverses
+  Fire noise and three change Twinkle offsets or rolls. They passed the checks for
+  cadence, contrast and coordination. Exact random samples are deliberately free
+  to vary. No hardware visibility threshold was measured.
+- All ten timeouts changed a loop increment to multiplication by one.
+
 ## Native builds
 
 With [rustup](https://rustup.rs/) and a native compiler installed, run
@@ -287,7 +323,8 @@ Open the successful [CI](https://github.com/stathopulos/christmas-light/actions/
 or [Firmware](https://github.com/stathopulos/christmas-light/actions/workflows/firmware.yml)
 run for the commit you want. Sign in to GitHub and scroll to **Artifacts**.
 Workflows run for relevant changes and can also be started manually.
-Downloads expire after 14 days.
+Downloads expire after 14 days. To identify firmware later, use its
+[build ID](firmware.md#find-the-commit-behind-a-build).
 
 | Artifact | Contents |
 | --- | --- |

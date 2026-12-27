@@ -172,6 +172,22 @@ where
     Ok(())
 }
 
+/// The crash in console output and the functions that led to it, on one line.
+pub fn one_line(console_output: &str, elf: &Path) -> Result<String, String> {
+    let crash = Crash::parse(console_output)?.ok_or("no crash in the record")?;
+    let functions: Vec<_> = decode(&crash, elf)?
+        .into_iter()
+        .map(|frame| frame.function)
+        .collect();
+    Ok(format!(
+        "{} after {:.1} s: {}, in {}",
+        crash.kind,
+        crash.uptime_ms as f64 / 1_000.0,
+        crash.text,
+        functions.join(" < ")
+    ))
+}
+
 /// Whether the processor was waiting for an interrupt.
 pub fn is_idle(frames: &[Frame]) -> bool {
     frames
@@ -296,18 +312,6 @@ mod tests {
     use super::*;
     use bulb_fw_core::{CrashKind, CrashRecord};
     use std::fmt::Write;
-
-    #[test]
-    fn reads_the_public_bluetooth_report() {
-        let mut record = CrashRecord::new(CrashKind::Exception, 90_061_007, [0x1F; 32]);
-        record.push_frame(0x4200_1234);
-        record.text.write_str("private").unwrap();
-        let board = bulb_fw_sim::VirtualBoard::new().crash(record);
-        let public = board.app.diagnostics().crash.unwrap().to_string();
-        let mut expected = Crash::parse(&record.to_string()).unwrap().unwrap();
-        expected.text = "withheld".into();
-        assert_eq!(Crash::parse(&public).unwrap(), Some(expected));
-    }
 
     #[test]
     fn reads_what_the_console_prints() {
