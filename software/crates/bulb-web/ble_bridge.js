@@ -109,7 +109,7 @@
       stateChar: null,
       ready: false,
       activeAt: Date.now(),
-      rereading: false,
+      onDisconnect: null,
       snapshots: new Map(),
       reading: null,
       busy: false,
@@ -119,31 +119,28 @@
 
     try {
       const server = await device.gatt.connect();
-      device.addEventListener(
-        "gattserverdisconnected",
-        () => {
-          if (!closeBle(entry)) return;
-          if (!entry.ready) {
-            emitBleError("Bluetooth disconnected");
-            return;
-          }
-          // A peripheral can release its idle client. Offer a fresh session on request
-          // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
-          const reconnect = openBle.bind(
-            null,
-            device,
-            id,
-            serviceUuid,
-            cmdUuid,
-            stateUuid,
-            telemUuid,
-            frameUuid,
-            diagUuid
-          );
-          invokeAsync(callbacks.onBleDisconnected, id, reconnect);
-        },
-        { once: true }
-      );
+      entry.onDisconnect = () => {
+        if (!closeBle(entry)) return;
+        if (!entry.ready) {
+          emitBleError("Bluetooth disconnected");
+          return;
+        }
+        // A peripheral can release its idle client. Offer a fresh session on request
+        // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
+        const reconnect = openBle.bind(
+          null,
+          device,
+          id,
+          serviceUuid,
+          cmdUuid,
+          stateUuid,
+          telemUuid,
+          frameUuid,
+          diagUuid
+        );
+        invokeAsync(callbacks.onBleDisconnected, id, reconnect);
+      };
+      device.addEventListener("gattserverdisconnected", entry.onDisconnect, { once: true });
       const service = await server.getPrimaryService(serviceUuid);
       entry.cmdChar = await service.getCharacteristic(cmdUuid);
       entry.stateChar = await service.getCharacteristic(stateUuid);
@@ -174,15 +171,16 @@
           await ch.startNotifications();
           ch.addEventListener("characteristicvaluechanged", (ev) => {
             if (!isOpen(entry)) return;
-            if (kind === "state" && entry.rereading) return;
             const val = ev.target && ev.target.value;
             if (!val) return;
             if (kind === "state" || kind === "telemetry") {
               // At ATT MTU 23 only 20 bytes fit. Even the shortest v1 snapshots
               // need more. A full notification supersedes a pending read.
               if (entry.reading?.kind === kind) {
-                // readValue itself can fire this event. Never enqueue from it.
-                entry.reading.latest = val;
+                // The read's own value event can arrive after a clipped change
+                // from the bulb. Remember the change across the whole read.
+                if (val.byteLength === 20) entry.reading.clipped = true;
+                else entry.reading.latest = val;
                 return;
               }
               if (val.byteLength === 20) {
@@ -216,12 +214,10 @@
       // so initial reads never overlap with the clock-sync write on Web Bluetooth.
       // If one fails, the bulb's answer to that write has the same values.
       try {
-        initState = dataViewToBytes(await entry.stateChar.readValue());
-        entry.snapshots.delete("state");
+        initState = dataViewToBytes(await readSnapshot(entry, "state", entry.stateChar));
       } catch (_) {}
       try {
-        initTelem = dataViewToBytes(await telemChar.readValue());
-        entry.snapshots.delete("telemetry");
+        initTelem = dataViewToBytes(await readSnapshot(entry, "telemetry", telemChar));
       } catch (_) {}
       let initDiag = null;
       if (diagChar && isOpen(entry)) {
@@ -260,6 +256,23 @@
     }
   }
 
+  // readValue() can itself fire characteristicvaluechanged. Keep full reports
+  // and coalesce any clipped ones into at most one follow-up per queue drain.
+  async function readSnapshot(entry, kind, ch, followUp = true) {
+    entry.snapshots.delete(kind);
+    const read = { kind, clipped: false, latest: null };
+    entry.reading = read;
+    try {
+      const value = await ch.readValue();
+      if (read.clipped && followUp && value.byteLength > 20 && isOpen(entry)) {
+        entry.snapshots.set(kind, ch);
+      }
+      return read.latest || value;
+    } finally {
+      entry.reading = null;
+    }
+  }
+
   async function flushBle(entry) {
     if (entry.busy) return;
     entry.busy = true;
@@ -271,20 +284,17 @@
         // These reads reset the bulb's ten-minute idle timer. Release a narrow link
         // ourselves when the only activity has been processing notifications.
         if (Date.now() - entry.activeAt >= 10 * 60 * 1000) {
-          entry.device.gatt.disconnect();
+          // Drop the queue synchronously. The browser can deliver its
+          // gattserverdisconnected event later, after another user action.
+          entry.onDisconnect();
           break;
         }
         const [kind, ch] = entry.snapshots.entries().next().value;
-        entry.snapshots.delete(kind);
-        const read = { kind, latest: null };
-        entry.reading = read;
         let value;
         try {
-          value = await ch.readValue();
+          value = await readSnapshot(entry, kind, ch, !followedUp.has(kind));
         } catch (_) {
           // Wait for another notification instead of retrying a failed read.
-        } finally {
-          entry.reading = null;
         }
         if (!isOpen(entry)) break;
         if (kind === "state" && entry.writeQueue.length) {
@@ -292,16 +302,9 @@
           entry.snapshots.set(kind, ch);
           continue;
         }
-        // A clipped update during a full read may be newer. Follow up once
-        // per kind at most, even if every read fires a clipped event.
-        if (read.latest?.byteLength === 20) {
-          if (value?.byteLength > 20 && !followedUp.has(kind)) {
-            followedUp.add(kind);
-            entry.snapshots.set(kind, ch);
-            continue;
-          }
-        } else if (read.latest) {
-          value = read.latest;
+        if (entry.snapshots.has(kind)) {
+          followedUp.add(kind);
+          continue;
         }
         if (value && value.byteLength > 20) {
           invokeAsync(callbacks.onBleNotify, entry.id, kind, dataViewToBytes(value));
@@ -329,10 +332,8 @@
           attempt < 2 && isOpen(entry) && entry.writeQueue.length === 0;
           attempt++
         ) {
-          entry.snapshots.delete("state");
-          entry.rereading = true;
           try {
-            const state = dataViewToBytes(await entry.stateChar.readValue());
+            const state = dataViewToBytes(await readSnapshot(entry, "state", entry.stateChar));
             if (!isOpen(entry)) break;
             // A change made during the read is newer. Read again after sending it.
             if (entry.writeQueue.length > 0) {
@@ -345,8 +346,6 @@
             break;
           } catch (_) {
             if (!isOpen(entry)) break;
-          } finally {
-            entry.rereading = false;
           }
         }
         if (!isOpen(entry)) break;

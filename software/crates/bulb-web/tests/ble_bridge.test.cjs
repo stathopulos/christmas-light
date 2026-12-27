@@ -408,7 +408,7 @@ async function snapshotLink(now = Date.now) {
   await bridge.connectBle("service", "cmd", "state", "telemetry", "frame");
   await settle();
   ops.length = reports.length = 0;
-  return { bridge, ops, reports, ...chars };
+  return { bridge, ops, reports, device, ...chars };
 }
 
 test("automatic reads on a narrow link do not keep an idle bulb reserved", async () => {
@@ -432,6 +432,56 @@ test("automatic reads on a narrow link do not keep an idle bulb reserved", async
   assert.equal(bridge.writeBle("bulb", [1, 2, 43]), false);
   await disconnects[0]();
   assert.equal(bridge.writeBle("bulb", [1, 2, 44]), true);
+});
+
+test("idle release rejects commands before an asynchronous disconnect event", async () => {
+  let elapsed = 0;
+  const { bridge, ops, telemetry, device } = await snapshotLink(() => elapsed);
+  const disconnects = [];
+  const errors = [];
+  bridge.registerCallbacks({
+    onBleDisconnected: (_, resume) => disconnects.push(resume),
+    onBleError: message => errors.push(message),
+  });
+  device.gatt.disconnect = function () {
+    this.connected = false;
+    setImmediate(() => device.dispatchEvent(new Event("gattserverdisconnected")));
+  };
+  elapsed = 600_000;
+  telemetry.notify(20);
+  await Promise.resolve();
+  assert.equal(device.gatt.connected, false);
+  assert.equal(bridge.writeBle("bulb", [1, 2, 43]), false);
+  await settle();
+  assert.deepEqual(ops, []);
+  assert.deepEqual(errors, []);
+  assert.equal(disconnects.length, 1);
+  await disconnects[0]();
+  assert.equal(bridge.writeBle("bulb", [1, 2, 44]), true);
+});
+
+test("a clipped change during a long read survives the read's own value event", async () => {
+  const { ops, state, reports } = await snapshotLink();
+  state.bytes[2] = 42;
+  const read = state.readValue;
+  let finish;
+  state.readValue = async () => {
+    ops.push("state");
+    const original = new DataView(state.bytes.slice().buffer);
+    await new Promise(resolve => { finish = resolve; });
+    state.value = original;
+    state.dispatchEvent(new Event("characteristicvaluechanged"));
+    return original;
+  };
+  state.notify(20);
+  await Promise.resolve();
+  state.bytes[2] = 90;
+  state.notify(20);
+  state.readValue = read;
+  finish();
+  await settle();
+  assert.deepEqual(ops, ["state", "state"]);
+  assert.deepEqual(reports, [["state", 27, 90]]);
 });
 
 test("failed long commands explain the packet limit without blocking valid writes", async () => {
