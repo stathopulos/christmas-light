@@ -1316,6 +1316,7 @@ final class BluetoothTests: XCTestCase {
             "centralManager:didFailToConnectPeripheral:error:",
             "centralManager:didDisconnectPeripheral:error:",
             "peripheral:didDiscoverServices:",
+            "peripheral:didModifyServices:",
             "peripheral:didDiscoverCharacteristicsForService:error:",
             "peripheral:didUpdateNotificationStateForCharacteristic:error:",
             "peripheral:didUpdateValueForCharacteristic:error:",
