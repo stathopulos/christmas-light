@@ -149,7 +149,7 @@ async fn request<T: UpdateTransport>(
 }
 
 /// Send `image`, signed by `sign`, and tell the bulb to restart into it. Follow up with
-/// [`confirm`] on a new connection, or the bulb goes back to its previous firmware.
+/// [`confirm_in_slot`] on a new connection, or the bulb goes back to its previous firmware.
 pub async fn send<T: UpdateTransport>(
     transport: &T,
     image: &FirmwareImage,
@@ -240,24 +240,71 @@ pub async fn send<T: UpdateTransport>(
             error: Some(reason),
             ..
         }) => Err(Error::Update(reason)),
-        _ => Err(err),
+        // A live reply rules out losing the connection to a reboot. In particular,
+        // Idle/Kept can describe an earlier install of this exact image.
+        Ok(_) => Err(Error::Command(
+            "the bulb did not start the selected firmware update".into(),
+        )),
+        Err(_) => Err(err),
     }
+}
+
+/// Confirm without knowing the pre-update slot. This cannot distinguish a previous
+/// installation of the same image. Prefer [`confirm_in_slot`] when sending an update.
+pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
+    transport: &T,
+    image: &FirmwareImage,
+    sleep: impl FnMut(Duration) -> F,
+    sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+) -> Result<(), Error<T::Error>> {
+    confirm_impl(transport, image, None, sleep, sign).await
 }
 
 /// Ask a bulb that restarted into `image` to keep it, signing the trial confirmation nonce with
 /// the owner's key. Bound the entire future with [`CONFIRM_TIMEOUT`], including I/O.
 /// Supply a runtime timer for `sleep`. Only a claimed trial can be signed.
-pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
+/// Pass the opposite of the slot running before the update (0 or 1).
+pub async fn confirm_in_slot<T: UpdateTransport, F: std::future::Future<Output = ()>>(
     transport: &T,
     image: &FirmwareImage,
+    expected_slot: u8,
+    sleep: impl FnMut(Duration) -> F,
+    sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+) -> Result<(), Error<T::Error>> {
+    confirm_impl(transport, image, Some(expected_slot), sleep, sign).await
+}
+
+async fn confirm_impl<T: UpdateTransport, F: std::future::Future<Output = ()>>(
+    transport: &T,
+    image: &FirmwareImage,
+    expected_slot: Option<u8>,
     mut sleep: impl FnMut(Duration) -> F,
     mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
 ) -> Result<(), Error<T::Error>> {
     let image_id = image.info().id();
+    let rollback = || {
+        Error::Command(
+            "the new firmware didn't start, so the bulb went back to the previous one".into(),
+        )
+    };
+    let check_slot = |status: &UpdateStatus| {
+        // Restarting still reports the old slot. A rollback also runs there.
+        if matches!(
+            (status.phase, status.outcome),
+            (UpdatePhase::Trial, _) | (UpdatePhase::Idle, UpdateOutcome::Kept)
+        ) && expected_slot.is_some_and(|slot| slot > 1 || status.slot != slot)
+        {
+            return Err(Error::Command(
+                "the bulb didn't switch to the expected firmware slot".into(),
+            ));
+        }
+        Ok(())
+    };
     let mut cached_sig: Option<([u8; NONCE_LEN], [u8; SIGNATURE_LEN])> = None;
 
     loop {
         let status = read_status(transport).await?;
+        check_slot(&status)?;
         let ours = status.image_id == image_id;
         match (status.phase, status.outcome) {
             (UpdatePhase::Trial, _) if ours => {
@@ -280,6 +327,7 @@ pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
                     _ => {
                         request(transport, UpdateRequest::Challenge).await?;
                         let challenged = read_status(transport).await?;
+                        check_slot(&challenged)?;
                         if !challenged.claimed {
                             return Err(Error::Update(UpdateError::Unclaimed));
                         }
@@ -291,38 +339,50 @@ pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
                         }
                         if challenged.phase != UpdatePhase::Trial || challenged.image_id != image_id
                         {
-                            return Err(Error::Command(
-                                "the new firmware didn't start, so the bulb went back to the \
-                                     previous one"
-                                    .into(),
-                            ));
+                            return Err(rollback());
                         }
                         let sig = sign(&confirm_signed_bytes(&challenged.nonce, &image_id))?;
                         cached_sig = Some((challenged.nonce, sig));
                         sig
                     }
                 };
-                match request(
+                let Err(err) = write(
                     transport,
                     UpdateRequest::Confirm {
                         signature: &signature,
                     },
                 )
                 .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(Error::Update(UpdateError::Busy)) => {}
-                    Err(err) => return Err(err),
+                else {
+                    return Ok(());
+                };
+                // The bulb may have committed the trial before its reply was lost.
+                let err = match read_status(transport).await {
+                    Ok(reply) => {
+                        check_slot(&reply)?;
+                        if reply.phase == UpdatePhase::Idle
+                            && reply.outcome == UpdateOutcome::RolledBack
+                        {
+                            return Err(rollback());
+                        }
+                        if reply.phase == UpdatePhase::Idle
+                            && reply.outcome == UpdateOutcome::Kept
+                            && reply.image_id == image_id
+                            && reply.error.is_none()
+                        {
+                            return Ok(());
+                        }
+                        reply.error.map(Error::Update).unwrap_or(err)
+                    }
+                    Err(_) => err,
+                };
+                if !matches!(err, Error::Update(UpdateError::Busy)) {
+                    return Err(err);
                 }
             }
             (UpdatePhase::Idle, UpdateOutcome::Kept) if ours => return Ok(()),
             (UpdatePhase::Restarting, _) if ours => {}
-            _ => {
-                return Err(Error::Command(
-                    "the new firmware didn't start, so the bulb went back to the previous one"
-                        .into(),
-                ))
-            }
+            _ => return Err(rollback()),
         }
         sleep(Duration::from_millis(500)).await;
     }
