@@ -191,7 +191,7 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 On one Rev A board, 3, 4, 6 and 7 worked, 4 also on battery, and so did 1 with `espflash`. Nobody has
 removed its power, used the web installer, watched the LEDs closely or tried 2, 8, 9 and 10. **Don't claim
 a bulb that is closed up before that has worked too**, because a mistake may only be fixable over USB.
-Use a board on the bench with its USB port in reach, and a throwaway key: add `--key test.key` to
+Use a board on the bench with its USB port in reach, and a throwaway key: add `--key "$HOME/bulb-test.key"` to
 `claim`, `status` and `update` below.
 
 The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
@@ -201,9 +201,9 @@ The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
    name and a color, wait 5 seconds, then install the new firmware as in Step 2, and once more with
    the web installer. Check that the name and color are still there and that the bulb starts by
    itself after losing power.
-2. **Without an owner.** `bulb --transport ble update result` must fail with "nobody owns this bulb".
-   If it says that the firmware is too old, turn the computer's Bluetooth off and on. It may remember
-   the characteristics from before.
+2. **Without an owner.** The CLI unlocks the key before connecting. If the test key doesn't exist,
+   create it with `bulb owner claim --key "$HOME/bulb-test.key"` over USB, then `bulb owner release`.
+   `bulb --transport ble update result --key "$HOME/bulb-test.key"` must fail with "nobody owns this bulb".
 3. **Claim.** `bulb owner claim`, then `bulb owner status`. Remove power, and check the status again.
 4. **Update.** With a pattern running, run `bulb --transport ble update result`. Note how long it
    takes, and watch the LEDs for more than an occasional short stop. `update` on the console shows
@@ -221,6 +221,44 @@ The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
 9. **USB after Bluetooth.** After an update that left the bulb in slot 1, install over USB with the
    web installer. `update` on the console must show `slot=0`.
 10. **Pass it on.** `bulb owner release`. The next update must be refused.
+
+### Repeat Step 9.4 on iPhone and in a browser
+
+Use a [signed iPhone build](builds.md#run-on-your-iphone-with-xcode) and Chrome with Web Bluetooth.
+Serve only the extracted [web build](builds.md#web-firmware-updates) on localhost.
+Test one client at a time with other bulbs off. Select `app.bin` from the unpacked
+`bulb-fw-esp32c3` bundle or `flash/app.bin` in `bulb-web` from the [downloads](builds.md#download-builds).
+Use the encrypted private key from the claim above (`~/.christmas-bulb-owner.key` only if
+you omitted `--key`). Keep it outside the served directory. Transfer it directly to
+**On My iPhone** in Files. Never upload the key or passphrase.
+
+1. If starting before Step 9.1 on firmware without the Update characteristic, check that
+   controls work and both updaters below direct you to USB. After Step 9.1 select the bulb
+   again (its address changes once).
+2. For [service discovery](protocol.md#discovering-new-features), start with an update-capable
+   build claimed as in Step 9.3 and a newer one that adds a known service or characteristic.
+   Record the starting slot with USB `update`. Connect each client, change brightness and
+   disconnect. On the same phone or computer, use a BLE inspector to check that UUID is
+   absent, then disconnect. Keep the Bluetooth cache intact. With only one release, test a
+   reinstall and mark discovery untested.
+3. On iPhone tap **Update firmware**, choose both files, enter the passphrase and tap
+   **Check firmware**. Verify **Current** and **New**, then tap **Install** with the target version.
+   On the web open **Bulbs → Update bulb firmware → Choose Bluetooth bulb**. Select the image,
+   check **Installed** and **Target**, then supply the key and passphrase and **Sign and install**.
+4. Keep the sender awake and in front through restart and confirmation. Check the opposite
+   slot and `last=Kept` with USB `update`. Reconnect to the same device
+   (**Done → Reconnect Bluetooth** on iPhone) and verify brightness control. Disconnect and
+   find the new UUID with the same inspector without forgetting the bulb or toggling Bluetooth.
+   Check its expected behavior.
+5. In separate runs, background the iPhone app or click **Cancel** in the browser mid-transfer.
+   Check the old build still runs and restart from byte zero once idle. Interrupt again during
+   reconnect (background the app or close the tab). Confirmation may already have arrived.
+   Wait five minutes, then check USB `hw info` and `update` for the actual build, slot and
+   outcome before retrying. Restore the older build via Step 2 for the next client.
+
+Record client build, OS/browser versions, firmware build IDs, slots, elapsed time, interruption
+point, outcome, controls and UUID visibility before/after. Redact personal data, device identifiers
+and local paths. Record any cache workaround separately from the first result.
 
 ## Rev A Notes for Rev B
 
