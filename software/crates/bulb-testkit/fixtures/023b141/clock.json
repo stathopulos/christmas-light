@@ -1,0 +1,6 @@
+{
+  "notes": [
+    {"hex": "f35b268500ffffff34120cc1ce1573e1", "value": {"lit":true,"ms_of_day":86399987,"ticks":20018842566400}},
+    {"hex": "40e2010000ffffff34120cc175838647", "value": {"lit":false,"ms_of_day":123456,"ticks":20018842566400}}
+  ]
+}

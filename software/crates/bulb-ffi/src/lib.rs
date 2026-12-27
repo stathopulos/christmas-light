@@ -13,6 +13,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
+use bulb_core::diagnostics::{Diagnostics, CHAR_DIAGNOSTICS_UUID};
 use bulb_core::text_cmd::{execute_text_on_sim, parse_text_command, TextAction, TextResult};
 use bulb_core::{
     decode_state, decode_telemetry, encode_command, encode_frame, BuiltinPattern, BulbState,
@@ -35,6 +36,8 @@ const CHAR_COMMAND_UUID_CSTR: &CStr = c"c1050002-b01b-4c48-9a54-786d61730001";
 const CHAR_STATE_UUID_CSTR: &CStr = c"c1050003-b01b-4c48-9a54-786d61730001";
 const CHAR_TELEMETRY_UUID_CSTR: &CStr = c"c1050004-b01b-4c48-9a54-786d61730001";
 const CHAR_FRAME_UUID_CSTR: &CStr = c"c1050005-b01b-4c48-9a54-786d61730001";
+
+const CHAR_DIAGNOSTICS_UUID_CSTR: &CStr = c"c1050007-b01b-4c48-9a54-786d61730001";
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -71,6 +74,10 @@ const _: () = {
     assert!(bytes_eq(
         CHAR_FRAME_UUID_CSTR.to_bytes(),
         CHAR_FRAME_UUID.as_bytes()
+    ));
+    assert!(bytes_eq(
+        CHAR_DIAGNOSTICS_UUID_CSTR.to_bytes(),
+        CHAR_DIAGNOSTICS_UUID.as_bytes()
     ));
     assert!(FRAME_BYTES == 36);
 };
@@ -180,6 +187,11 @@ pub extern "C" fn bulb_char_frame_uuid() -> *const c_char {
     CHAR_FRAME_UUID_CSTR.as_ptr()
 }
 
+#[no_mangle]
+pub extern "C" fn bulb_char_diagnostics_uuid() -> *const c_char {
+    CHAR_DIAGNOSTICS_UUID_CSTR.as_ptr()
+}
+
 // =========================================================================
 // Memory Management
 // =========================================================================
@@ -277,6 +289,29 @@ pub unsafe extern "C" fn bulb_decode_telemetry_json(data: *const u8, len: usize)
             Ok(telemetry) => json_to_c_ptr!(&telemetry),
             Err(_) => ptr::null_mut(),
         }
+    })
+}
+
+/// Decode optional diagnostics, returning NULL for unsupported or malformed packets.
+///
+/// # Safety
+/// `data` must be `NULL` or valid for reads of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bulb_decode_diagnostics_json(data: *const u8, len: usize) -> *mut c_char {
+    ffi_guard_ptr(|| {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            return ptr::null_mut();
+        }
+        // SAFETY: The caller guarantees a readable buffer of this length.
+        let bytes = unsafe { slice::from_raw_parts(data, len) };
+        let Some(diagnostics) = Diagnostics::decode(bytes) else {
+            return ptr::null_mut();
+        };
+        json_to_c_ptr!(&serde_json::json!({
+            "recovery": diagnostics.recovery,
+            "token": diagnostics.token(),
+            "record": diagnostics.crash.as_ref().map(ToString::to_string),
+        }))
     })
 }
 
