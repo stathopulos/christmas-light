@@ -76,8 +76,10 @@ Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 The Nix web build includes the owner updater in `update/`. Trunk alone serves
 only the controller. In the deployed controller, open **Bulbs → Update bulb
 firmware** to load the separate signing worker. Use a trusted copy of the site
-and a trusted local `app.bin`. The image checksum detects corruption but cannot
-identify the publisher. Web Bluetooth reconnects to the selected device and
+and a trusted local `app.bin`. The [current Bluetooth image](https://stathopulos.github.io/christmas-light/flash/app.bin)
+is the same application the USB installer writes. Save it to Files on iPhone
+or download it to your computer. A local Nix firmware build also includes
+`app.bin`. The image checksum detects corruption but cannot identify the publisher. Web Bluetooth reconnects to the selected device and
 does not authenticate the bulb.
 
 [Claim the bulb over USB](firmware.md#updates-over-bluetooth) with the CLI

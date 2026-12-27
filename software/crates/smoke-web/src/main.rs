@@ -34,6 +34,9 @@ const MAX_CONTROLLER_BYTES: u64 = 600_000;
 const MAX_INSTALLER_BYTES: u64 = 370_000;
 const MAX_UPDATER_BYTES: u64 = 385_000;
 
+/// First app slot in the USB image. Bluetooth writes the app to the inactive slot.
+const APP: usize = 0x10000;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result {
     let mut args = env::args_os().skip(1);
@@ -50,7 +53,17 @@ async fn main() -> Result {
     }
     if installer.is_dir() {
         // The firmware benchmarks limit the size of the image.
-        check_size(&installer, &["firmware.bin"], MAX_INSTALLER_BYTES)?;
+        check_size(
+            &installer,
+            &["firmware.bin", "app.bin"],
+            MAX_INSTALLER_BYTES,
+        )?;
+        let app = fs::read(installer.join("app.bin"))?;
+        let image = fs::read(installer.join("firmware.bin"))?;
+        if image.get(APP..) != Some(app.as_slice()) {
+            return Err("the Bluetooth download differs from the USB application".into());
+        }
+        bulb_update::FirmwareImage::parse(app)?;
     }
     controls(&dist).await?;
     bluetooth(&dist).await?;
@@ -165,7 +178,6 @@ async fn bluetooth(dist: &Path) -> Result {
 async fn install(dist: &Path, qemu: &OsStr) -> Result {
     // Offsets from partitions.csv.
     const NVS: usize = 0x9000;
-    const APP: usize = 0x10000;
     const BOOT_SELECTION: std::ops::Range<usize> = 0x3d0000..0x3d2000;
     const FLASH_SIZE: usize = 4 << 20;
     const OLD: u8 = 0x5a;
