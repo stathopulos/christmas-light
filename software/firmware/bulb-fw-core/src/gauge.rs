@@ -791,7 +791,8 @@ impl FuelGauge {
         if self.leader != USB {
             return None;
         }
-        if self.percent() == 100 || self.charge_finished() {
+        // The displayed level can still round to 100% when a new charge starts.
+        if self.charge_finished() {
             return Some(0);
         }
         let charging = &self.estimates[USB];

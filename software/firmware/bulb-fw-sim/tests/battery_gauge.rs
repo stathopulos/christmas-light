@@ -820,6 +820,38 @@ fn unplugging_a_full_dark_bulb_eventually_clears_usb() {
 }
 
 #[test]
+fn reconnecting_at_100_percent_needs_a_new_charge_stop() {
+    for interval in [300, 0] {
+        let mut board = full_dark_board(Some(interval), 0);
+        board.app.hal_mut().usb_vbus_present = false;
+        let start = board.now_ms();
+        while board.app.fuel_gauge().on_usb_power() {
+            assert!(board.now_ms() - start < 4 * 3_600_000);
+            standby_step(&mut board);
+        }
+        assert_eq!(board.app.telemetry().battery_pct, 100);
+
+        // A computer confirms the supply, but the old stop belongs to the previous charge.
+        board.app.hal_mut().usb_vbus_present = true;
+        board.app.hal_mut().usb_host_attached = true;
+        let start = board.now_ms();
+        while !board.app.fuel_gauge().on_usb_power() {
+            assert!(board.now_ms() - start < 610_000);
+            standby_step(&mut board);
+        }
+        let t = board.app.telemetry();
+        assert_eq!(t.battery_pct, 100);
+        assert!(!board.app.fuel_gauge().charge_finished());
+        assert_eq!((t.charge_ma, t.full_in_mins), (None, None));
+
+        board.advance(3_600_000, 1000);
+        assert!(board.app.fuel_gauge().charge_finished());
+        let t = board.app.telemetry();
+        assert_eq!((t.charge_ma, t.full_in_mins), (Some(0), Some(0)));
+    }
+}
+
+#[test]
 fn disconnected_standby_prediction_tracks_time_to_cutoff() {
     let mut predictions = Vec::new();
     for interval in [None, Some(10), Some(30), Some(300), Some(600), Some(0)] {
