@@ -414,6 +414,10 @@ fn lost_install_reply_requires_the_matching_image_to_be_restarting_or_on_trial()
         );
         let result = block_on(send(&link, &image, |_| Ok([4; SIGNATURE_LEN]), |_| {}));
         assert_eq!(result.is_ok(), accepted, "{phase:?} {ours}");
+        if !accepted {
+            // An answering bulb that did not install must never look like a lost connection.
+            assert!(matches!(result, Err(Error::Command(_))), "{result:?}");
+        }
         assert_eq!(link.writes.borrow().len(), 7);
     }
 }
