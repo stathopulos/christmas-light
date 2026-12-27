@@ -3,7 +3,7 @@
 use super::ffi_guard_ptr;
 use bulb_core::update::{UpdateError, UpdatePhase, BEGIN_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN};
 use bulb_update::{
-    confirm,
+    confirm_in_slot,
     owner::{OwnerFile, OwnerSigner},
     read_status, send, Error, FirmwareImage, UpdateTransport, CONFIRM_TIMEOUT,
 };
@@ -151,9 +151,10 @@ async fn run(
         // Read status even on a small link. Only a live trial requires
         // another write, and the sender checks the limit before signing.
         let link_ref = &link;
-        let result = confirm(
+        let result = confirm_in_slot(
             &link,
             &image,
+            1 - status.slot,
             |duration| async move {
                 let _ = link_ref
                     .ask(json!({"kind":"delay","milliseconds":duration.as_millis()}))
@@ -569,6 +570,28 @@ mod tests {
             let result = session.step(true, &status.encode());
             assert_eq!(result["kind"], "failed", "{phase:?} in slot {slot}");
             assert_eq!(result["uncertain"], false);
+        }
+    }
+
+    #[test]
+    fn an_old_copy_of_the_same_image_cannot_confirm_a_reinstall() {
+        let bytes = image();
+        let owner = key(true);
+        for slot in [0, 1] {
+            let old = UpdateStatus {
+                slot,
+                outcome: UpdateOutcome::Kept,
+                ..idle_status(&bytes)
+            };
+            for phase in [UpdatePhase::Idle, UpdatePhase::Trial] {
+                let mut session = BulbUpdate::new(&bytes, &owner, b"fixture", 182);
+                drive_to_reconnect(&mut session, &old);
+                assert_eq!(session.step(true, &[])["kind"], "read");
+                let result = session.step(true, &UpdateStatus { phase, ..old }.encode());
+                assert_eq!(result["kind"], "failed");
+                assert_eq!(result["uncertain"], false);
+                assert!(result["message"].as_str().unwrap().contains("slot"));
+            }
         }
     }
 
