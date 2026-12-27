@@ -240,7 +240,12 @@ pub async fn send<T: UpdateTransport>(
             error: Some(reason),
             ..
         }) => Err(Error::Update(reason)),
-        _ => Err(err),
+        // A live reply rules out losing the connection to a reboot. In particular,
+        // Idle/Kept can describe an earlier install of this exact image.
+        Ok(_) => Err(Error::Command(
+            "the bulb did not start the selected firmware update".into(),
+        )),
+        Err(_) => Err(err),
     }
 }
 
