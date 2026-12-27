@@ -243,6 +243,11 @@ fn capture() {
         telemetry(true, false, false),
         telemetry(false, true, false),
         telemetry(false, false, true),
+        DeviceTelemetry {
+            standby_runtime: true,
+            estimated_runtime_mins: u16::MAX,
+            ..telemetry(false, false, false)
+        },
     ];
     let uuids = UUIDS.map(|(key, id)| format!(r#"{{"{key}": "{id}"}}"#));
     save(

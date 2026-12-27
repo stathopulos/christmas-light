@@ -1,0 +1,5 @@
+{
+  "telemetry": [
+    {"hex": "011e0f57082301ffff0403020108070605320402070d01ffffffff", "value": {"battery_mv":3870,"battery_pct":87,"charging":false,"estimated_ma":291,"estimated_runtime_mins":65535,"standby_runtime":true,"uptime_secs":16909060,"sleep_remaining_secs":84281096,"is_sleeping":false,"clock_synced":false,"local_minute_of_day":1074,"fw_major":2,"fw_minor":7,"fw_patch":13,"hw_rev":1,"charge_ma":null,"full_in_mins":null}}
+  ]
+}

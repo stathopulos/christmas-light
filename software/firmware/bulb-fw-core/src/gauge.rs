@@ -17,7 +17,9 @@
 //! battery" and one for "on USB power", scores both by how well they predict the voltage, and
 //! reports the likelier one.
 
-use bulb_core::{CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV, CONTROLLER_ACTIVE_MA};
+use crate::adc::{ACTIVE_A, ADC_SAMPLE_INTERVAL_MS, LIGHT_SLEEP_A};
+use crate::runtime::BLE_WAKE_WINDOW_MS;
+use bulb_core::{CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV};
 
 /// State of charge, `0..=1` of the rated capacity.
 const SOC: usize = 0;
@@ -83,6 +85,7 @@ const TERMINATION_A: f32 = CHARGE_TERMINATION_MA as f32 / 1000.0;
 /// it, charging has finished.
 const FINISHED_A: f32 = TERMINATION_A / 2.0;
 const FINISHED_S: f32 = 60.0;
+const SAMPLE_S: f32 = ADC_SAMPLE_INTERVAL_MS as f32 / 1000.0;
 /// For this long after that, the voltage still settles and takes the estimate of the charge along.
 const SETTLED_S: f32 = 3600.0;
 /// A larger change than this is no settling. The bulb must have run on battery for a while.
@@ -532,6 +535,12 @@ impl FuelGauge {
             *self = Self::new(0);
             self.capacity_ah = capacity_ah;
         }
+        // An inconclusive current pauses an unconfirmed stop. The next low reading
+        // counts for one normal sample, since we cannot date the fall during sleep.
+        let paused = sample.elapsed_s > SAMPLE_S
+            && self.stopped_s.is_some()
+            && !self.charge_finished()
+            && self.estimates[USB].charge_current() >= FINISHED_A;
         let host_left = self.usb_host && !sample.usb_host;
         self.follow_usb_host(sample.usb_host);
         if !self.started {
@@ -571,7 +580,18 @@ impl FuelGauge {
                 (explains && new.1 > best.1).then_some(new)
             };
             if supply != self.leader {
-                best = better(switched, -SWITCH_COST, &best).unwrap_or(best);
+                // A full bulb could have been unplugged at any point in sleep.
+                // For a rare event, the odds grow with the number of missed sample
+                // periods. Apply that prior only to a new transition, never to an
+                // existing battery history or to the voltage evidence itself.
+                let mut score = -SWITCH_COST;
+                if supply == BATTERY && self.charge_finished() && sample.elapsed_s > SAMPLE_S {
+                    let gap = sample
+                        .elapsed_s
+                        .min(crate::MAX_WAKE_INTERVAL_MS as f32 / 1000.0);
+                    score += ln(gap / SAMPLE_S);
+                }
+                best = better(switched, score, &best).unwrap_or(best);
             } else if supply == BATTERY {
                 // The rest voltage stays the same, so the charge did not change either. This cannot be
                 // better, and need not be tried, unless the sample fits badly.
@@ -629,7 +649,7 @@ impl FuelGauge {
         {
             self.usb_target_v = None;
         }
-        self.note_finished_charge(sample.elapsed_s);
+        self.note_finished_charge(if paused { SAMPLE_S } else { sample.elapsed_s });
         self.refresh_percent(empty_mv);
     }
 
@@ -741,13 +761,27 @@ impl FuelGauge {
 
     /// Minutes until the bulb shuts down at a steady `load_a`.
     pub fn runtime_mins(&self, empty_mv: u16, load_a: f32) -> u16 {
+        let load_a = load_a.max(ACTIVE_A);
+        (60.0 * self.remaining_ah(empty_mv, load_a, load_a) / load_a) as u16
+    }
+
+    fn remaining_ah(&self, empty_mv: u16, load_a: f32, mean_a: f32) -> f32 {
         let [soc, _, res, _, drain] = self.estimates[self.leader].x;
-        let load_a = load_a.max(CONTROLLER_ACTIVE_MA as f32 / 1000.0);
         // The bulb watches the voltage under load, so a heavy load leaves more charge unused.
-        let empty = charge_at(f32::from(empty_mv) / 1000.0 + load_a * (res + POL_OHM));
-        let left_ah = (soc - empty).max(0.0) * self.capacity_ah / drain;
-        // The cast saturates.
-        (60.0 * left_ah / load_a) as u16
+        let empty = charge_at(f32::from(empty_mv) / 1000.0 + load_a * res + mean_a * POL_OHM);
+        (soc - empty).max(0.0) * self.capacity_ah / drain
+    }
+
+    /// Assume no further use after disconnect. Voltage is sampled awake, but slow
+    /// polarization follows the average current over many wake windows.
+    pub(crate) fn standby_mins(&self, empty_mv: u16, grace_ms: u64, interval_ms: u64) -> u16 {
+        let duty = BLE_WAKE_WINDOW_MS as f32 / (interval_ms + BLE_WAKE_WINDOW_MS) as f32;
+        let mean_a = LIGHT_SLEEP_A + duty * (ACTIVE_A - LIGHT_SLEEP_A);
+        let left = self.remaining_ah(empty_mv, ACTIVE_A, mean_a) * 60.0;
+        let grace = grace_ms as f32 / 60_000.0;
+        // A nearly empty pack may not last through the initial active period.
+        let active = grace.min(left / ACTIVE_A);
+        (active + (left - active * ACTIVE_A).max(0.0) / mean_a) as u16
     }
 
     /// Minutes until the charger stops, `0` once it has. `None` on battery, and while the charge
@@ -942,6 +976,26 @@ mod tests {
     }
 
     #[test]
+    fn a_low_reading_after_an_inconclusive_current_resumes_the_timer() {
+        let mut gauge = FuelGauge::new(5000);
+        gauge.started = true;
+        gauge.leader = USB;
+        gauge.stopped_s = Some(29.0);
+        let estimate = &mut gauge.estimates[USB];
+        estimate.x[SOC] = 0.9;
+        estimate.change_charging();
+        estimate.x[CHG] = 0.75 * TERMINATION_A * estimate.x[RES];
+        let mut wake = sample(open_circuit(0.9).0, true);
+        wake.elapsed_s = 600.0;
+        gauge.update(&wake, 3200);
+        assert!(gauge.estimates[USB].charge_current() < FINISHED_A);
+        assert_eq!(gauge.stopped_s, Some(30.0));
+        wake.elapsed_s = 30.0;
+        gauge.update(&wake, 3200);
+        assert!(gauge.charge_finished());
+    }
+
+    #[test]
     fn unused_charger_state_cannot_pull_the_battery_estimate() {
         let mut e = Estimate::new();
         e.x[CHG] = -0.1;
@@ -965,6 +1019,15 @@ mod tests {
         gauge.odd = true;
         gauge.recalibrate();
         assert!(!gauge.odd);
+    }
+
+    #[test]
+    fn standby_near_cutoff_can_end_during_the_active_grace() {
+        let mut gauge = FuelGauge::new(5000);
+        let estimate = &mut gauge.estimates[BATTERY];
+        estimate.x[SOC] = charge_at(3.2 + ACTIVE_A * estimate.x[RES]) + 0.0007;
+        assert!((1..5).contains(&gauge.standby_mins(3200, 300_000, 30_000)));
+        assert_eq!(gauge.standby_mins(3300, 300_000, 30_000), 0);
     }
 
     #[test]
