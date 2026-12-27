@@ -784,12 +784,12 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     use bulb_core::text_cmd::{
-        bytes_to_hex, format_frame_grid, format_status, parse_text_command, TextAction, HELP_TEXT,
+        bytes_to_hex, format_frame_grid, format_status, parse_device_command, TextAction, HELP_TEXT,
     };
     use bulb_core::{encode_command, BuiltinPattern, Command, MAX_PACKET_LEN};
 
     let current = *app.state();
-    let action = match parse_text_command(line, &current) {
+    let action = match parse_device_command(line, &current) {
         Ok(a) => a,
         Err(err) => {
             let _ = writeln!(out, "ERR {err}");

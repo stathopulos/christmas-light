@@ -143,7 +143,9 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 A sleeping bulb switches its radio and USB port off and on about 2,500 times a day. The emulator has neither, so repeat 1 to 3 after every change to sleep, the radio or their crates. `reset=` in `hw info` must stay the same throughout.
 
 1. **Over USB:** send `hw sleep light 10800`, which sleeps as if no computer were attached. The port comes back for 5 s in every 35 s. After three hours it stays, and `hw sleep status` should show about 300 `light_sleeps` and an `asleep_s` of about 9,000. `heap_used` in `hw perf` should be what it was before.
-   To exercise more radio restarts in one hour, note the current `ble_wake_s` from `hw sleep`. In a terminal run `bulb --transport ble sleep blewake 1`. This command belongs to the Bluetooth CLI. On the USB console confirm `ble_wake_s=1`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore the original interval through the CLI (normally `bulb --transport ble sleep blewake 30`) and verify it over USB.
+   To exercise more radio restarts in one hour, note the current `ble_wake_s` from `hw sleep`. On firmware 0.1.2 or later, send `sleep blewake 1` over USB. Confirm `ble_wake_s=1` with `hw sleep`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore the original interval (normally `sleep blewake 30`) and verify it with `hw sleep`.
+
+   Firmware 0.1.2 also accepts `sleep button off`, `sleep button on` and `sleep fade 30s` over USB. On older firmware, run these settings from a terminal with the Bluetooth CLI, for example `bulb --transport ble sleep blewake 1` and `bulb --transport ble sleep blewake 30` to restore the default. USB still supports `hw sleep` for readback.
 
 2. **On battery:** disconnect USB-C and all apps, and measure the current in series with `J1` (`+BATT`).
 

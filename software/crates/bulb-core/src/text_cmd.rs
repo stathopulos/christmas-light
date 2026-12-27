@@ -1,6 +1,6 @@
 //! Shared line-oriented text command interface for tight human & AI dev loops.
 //!
-//! Usable from the CLI (`bulb` / `bulb repl`), Web BLE (`window.bulbTextCmd` + terminal drawer),
+//! Usable from the USB console, CLI (`bulb` / `bulb repl`), Web BLE (`window.bulbTextCmd` + terminal drawer),
 //! and iOS FFI (`bulb_sim_exec_text_cmd`) with identical grammar and structured output.
 
 extern crate alloc;
@@ -57,6 +57,18 @@ pub struct TextResult {
 /// Parse a single text command line using `current_state` for contextual defaults (e.g. modifying
 /// sleep settings or painting on top of the current 3×3 canvas).
 pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
+    parse_command::<true>(input, current)
+}
+
+/// Parse USB console input without linking the simulator command handlers into firmware.
+pub fn parse_device_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
+    parse_command::<false>(input, current)
+}
+
+fn parse_command<const ALLOW_SIM: bool>(
+    input: &str,
+    current: &BulbState,
+) -> Result<TextAction, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("empty command (try 'help')".to_string());
@@ -160,7 +172,7 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
                         .1
                 }
             };
-            match parse_text_command(inner, current)? {
+            match parse_command::<ALLOW_SIM>(inner, current)? {
                 TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
                 TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
                     on: !current.power,
@@ -168,7 +180,8 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
                 _ => Err("ble inspect requires a control command".to_string()),
             }
         }
-        "sim" => parse_sim_cmd(rest),
+        "sim" if ALLOW_SIM => parse_sim_cmd(rest),
+        "sim" => Err("'sim ...' commands are simulator-only; use 'hw ...' on firmware".to_string()),
         _ => Err(format!("unknown command '{head}' (try 'help')")),
     }
 }
@@ -589,7 +602,7 @@ fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, 
 fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction, String> {
     if args.is_empty() {
         return Err(
-            "usage: sleep <off | now [fade=S] | timer <mins> [fade=S] | schedule <HH:MM> <HH:MM> | schedule off | lowbatt <mV>>"
+            "usage: sleep <off | now [fade=S] | timer <mins> [fade=S] | fade <0-600s> | schedule <HH:MM> <HH:MM> | schedule off | lowbatt <mV> | button <on|off> | blewake <secs|off>>"
                 .to_string(),
         );
     }
@@ -658,6 +671,45 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
                 .trim_end_matches("mV")
                 .parse()
                 .map_err(|_| format!("bad mV '{v}'"))?;
+            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
+        }
+        "fade" => {
+            let [_, value] = args else {
+                return Err("usage: sleep fade <0-600s>".to_string());
+            };
+            let raw = value.strip_suffix(['s', 'S']).unwrap_or(value);
+            cfg.fade_out_secs = raw
+                .parse()
+                .map_err(|_| format!("invalid fade duration '{value}' (expected 0..=600s)"))?;
+            if cfg.fade_out_secs > 600 {
+                return Err("fade duration must be 0..=600 seconds".to_string());
+            }
+            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
+        }
+        "button" | "wakebutton" => {
+            const USAGE: &str = "usage: sleep button <on|off>";
+            let [_, value] = args else {
+                return Err(USAGE.to_string());
+            };
+            cfg.wake_on_button = match value.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "yes" => true,
+                "off" | "0" | "false" | "no" => false,
+                _ => return Err(USAGE.to_string()),
+            };
+            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
+        }
+        "blewake" | "ble-wake" | "wakeinterval" => {
+            let [_, value] = args else {
+                return Err("usage: sleep blewake <secs|off>".to_string());
+            };
+            cfg.ble_wake_interval_secs = if value.eq_ignore_ascii_case("off") {
+                0
+            } else {
+                let raw = value.strip_suffix(['s', 'S']).unwrap_or(value);
+                raw.parse().map_err(|_| {
+                    format!("invalid BLE wake interval '{value}' (use seconds or 'off')")
+                })?
+            };
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         // Shorthand: `sleep 30m` or `sleep 45`
@@ -917,6 +969,7 @@ Christmas Bulb text commands:
   custom sequence <snap|fade|ripple|sparkle> <ms> <c1[@ms]> [c2[@ms]..8] [speed=N]
   custom paint <static|breathe|shimmer|rotate> [speed=N] <all:C|x,y:C|idx:C>
   sleep timer <mins> [fade=secs] | sleep off | sleep now [fade=secs]
+  sleep fade <0-600s> | sleep button <on|off> | sleep blewake <secs|off>
   sleep schedule <HH:MM> <HH:MM> | sleep schedule off | sleep lowbatt <mV>
   preset <save|load> <1-8> | presets      Manage favorite slots
   name <label> | powerlimit <mA> | batterycap <mAh> | clock <HH:MM>
@@ -931,6 +984,111 @@ Color names:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_edits_and_ble_inspection_preserve_other_settings() {
+        let sleep = SleepConfig {
+            timer_mins: 42,
+            fade_out_secs: 12,
+            schedule: crate::DailySchedule {
+                enabled: true,
+                on_minute: 60,
+                off_minute: 90,
+            },
+            low_battery_mv: 3300,
+            wake_on_button: false,
+            ble_wake_interval_secs: 17,
+        };
+        let state = BulbState {
+            sleep,
+            ..BulbState::default()
+        };
+        let check = |line: &str, expected| {
+            let cmd = Command::SetSleepConfig { sleep: expected };
+            assert_eq!(
+                parse_text_command(line, &state),
+                Ok(TextAction::Command(cmd)),
+                "{line}"
+            );
+            for inspect in [format!("ble {line}"), format!(r#"ble "{line}""#)] {
+                assert_eq!(
+                    parse_text_command(&inspect, &state),
+                    Ok(TextAction::BleInspect(cmd)),
+                    "{inspect}"
+                );
+            }
+        };
+        for (line, ble_wake_interval_secs) in [
+            ("sleep blewake 30", 30),
+            ("sleep BLE-WAKE 65535S", 65535),
+            ("sleep wakeinterval 2s", 2),
+            ("sleep blewake OFF", 0),
+            ("sleep blewake 0", 0),
+        ] {
+            check(
+                line,
+                SleepConfig {
+                    ble_wake_interval_secs,
+                    ..sleep
+                },
+            );
+        }
+        for (line, fade_out_secs) in [
+            ("sleep fade 0", 0),
+            ("sleep fade 600S", 600),
+            ("sleep fade 45s", 45),
+        ] {
+            check(
+                line,
+                SleepConfig {
+                    fade_out_secs,
+                    ..sleep
+                },
+            );
+        }
+        for (value, wake_on_button) in [
+            ("on", true),
+            ("1", true),
+            ("TRUE", true),
+            ("yes", true),
+            ("off", false),
+            ("0", false),
+            ("false", false),
+            ("NO", false),
+        ] {
+            check(
+                &format!("sleep wakebutton {value}"),
+                SleepConfig {
+                    wake_on_button,
+                    ..sleep
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn sleep_edits_require_one_valid_value() {
+        let state = BulbState::default();
+        for line in [
+            "sleep blewake",
+            "sleep blewake off 1",
+            "sleep blewake 65536",
+            "sleep blewake -1",
+            "sleep blewake 1m",
+            "sleep button",
+            "sleep button on off",
+            "sleep button maybe",
+            "sleep fade",
+            "sleep fade 1 2",
+            "sleep fade 601s",
+            "sleep fade off",
+        ] {
+            let err = parse_text_command(line, &state).unwrap_err();
+            assert!(!err.contains("invalid minutes"), "{line}: {err}");
+            assert_eq!(parse_text_command(&format!("ble {line}"), &state), Err(err));
+        }
+        assert!(parse_text_command("clock sync", &state).is_err());
+    }
 
     #[test]
     fn times_have_sensible_units() {
