@@ -8,6 +8,10 @@
     </h1>
     <button class="circle" id="btn-settings" aria-label="Bulb settings" aria-haspopup="dialog" title="Bulb settings">{settings}</button>
     <button class="circle" id="btn-power" aria-label="Power">{power}</button>
+    <button id="diag-banner" class="diag-banner" aria-haspopup="dialog" hidden>
+      <span id="diag-banner-recovery" class="diag-banner-line diag-warn" hidden>{alert}<span>Temporary recovery · Changes won’t be saved</span></span>
+      <span id="diag-banner-crash" class="diag-banner-line" hidden>{report}<span>Bulb crashed · View report</span></span>
+    </button>
   </header>
 
   <section class="preview" aria-label="Live preview">
@@ -143,6 +147,21 @@
 
 <dialog closedby="any" id="settings" aria-labelledby="settings-title">
   <div class="sheet-head"><h2 id="settings-title">Bulb settings</h2>{close}</div>
+  <section id="diag-section" class="diag-section" aria-label="Bulb diagnostics" hidden>
+    <div id="diag-recovery" class="diag-recovery" role="status" hidden>
+      <div class="diag-heading">{alert}<span>Temporary recovery</span></div>
+      <p>The bulb is using factory defaults. Changes won’t be saved. Turn power off and back on to retry your saved settings.</p>
+    </div>
+    <details id="diag-report-details" hidden>
+      <summary id="diag-report-summary">
+        <span class="diag-summary-label">{report}<span>Latest crash report</span></span>
+        <span id="diag-new-badge" class="diag-badge" hidden>New</span>
+      </summary>
+      <p>Panic text and file paths are omitted.</p>
+      <pre id="diag-report" tabindex="0" aria-label="Redacted crash report"></pre>
+      <button type="button" id="btn-copy-report" class="full">{copy}<span id="copy-report-label">Copy report</span></button>
+    </details>
+  </section>
   <form id="rename">
     <label for="in-rename">Bulb name</label>
     <div class="row">
