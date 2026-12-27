@@ -138,7 +138,29 @@ public final class BulbViewModel: ObservableObject {
     private var lastStateRequest = Date.distantPast
     var debounceNanoseconds: UInt64 = 55_000_000 // ~55ms throttle for smooth slider dragging
 
-    public init(startBackgroundTick: Bool = true) {
+    private let defaults: UserDefaults
+    @Published private var bleDiagnostics: BulbDiagnostics?
+
+    var diagnostics: BulbDiagnostics? {
+        guard activeTransportKind == .ble, readyForCommands else { return nil }
+        return bleDiagnostics
+    }
+
+    private func crashKey(_ id: String) -> String { "lastViewedCrash." + id }
+
+    var hasNewCrash: Bool {
+        guard let token = diagnostics?.token else { return false }
+        return defaults.string(forKey: crashKey(activeDeviceId)) != token
+    }
+
+    func reportShown(deviceId: String, token: String) {
+        guard deviceId == activeDeviceId, diagnostics?.token == token, hasNewCrash else { return }
+        objectWillChange.send()
+        defaults.set(token, forKey: crashKey(deviceId))
+    }
+
+    public init(startBackgroundTick: Bool = true, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let sim = SimBulbTransport(startTicker: startBackgroundTick)
         let ble = CoreBluetoothTransport()
         let ws = WsSimTransport()
@@ -180,6 +202,13 @@ public final class BulbViewModel: ObservableObject {
             self?.simDevices = list
         }
 
+        bleTransport.onDiagnostics = { [weak self] value in
+            guard let self else { return }
+            if let value, value.record == nil, let id = self.bleTransport.activeDeviceId {
+                self.defaults.removeObject(forKey: self.crashKey(id))
+            }
+            self.bleDiagnostics = value
+        }
         bleTransport.onStatusChanged = { [weak self] status in
             guard let self else { return }
             self.bleStatus = status

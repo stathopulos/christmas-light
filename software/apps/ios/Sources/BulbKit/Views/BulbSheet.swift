@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 struct BulbSheet: View {
     @ObservedObject var viewModel: BulbViewModel
@@ -15,6 +20,7 @@ struct BulbSheet: View {
                     }
                     switch selection {
                     case .bulbs: BulbPicker(viewModel: viewModel)
+                    case .diagnostics: DiagnosticsView(viewModel: viewModel)
                     case .settings: SettingsView(viewModel: viewModel)
                     case .timer: TimerView(viewModel: viewModel)
                     case .presets: PresetsView(viewModel: viewModel)
@@ -46,6 +52,7 @@ struct BulbSheet: View {
     private var height: CGFloat {
         switch selection {
         case .bulbs: return 420
+        case .diagnostics: return 460
         case .settings: return 580
         case .timer: return viewModel.state.sleep.schedule.enabled ? 484 : 384
         case .presets: return 350
@@ -55,6 +62,7 @@ struct BulbSheet: View {
     private var title: String {
         switch selection {
         case .bulbs: return "Bulbs"
+        case .diagnostics: return "Bulb diagnostics"
         case .settings: return "Bulb settings"
         case .timer: return "Sleep timer"
         case .presets: return "Presets"
@@ -193,6 +201,16 @@ private struct SettingsView: View {
 
     var body: some View {
         let telemetry = viewModel.telemetry
+        if viewModel.diagnostics?.record != nil || viewModel.diagnostics?.recovery == true {
+            NavigationLink {
+                ScrollView {
+                    DiagnosticsView(viewModel: viewModel).padding(24)
+                }
+                .navigationTitle("Bulb diagnostics")
+            } label: {
+                Label("Bulb diagnostics", systemImage: "doc.text")
+            }
+        }
         VStack(alignment: .leading, spacing: 8) {
             Text("Bulb name").font(.subheadline)
             HStack {
@@ -264,5 +282,49 @@ private struct SettingsView: View {
         let minutes = Int(viewModel.telemetry.estimatedRuntimeMins)
         if viewModel.telemetry.isSleeping || minutes == UInt16.max { return "—" }
         return minutes >= 60 ? "~\((minutes + 30) / 60)h" : "~\(minutes)m"
+    }
+}
+
+private struct DiagnosticsView: View {
+    @ObservedObject var viewModel: BulbViewModel
+    @State private var copiedToken: String?
+
+    var body: some View {
+        let deviceId = viewModel.activeDeviceId
+        VStack(alignment: .leading, spacing: 16) {
+            if let info = viewModel.diagnostics {
+                if info.recovery {
+                    Label("Temporary recovery", systemImage: "exclamationmark.triangle")
+                        .font(.headline).foregroundStyle(.orange)
+                    Text("The bulb is using factory defaults. Changes won’t be saved. Turn power off and back on to retry your saved settings.")
+                }
+                if let report = info.record, let token = info.token {
+                    Text("Latest crash report").font(.headline)
+                    Text("Panic text and file paths are omitted.").foregroundStyle(BulbTheme.muted)
+                    Text(verbatim: report)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onAppear { viewModel.reportShown(deviceId: deviceId, token: token) }
+                        .id(token)
+                    Button {
+                        #if os(iOS)
+                        UIPasteboard.general.string = report
+                        #else
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report, forType: .string)
+                        #endif
+                        copiedToken = token
+                    } label: {
+                        Label(copiedToken == token ? "Copied" : "Copy report", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(ControlButtonStyle())
+                } else {
+                    Text("No crash report stored.")
+                }
+            } else {
+                Text("Diagnostics unavailable.")
+            }
+        }
     }
 }
