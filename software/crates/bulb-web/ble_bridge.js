@@ -85,6 +85,10 @@
       return;
     }
     const id = device.id || ("ble-" + Math.random().toString(36).slice(2, 8));
+    return openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid);
+  }
+
+  async function openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid) {
     const name = device.name || "Christmas Bulb";
 
     // The chooser also lists bulbs that are connected or connecting. Another setup would
@@ -114,8 +118,14 @@
         "gattserverdisconnected",
         () => {
           if (!closeBle(entry)) return;
-          if (entry.ready) invokeAsync(callbacks.onBleDisconnected, id);
-          else emitBleError("Bluetooth disconnected");
+          if (!entry.ready) {
+            emitBleError("Bluetooth disconnected");
+            return;
+          }
+          // A peripheral can release its idle client. Offer a fresh session on request
+          // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
+          const reconnect = openBle.bind(null, device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid);
+          invokeAsync(callbacks.onBleDisconnected, id, reconnect);
         },
         { once: true }
       );

@@ -50,6 +50,7 @@ let
 
   wasm = workspace // {
     pname = "bulb-web";
+    CARGO_PROFILE_RELEASE_OPT_LEVEL = "z";
     CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
     cargoExtraArgs = "--frozen -p bulb-web";
     doCheck = false;
@@ -65,7 +66,7 @@ let
         cargoArtifacts = wasmDeps;
         nativeBuildInputs = [ pkgs.nodejs ];
         wasm-bindgen-cli = bindgen;
-        trunkExtraBuildArgs = "--frozen=true --offline=true";
+        trunkExtraBuildArgs = "--frozen=true --offline=true --minify=true";
         preBuild = "cd crates/bulb-web";
         postBuild = "node --check dist/ble_bridge.js";
       }

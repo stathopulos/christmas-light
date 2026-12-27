@@ -110,6 +110,13 @@ struct State {
 pub struct Radio(Mutex<State>);
 
 impl Radio {
+    // An empty queue entry represents a single internal read error. It never goes on the air.
+    pub fn fail_one_controller_read(&self) {
+        let mut state = self.state();
+        state.to_host.push_back(Vec::new());
+        state.wake();
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -589,6 +596,9 @@ impl Transport for Controller {
             packet.map_or(Poll::Pending, Poll::Ready)
         })
         .await;
+        if packet.is_empty() {
+            return Err(ReadHciError::InvalidValue);
+        }
         let mut bytes = &packet[..];
         let kind = PacketKind::read(&mut bytes).expect("the type of the packet");
         Ok(P::read_hci(kind, &mut bytes, rx).expect("a packet for the bulb"))
