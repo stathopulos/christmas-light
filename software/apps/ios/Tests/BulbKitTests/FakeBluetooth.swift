@@ -334,10 +334,12 @@ final class FakeBulb: BluetoothPeripheral {
         self.link = link
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
             guard self.link === link else { return }
-            if self.periodicTelemetry { self.report(only: "telemetry") }
+            if self.periodicTelemetry { self.reportTelemetry() }
             self.keepReporting(over: link)
         }
     }
+
+    func reportTelemetry() { report(only: "telemetry") }
 
     /// The firmware also reports everything after each command and when the bulb changes by itself.
     private func report(only: String? = nil) {

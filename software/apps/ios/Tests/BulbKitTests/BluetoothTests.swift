@@ -45,6 +45,84 @@ final class BluetoothTests: XCTestCase {
         try await settled()
     }
 
+    func testIdleClippedTelemetryReleasesBulbAndAllowsReconnect() async throws {
+        let link = vm.bleTransport
+        var time = ContinuousClock.now
+        link.now = { time }
+        try await connectSmallMTU()
+        let count = mantel.reads.count
+        for seconds in [300, 299] {
+            time += .seconds(seconds)
+            mantel.reportTelemetry()
+            try await settled()
+        }
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["telemetry", "telemetry"])
+
+        time += .seconds(1)
+        mantel.reportTelemetry()
+        try await isFree(mantel)
+        XCTAssertEqual(mantel.reads.count, count + 2)
+        XCTAssertTrue(vm.canReconnectBluetooth)
+        said()
+
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        let afterReconnect = mantel.reads.count
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertEqual(Array(mantel.reads.dropFirst(afterReconnect)), ["telemetry"])
+    }
+
+    func testIdleClippedTelemetryCountsCommandsAndExplicitReads() async throws {
+        let link = vm.bleTransport
+        var time = ContinuousClock.now
+        link.now = { time }
+        try await connectSmallMTU()
+        func checkStillActive() async throws {
+            try await settled()
+            time += .seconds(599)
+            mantel.reportTelemetry()
+            try await settled()
+            XCTAssertTrue(link.isConnected)
+        }
+
+        time += .seconds(599)
+        try await link.writeGattCommand(Data([1, 2, 77]))
+        try await checkStillActive()
+        _ = try await link.readState()
+        try await checkStillActive()
+        _ = try await link.readTelemetry()
+        try await checkStillActive()
+
+        time += .seconds(1)
+        mantel.reportTelemetry()
+        try await isFree(mantel)
+    }
+
+    func testIdleTelemetryLeavesFullReportsAndUpdateReservationAlone() async throws {
+        let link = vm.bleTransport
+        var time = ContinuousClock.now
+        link.now = { time }
+        mantel.periodicTelemetry = false
+        try await find()
+        try await connected(to: mantel)
+        time += .seconds(600)
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertTrue(link.isConnected)
+
+        mantel.maxWriteWithoutResponse = 20
+        mantel.notificationLimit = 20
+        _ = try link.reserveUpdate(mantel.identifier.uuidString)
+        defer { link.releaseUpdate() }
+        let count = mantel.reads.count
+        time += .seconds(600)
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertEqual(mantel.reads.count, count)
+        XCTAssertTrue(link.isConnected)
+    }
+
     func testSmallMTUSnapshotsAndQueuedWrites() async throws {
         try await connectSmallMTU()
         let link = vm.bleTransport
@@ -236,7 +314,9 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
         let update = FirmwareUpdate()
         var password = "fixture"
-        let file = URL(fileURLWithPath: #filePath)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("invalid firmware".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
         update.start(vm.bleTransport, id: vm.activeDeviceId, image: file, key: file, password: &password)
         XCTAssertTrue(password.isEmpty)
         try await until("Sender should reject invalid app.bin") { !update.running }

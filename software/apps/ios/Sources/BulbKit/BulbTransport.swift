@@ -303,6 +303,8 @@ public final class CoreBluetoothTransport: BulbTransport {
     var makeCentral: (any BluetoothCentralDelegate) -> any BluetoothCentral = SystemBluetoothCentral.init
     /// Bounded wait for initial and recovery snapshots.
     var initialReadTimeout: Duration = .seconds(5)
+    var now: () -> ContinuousClock.Instant = { .now }
+    private var lastActivity = ContinuousClock.now
     private var central: (any BluetoothCentral)?
     private var peripheralsById: [String: any BluetoothPeripheral] = [:]
     private var rssiById: [String: Int] = [:]
@@ -682,6 +684,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private func send(_ write: Write) {
+        if write.isUserWrite { lastActivity = now() }
         if !recoveryTimeouts.isEmpty {
             // The queued write supersedes any outstanding read. Refresh once the queue drains.
             cancelRecovery()
@@ -743,6 +746,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     public func readState() async throws -> BulbState {
         if updateID == nil, let peripheral, let stateChar {
+            lastActivity = now()
             peripheral.readValue(for: stateChar)
             if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
         }
@@ -751,6 +755,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     public func readTelemetry() async throws -> DeviceTelemetry {
         if updateID == nil, let peripheral, let telemetryChar {
+            lastActivity = now()
             peripheral.readValue(for: telemetryChar)
         }
         return latestTelemetry
@@ -920,6 +925,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         connectContinuation = nil
         initialReadTask?.cancel()
         initialReadTask = nil
+        lastActivity = now()
         connectionPhase = .ready
         if status == .connecting {
             updateStatus(.connected)
@@ -1215,6 +1221,12 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         }
         if updateID == nil, connectionPhase == .ready,
            data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
+            // The firmware counts reads as activity. On small MTUs, recovering every periodic
+            // report would otherwise keep its only connection alive past the ten-minute limit.
+            if !isRecovering, now() - lastActivity >= .seconds(600) {
+                disconnect()
+                return
+            }
             recover(peripheral, characteristic)
         } else if isRecovering {
             handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
