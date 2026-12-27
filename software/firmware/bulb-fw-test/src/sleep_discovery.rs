@@ -15,10 +15,12 @@ pub async fn run(device: &str, seconds: u32) -> Result<String, String> {
     let start = Instant::now();
     // Let connect_ble stop its scan and clean up failed setup, even if setup runs late.
     let transport = connect_ble(Some(device), limit).await.map_err(|e| {
-        format!(
-            "BLE connection to {device} failed after {:?}: {e}",
-            start.elapsed()
-        )
+        let elapsed = start.elapsed();
+        if elapsed >= limit {
+            format!("missed {limit:?} deadline connecting to {device} after {elapsed:?}: {e}")
+        } else {
+            format!("BLE connection to {device} failed after {elapsed:?}: {e}")
+        }
     })?;
     probe(&transport, device, start, limit).await
 }

@@ -161,17 +161,20 @@ A sleeping bulb switches its radio and USB port off and on about 2,500 times a d
 4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
 5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
 
-### Optional late-start BLE check on a Mac
+### Optional Bluetooth standby check
 
-While awake, copy the exact ID from `bulb --transport ble devices`. Close other BLE apps. From `software/firmware/`, build first with `cargo fw sleep-discovery --help`. With USB unplugged, switch off the bulb or put it to sleep. Wait at least six minutes **before** starting the probe, ideally until just after a radio window closes. To simulate the unplugged wait over USB, send `hw sleep light 600`, close the console and wait six minutes. This forces the asleep case and ignores USB for ten minutes.
+While the bulb is awake, copy its exact ID from `bulb --transport ble devices` and close other Bluetooth apps. From `software/`, run `nix build .#fw-test -o fw-test` first so a build cannot delay the start.
+
+- **On battery**, switch the bulb off and wait at least six minutes. Repeat after `sleep now fade=0`. Start just after a wake window closes if you can see the current drop.
+- **With a USB cable**, use the default 30-second sleep interval and send `hw sleep light 120`. Close the console and start the probe as soon as the port disappears. This tests a sleeping bulb while it ignores the computer. For longer intervals, increase the time the bulb ignores USB so it extends beyond the entire test.
 
 ```sh
-cargo fw sleep-discovery --device ID --timeout 40
+./fw-test/bin/bulb-fw-test sleep-discovery --device ID --timeout 40
 ```
 
-Expect dark LEDs and `total_ms` ≤ 40,000 for both `off` (fixed 30 s interval) and `asleep` (default `ble_wake_s=30`). For a different enabled sleep interval, allow that interval plus 10 s. Check the reported mode and setting. `connect_ms` includes scanning and GATT setup. Total adds both complete reads and excludes disconnect. Setup and cleanup can delay exit past the deadline.
+Expect dark LEDs and `total_ms` at most 40,000 by default. Check `state=off` or `state=asleep` against the test you ran. The reported `ble_wake_s` setting applies only while asleep. Allow the configured interval (up to 600 seconds) plus 10 seconds. If Bluetooth wake is disabled, skip the asleep case.
 
-The probe sends no commands or clock sync. Connecting can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. macOS can cache peripheral details, so timings cannot establish when an advertisement arrived or verify standby current.
+`connect_ms` includes scanning and GATT setup. Total time adds both full reads and excludes disconnect. Setup and cleanup can delay exit past the deadline. The probe sends no commands or clock sync. A connection can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. Cached peripheral details cannot establish when an advertisement arrived or verify standby current.
 
 ### Optional USB standby clock check
 
