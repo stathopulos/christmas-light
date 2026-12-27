@@ -850,6 +850,40 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.state.brightness, 115)
     }
 
+    func testCancelWhileWaitingForSleepingBulbAndRetry() async throws {
+        try await find()
+        try await connected(to: mantel)
+        mantel.drop()
+        try await until("Ready to reconnect") { vm.canReconnectBluetooth }
+        let scans = radio.scanCount
+        let lateConnection = mantel.hold("connect")
+        vm.reconnectBluetooth()
+        try await until("Waiting for a wake window") { mantel.before.isEmpty }
+        XCTAssertEqual(vm.transportLabel, "Waiting for bulb…")
+        XCTAssertFalse(vm.readyForCommands)
+        XCTAssertFalse(vm.canReconnectBluetooth)
+
+        vm.cancelConnection(for: .ble)
+        XCTAssertTrue(vm.canReconnectBluetooth)
+        XCTAssertEqual(vm.transportLabel, "Disconnected")
+        lateConnection()
+        try await showsNothing(of: mantel)
+
+        let wake = mantel.hold("connect")
+        let read = mantel.hold("read state")
+        vm.reconnectBluetooth()
+        try await until("Retry pending") { mantel.before["connect"] == nil }
+        XCTAssertEqual(vm.transportLabel, "Waiting for bulb…")
+        wake()
+        try await until("Reading after wake") { mantel.before.isEmpty }
+        XCTAssertEqual(vm.transportLabel, "Reading bulb…")
+        XCTAssertFalse(vm.readyForCommands)
+        read()
+        try await shows(mantel)
+        XCTAssertEqual(radio.scanCount, scans)
+        said()
+    }
+
     func testBulbThatDropsOutWhileIdleAndComesBack() async throws {
         try await find()
         try await connected(to: mantel)

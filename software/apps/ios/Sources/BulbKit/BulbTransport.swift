@@ -434,6 +434,8 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private var connectionPhase: ConnectionPhase = .idle
+    var waitingForPeripheral: Bool { connectionPhase == .connecting }
+    var onLinkEstablished: (() -> Void)?
 
     private var sentClockSync = false
     private var lampService: CBService?
@@ -1008,6 +1010,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         guard connectionPhase == .connecting else { return }
         hangingUp.remove(peripheral.identifier)
         connectionPhase = .discoveringServices
+        onLinkEstablished?()
         peripheral.discoverServices([serviceCBUUID])
     }
 

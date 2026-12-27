@@ -70,6 +70,14 @@ struct BulbSheet: View {
     }
 }
 
+struct BluetoothWakeHint: View {
+    var body: some View {
+        Text("Sleeping bulbs appear briefly every 30 seconds by default. The gap can be up to 10 minutes. If Bluetooth wake is off, use the button (if enabled) or the USB console. Disconnect other apps first.")
+            .font(.subheadline)
+            .foregroundStyle(BulbTheme.muted)
+    }
+}
+
 private struct BulbPicker: View {
     @ObservedObject var viewModel: BulbViewModel
     @Environment(\.dismiss) private var dismiss
@@ -118,9 +126,8 @@ private struct BulbPicker: View {
             viewModel.cancelConnection()
             if viewModel.isScanningBLE { viewModel.stopBLEScan() }
         }
-        if viewModel.isScanningBLE {
-            Text("By default, a dark bulb can take 35 seconds to show up. Press its button to wake it if button wake is enabled.")
-                .font(.subheadline).foregroundStyle(BulbTheme.muted)
+        if viewModel.isScanningBLE || viewModel.bleTransport.waitingForPeripheral {
+            BluetoothWakeHint()
         }
 
         Divider()

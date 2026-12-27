@@ -216,6 +216,8 @@ public final class BulbViewModel: ObservableObject {
             guard let self, self.activeTransportKind == .ble, self.activeDeviceId == id else { return }
             self.activateRemote(.ble, id: id)
         }
+        // The status stays .connecting through discovery and the initial reads.
+        bleTransport.onLinkEstablished = { [weak self] in self?.objectWillChange.send() }
         bleTransport.onStatusChanged = { [weak self] status in
             guard let self else { return }
             self.bleStatus = status
