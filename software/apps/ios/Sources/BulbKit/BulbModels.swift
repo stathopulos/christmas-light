@@ -677,7 +677,8 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
         fwPatch: UInt8 = 0,
         hwRev: UInt8 = 1,
         chargeMa: UInt16? = nil,
-        fullInMins: UInt16? = nil
+        fullInMins: UInt16? = nil,
+        standbyRuntime: Bool? = nil
     ) {
         self.batteryMv = batteryMv
         self.batteryPct = batteryPct
@@ -695,6 +696,7 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
         self.hwRev = hwRev
         self.chargeMa = chargeMa
         self.fullInMins = fullInMins
+        self.standbyRuntime = standbyRuntime
     }
 
     private enum CodingKeys: String, CodingKey {

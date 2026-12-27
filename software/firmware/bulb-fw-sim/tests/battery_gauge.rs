@@ -795,7 +795,14 @@ fn unplugging_a_full_dark_bulb_eventually_clears_usb() {
             let t = board.app.telemetry();
             // Even when USB looks plausible, a finished charge should not show current.
             assert_eq!(t.charge_ma.unwrap_or(0), 0);
-            if hour >= 6 {
+            // With a quiet ADC this pack should be recognized within the first
+            // few hourly samples. An earlier detection is fine.
+            let latest = match interval {
+                Some(0) => 3,
+                Some(_) => 2,
+                None => 1,
+            };
+            if hour >= latest {
                 assert!(!t.charging, "{interval:?} after {hour} h: {t:?}");
                 assert_eq!((t.charge_ma, t.full_in_mins), (None, None));
             }
