@@ -5,7 +5,8 @@ use bulb_core::update::{UpdateError, UpdatePhase, BEGIN_LEN, DATA_HEADER_LEN, MA
 use bulb_update::{
     confirm_in_slot,
     owner::{OwnerFile, OwnerSigner},
-    read_status, send_with_status, Error, FirmwareImage, UpdateTransport, CONFIRM_TIMEOUT,
+    read_status, send_with_status, Error, FirmwareImage, FirmwareVersion, UpdateTransport,
+    CONFIRM_TIMEOUT,
 };
 use serde_json::{json, Value};
 use std::{
@@ -65,22 +66,9 @@ impl UpdateTransport for Link {
     }
 }
 
-/// Strictly parse `x.y.z` (with optional `-prerelease` / `+build` suffix) into
-/// numeric `u8` components, matching `bulb-cli`.
-fn parse_version(version: &str) -> Option<[u8; 3]> {
-    let core = version.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
-}
-
 async fn run(
     link: Link,
-    input: Result<(FirmwareImage, [u8; 3], OwnerSigner), Failure>,
+    input: Result<(FirmwareImage, FirmwareVersion, OwnerSigner), Failure>,
 ) -> Result<(), Failure> {
     let (image, target, signer) = input?;
     if link.write_limit() < BEGIN_LEN {
@@ -116,7 +104,7 @@ async fn run(
         "current": format!("{a}.{b}.{c}"),
         "version": image.version(),
         "total": total,
-        "downgrade": target < status.fw_version,
+        "downgrade": target.is_downgrade_from(status.fw_version),
     }))
     .await?;
     send_with_status(
@@ -200,7 +188,7 @@ impl BulbUpdate {
     fn new(image: &[u8], key: &[u8], password: &[u8], limit: usize) -> Self {
         let input = (|| {
             let image = FirmwareImage::parse(image.to_vec()).map_err(Error::Command)?;
-            let target = parse_version(image.version())
+            let target = FirmwareVersion::parse(image.version())
                 .ok_or_else(|| Error::Command("Invalid firmware version in app.bin".into()))?;
             let password = std::str::from_utf8(password)
                 .map_err(|_| Error::Adapter("Invalid password encoding"))?;
@@ -499,25 +487,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_numeric_versions_strictly_like_cli() {
-        assert_eq!(parse_version("0.2.0"), Some([0, 2, 0]));
-        assert_eq!(parse_version("0.2.0-rc.1"), Some([0, 2, 0]));
-        assert_eq!(parse_version("1.3.4+build.9"), Some([1, 3, 4]));
-        assert_eq!(parse_version("1.3.4-beta.2+abc"), Some([1, 3, 4]));
-        assert_eq!(parse_version("0.2"), None);
-        assert_eq!(parse_version("1.2.3.4"), None);
-        assert_eq!(parse_version("v0.9.0"), None);
-        assert_eq!(parse_version("1.256.0"), None);
-        assert_eq!(parse_version("+1.2.3"), None);
-    }
-
-    #[test]
     fn review_compares_numeric_version_components() {
         for (current, version, downgrade) in [
             ([1, 10, 0], "1.2.0", true),
             ([1, 2, 0], "1.10.0", false),
             ([1, 2, 1], "1.2.0-rc.1", true),
-            ([1, 2, 0], "1.2.0-rc.1", false),
+            ([1, 2, 0], "1.2.0-rc.1", true),
+            ([1, 2, 0], "1.2.0+local", false),
         ] {
             let bytes = image_with_version(version);
             let mut status = idle_status(&bytes);

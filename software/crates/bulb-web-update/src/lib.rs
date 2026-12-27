@@ -2,7 +2,7 @@
 use bulb_core::update::{UpdateOutcome, UpdatePhase, UpdateStatus, CHAR_UPDATE_UUID};
 use bulb_update::{
     owner::{OwnerFile, OwnerSigner},
-    Error, FirmwareImage, UpdateTransport,
+    Error, FirmwareImage, FirmwareVersion, UpdateTransport,
 };
 use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
@@ -76,16 +76,6 @@ pub fn current(bytes: &[u8]) -> Result<String, String> {
     Ok(format!("{a}.{b}.{c}"))
 }
 
-fn version(text: &str) -> Option<[u8; 3]> {
-    let mut parts = text.split(['-', '+']).next()?.split('.');
-    let numbers = [
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ];
-    parts.next().is_none().then_some(numbers)
-}
-
 #[wasm_bindgen]
 pub struct Update {
     image: FirmwareImage,
@@ -100,10 +90,10 @@ impl Update {
     #[wasm_bindgen(constructor)]
     pub fn new(bytes: Vec<u8>, installed: &[u8]) -> Result<Update, String> {
         let image = FirmwareImage::parse(bytes)?;
-        let target = version(image.version()).ok_or("Unknown firmware version")?;
+        let target = FirmwareVersion::parse(image.version()).ok_or("Unknown firmware version")?;
         let original =
             ready(UpdateStatus::decode(installed).ok_or("Unsupported update status. Use USB.")?)?;
-        if target < original.version {
+        if target.is_downgrade_from(original.version) {
             let [a, b, c] = original.version;
             return Err(format!(
                 "{} is older than {a}.{b}.{c}. Use the CLI for a deliberate downgrade.",
@@ -112,7 +102,7 @@ impl Update {
         }
         Ok(Self {
             image,
-            target,
+            target: target.numbers,
             original,
             transport_failures: 0,
             signer: None,

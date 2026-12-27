@@ -409,6 +409,7 @@ dependencies = [
  "bulb-core",
  "ed25519-dalek",
  "futures",
+ "semver",
  "sha2",
  "ssh-key",
  "thiserror 2.0.21",
