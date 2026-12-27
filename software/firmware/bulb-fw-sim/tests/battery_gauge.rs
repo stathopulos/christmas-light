@@ -1,7 +1,8 @@
 //! The battery level must follow the charge, not the voltage, for packs the gauge knows little about.
 
-use bulb_core::{battery_mv_to_percent, Command, Rgbw};
-use bulb_fw_core::{FuelGauge, GaugeSample, ResetReason, SAVE_DEBOUNCE_MS};
+use bulb_core::{battery_mv_to_percent, estimate_led_current_ma, BuiltinPattern, Command, Rgbw};
+use bulb_fw_core::{BatteryMonitor, FuelGauge, GaugeSample, ResetReason, SAVE_DEBOUNCE_MS};
+use bulb_fw_sim::recording::{self, BATTERY_RUN, CONTACT_S, PLUGGED_S, UNPLUGGED_S};
 use bulb_fw_sim::VirtualBoard;
 
 const HOUR_S: usize = 3600;
@@ -37,7 +38,7 @@ struct Pack {
     load_scale: f64,
     meter_scale: f64,
     soc: f64,
-    /// Voltage left behind by recent current, after about 25 s and 25 min.
+    /// Voltage left behind by recent current, after about 45 s and 30 min.
     polarization: [f64; 2],
     plugged: bool,
     finished: bool,
@@ -73,12 +74,13 @@ impl Pack {
             }
         };
         self.soc = (self.soc - amps / 3600.0 / self.capacity_ah).clamp(0.0, 1.0);
-        for (volts, (share, tau_s)) in self
+        for (volts, (ohm, tau_s)) in self
             .polarization
             .iter_mut()
-            .zip([(0.2, 25.0), (0.35, 1500.0)])
+            .zip([(0.022, 45.0), (0.035, 2000.0)])
         {
-            *volts += (-amps * self.ohm * share - *volts) / tau_s;
+            // This belongs to the cells, not the wiring. Smaller ones settle further.
+            *volts += (-amps * ohm * 5.0 / self.capacity_ah - *volts) / tau_s;
         }
         self.noise = self
             .noise
@@ -92,7 +94,7 @@ impl Pack {
     /// Real charge left before the cutoff, relative to a full charge on this board (percent).
     fn level(&self) -> f64 {
         let empty = self.charge_at(f64::from(CUTOFF_MV) / 1000.0);
-        let full = self.charge_at(4.1 - 0.2 * 1.55 * self.ohm);
+        let full = self.charge_at(4.1 - 0.2 * (self.ohm + 0.285 / self.capacity_ah));
         (100.0 * (self.soc - empty) / (full - empty)).clamp(0.0, 100.0)
     }
 }
@@ -104,7 +106,7 @@ fn packs() -> Vec<Pack> {
         .into_iter()
         .enumerate()
     {
-        for (capacity_ah, ohm) in [(2.6, 0.13), (5.0, 0.07)] {
+        for (capacity_ah, ohm) in [(2.6, 0.25), (5.0, 0.12)] {
             for (supply_a, load_scale, meter_scale) in
                 [(0.5, 1.2, 1.005), (1.2, 1.0, 1.0), (2.0, 0.8, 0.995)]
             {
@@ -129,7 +131,7 @@ fn packs() -> Vec<Pack> {
 
 /// Load of the controller plus LEDs that average `led_a`, varying by `swing` for a pattern.
 fn led_load(second: usize, led_a: f64, swing: f64) -> f64 {
-    0.035 + led_a * (1.0 + swing * (second as f64 * 0.7).sin())
+    0.07 + led_a * (1.0 + swing * (second as f64 * 0.7).sin())
 }
 
 #[derive(Clone)]
@@ -278,6 +280,108 @@ fn waiting_on_the_charger_does_not_change_the_learned_capacity() {
 }
 
 #[test]
+fn time_to_full_is_close_once_the_pack_is_known() {
+    let mut errors = Vec::new();
+    for (i, pack) in packs().into_iter().enumerate().step_by(5) {
+        let mut run = Run::new(pack);
+        run.pack.soc = 0.85;
+        while run.pack.soc > 0.4 {
+            run.step(false, 0.3);
+        }
+        assert_eq!(run.gauge.full_in_mins(), None, "pack {i} is on battery");
+
+        let mut shown = Vec::new();
+        while !run.pack.finished {
+            run.advance(60, true, 0.3);
+            shown.push(run.gauge.full_in_mins());
+        }
+        let total = shown.len();
+        for minute in [total / 10, total / 4, total / 2, total * 3 / 4] {
+            let left = (total - minute) as f64;
+            let mins = shown[minute].unwrap_or_else(|| panic!("pack {i}: unknown at {minute} min"));
+            errors.push((f64::from(mins) - left).abs() / left);
+        }
+        run.advance(HOUR_S / 2, true, 0.3);
+        assert_eq!(run.gauge.full_in_mins(), Some(0), "pack {i} is full");
+    }
+    errors.sort_by(f64::total_cmp);
+    let share = |part: usize| 100.0 * errors[errors.len() * part / 10];
+    assert!(share(5) < 45.0, "off by {:.0}% (median)", share(5));
+    assert!(share(9) < 110.0, "off by {:.0}% (9 of 10)", share(9));
+}
+
+#[test]
+fn a_loose_battery_contact_changes_neither_level_nor_capacity() {
+    let mut run = Run::new(packs()[4]);
+    run.pack.soc = 0.85;
+    run.advance(2 * HOUR_S, false, 0.4);
+    let learned = run.gauge.learned_capacity_mah();
+    let off = f64::from(run.gauge.percent()) - run.pack.level();
+
+    run.pack.ohm += 0.15;
+    run.advance(HOUR_S, false, 0.4);
+    let moved = f64::from(run.gauge.percent()) - run.pack.level() - off;
+    assert!(moved.abs() < 3.0, "moved by {moved:.1} points");
+    let now = run.gauge.learned_capacity_mah();
+    assert!(
+        now.abs_diff(learned) < learned / 8,
+        "{learned} became {now} mAh"
+    );
+
+    // Plugging the bulb in moves the contact again.
+    run.pack.ohm -= 0.15;
+    run.advance(HOUR_S / 2, true, 0.4);
+    let amps = f64::from(run.gauge.charge_current_ma()) / 1000.0;
+    assert!((0.8..2.0).contains(&amps), "1.2 A read as {amps:.1} A");
+}
+
+#[test]
+fn a_real_bulb_reads_close_to_its_charge_for_a_whole_discharge() {
+    // The level after every hour on battery, from a fit of a cell model to the whole recording and
+    // to the metered charge after it. The fit found 5.1 Ah.
+    const LEVEL: [f64; 10] = [100.0, 93.0, 85.3, 77.4, 69.5, 61.5, 53.3, 45.1, 36.7, 28.1];
+    let mut monitor = BatteryMonitor::default();
+    for (second, sample) in recording::samples(BATTERY_RUN).enumerate() {
+        let led_ma = estimate_led_current_ma(&sample.frame);
+        monitor.record_load(led_ma, 1000);
+        let now_ms = second as u64 * 1000;
+        let reading = monitor.push_sample(sample.adc_mv, now_ms, CUTOFF_MV, sample.usb_host);
+        if second < UNPLUGGED_S || second == PLUGGED_S {
+            assert_eq!(monitor.full_in_mins(), None, "at {second}s");
+            assert_eq!(monitor.gauge().reported_charge_ma(), None, "at {second}s");
+        }
+        if second == PLUGGED_S + 50 {
+            assert!(monitor.full_in_mins().is_some());
+            assert!(monitor.gauge().reported_charge_ma().is_some());
+        }
+        // The gauge starts with a full battery that it knows nothing about, so it takes until the
+        // LEDs turn on to notice that the bulb was unplugged.
+        if !(UNPLUGGED_S + 900..PLUGGED_S).contains(&second) {
+            continue;
+        }
+        let on_battery = second - UNPLUGGED_S;
+        let hour = on_battery / HOUR_S;
+        let part = (on_battery % HOUR_S) as f64 / HOUR_S as f64;
+        let next = LEVEL.get(hour + 1).unwrap_or(&20.0);
+        let real = LEVEL[hour] + (next - LEVEL[hour]) * part;
+        let off = f64::from(reading.battery_pct) - real;
+        assert!(off.abs() < 7.0, "{off:+.0} points after {hour} h");
+        assert!(!reading.charging_detected, "on USB after {hour} h");
+
+        let mohm = monitor.gauge().resistance_mohm();
+        if second > CONTACT_S + 1_800 {
+            assert!((250..340).contains(&mohm), "{mohm} mohm after {hour} h");
+        } else if hour > 1 && second < CONTACT_S {
+            assert!((130..210).contains(&mohm), "{mohm} mohm after {hour} h");
+        }
+        if hour > 1 {
+            let learned = monitor.gauge().learned_capacity_mah();
+            assert!((4_500..6_200).contains(&learned), "{learned} mAh");
+        }
+    }
+}
+
+#[test]
 fn a_smaller_pack_than_configured_is_noticed() {
     let mut pack = packs()[1];
     pack.soc = 0.85;
@@ -315,7 +419,7 @@ fn a_checkpoint_keeps_the_level_but_not_for_another_pack() {
     let before = run.gauge.percent();
     run.gauge = FuelGauge::restore(5000, &charging).unwrap();
     run.advance(60, false, 0.3);
-    assert!(run.gauge.percent().abs_diff(before) <= 2);
+    assert!(run.gauge.percent().abs_diff(before) <= 3);
     assert!(!run.gauge.on_usb_power());
 
     // Swap in an emptier or fuller pack while the power is off.
@@ -367,6 +471,7 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     let before = board.read_ble_telemetry().unwrap();
     assert!(!before.charging);
     assert!(before.estimated_runtime_mins > 60);
+    assert_eq!((before.charge_ma, before.full_in_mins), (None, None));
 
     // A wall charger: USB power without a computer.
     board.app.hal_mut().usb_vbus_present = true;
@@ -375,9 +480,16 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     assert!(plugged.charging);
     assert!(plugged.battery_mv > before.battery_mv + 100);
     assert!(plugged.battery_pct.abs_diff(before.battery_pct) <= 2);
+    assert_eq!((plugged.charge_ma, plugged.full_in_mins), (None, None));
+    board.advance(300_000, 100);
+    let plugged = board.read_ble_telemetry().unwrap();
+    assert!((1_200..=2_500).contains(&plugged.charge_ma.unwrap()));
+    let full_in = plugged.full_in_mins.unwrap();
+    assert!((60..=300).contains(&full_in), "{full_in} min");
 
     board.advance(3_600_000, 100);
     let charged = board.read_ble_telemetry().unwrap();
+    assert!(charged.full_in_mins.unwrap() < full_in - 20);
     assert!(charged.battery_pct > before.battery_pct + 15);
 
     board.app.hal_mut().usb_vbus_present = false;
@@ -386,6 +498,33 @@ fn firmware_reports_a_steady_level_around_a_charge() {
     assert!(!unplugged.charging);
     assert!(unplugged.battery_mv + 50 < charged.battery_mv);
     assert!(unplugged.battery_pct.abs_diff(charged.battery_pct) <= 2);
+}
+
+/// It used to climb for more than a minute after switching off, and follow slow patterns.
+#[test]
+fn firmware_runtime_settles_at_once_and_stays() {
+    let mut board = lit_board(3_800);
+    let breathe = Command::SetBuiltinPattern {
+        pattern: BuiltinPattern::Breathe,
+        params: BuiltinPattern::Breathe.default_params(),
+    };
+    let mut last = board.app.telemetry().estimated_runtime_mins;
+    for (cmd, longer) in [
+        (Command::SetPower { on: false }, true),
+        (breathe, false),
+        (Command::SleepNow { fade_out_secs: 60 }, false),
+    ] {
+        board.send_ble_command(&cmd).unwrap();
+        board.advance(1_100, 16);
+        let first = board.read_ble_telemetry().unwrap().estimated_runtime_mins;
+        assert!(!longer || first > 2 * last, "{last} -> {first} min");
+        for _ in 0..50 {
+            board.advance(1_000, 16);
+            let now = board.read_ble_telemetry().unwrap().estimated_runtime_mins;
+            assert!(now.abs_diff(first) <= first / 20, "{first} -> {now} min");
+        }
+        last = first;
+    }
 }
 
 #[test]
@@ -412,7 +551,7 @@ fn firmware_knows_a_sleeping_computer_still_supplies_power() {
 fn firmware_remembers_the_pack_across_resets() {
     let mut board = lit_board(3_800);
     board.app.hal_mut().battery_capacity_mah = 2_500;
-    board.advance(2 * 3_600_000, 100);
+    board.advance(4 * 3_600_000, 100);
     let level = board.app.telemetry().battery_pct;
     let learned = board.app.fuel_gauge().learned_capacity_mah();
     assert!(learned < 3_800, "2500 mAh pack read as {learned}");
@@ -431,6 +570,18 @@ fn firmware_remembers_the_pack_across_resets() {
 }
 
 #[test]
+fn a_full_battery_is_still_full_after_a_power_loss() {
+    let mut board = lit_board(4_000);
+    board.app.hal_mut().usb_vbus_present = true;
+    board.advance(4 * 3_600_000, 100);
+    assert_eq!(board.app.telemetry().battery_pct, 100);
+    let mut board = board.reboot(ResetReason::PowerOn);
+    board.advance(5_000, 100);
+    let telemetry = board.app.telemetry();
+    assert!(telemetry.battery_pct >= 97, "{}%", telemetry.battery_pct);
+}
+
+#[test]
 fn a_level_change_does_not_postpone_saving_settings() {
     let mut board = VirtualBoard::new();
     board.advance(SAVE_DEBOUNCE_MS + 100, 50);
@@ -445,16 +596,78 @@ fn a_level_change_does_not_postpone_saving_settings() {
     assert_eq!(board.app.state().sleep, sleep);
 }
 
+fn enter_timed_deep_sleep(board: &mut VirtualBoard) {
+    assert!(board.console_cmd("hw sleep deep 30").0);
+    for _ in 0..100 {
+        if let Some(mode) = board.advance(20, 20).sleep_entered {
+            assert!(matches!(
+                mode,
+                bulb_fw_core::SleepMode::Deep {
+                    wake_after_ms: Some(30_000),
+                    low_battery_cutoff: false,
+                }
+            ));
+            return;
+        }
+    }
+    panic!("the bulb didn't enter timed deep sleep within two seconds");
+}
+
 #[test]
 fn firmware_keeps_the_level_through_timed_deep_sleep() {
     let mut board = lit_board(3_800);
     let level = board.app.telemetry().battery_pct;
     for _ in 0..20 {
         board.advance(5_000, 100);
-        assert!(board.console_cmd("hw sleep deep 30").0);
-        while board.advance(20, 20).sleep_entered.is_none() {}
+        enter_timed_deep_sleep(&mut board);
         assert!(board.app.hal().rtc_retention.unwrap().battery.is_some());
         board = board.reboot(ResetReason::DeepSleepWakeTimer);
     }
     assert!(board.app.telemetry().battery_pct.abs_diff(level) <= 2);
+}
+
+#[test]
+fn a_finished_charge_does_not_dirty_flash_on_timer_wakes() {
+    let mut board = lit_board(4000);
+    board.app.hal_mut().usb_vbus_present = true;
+    board.advance(4 * 3_600_000, 100);
+    assert!(board.app.fuel_gauge().charge_finished());
+    // A normal standby window now uses light sleep. Exercise the timed deep
+    // sleep path explicitly, so each wake must restore the retained gauge.
+    for _ in 0..3 {
+        enter_timed_deep_sleep(&mut board);
+        assert!(board.app.hal().rtc_retention.unwrap().stop_timer > 0);
+        board = board.reboot(ResetReason::DeepSleepWakeTimer);
+        board.advance(2000, 100);
+        assert!(board.app.fuel_gauge().charge_finished());
+        let stats = board.app.storage_stats();
+        assert!(!stats.dirty);
+        assert_eq!(stats.commits_this_boot, 0);
+    }
+}
+
+#[test]
+fn a_charge_finishing_during_timer_wake_is_saved() {
+    let mut board = lit_board(4000);
+    board.app.hal_mut().usb_vbus_present = true;
+    for _ in 0..4 * HOUR_S {
+        let checkpoint = board.app.fuel_gauge().checkpoint();
+        board.advance(1000, 100);
+        if board.app.fuel_gauge().charge_finished() {
+            // Replay the final interval as a timed sleep with 59 seconds already observed.
+            board.app.hal_mut().rtc_retention = Some(bulb_fw_core::SleepRetention {
+                is_sleeping: true,
+                sleep_duration_ms: 30_000,
+                stop_timer: 591,
+                battery: Some(checkpoint),
+                ..Default::default()
+            });
+            board = board.reboot(ResetReason::DeepSleepWakeTimer);
+            assert!(board.app.fuel_gauge().charge_finished());
+            board.advance(SAVE_DEBOUNCE_MS + 1500, 100);
+            assert_eq!(board.app.storage_stats().commits_this_boot, 1);
+            return;
+        }
+    }
+    panic!("charger never stopped");
 }

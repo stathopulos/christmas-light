@@ -376,6 +376,10 @@ impl BtleplugTransport {
 
 #[async_trait]
 impl UpdateTransport for BtleplugTransport {
+    fn trial_delay(&self) -> Duration {
+        bulb_update::TRIAL_SETTLE_TIME
+    }
+
     async fn write_update(&self, message: &[u8]) -> Result<(), BulbError> {
         let write = self
             .peripheral

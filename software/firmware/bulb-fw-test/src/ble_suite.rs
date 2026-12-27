@@ -154,7 +154,7 @@ pub async fn run_ble_tests(
     // 4. Power limit & Identify command
     let t0 = Instant::now();
     let res = async {
-        ctrl.send_command(&Command::SetPowerLimit { limit_ma: 400 })
+        ctrl.send_command(&Command::SetPowerLimit { limit_ma: 300 })
             .await?;
         let st = ctrl.read_state().await?;
         ctrl.identify().await?;
@@ -166,12 +166,12 @@ pub async fn run_ble_tests(
     }
     .await;
     match res {
-        Ok(st) if st.power_limit_ma == 400 => cases.push(TestCaseResult {
+        Ok(st) if st.power_limit_ma == 300 => cases.push(TestCaseResult {
             id: "GATT-04".into(),
             name: "SetPowerLimit & Identify".into(),
             passed: true,
             duration_ms: t0.elapsed().as_millis() as u64,
-            detail: "power_limit_ma=400 applied, identify sent, original limit restored".into(),
+            detail: "power_limit_ma=300 applied, identify sent, original limit restored".into(),
             metrics: None,
         }),
         other => cases.push(TestCaseResult {

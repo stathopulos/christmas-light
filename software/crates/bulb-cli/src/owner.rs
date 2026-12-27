@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use bulb_client::{encode_hex, BulbError, Console};
 use bulb_core::update::SIGNATURE_LEN;
+use bulb_update::owner::{OwnerFile, OwnerSigner};
 use clap::{Args, Subcommand};
-use ed25519_dalek::{Signer as _, SigningKey};
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
 use ssh_key::private::{Ed25519Keypair, KeypairData, PrivateKey};
 use ssh_key::{Cipher, Kdf, LineEnding};
@@ -187,21 +187,14 @@ fn key_error(path: &Path, err: impl std::fmt::Display) -> BulbError {
     BulbError::Command(format!("{}: {err}", path.display()))
 }
 
-fn read_key(path: &Path) -> Result<PrivateKey, BulbError> {
-    PrivateKey::read_openssh_file(path).map_err(|err| key_error(path, err))
+fn read_key(path: &Path) -> Result<OwnerFile, BulbError> {
+    let key = PrivateKey::read_openssh_file(path).map_err(|err| key_error(path, err))?;
+    OwnerFile::try_from(key).map_err(|err| key_error(path, err))
 }
 
 /// The public half of a password-protected Ed25519 key, which needs no password to read.
 fn public_key(path: &Path) -> Result<[u8; 32], BulbError> {
-    let key = read_key(path)?;
-    if !key.is_encrypted() {
-        return Err(key_error(path, "the key has no password"));
-    }
-    key.public_key()
-        .key_data()
-        .ed25519()
-        .map(|key| key.0)
-        .ok_or_else(|| key_error(path, "not an Ed25519 key"))
+    Ok(read_key(path)?.public_key())
 }
 
 /// Make a new key and save it encrypted. Never replaces a file.
@@ -234,7 +227,7 @@ fn create_key(path: &Path, password: &str, rounds: u32) -> Result<(), BulbError>
 }
 
 /// A decrypted key that can sign updates.
-pub struct Signer(SigningKey);
+pub struct Signer(OwnerSigner);
 
 impl Signer {
     /// Ask for the password of the key at `path`.
@@ -251,17 +244,14 @@ impl Signer {
     }
 
     fn unlock_with(path: &Path, password: &str) -> Result<Self, BulbError> {
-        let key = read_key(path)?.decrypt(password).map_err(|err| match err {
-            ssh_key::Error::Decrypted => key_error(path, "the key has no password"),
-            _ => key_error(path, "wrong password"),
-        })?;
-        let pair = key.key_data().ed25519();
-        let pair = pair.ok_or_else(|| key_error(path, "not an Ed25519 key"))?;
-        Ok(Self(SigningKey::from_bytes(&pair.private.to_bytes())))
+        read_key(path)?
+            .unlock(password)
+            .map(Self)
+            .map_err(|err| key_error(path, err))
     }
 
     pub fn sign(&self, bytes: &[u8]) -> [u8; SIGNATURE_LEN] {
-        self.0.sign(bytes).to_bytes()
+        self.0.sign(bytes)
     }
 }
 
@@ -300,7 +290,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
-        assert!(read_key(&path).unwrap().is_encrypted());
+        assert!(PrivateKey::read_openssh_file(&path).unwrap().is_encrypted());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
