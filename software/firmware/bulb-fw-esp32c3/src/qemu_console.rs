@@ -84,6 +84,18 @@ pub async fn run_uart_console(
     }
 }
 
+/// Fail to start if the build date in the app descriptor says so. `bulb-fw-test` changes it, to see
+/// the bulb go back to its previous firmware.
+pub fn fail_on_request() {
+    match core::hint::black_box(&crate::ESP_APP_DESC).date() {
+        "panic" => panic!("requested by the test"),
+        "hang" => loop {
+            core::hint::spin_loop();
+        },
+        _ => {}
+    }
+}
+
 async fn write_all(tx: &mut UartTx<'static, Async>, mut data: &[u8]) -> Result<(), ()> {
     while !data.is_empty() {
         match tx.write_async(data).await {

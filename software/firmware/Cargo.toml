@@ -26,7 +26,7 @@ jiff = "1"
 serialport = "4"
 addr2line = { version = "0.27", default-features = false, features = ["rustc-demangle"] }
 object = { version = "0.40", default-features = false, features = ["elf", "read_core"] }
-sha2 = "0.10"
+sha2 = "0.11"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # cargo-mutants rebuilds and tests hundreds of times. The simulated batteries are slow without

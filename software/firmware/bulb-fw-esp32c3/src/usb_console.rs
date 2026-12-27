@@ -88,6 +88,8 @@ async fn serve(
     let mut line_buf = LineBuffer::<256>::new();
     let mut resp = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
     let mut read_chunk = [0u8; 64];
+    // After a restart, a cut-off line of the bootloader's log still waits in front of the first reply.
+    let mut before_reply: &[u8] = b"\r\n";
 
     loop {
         let read = match select(rx.read_async(&mut read_chunk), CONSOLE_CTRL.wait()).await {
@@ -122,6 +124,7 @@ async fn serve(
                             }
                             guard.reboot_requested()
                         };
+                        let _ = write_with_timeout(tx, core::mem::take(&mut before_reply)).await;
                         let _ = write_with_timeout(tx, resp.as_str().as_bytes()).await;
                         if should_reboot {
                             // Give host USB CDC a moment to read "OK rebooting" before resetting.

@@ -11,11 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 addr2line = { workspace = true }
+async-trait = "0.1"
 bulb-client = { path = "../../crates/bulb-client" }
 bulb-core = { path = "../../crates/bulb-core", features = ["std", "serde"] }
 bulb-fw-core = { path = "../bulb-fw-core", features = ["std"] }
 bulb-fw-sim = { path = "../bulb-fw-sim" }
 clap = { workspace = true }
+ed25519-dalek = "3"
 jiff = { workspace = true }
 object = { workspace = true }
 serde = { workspace = true }

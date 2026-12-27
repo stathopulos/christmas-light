@@ -13,6 +13,7 @@ bulb-fw-core = { path = "../bulb-fw-core", features = ["std"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.11"
 tokio = { workspace = true }
 
 [dev-dependencies]
@@ -21,6 +22,7 @@ bt-hci-transport = "0.1"
 bulb-fw-core = { path = "../bulb-fw-core", features = ["ble"] }
 bulb-testkit = { path = "../../crates/bulb-testkit" }
 critical-section = { version = "1.2", features = ["std"] }
+ed25519-dalek = "3"
 embassy-futures = "0.1"
 embassy-time = { version = "0.5.2", features = ["mock-driver", "generic-queue-64"] }
 embedded-io = "0.7"
