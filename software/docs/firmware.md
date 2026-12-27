@@ -41,14 +41,18 @@ These tools run automated firmware, simulator, QEMU, and basic board checks. The
 
 Voltage alone is a poor meter. It rises by 100 mV or more while charging, drops when the bulb is unplugged or the LEDs turn on, and needs many minutes to settle. The [fuel gauge](../firmware/bulb-fw-core/src/gauge.rs) is a small Kalman filter that predicts these effects once a second and corrects its estimate with what is left over.
 
-- **What it tracks:** charge, slow voltage settling, resistance of the pack and wiring, charge current, and how fast the pack really empties. The last one covers both a wrong capacity setting and errors in the LED current model.
+- **What it tracks:** charge, slow voltage settling, resistance of the pack, contacts and wiring, charge current, and how fast the pack really empties. The last one covers both a wrong capacity setting and errors in the load model.
+- **Load:** the LEDs draw 8 mA per color channel and 16.5 mA per white channel at full level, so 367 mA from 5 V with everything on. The controller draws 70 mA. A Rev A board agrees with these numbers within about 5%.
 - **Pack setup:** any 1S lithium-ion pack works. Setting the rated capacity (`batterycap <mAh>`) gives it a better start, and it learns the rest within a few hours of use. Cell type is not a setting because the common 3.7 V chemistries are close enough. `VSET` is open on Rev A, so the charger is wrong for LiFePO4 cells.
 - **USB power:** Rev A cannot read the charger. The gauge compares "on battery" with "on USB power" and reports whichever explains the voltage better. An attached computer settles the question. Unplugging a bulb with dark or steady LEDs can go unnoticed, especially near full, so it may show as charging for a few hours or until a pattern runs. A full bulb that stays plugged in with dark or steady LEDs can also show as on battery.
 - **0% and 100%:** 0% is the low-battery cutoff (`sleep lowbatt`). 100% is where the charger stops, about 4.1 V.
-- **Memory:** the estimate survives deep sleep in RTC RAM. Flash gets a copy with every settings save and whenever the level has moved 10 points. After a power loss the first sample decides whether the copy still fits. If not, the gauge reads the level from the voltage, as swapped cells need. A higher voltage can also mean a charger, so it weighs both. Fuller cells can pass for charging for a few minutes, or longer if the copy was saved on the charger and the LEDs are dark or steady. New cells that start out on a charger can show as on battery, with too high a level, until they are nearly full.
-- **Accuracy:** cells differ by up to 90 mV at the same charge, which can shift the level by 5 to 10 points or more in the lower half. Calibrate with `hw adc cal` first. An uncorrected 1% voltage error is worth about 5 points.
+- **Runtime:** it is for the light mode as a whole, averaged over its animation, so it changes with the mode and not with every pulse or during a sleep fade.
+- **Time to full:** the charge current stays level until the cells reach the charge voltage, then falls. The gauge works out how far along that is from the voltage and the current it infers, not from the level. It is a rough number: in simulation it is typically 20 to 40% off, and one reading in ten is twice as long as it should be, mostly near the end. It can be off by 2x if `batterycap` is wrong and the gauge does not know the pack yet. Current and time stay unknown while the estimated current is below termination or its standard deviation exceeds either 350 mA or 35% of the estimate. Starting on USB without a previous battery reading also requires a 30 mV rise in filtered voltage. A full pack at startup can therefore show USB power with no time estimate. A confirmed stop reports zero current and zero minutes.
+- **Memory:** the estimate survives deep sleep in RTC RAM. The first low-current sample starts a timer. After 60 seconds of low current the gauge records full and allows the voltage to settle for the remainder of the first hour. Timed wakes retain this progress. Flash gets a copy with every settings save, when the level has moved 10 points, and when charging finishes. After a power loss the first sample decides whether the copy still fits. If not, the gauge reads the level from the voltage, as swapped cells need. A higher voltage can also mean a charger, so it weighs both. Fuller cells can pass for charging for a few minutes, or longer if the copy was saved on the charger and the LEDs are dark or steady. New cells that start out on a charger can show as on battery, with too high a level, until they are nearly full.
+- **Battery contacts:** the resistance can jump when a contact in the holder moves. The gauge expects that when the bulb is plugged in, and recognizes it on battery once two samples in a row agree. After such a jump, the charge current is uncertain, and the level can lag by 10 to 15 points during the next charge.
+- **Accuracy:** cells differ by up to 90 mV at the same charge, which can shift the level by 5 to 10 points or more in the lower half. Calibrate with `hw adc cal` first. An uncorrected 1% voltage error is worth about 5 points. On a [recorded 9 h discharge](../firmware/bulb-fw-sim/src/recording.rs) of a Samsung 50E the level stayed within 6 points, and the runtime was 10 to 20% too long.
 
-`hw batt` prints the level and what the gauge has learned.
+`hw batt` prints the level and what the gauge has learned. `full_min=-1` and `charge_ma=-1` indicate unknown time and current respectively. Do not take `capacity_mah` for a measurement of the cells. It was within 10% on that recording, but in simulation it can be off by half for cells whose voltage curve differs most from the one the gauge assumes. `cargo run -p bulb-fw-sim --example replay_battery` in `firmware/` shows what the gauge makes of the recording.
 
 ### 4. Dual-Sector NOR Flash Storage (`bulb_cfg`)
 - `partitions.csv` sets aside a 64 KiB `bulb_cfg` partition at `0x3F0000` in the 4 MiB flash. Two app slots of 1.875 MiB each hold the running firmware and room for [an update](#updates-over-bluetooth).
@@ -190,62 +194,106 @@ still connect and send junk, as with any other command, but can't erase or start
 
 ## Production images
 
-Use [Nix](builds.md#quick-start) on **x86-64 Linux** for releases. From the
-`software/` directory, run the following on a local machine, VPS or CI runner.
+Build releases with [Nix](builds.md#quick-start) from the `software/` directory.
+Apple silicon Macs, ARM Linux and x86-64 Linux all produce the same bytes.
 
 ```sh
 nix build -L --no-update-lock-file .#firmware
-(cd result && sha256sum --check SHA256SUMS)
+(cd result && sha256sum --check SHA256SUMS)   # on macOS: shasum -a 256 -c SHA256SUMS
 ```
 
 The `result` link points to an immutable directory. It contains `firmware.elf`
 with debug information, `app.bin` for the first app slot at `0x10000` and for
 [updates](#updates-over-bluetooth), `merged.bin` for a full 4 MiB flash, `bootloader.bin`,
 `partitions.csv` and `SHA256SUMS`.
-For another host, download the [CI artifact](builds.md#download-builds) or
-copy the contents of this directory. Flashing and local development can run
-on a different machine from the release build.
+You can also download the [CI artifact](builds.md#download-builds), which CI
+tested on an emulated chip.
+
+### Find the commit behind a build
+
+Different builds share a version number, so the firmware also reports a build ID,
+the SHA-256 of its `firmware.elf`.
+
+1. Send `hw info` on the [serial console](#flashing-and-serial-console) and copy
+   the 64 characters after `build_id=`. USB test reports contain the ID too, and
+   the web installer shows the start of it.
+2. Find it in [builds.txt](https://github.com/stathopulos/christmas-light/blob/builds/builds.txt).
+   Each line has a build ID, its commit and the date of that commit.
+3. To check the list, build that commit [on any computer](#reproduce-a-ci-build).
+   `sha256sum result/firmware.elf` (on macOS: `shasum -a 256 result/firmware.elf`)
+   must print the same ID.
+
+Firmware CI adds a line for each new build of `main` that passes. Commits that
+don't change the firmware build the same ID, so only the first one is listed. An
+ID that is missing comes from a pull request, a branch or someone's computer. The
+ID covers the application, not the bootloader or partition table.
+
+The list is a file on the `builds` branch. CI only adds to it with an ordinary
+`git push`, which Git refuses if the existing list is not included.
 
 ### Reproduce a CI build
 
-Check out the commit recorded in the download's `BUILDINFO`. For pull
-requests, GitHub builds a temporary merge commit. If that commit is no
-longer available, use a clean checkout whose `git rev-parse 'HEAD^{tree}'`
-matches the recorded tree. Leave the [flake lock](../flake.lock) and
-Cargo lockfiles unchanged. Use sandboxed Nix on x86-64 Linux with the
-standard `/nix/store` and `/build` paths. Run these commands in the checkout's `software/` directory.
+CI publishes its x86-64 Linux build. Checking it on another kind of computer, such
+as a Mac, also catches faults that one computer would repeat in every build.
+
+1. Check out the commit from [builds.txt](#find-the-commit-behind-a-build), or the
+   one in the `source` line of the download's `BUILDINFO`. For pull requests,
+   GitHub builds a temporary merge commit. If it is no longer available, use a
+   clean checkout whose `git rev-parse 'HEAD^{tree}'` matches the `tree` line.
+   Don't change the lockfiles.
+2. Build the firmware in the checkout's `software/` directory and print its hash.
+   The last line of `BUILDINFO` must be the same.
+
+   ```sh
+   nix build -L --no-update-lock-file .#firmware
+   nix hash path "$(readlink -f result)"
+   ```
+
+3. Compare the downloaded files with yours. Only `BUILDINFO` and `test-reports`
+   may be listed, because they are not part of the build.
+
+   ```sh
+   diff -r result /path/to/extracted-artifact
+   ```
+
+To check the [web installer](https://stathopulos.github.io/christmas-light/flash/),
+compare the image it offers with your own build of `main`. No output from `cmp`
+means they match.
 
 ```sh
-nix build -L --no-update-lock-file .#firmware
-nix build -L --no-link --rebuild .#firmware
-nix path-info --derivation .#firmware
-nix hash path "$(readlink -f result)"
+nix build -L --no-update-lock-file .#flasher --out-link result-flasher
+curl -fsS https://stathopulos.github.io/christmas-light/flash/firmware.bin | cmp - result-flasher/firmware.bin
 ```
 
-The first command can use the Nix cache. [`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html)
-executes the whole [device build](../nix/firmware.nix) again and compares
-the output tree, including file contents and executable bits. Every run starts
-with locked, vendored crate sources and a fresh Cargo target directory. The
-fixed sandbox path also stabilizes Cargo's identifiers for `bulb-core` and
-`bulb-fw-core`, which live outside the device workspace. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml)
-fixes the application descriptor timestamp at the Unix epoch.
+### How builds stay identical
 
-Compare the last two lines with `BUILDINFO`. To check the download on Linux,
-set `artifact` to the extracted directory. Use your local build's file list
-so a missing entry in the download cannot hide a mismatched file.
+[Firmware CI](../../.github/workflows/firmware.yml) builds the image on x86-64
+Linux, ARM Linux and an Apple silicon Mac, and fails if any file differs. It also
+builds twice on x86-64 Linux with
+[`--rebuild`](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-build.html).
+Run `nix build -L --no-link --rebuild .#firmware` to do that yourself.
 
-```sh
-artifact=/path/to/extracted-artifact
-(cd "$artifact" && sha256sum --check -) < result/SHA256SUMS &&
-  cmp result/SHA256SUMS "$artifact/SHA256SUMS"
-```
+Every build starts with locked, vendored crate sources and an empty Cargo target
+directory. The [board config](../firmware/bulb-fw-esp32c3/.cargo/config.toml) sets
+the timestamp in the application descriptor to the Unix epoch. The
+[Nix build](../nix/firmware.nix) replaces what would identify the computer:
+
+- **Cargo's hashes** contain the host platform and the build directory. They end up
+  in symbol names and decide the order of code in the image. A small `rustc`
+  wrapper replaces both.
+- **Source paths** in panic messages and debug info start with `/src` for this
+  `software/` directory, `/cargo` for crates and `/rust` for the standard library.
+- **The linker's version** in the ELF names the Rust release. By default it also
+  says where the linker was built, which differs between Rust for Linux and macOS.
+
+A plain `cargo build` does none of this, so its images differ between computers.
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible
-output. A checksum alone cannot identify the source revision. The build
-identity comes from the locked inputs and the derivation. When releasing a new
-version, update `firmware/Cargo.toml`, `firmware/bulb-fw-esp32c3/Cargo.toml` and
-both lockfiles together. The device rejects a version that disagrees with BLE
-and serial telemetry.
+output. The commit is not in the image either, because then every commit would
+change it. A [list](#find-the-commit-behind-a-build) links the two. When
+releasing a new version, update `firmware/Cargo.toml`,
+`firmware/bulb-fw-esp32c3/Cargo.toml` and both lockfiles together. The device
+rejects a version that disagrees with BLE and serial telemetry.
 
 ## Running Automated Tests (No Hardware Needed)
 
@@ -260,7 +308,8 @@ The first command checks formatting, the `no_std` matrix, Clippy, unit tests
 and the simulator. The second writes JSON and Markdown to `test-reports/`. It
 checks that `app.bin` matches the merged image, audits the production ELF,
 tests the virtual board and connects to an ephemeral WebSocket GATT bridge.
-Espressif QEMU loads the production image through ROM and the bootloader.
+Espressif QEMU boots the exact production image until its main loop has lit the
+LEDs for 240 frames, with [some gaps](#what-ci-never-runs-in-the-production-image).
 A separate `--no-default-features --features qemu` image exercises UART
 commands and flash persistence across reset, crashes on purpose to check the
 [crash records](#7-crash-records), and runs the [benchmarks](benchmarks.md). It also
@@ -324,6 +373,44 @@ To move a pin, change its number in `hardware.rs`. The device firmware then does
 
 The test reads part values and the nets on the pads. It cannot see missing copper, the wires between the two boards, which way up the LED board sits in the bulb, or a schematic symbol whose pin names differ from the real part. `C15`, `R14` and the LED current limits are not compared either.
 
+### What CI never runs in the production image
+
+QEMU has no working model of the LED output, battery ADC, USB console, pins or
+Bluetooth core. [production_boot.rs](../firmware/bulb-fw-test/src/production_boot.rs)
+attaches as a debugger and answers for their registers, so the image needs no
+test code. The check (`QEMU-01`) passes once the console says it is ready,
+Bluetooth starts advertising, 240 LED frames with valid timing are sent while the
+5 V supply is on, and the boot count is saved to flash. A panic, CPU exception,
+reset or hang before that fails it, and the report says where the firmware was.
+
+After upgrading `esp-hal`, `esp-radio` or another driver, the firmware may wait
+for a register that nothing answers. The report then names the last such register
+it read and the value it got. Find out from the driver or the ESP32-C3 manual what
+the chip would return, and add that to `Board` in `production_boot.rs`. Registers
+outside the blocks in `MODELLED` need their block added there first.
+
+These parts of the production image still never run in CI:
+
+- **Radio calibration.** Espressif's closed-source `register_chipv7_phy` is
+  skipped, because it tunes analog circuits that do not exist here.
+- **Bluetooth after advertising is scheduled.** The modelled core never raises
+  an interrupt, so nothing is sent or received. That leaves out connections,
+  reads, writes, notifications, and pausing or renaming the advertising.
+- **USB console input.** The ready message is sent, but no computer is attached
+  and no command arrives.
+- **Everything after the first four seconds, or that needs an event.** Changing
+  or reloading settings, the button, sleep and wake, low battery, reboot and
+  factory reset.
+- **The ADC without factory calibration**, which only a module with blank eFuses
+  would use.
+- **The stack guard.** QEMU lacks the debug hardware behind it, so a stack
+  overflow only fails the check if it breaks something else.
+
+The models also cannot tell whether a peripheral has its clock, interrupts and
+pin routing set up correctly, and none of the timing is real. The virtual board
+and the QEMU build test the shared logic behind most of this list. The hardware
+side needs a [board](board-test.md).
+
 ## Flashing and Serial Console
 
 For first power-up, follow the [board test sequence](board-test.md).
@@ -341,9 +428,13 @@ nix run .#fw-test -- ports
 nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
-The tool uses the selected ELF, bootloader and partition table. `--skip-flash` runs tests
-on the installed firmware and takes no image directory. Writing `merged.bin`
-at address zero replaces the whole flash, including saved settings and the owner.
+The tool uses the selected ELF, bootloader and partition table. It stops at the first test if
+the board does not report the build ID of that ELF, and saves the ID in its
+USB reports. `--skip-flash` tests the installed firmware instead, and still saves
+the bulb's settings. Add the directory to require that build. Firmware from
+before build IDs always fails the first test. With several boards connected,
+choose one with `--port`. Writing `merged.bin` at address zero replaces the whole
+flash, including saved settings and the owner.
 
 A USB install writes the first app slot. If you run `espflash` yourself, pass the bundle's
 `--bootloader`, and `--erase-parts otadata`. Otherwise a bulb that last updated over Bluetooth
@@ -352,12 +443,14 @@ keeps starting that firmware from its second slot. The web installer and the too
 For a local development image, run `nix develop .#firmware`, then
 `cd firmware/bulb-fw-esp32c3` and `cargo run --locked --release`.
 This builds, flashes and opens the serial monitor using the local toolchain.
-Only the sandboxed x86-64 Linux release path has a byte comparison.
+Only the Nix build gives [identical bytes](#how-builds-stay-identical) everywhere.
+Versions of `espflash` before 4.4 leave out the build ID, and the board then
+prints `build_id=none`.
 
 On the USB Serial/JTAG console (`IO18`/`IO19`), you can run `bulb_core::text_cmd` commands (`status`, `color warm`, `pattern fire`, `frame`, `sleep ...`) plus these firmware commands:
 
 ```text
-hw info                                  Firmware/HW rev, boot count, reset reason, pins
+hw info                                  Version, build ID, HW rev, boot count, reset reason, pins
 hw pins                                  Current IO4/IO6/IO7/IO9 pin and rail snapshot
 hw boost <on|off|auto>                   Manual TPS61023 5 V boost override
 hw adc [cal <850..1150>]                 Read IO4 VBATT_ADC or set calibration trim

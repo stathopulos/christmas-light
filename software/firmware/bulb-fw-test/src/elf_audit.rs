@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
+use crate::build_id;
 use crate::report::{TestCaseResult, TestReport};
 
 /// Size of an app slot in `firmware/bulb-fw-esp32c3/partitions.csv` (1.875 MiB).
@@ -32,7 +33,7 @@ fn rustc_host_triple() -> Option<String> {
         .find_map(|line| line.strip_prefix("host:").map(|s| s.trim().to_string()))
 }
 
-fn find_llvm_size() -> Result<String, String> {
+pub fn find_llvm_size() -> Result<String, String> {
     if let Ok(path) = std::env::var("LLVM_SIZE") {
         return Ok(path);
     }
@@ -207,5 +208,6 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
         "ESP32-C3 ELF Memory Audit",
         elf_path.display().to_string(),
         cases,
-    ))
+    )
+    .with_build_id(Some(build_id::of_elf(elf_path)?)))
 }

@@ -319,10 +319,14 @@ fn an_empty_battery_ends_in_deep_sleep() {
 fn the_fuel_gauge_counts_time_asleep_as_time_asleep() {
     let mut board = idle(ASLEEP, |_| {});
     let level = board.app.telemetry().battery_pct;
-    board.advance(24 * 60 * MINUTE_MS, 20);
+    let slept = asleep_percent(&mut board, 24 * 60 * MINUTE_MS);
+    assert!((84..=87).contains(&slept), "slept {slept}% of a day");
     let used = level - board.app.telemetry().battery_pct;
-    // 5 s of every 35 s at 35 mA for a day is 2.4% of 5000 mAh. Awake all day it would be 17%.
-    assert!((1..=4).contains(&used), "used {used}% in a day");
+    // At 70 mA awake and 250 µA asleep the pack supplies about 245 mAh a day.
+    // The gauge shows the usable part between the 4.1 V charger and the cutoff,
+    // with a different cell curve from the virtual board. Always awake would
+    // cost 1,680 mAh, over a third of the pack.
+    assert!((4..=9).contains(&used), "used {used}% in a day");
 }
 
 #[test]
@@ -465,7 +469,7 @@ fn light_sleep_uses_250ua_and_consistent_terminal_voltage() {
     assert!(light_board.is_light_sleeping());
     let ocv_mv = light_board.app.hal().snapshot().battery_ocv_mv;
     let term_mv = light_board.app.hal().battery_terminal_mv();
-    // At 250 uA across 100 mOhm internal resistance, sag is < 1 mV (unlike 35 mA active draw).
+    // At 250 uA across 100 mOhm internal resistance, sag is < 1 mV (unlike 70 mA active draw).
     assert!(
         ocv_mv.abs_diff(term_mv) <= 1,
         "terminal voltage during light sleep sagged unexpectedly: ocv={ocv_mv} term={term_mv}"
