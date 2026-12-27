@@ -255,6 +255,18 @@ final class BulbKitTests: XCTestCase {
     // MARK: - BulbViewModel State Transitions
 
     @MainActor
+    func testSleepConsoleIncludesPendingSliderEdit() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.debounceNanoseconds = 10_000_000_000
+        vm.setFadeOutSecs(45)
+        let result = await vm.runTextCommand("sleep blewake off")
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.state.sleep.fadeOutSecs, 45)
+        XCTAssertEqual(result.state.sleep.bleWakeIntervalSecs, 0)
+        XCTAssertEqual(vm.state.sleep, result.state.sleep)
+    }
+
+    @MainActor
     func testViewModelStateTransitionsAndTextConsole() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
 

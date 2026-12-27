@@ -184,7 +184,11 @@ public enum BulbCoreBridge {
 
     /// What `snapshot` becomes once the bulb has handled `command`, according to Rust.
     static func apply(_ command: BulbCommand, to snapshot: BulbSnapshot, nowMs: UInt64) throws -> BulbSnapshot {
-        let packet = [UInt8](try encodeCommand(command))
+        try apply(packet: encodeCommand(command), to: snapshot, nowMs: nowMs)
+    }
+
+    static func apply(packet data: Data, to snapshot: BulbSnapshot, nowMs: UInt64) throws -> BulbSnapshot {
+        let packet = [UInt8](data)
         let json = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
         guard let result = takeOwnedString(bulb_snapshot_apply_json(json, nowMs, packet, packet.count)) else {
             throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)

@@ -119,7 +119,7 @@ private struct BulbPicker: View {
             if viewModel.isScanningBLE { viewModel.stopBLEScan() }
         }
         if viewModel.isScanningBLE {
-            Text("A bulb that is off or asleep can take 35 seconds to show up. Press its button to skip the wait.")
+            Text("By default, a dark bulb can take 35 seconds to show up. Press its button to wake it if button wake is enabled.")
                 .font(.subheadline).foregroundStyle(BulbTheme.muted)
         }
 

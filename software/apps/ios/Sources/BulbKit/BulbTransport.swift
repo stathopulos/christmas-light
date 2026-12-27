@@ -783,18 +783,30 @@ public final class CoreBluetoothTransport: BulbTransport {
         guard let gattBytes = BulbCoreBridge.parseTextCommandToGatt(line, state: currentState) else {
             return TextResult(
                 ok: false,
-                message: "BLE mode only supports control commands (e.g. 'pattern fire', 'color warm', 'sleep timer 30m').",
+                message: line.lowercased().hasPrefix("sleep")
+                    ? "Check the sleep command. Try 'sleep fade 45s' (0–600), 'sleep button on' or 'sleep blewake 30s' (0–65535 or off)."
+                    : "Bluetooth accepts control commands such as 'pattern fire', 'color warm' or 'sleep timer 30m'.",
                 gattHex: nil,
                 state: latestState,
                 telemetry: latestTelemetry,
                 frame: renderLiveFrame(state: latestState, timeMs: 0)
             )
         }
+        return await sendConsolePacket(gattBytes)
+    }
+
+    func sendConsolePacket(_ gattBytes: Data, tag: UInt64? = nil, expectsState: Bool = true) async -> TextResult {
         let hex = BulbCoreBridge.dataToHex(gattBytes)
         do {
-            try validateCommand(gattBytes)
+            do {
+                try validateCommand(gattBytes)
+            } catch {
+                // An edit that never entered the queue cannot get a peripheral callback.
+                if let tag { onWriteRejected?(tag, error, false) }
+                throw error
+            }
             try await withCheckedThrowingContinuation {
-                send(Write(bytes: gattBytes, tag: nil, isUserWrite: true, expectsState: true, answer: $0))
+                send(Write(bytes: gattBytes, tag: tag, isUserWrite: true, expectsState: expectsState, answer: $0))
             }
             return TextResult(
                 ok: true,

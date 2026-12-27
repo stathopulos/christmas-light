@@ -1324,6 +1324,43 @@ final class BluetoothTests: XCTestCase {
         try await showsNothing(of: mantel)
     }
 
+    func testSleepConsoleEditsPreservePendingFadeAndUnreportedSettings() async throws {
+        try await find()
+        try await connected(to: mantel)
+        vm.debounceNanoseconds = 10_000_000_000
+        vm.setFadeOutSecs(45)
+        var expected = vm.state.sleep
+        expected.wakeOnButton = false
+        let release = mantel.hold("notify state")
+        let first = try await type("sleep button off")
+        XCTAssertTrue(first.ok)
+        XCTAssertEqual(first.state.sleep, expected)
+        XCTAssertEqual(vm.state.sleep, expected)
+        let written = mantel.hold("write")
+        async let queued = type("sleep blewake 65s")
+        try await isBusy(mantel)
+        release()
+        try await isBusy(mantel)
+        written()
+        let second = try await queued
+        expected.bleWakeIntervalSecs = 65
+        XCTAssertTrue(second.ok)
+        XCTAssertEqual(try mantel.bulb.state().sleep, expected)
+        let third = try await type("sleep fade 17s")
+        expected.fadeOutSecs = 17
+        XCTAssertTrue(third.ok)
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        mantel.fail("write")
+        let failed = try await type("sleep button on")
+        XCTAssertFalse(failed.ok)
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        let invalid = try await type("sleep button on off")
+        XCTAssertFalse(invalid.ok)
+        XCTAssertEqual(try mantel.bulb.state().sleep, expected)
+    }
+
     func testTextConsoleRightBeforeASlider() async throws {
         try await find()
         try await connected(to: mantel)

@@ -8,6 +8,11 @@ struct TextConsoleSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(viewModel.activeDeviceLabel)
                 .foregroundStyle(BulbTheme.muted)
+            let sleep = viewModel.state.sleep
+            let interval = sleep.bleWakeIntervalSecs
+            Text("Fade \(sleep.fadeOutSecs)s · Button wake \(sleep.wakeOnButton ? "on" : "off") · BLE wake \(interval == 0 ? "off" : "\(interval)s")")
+                .font(.footnote)
+                .foregroundStyle(BulbTheme.muted)
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
@@ -31,7 +36,7 @@ struct TextConsoleSheet: View {
                 }
             }
             if viewModel.activeTransportKind == .ble {
-                Text("Bluetooth accepts control commands such as “pattern fire”.")
+                Text("Try “pattern fire”, “sleep fade 45s”, “sleep button on” or “sleep blewake 30s”.")
                     .font(.callout)
                     .foregroundStyle(BulbTheme.muted)
             } else {

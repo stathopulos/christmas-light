@@ -243,6 +243,22 @@ fn sleep(current: SleepConfig) -> impl Strategy<Value = (String, Command)> {
             }
             (text, sleep)
         }),
+        (0..=600u16).prop_map(move |secs| {
+            let mut sleep = current;
+            sleep.fade_out_secs = secs;
+            (format!("sleep fade {secs}s"), sleep)
+        }),
+        any::<bool>().prop_map(move |enabled| {
+            let mut sleep = current;
+            sleep.wake_on_button = enabled;
+            let value = if enabled { "on" } else { "off" };
+            (format!("sleep button {value}"), sleep)
+        }),
+        any::<u16>().prop_map(move |secs| {
+            let mut sleep = current;
+            sleep.ble_wake_interval_secs = secs;
+            (format!("sleep blewake {secs}"), sleep)
+        }),
         (minute_of_day(), minute_of_day()).prop_map(move |(on, off)| {
             let mut sleep = current;
             sleep.schedule.enabled = true;

@@ -471,7 +471,20 @@ impl AppController {
                     self.checked("sim-charge", tel.charging);
                 }
                 "console" => {
-                    self.text("console-bulb", state.name.as_str());
+                    let sleep = state.sleep;
+                    let interval = match sleep.ble_wake_interval_secs {
+                        0 => "off".to_string(),
+                        secs => format!("{secs}s"),
+                    };
+                    self.text(
+                        "console-bulb",
+                        &format!(
+                            "{} · Fade {}s · Button wake {} · BLE wake {interval}",
+                            state.name,
+                            sleep.fade_out_secs,
+                            if sleep.wake_on_button { "on" } else { "off" },
+                        ),
+                    );
                     if self.model.console_dirty {
                         let log = self.el("console-log");
                         log.set_text_content(Some(&self.model.console_lines.join("\n")));
