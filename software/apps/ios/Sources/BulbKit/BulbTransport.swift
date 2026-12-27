@@ -1169,20 +1169,19 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         guard connectionPhase == .settingUp || connectionPhase == .ready,
               characteristic === stateChar || characteristic === telemetryChar else { return }
         let isRecovering = recoveryTimeouts[characteristic.uuid] != nil
-        if let error {
+        let received = characteristic === stateChar ? hasReceivedState : hasReceivedTelemetry
+        guard error == nil, let data = characteristic.value else {
             if isRecovering {
-                handleRecoveryFailure(peripheral, characteristic: characteristic, error: error)
+                handleRecoveryFailure(peripheral, characteristic: characteristic, error: error ?? BulbTransportError.notConnected)
+            } else if connectionPhase == .settingUp, !received {
+                // Retry only the initial read that actually failed. The other may still be pending.
+                recover(peripheral, characteristic)
             }
             return
         }
-        guard let data = characteristic.value else {
-            if isRecovering {
-                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
-            }
-            return
-        }
-        if !writes.isEmpty, characteristic.uuid == stateCBUUID ? hasReceivedState : hasReceivedTelemetry {
-            if data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
+        if !writes.isEmpty, received {
+            // During clock sync the initial reads and their deadline still own setup.
+            if connectionPhase == .ready, data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
                 readAgain = true
             }
             // This can be from before those commands, and would undo them on the screen. The bulb
@@ -1219,8 +1218,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         default:
             break
         }
-        if updateID == nil, connectionPhase == .ready,
-           data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
+        if data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
+            // A clipped notification can overtake a setup retry. Leave its deadline intact.
+            guard updateID == nil, connectionPhase == .ready else { return }
             // The firmware counts reads as activity. On small MTUs, recovering every periodic
             // report would otherwise keep its only connection alive past the ten-minute limit.
             if !isRecovering, now() - lastActivity >= .seconds(600) {
@@ -1245,8 +1245,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         guard characteristic === commandChar, !writes.isEmpty else { return }
         let write = writes.removeFirst()
         if let error {
-            // The app already shows the change.
-            readAgain = true
+            // Only refresh a live session. A failed setup clock sync has no predicted edit.
+            if connectionPhase == .ready { readAgain = true }
             awaitingPostWriteState = false
             let reportError = write.answer == nil
             onWriteRejected?(write.tag, error, reportError)

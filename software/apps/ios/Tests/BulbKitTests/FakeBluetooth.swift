@@ -408,13 +408,16 @@ final class FakeBulb: BluetoothPeripheral {
         reads.append(name)
         send("read \(name)") { error in
             let result = Result { try error.map { throw $0 } ?? self.value(name).prefix(self.readLimit) }
-            self.tell {
-                switch result {
-                case let .success(value):
-                    (characteristic as! CBMutableCharacteristic).value = value
-                    $0.didUpdateValue(self, for: characteristic, error: nil)
-                case let .failure(error):
-                    $0.didUpdateValue(self, for: characteristic, error: error)
+            // A notification or write acknowledgement can overtake a read callback.
+            self.pass("deliver \(name)") { _ in
+                self.tell {
+                    switch result {
+                    case let .success(value):
+                        (characteristic as! CBMutableCharacteristic).value = value
+                        $0.didUpdateValue(self, for: characteristic, error: nil)
+                    case let .failure(error):
+                        $0.didUpdateValue(self, for: characteristic, error: error)
+                    }
                 }
             }
         }

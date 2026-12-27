@@ -123,6 +123,99 @@ final class BluetoothTests: XCTestCase {
         XCTAssertTrue(link.isConnected)
     }
 
+    func testClippedEchoesDuringClockSyncWaitForInitialRead() async throws {
+        try await checkSetupEchoes(clockError: nil)
+    }
+
+    func testFailedClockSyncWaitsForInitialRead() async throws {
+        try await checkSetupEchoes(clockError: CBATTError(.unlikelyError))
+    }
+
+    private func checkSetupEchoes(clockError: Error?) async throws {
+        mantel.periodicTelemetry = false
+        mantel.maxWriteWithoutResponse = 20
+        mantel.notificationLimit = 20
+        let deliver = mantel.hold("deliver telemetry")
+        var acknowledge: ((Error?) -> Void)?
+        mantel.before["write"] = { acknowledge = $0 }
+        try await find()
+        pick(mantel)
+        try await until("Clock sync started") { acknowledge != nil }
+        let reads = mantel.reads
+        if clockError == nil {
+            // State has arrived, telemetry hasn't. A clipped state echo used to queue recovery.
+            try mantel.change("brightness 40")
+            try await until("Echo delivered") { radio.waitingEvents == 0 }
+            XCTAssertFalse(vm.bleTransport.hasPendingWrites)
+        }
+        acknowledge?(clockError)
+        mantel.reportTelemetry()
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertEqual(mantel.reads, reads)
+        XCTAssertEqual(vm.bleStatus, .connecting)
+        deliver()
+        try await settled()
+        XCTAssertTrue(vm.readyForCommands)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        XCTAssertEqual(vm.telemetry.batteryMv, 3700)
+    }
+
+    func testDisconnectBeforeImmediateDispatchKeepsDisplayedBulb() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let accepted = mantel.accepted
+        vm.identify()
+        let displayed = vm.state
+        let telemetry = vm.telemetry
+        vm.bleTransport.disconnect()
+        try await isFree(mantel)
+        XCTAssertTrue(vm.canReconnectBluetooth)
+        XCTAssertEqual(vm.state, displayed)
+        XCTAssertEqual(vm.telemetry, telemetry)
+        XCTAssertEqual(mantel.accepted, accepted)
+    }
+
+    func testOversizedWriteDuringUnknownRecallKeepsPresetUnknown() async throws {
+        try mantel.change("preset save 1")
+        try mantel.change("brightness 85")
+        try await connectSmallMTU()
+        let release = mantel.hold("write")
+        await vm.sendCommandNow(.recallPreset(slot: 0))
+        await vm.sendCommandNow(.setName(name: "123456789012345678"))
+        said(BulbTransportError.commandTooLarge(size: 21, limit: 20).localizedDescription)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        vm.savePreset(1)
+        XCTAssertFalse(vm.presets[1].occupied)
+        release()
+        try await settled()
+        XCTAssertEqual(vm.state.brightness, 40)
+        XCTAssertFalse(vm.presets[1].occupied)
+    }
+
+    func testClippedSetupEchoesDoNotConsumeReadRetries() async throws {
+        mantel.periodicTelemetry = false
+        mantel.maxWriteWithoutResponse = 20
+        mantel.notificationLimit = 20
+        var release: (() -> Void)?
+        mantel.before["read telemetry"] = { [mantel] proceed in
+            release = mantel!.hold("read telemetry")
+            proceed(CBATTError(.unlikelyError))
+        }
+        mantel.fail("write")
+        try await find()
+        pick(mantel)
+        try await until("Retry started") { release != nil && mantel.before.isEmpty }
+        let reads = mantel.reads
+        mantel.reportTelemetry()
+        mantel.reportTelemetry()
+        try await until("Clipped echoes delivered") { radio.waitingEvents == 0 }
+        XCTAssertEqual(mantel.reads, reads)
+        XCTAssertEqual(vm.bleStatus, .connecting)
+        release?()
+        try await shows(mantel)
+    }
+
     func testSmallMTUSnapshotsAndQueuedWrites() async throws {
         try await connectSmallMTU()
         let link = vm.bleTransport

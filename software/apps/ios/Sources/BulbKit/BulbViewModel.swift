@@ -210,12 +210,7 @@ public final class BulbViewModel: ObservableObject {
             self.bleDiagnostics = value
         }
         bleTransport.onServicesInvalidated = { [weak self] in
-            guard let self else { return }
-            self.resetBleSession()
-            guard self.activeTransportKind == .ble else { return }
-            self.cancelPendingWrites()
-            self.transportSession &+= 1
-            self.sending = 0
+            self?.resetBleSession()
         }
         bleTransport.onServicesRestored = { [weak self] id in
             guard let self, self.activeTransportKind == .ble, self.activeDeviceId == id else { return }
@@ -289,7 +284,7 @@ public final class BulbViewModel: ObservableObject {
             guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             // Roll back only unconfirmed effects while preserving previously confirmed fades,
             // identify timing, and presets.
-            self.sent = self.rebuiltBleSnapshot()
+            self.sent = self.rebuiltBleSnapshot().snapshot
             self.awaitsUnknownPreset = true
             self.showPendingEdits()
             if reportError {
@@ -406,13 +401,19 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func resetBleSession() {
+        // A reconnect can select the same device before a queued send gets to run.
+        if activeTransportKind == .ble, bleSessionDeviceId != nil {
+            cancelPendingWrites()
+            transportSession &+= 1
+            sending = 0
+        }
         bleSessionDeviceId = nil
         confirmedBle = BulbSnapshot()
         bleAwaitsUnknownPreset = false
         bleWriteCommands.removeAll()
     }
 
-    private func rebuiltBleSnapshot() -> BulbSnapshot {
+    private func rebuiltBleSnapshot() -> (snapshot: BulbSnapshot, awaitsUnknownPreset: Bool) {
         var snapshot = confirmedBle
         var unknown = bleAwaitsUnknownPreset
         for tag in bleWriteCommands.keys.sorted() {
@@ -428,7 +429,7 @@ public final class BulbViewModel: ObservableObject {
                 break
             }
         }
-        return snapshot
+        return (snapshot, unknown)
     }
 
     /// Device changes and preset recalls select the relevant editor. Repeated state
@@ -642,10 +643,10 @@ public final class BulbViewModel: ObservableObject {
                     bleWriteCommands.removeValue(forKey: tag)
                 }
             }
-            if kind == .ble, transportSession == session, enqueuedCount < items.count {
+            if enqueuedCount < items.count, kind == .ble, transportSession == session,
+               activeTransportKind == kind, activeDeviceId == id, readyForCommands {
                 // A locally rejected command never gets a peripheral acknowledgement.
-                sent = rebuiltBleSnapshot()
-                awaitsUnknownPreset = bleAwaitsUnknownPreset
+                (sent, awaitsUnknownPreset) = rebuiltBleSnapshot()
                 showPendingEdits()
             }
         }
@@ -995,8 +996,8 @@ public final class BulbViewModel: ObservableObject {
         // bulb's preset previews, name or telemetry while waiting for its first read.
         if kind == .ble {
             if bleSessionDeviceId == id && bleTransport.isConnected {
-                sent = rebuiltBleSnapshot()
-                awaitsUnknownPreset = bleAwaitsUnknownPreset || bleTransport.hasPendingWrites
+                (sent, awaitsUnknownPreset) = rebuiltBleSnapshot()
+                if bleTransport.hasPendingWrites { awaitsUnknownPreset = true }
             } else {
                 resetBleSession()
                 bleSessionDeviceId = id
