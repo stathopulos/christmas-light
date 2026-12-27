@@ -113,30 +113,46 @@ fn stats(line: &str) -> Result<(u32, u64), String> {
 
 fn sample(port: &mut dyn SerialPort) -> Result<Sample, String> {
     let (sleeps, asleep_s) = stats(&reply(port, "hw sleep")?)?;
-    // clock_ms is cached. Bracket an actual firmware tick with two different readings.
-    let start = Instant::now();
-    let first = State::parse(&reply(port, "diag state")?)?;
-    sleep(Duration::from_millis(
-        2 * bulb_fw_core::STANDBY_POLL_INTERVAL_MS,
-    ));
-    let state = State::parse(&reply(port, "diag state")?)?;
-    let end = Instant::now();
-    let advance = u64::from(state.elapsed(&first)?);
-    let window = end.duration_since(start);
-    // The first cached value may predate the request by a standby tick.
-    if advance == 0
-        || window > Duration::from_secs(1)
-        || advance > window.as_millis() as u64 + 2 * bulb_fw_core::STANDBY_POLL_INTERVAL_MS
-    {
-        return Err("clock stalled, jumped or slow USB response".into());
-    }
-    Ok(Sample {
-        start,
-        end,
-        state,
-        sleeps,
-        asleep_s,
+    bracket_tick(|| {
+        let start = Instant::now();
+        let line = reply(port, "diag state")?;
+        let end = Instant::now();
+        Ok(Sample {
+            start,
+            end,
+            state: State::parse(&line)?,
+            sleeps,
+            asleep_s,
+        })
     })
+}
+
+fn bracket_tick(mut read: impl FnMut() -> Result<Sample, String>) -> Result<Sample, String> {
+    let mut previous = read()?;
+    let deadline = previous.start + Duration::from_secs(1);
+    while previous.end < deadline {
+        // Leave the console idle between requests. The pause only controls load.
+        sleep(Duration::from_millis(1));
+        let mut next = read()?;
+        if next.end > deadline {
+            break;
+        }
+        // diag state reads the cached clock without stepping it. A change places
+        // the latest step between the previous request and this reply. Neither
+        // reply time nor the nominal standby interval predicts the tick time.
+        let advance = u64::from(next.state.elapsed(&previous.state)?);
+        if advance != 0 {
+            let window = next.end.duration_since(previous.start);
+            // The old value may already have been cached for a standby tick.
+            if advance > window.as_millis() as u64 + 2 * bulb_fw_core::STANDBY_POLL_INTERVAL_MS {
+                return Err("clock jumped".into());
+            }
+            next.start = previous.start;
+            return Ok(next);
+        }
+        previous = next;
+    }
+    Err("clock stalled or slow USB response".into())
 }
 
 fn open(path: &str, baud: u32) -> Result<Box<dyn SerialPort>, String> {
@@ -222,6 +238,52 @@ mod tests {
             },
             sleeps: uptime_s / 35,
             asleep_s: u64::from(uptime_s / 35) * 30,
+        }
+    }
+
+    #[test]
+    fn brackets_last_unchanged_request_through_changed_reply() {
+        let t = Instant::now();
+        let read = |start, end, clock| {
+            let mut s = sample_at(t + Duration::from_millis(start), clock, 100);
+            s.end = t + Duration::from_millis(end);
+            s
+        };
+        let mut reads = [
+            read(0, 1, DAY - 5),
+            read(4, 5, DAY - 5),
+            read(7, 10, DAY - 5),
+            // A delayed caller and a slow reply must both widen the bounds.
+            read(32, 44, 35),
+        ]
+        .into_iter();
+        let tick = bracket_tick(|| Ok(reads.next().unwrap())).unwrap();
+        assert_eq!(tick.start, t + Duration::from_millis(7));
+        assert_eq!(tick.end, t + Duration::from_millis(44));
+        assert_eq!(tick.state.clock_ms, 35);
+    }
+
+    #[test]
+    fn rejects_disturbances_and_limits_total_poll_time() {
+        let t = Instant::now();
+        let changes: [fn(&mut Sample); 6] = [
+            |s| s.state.boot_count += 1,
+            |s| s.state.ble_cmds += 1,
+            |s| s.state.uptime_s += 2,
+            |s| s.state.clock_ms += 500,
+            |s| s.end += Duration::from_secs(1),
+            |s| s.state.clock_ms = 0,
+        ];
+        for change in changes {
+            let mut last = sample_at(t + Duration::from_millis(960), 20, 100);
+            change(&mut last);
+            let mut reads = [
+                sample_at(t, 0, 100),
+                sample_at(t + Duration::from_millis(900), 0, 100),
+                last,
+            ]
+            .into_iter();
+            assert!(bracket_tick(|| Ok(reads.next().unwrap())).is_err());
         }
     }
 
