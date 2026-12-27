@@ -11,6 +11,7 @@
     onBleDisconnected: null,
     onBleNotify: null,
     onBleError: null,
+    onCopyResult: null,
     onWsStatus: null,
     onWsDevices: null,
     onWsNotify: null,
@@ -67,7 +68,7 @@
     return true;
   }
 
-  async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid) {
+  async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid) {
     if (!isBleSupported()) {
       emitBleError("Web Bluetooth unavailable");
       return;
@@ -85,10 +86,10 @@
       return;
     }
     const id = device.id || ("ble-" + Math.random().toString(36).slice(2, 8));
-    return openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid);
+    return openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid);
   }
 
-  async function openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid) {
+  async function openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid) {
     const name = device.name || "Christmas Bulb";
 
     // The chooser also lists bulbs that are connected or connecting. Another setup would
@@ -124,7 +125,17 @@
           }
           // A peripheral can release its idle client. Offer a fresh session on request
           // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
-          const reconnect = openBle.bind(null, device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid);
+          const reconnect = openBle.bind(
+            null,
+            device,
+            id,
+            serviceUuid,
+            cmdUuid,
+            stateUuid,
+            telemUuid,
+            frameUuid,
+            diagUuid
+          );
           invokeAsync(callbacks.onBleDisconnected, id, reconnect);
         },
         { once: true }
@@ -140,6 +151,16 @@
       } catch (_) {
         frameChar = null;
       }
+
+      let diagChar = null;
+      if (diagUuid) {
+        try {
+          diagChar = await service.getCharacteristic(diagUuid);
+        } catch (_) {
+          diagChar = null;
+        }
+      }
+      if (!isOpen(entry)) return;
 
       let initState = null;
       let initTelem = null;
@@ -179,12 +200,20 @@
       try {
         initTelem = dataViewToBytes(await telemChar.readValue());
       } catch (_) {}
+      let initDiag = null;
+      if (diagChar && isOpen(entry)) {
+        try {
+          const val = await diagChar.readValue();
+          if (val) initDiag = dataViewToBytes(val);
+        } catch (_) {}
+      }
       if (!isOpen(entry)) return;
 
       entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
       if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
       if (initTelem) invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
+      if (initDiag) invokeAsync(callbacks.onBleNotify, id, "diagnostics", initDiag);
     } catch (err) {
       // A disconnect was already reported.
       if (closeBle(entry)) emitBleError(err);
@@ -353,12 +382,67 @@
     return true;
   }
 
+  function copyTextFallback(text) {
+    if (typeof document === "undefined") return false;
+    // A modal dialog marks document.body inert, so mount the temporary field inside it when open.
+    const host =
+      (document.querySelector && document.querySelector("dialog[open]")) || document.body;
+    if (!host) return false;
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    const active = document.activeElement;
+    host.appendChild(area);
+    let ok = false;
+    try {
+      area.focus({ preventScroll: true });
+      area.select();
+      if (typeof area.setSelectionRange === "function") {
+        area.setSelectionRange(0, text.length);
+      }
+      ok = typeof document.execCommand === "function" && document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    } finally {
+      area.remove();
+      if (active && typeof active.focus === "function") {
+        try {
+          active.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    }
+    return ok;
+  }
+
+  async function copyText(text, deviceId, token) {
+    let ok = false;
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch (_) {}
+    }
+    if (!ok) ok = copyTextFallback(text);
+    if (typeof callbacks.onCopyResult === "function" && deviceId !== undefined) {
+      invokeAsync(callbacks.onCopyResult, String(deviceId), String(token || ""), ok);
+    }
+    return ok;
+  }
+
   window.BulbBridge = {
     isBleSupported,
     registerCallbacks,
     connectBle,
     disconnectBle,
     writeBle,
+    copyText,
     connectWs,
     disconnectWs,
     isWsConnected,

@@ -296,6 +296,9 @@ pub fn format_status(state: &BulbState, t: &DeviceTelemetry) -> String {
     let time = match (t.charging, t.full_in_mins, t.estimated_runtime_mins) {
         (true, Some(0), _) => ", full".to_string(),
         (true, Some(mins), _) => format!(", full in ~{}", format_minutes(mins)),
+        (false, _, _) if t.standby_runtime => {
+            format!(", {} standby after disconnect", battery_time(t).1)
+        }
         (false, _, mins) if !t.is_sleeping && mins != u16::MAX => {
             format!(", ~{} left", format_minutes(mins))
         }
@@ -328,6 +331,14 @@ pub fn battery_time(t: &DeviceTelemetry) -> (&'static str, String) {
             (None, _) => unknown(),
         };
         ("Time to full", value)
+    } else if t.standby_runtime {
+        // The wire value saturates just past 45 days. Don't round a shorter estimate up to 46.
+        let value = if t.estimated_runtime_mins >= 45 * 1440 {
+            "45+ days".to_string()
+        } else {
+            format!("~{}", format_minutes(t.estimated_runtime_mins))
+        };
+        ("Standby after disconnect", value)
     } else if t.is_sleeping || t.estimated_runtime_mins == u16::MAX {
         ("Estimated runtime", unknown())
     } else {
@@ -938,6 +949,31 @@ mod tests {
         ] {
             assert_eq!(format_minutes(mins), expected, "{mins}");
         }
+    }
+
+    #[test]
+    fn standby_time_requires_an_explicit_flag() {
+        let mut t = DeviceTelemetry {
+            is_sleeping: true,
+            estimated_runtime_mins: u16::MAX,
+            ..DeviceTelemetry::default()
+        };
+        assert_eq!(battery_time(&t).1, "—");
+        t.standby_runtime = true;
+        assert_eq!(battery_time(&t).1, "45+ days");
+        assert!(
+            format_status(&BulbState::default(), &t).contains("45+ days standby after disconnect")
+        );
+        for minutes in [u16::MAX - 1, 45 * 1440] {
+            t.estimated_runtime_mins = minutes;
+            assert_eq!(battery_time(&t).1, "45+ days");
+        }
+        t.estimated_runtime_mins = 45 * 1440 - 1;
+        assert_eq!(battery_time(&t).1, "~45 days");
+        t.estimated_runtime_mins = 4320;
+        assert_eq!(battery_time(&t).1, "~3 days");
+        t.charging = true;
+        assert_eq!(battery_time(&t).0, "Time to full");
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod imp {
             state_uuid: &str,
             telem_uuid: &str,
             frame_uuid: &str,
+            diag_uuid: &str,
         );
 
         #[wasm_bindgen(js_namespace = BulbBridge, js_name = disconnectBle)]
@@ -29,6 +30,9 @@ mod imp {
 
         #[wasm_bindgen(js_namespace = BulbBridge, js_name = writeBle)]
         pub fn write_ble(id: &str, bytes: &[u8]) -> bool;
+
+        #[wasm_bindgen(js_namespace = BulbBridge, js_name = copyText)]
+        pub fn copy_text(text: &str, device_id: &str, token: &str);
 
         #[wasm_bindgen(js_namespace = BulbBridge, js_name = connectWs)]
         pub fn connect_ws(url: &str);
@@ -62,12 +66,14 @@ mod imp {
         _state_uuid: &str,
         _telem_uuid: &str,
         _frame_uuid: &str,
+        _diag_uuid: &str,
     ) {
     }
     pub fn disconnect_ble(_id: &str) {}
     pub fn write_ble(_id: &str, _bytes: &[u8]) -> bool {
         false
     }
+    pub fn copy_text(_text: &str, _device_id: &str, _token: &str) {}
     pub fn connect_ws(_url: &str) {}
     pub fn disconnect_ws() {}
     pub fn is_ws_connected() -> bool {

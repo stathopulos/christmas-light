@@ -161,6 +161,20 @@ A sleeping bulb switches its radio and USB port off and on about 2,500 times a d
 4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
 5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
 
+### Optional USB standby clock check
+
+For the three-hour USB run in Step 7, you can measure drift with this command from `software/`. Use a port path that returns after USB reconnects. Start with the clock set, the bulb already sleeping and BLE disconnected. Close the serial monitor, keep the computer awake and choose a time without a scheduled wake. Leave the button and apps alone.
+
+```sh
+nix run .#fw-test -- sleep-drift --port /dev/cu.usbmodem1101 --seconds 10800
+```
+
+The runner checks `hw sleep` and `diag state`, sends `hw sleep light 10800` once and closes the port. It leaves settings and clock alone. After the requested interval plus two seconds it allows up to a minute for the same port to return. The default is 10,800 seconds. Use 10 to 43,200 seconds, with short runs only to check the procedure.
+
+Positive ppm means the bulb gained time against the host's monotonic clock. The estimate includes awake windows and reconnect time. Each pair of clock replies brackets a firmware tick. The ppm range accounts for both serial exchanges and millisecond rounding. If it spans zero, the direction is uncertain. Seconds per day extrapolates this run and depends on host clock accuracy and the sleep pattern.
+
+One midnight crossing is OK. The runner rejects missing light sleep, changes in boot or BLE command counts, and clock advances inconsistent with uptime. Small clock corrections can escape the whole-second uptime check. Discard the run if the host slept or anything reset or synced the bulb.
+
 ## Step 8: Crash Records
 
 The emulator checks [crash records](firmware.md#7-crash-records), but it does not have the LED power, USB or the stack overflow detection of the real chip. The production firmware has no command that crashes it, so use a scratch build that panics on a button press, for example.

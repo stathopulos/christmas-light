@@ -66,15 +66,23 @@ can't be sent, because the bulb doesn't support queued writes.
 | `0` | `ver: u8` | Protocol version |
 | `1` | `battery_mv: u16` | Battery voltage |
 | `3` | `battery_pct: u8` | Charge left before the low-battery cutoff |
-| `4` | `flags: u8` | Bit 0: on USB power, bit 1: sleeping, bit 2: clock synced |
+| `4` | `flags: u8` | Bit 0: on USB power, bit 1: sleeping, bit 2: clock synced, bit 3: standby runtime |
 | `5` | `estimated_ma: u16` | Draw of the frame shown right now |
-| `7` | `estimated_runtime_mins: u16` | Time left on battery in the current light mode, `0xFFFF` while asleep |
+| `7` | `estimated_runtime_mins: u16` | Minutes on battery in the current light mode or, with bit 3, in disconnected standby |
 | `9` | `uptime_secs: u32` | Time since boot |
 | `13` | `sleep_remaining_secs: u32` | Time until the sleep timer or fade ends |
 | `17` | `local_minute_of_day: u16` | Bulb clock |
 | `19` | `fw_major, fw_minor, fw_patch, hw_rev: u8` | Versions |
 | `23` | `charge_ma: u16` | Estimated current into the battery on USB power, `0` after a confirmed stop, or `0xFFFF` on battery or while uncertain |
 | `25` | `full_in_mins: u16` | Time until the battery is full, `0` once it is, or `0xFFFF` if on battery or not known yet |
+
+With bit 3 set, assume the app and USB disconnect now and the bulb stays dark.
+The estimate includes the initial active period and periodic wake windows.
+Display “45+ days” from 64,800 minutes through the 16-bit limit (`0xFFFF`).
+This avoids rounding down from “~46 days” at saturation. Without bit 3,
+treat `0xFFFF` or a sleeping bulb as unknown. Earlier firmware can report
+continuous active draw when switched off. It never sets bit 3.
+The JSON field `standby_runtime` defaults to false when absent.
 
 Older firmware stops after `hw_rev`, at 23 bytes. Clients must accept both lengths and
 ignore bytes after the fields they know.
