@@ -20,8 +20,8 @@ self.onmessage = async ({ data }) => {
         pending = null;
         break;
       case "status":
-        installed = current(data.bytes);
-        postMessage({ op: "installed", installed });
+        installed = data.bytes;
+        postMessage({ op: "installed", installed: current(installed) });
         break;
       case "image":
         update?.free();

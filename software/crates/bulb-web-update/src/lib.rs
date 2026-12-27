@@ -47,20 +47,32 @@ pub fn characteristic() -> String {
     CHAR_UPDATE_UUID.into()
 }
 
-fn ready(status: UpdateStatus) -> Result<[u8; 3], String> {
+#[derive(PartialEq)]
+struct Installed {
+    version: [u8; 3],
+    slot: u8,
+}
+
+fn ready(status: UpdateStatus) -> Result<Installed, String> {
+    if status.slot > 1 {
+        return Err("Unsupported firmware slot. Use USB.".into());
+    }
     if !status.claimed {
         return Err("Claim this bulb over USB with the CLI first.".into());
     }
     if status.phase != UpdatePhase::Idle {
         return Err("An update is already in progress. Wait for it to finish or roll back.".into());
     }
-    Ok(status.fw_version)
+    Ok(Installed {
+        version: status.fw_version,
+        slot: status.slot,
+    })
 }
 
 #[wasm_bindgen]
 pub fn current(bytes: &[u8]) -> Result<String, String> {
     let [a, b, c] =
-        ready(UpdateStatus::decode(bytes).ok_or("Unsupported update status. Use USB.")?)?;
+        ready(UpdateStatus::decode(bytes).ok_or("Unsupported update status. Use USB.")?)?.version;
     Ok(format!("{a}.{b}.{c}"))
 }
 
@@ -78,20 +90,23 @@ fn version(text: &str) -> Option<[u8; 3]> {
 pub struct Update {
     image: FirmwareImage,
     target: [u8; 3],
-    original: [u8; 3],
+    original: Installed,
+    transport_failures: u8,
     signer: Option<OwnerSigner>,
 }
 
 #[wasm_bindgen]
 impl Update {
     #[wasm_bindgen(constructor)]
-    pub fn new(bytes: Vec<u8>, installed: &str) -> Result<Update, String> {
+    pub fn new(bytes: Vec<u8>, installed: &[u8]) -> Result<Update, String> {
         let image = FirmwareImage::parse(bytes)?;
         let target = version(image.version()).ok_or("Unknown firmware version")?;
-        let original = version(installed).ok_or("Unknown installed version")?;
-        if target < original {
+        let original =
+            ready(UpdateStatus::decode(installed).ok_or("Unsupported update status. Use USB.")?)?;
+        if target < original.version {
+            let [a, b, c] = original.version;
             return Err(format!(
-                "{} is older than {installed}. Use the CLI for a deliberate downgrade.",
+                "{} is older than {a}.{b}.{c}. Use the CLI for a deliberate downgrade.",
                 image.version()
             ));
         }
@@ -99,6 +114,7 @@ impl Update {
             image,
             target,
             original,
+            transport_failures: 0,
             signer: None,
         })
     }
@@ -124,7 +140,7 @@ impl Update {
                 .map_err(|e| e.to_string())?,
         )? != self.original
         {
-            return Err("Installed version changed. Choose the bulb again.".into());
+            return Err("Installed firmware changed. Choose the bulb again.".into());
         }
         let mut complete = false;
         let result = bulb_update::send(
@@ -147,23 +163,26 @@ impl Update {
 
     // A dropped connection can also mean a lost confirmation acknowledgement.
     // Re-read on a fresh connection until the window's deadline.
-    pub async fn verify(&self) -> Result<bool, String> {
+    pub async fn verify(&mut self) -> Result<bool, String> {
         let signer = self.signer.as_ref().ok_or("Key locked")?;
         let status = match bulb_update::read_status(&Link).await {
             Ok(s) => s,
-            Err(_) => return Ok(false),
+            Err(error) => return self.retry(error),
         };
         if status.phase == UpdatePhase::Restarting {
             return Ok(false);
         }
-        if status.image_id != self.image.info().id()
+        // A lost Install write can leave the previous Kept status intact. When
+        // reinstalling the same bytes, only a slot switch proves that we booted them.
+        if status.slot != 1 - self.original.slot
+            || status.image_id != self.image.info().id()
             || status.fw_version != self.target
             || !status.claimed
         {
             return Err("The bulb did not start the selected firmware. Check for rollback.".into());
         }
         confirming(bulb_update::CONFIRM_TIMEOUT.as_millis() as u32);
-        match bulb_update::confirm(
+        if let Err(error) = bulb_update::confirm(
             &Link,
             &self.image,
             |d| delay(d.as_millis() as u32),
@@ -171,16 +190,32 @@ impl Update {
         )
         .await
         {
-            Err(Error::Adapter(_) | Error::Transport(_)) => return Ok(false),
-            Err(e) => return Err(e.to_string()),
-            Ok(()) => {}
+            return self.retry(error);
         }
-        Ok(bulb_update::read_status(&Link).await.is_ok_and(|s| {
-            s.claimed
-                && s.phase == UpdatePhase::Idle
-                && s.outcome == UpdateOutcome::Kept
-                && s.image_id == self.image.info().id()
-                && s.fw_version == self.target
-        }))
+        let kept = match bulb_update::read_status(&Link).await {
+            Ok(status) => status,
+            Err(error) => return self.retry(error),
+        };
+        Ok(kept.claimed
+            && kept.phase == UpdatePhase::Idle
+            && kept.outcome == UpdateOutcome::Kept
+            && kept.slot == 1 - self.original.slot
+            && kept.image_id == self.image.info().id()
+            && kept.fw_version == self.target)
+    }
+}
+
+impl Update {
+    // Reconnecting can negotiate a larger packet. Bound retries for a bad status
+    // or repeated packet-size failures so the owner sees the actual error.
+    fn retry(&mut self, error: Failure) -> Result<bool, String> {
+        match error {
+            Error::Adapter(_) => Ok(false),
+            Error::Transport(_) if self.transport_failures < 2 => {
+                self.transport_failures += 1;
+                Ok(false)
+            }
+            other => Err(other.to_string()),
+        }
     }
 }

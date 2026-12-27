@@ -53,6 +53,14 @@ pub async fn check(dist: &Path) -> Result {
     status.nonce = [2; 16];
     status.image_id = info.id();
     let trial = status.encode();
+    // Reinstalling the same app can leave a matching Kept response from a previous boot.
+    let mut stale = status;
+    stale.phase = UpdatePhase::Idle;
+    stale.slot = 0;
+    stale.nonce = [1; 16];
+    stale.outcome = UpdateOutcome::Kept;
+    let mut small = status;
+    small.max_data = 16;
     let mut wrong = status;
     wrong.image_id[0] ^= 1;
     let mut rollback = status;
@@ -87,11 +95,15 @@ pub async fn check(dist: &Path) -> Result {
     let fixture = serde_json::json!({
         "service": SERVICE_UUID, "characteristic": CHAR_UPDATE_UUID, "writes": writes,
         "installed": installed.as_slice(), "trial": trial.as_slice(), "kept": status.encode().as_slice(),
+        "stale": stale.encode().as_slice(), "small": small.encode().as_slice(),
         "wrong": wrong.encode().as_slice(), "rollback": rollback.encode().as_slice(),
         "busy": busy.encode().as_slice(), "newer": newer.as_slice(),
         "image": image.bytes(), "key": key.as_str()
     });
     for scenario in [
+        "stale",
+        "small",
+        "picker",
         "older",
         "interrupt",
         "cancel",
@@ -103,7 +115,7 @@ pub async fn check(dist: &Path) -> Result {
             "const fixture = {fixture}, scenario = {scenario:?};{}",
             include_str!("updater.js")
         );
-        let result = run_page(dist, &script, Router::new(), Duration::from_secs(30)).await?;
+        let result = run_page(dist, &script, Router::new(), Duration::from_secs(45)).await?;
         if result.as_deref() != Some("passed") {
             return Err(format!("updater smoke failed ({scenario}): {result:?}").into());
         }

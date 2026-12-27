@@ -26,7 +26,9 @@ async function connect() {
   const server = await device.gatt.connect();
   if (stopped) return server.disconnect();
   const primary = await server.getPrimaryService(service);
+  if (stopped) return server.disconnect();
   channel = await primary.getCharacteristic(characteristic);
+  if (stopped) server.disconnect();
 }
 
 async function io(bytes) {
@@ -85,7 +87,8 @@ worker.onmessage = ({ data }) => {
       status("Check both versions before signing.");
       break;
     case "progress":
-      watchdog(30000, "Transfer stalled.");
+      // The operating system can take about 30 seconds to report a lost Install reply.
+      watchdog(data.sent === data.total ? 45000 : 30000, "Transfer stalled.");
       $("meter").hidden = false;
       $("meter").value = data.sent / data.total;
       installing = data.sent === data.total;
@@ -111,10 +114,21 @@ $("choose").onclick = async () => {
     status("Checking bulb…");
     watchdog(30000, "Connection timed out.");
     await connect();
+    if (stopped) return;
     const view = await channel.readValue();
+    if (stopped) return;
     worker.postMessage({ op: "status", bytes: new Uint8Array(view.buffer, view.byteOffset, view.byteLength) });
   } catch (error) {
-    finish(device && error.name === "NotFoundError"
+    if (stopped) return;
+    if (!device) {
+      $("choose").disabled = false;
+      if (error.name === "NotFoundError") return status("No bulb selected. Wake the bulb and try again.");
+      if (["NotAllowedError", "SecurityError"].includes(error.name)) {
+        return status("Allow Bluetooth permission in your browser and system settings, then try again.");
+      }
+      return status("Could not open the Bluetooth picker. Check that Bluetooth is on and try again.");
+    }
+    finish(error.name === "NotFoundError"
       ? "No firmware update service. Older bulbs may need a USB installation."
       : "Could not select or connect to a bulb.");
   }
@@ -129,11 +143,12 @@ $("image").onchange = () => {
   $("image").disabled = true;
   worker.postMessage({ op: "image", file });
 };
-$("credentials").oninput = () => {
+$("credentials").oninput = $("credentials").onchange = () => {
   $("send").disabled = !$("key").files.length || !$("password").value;
 };
 $("send").onclick = () => {
   const key = $("key").files[0];
+  if (!key || !$("password").value) return;
   if (key.size > 65536) return finish("Choose a single encrypted OpenSSH key.");
   $("credentials").hidden = $("files").hidden = true;
   $("send").disabled = true;
