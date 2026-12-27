@@ -362,7 +362,7 @@ test("copyText uses Clipboard API and falls back to textarea inside an open moda
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function snapshotLink() {
+async function snapshotLink(now = Date.now) {
   const ops = [];
   const reports = [];
   const chars = {};
@@ -399,7 +399,7 @@ async function snapshotLink() {
   };
   const window = {};
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-    window, navigator: { bluetooth: { async requestDevice() { return device; } } }, queueMicrotask,
+    window, Date: { now }, navigator: { bluetooth: { async requestDevice() { return device; } } }, queueMicrotask,
   });
   const bridge = window.BulbBridge;
   bridge.registerCallbacks({
@@ -410,6 +410,45 @@ async function snapshotLink() {
   ops.length = reports.length = 0;
   return { bridge, ops, reports, ...chars };
 }
+
+test("automatic reads on a narrow link do not keep an idle bulb reserved", async () => {
+  let elapsed = 0;
+  const { bridge, ops, state, telemetry } = await snapshotLink(() => elapsed);
+  const disconnects = [];
+  bridge.registerCallbacks({ onBleDisconnected: (_, resume) => disconnects.push(resume) });
+  elapsed = 540_000;
+  bridge.writeBle("bulb", [1, 2, 42]);
+  elapsed += 599_999;
+  telemetry.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["write", "telemetry"]);
+  assert.deepEqual(disconnects, []);
+  elapsed++;
+  telemetry.notify(20);
+  state.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["write", "telemetry"]);
+  assert.equal(disconnects.length, 1);
+  assert.equal(bridge.writeBle("bulb", [1, 2, 43]), false);
+  await disconnects[0]();
+  assert.equal(bridge.writeBle("bulb", [1, 2, 44]), true);
+});
+
+test("failed long commands explain the packet limit without blocking valid writes", async () => {
+  const { bridge, ops, cmd } = await snapshotLink();
+  const errors = [];
+  bridge.registerCallbacks({ onBleError: message => errors.push(message) });
+  bridge.writeBle("bulb", new Uint8Array(21));
+  await settle();
+  assert.deepEqual(ops, ["write"]);
+  cmd.writeValueWithResponse = async () => { throw new Error("rejected"); };
+  bridge.writeBle("bulb", new Uint8Array(21));
+  await settle();
+  bridge.writeBle("bulb", new Uint8Array(20));
+  await settle();
+  assert.match(errors[0], /rejected.*21.*MTU.*24/);
+  assert.equal(errors[1], "rejected");
+});
 
 test("20-byte state and telemetry bursts recover full snapshots after writes", async () => {
   const { bridge, ops, reports, state, telemetry, frame } = await snapshotLink();

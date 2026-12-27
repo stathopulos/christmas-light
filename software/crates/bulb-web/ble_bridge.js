@@ -108,6 +108,7 @@
       cmdChar: null,
       stateChar: null,
       ready: false,
+      activeAt: Date.now(),
       rereading: false,
       snapshots: new Map(),
       reading: null,
@@ -231,6 +232,7 @@
       }
       if (!isOpen(entry)) return;
 
+      entry.activeAt = Date.now();
       entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
       if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
@@ -266,6 +268,12 @@
     // Disconnecting empties the queue.
     while (entry.writeQueue.length || entry.snapshots.size) {
       if (!entry.writeQueue.length) {
+        // These reads reset the bulb's ten-minute idle timer. Release a narrow link
+        // ourselves when the only activity has been processing notifications.
+        if (Date.now() - entry.activeAt >= 10 * 60 * 1000) {
+          entry.device.gatt.disconnect();
+          break;
+        }
         const [kind, ch] = entry.snapshots.entries().next().value;
         entry.snapshots.delete(kind);
         const read = { kind, latest: null };
@@ -300,13 +308,18 @@
         }
         continue;
       }
+      const payload = entry.writeQueue.shift();
       try {
-        await writeCharacteristic(entry.cmdChar, entry.writeQueue.shift());
+        await writeCharacteristic(entry.cmdChar, payload);
       } catch (err) {
         // A disconnect was already reported.
         if (!isOpen(entry)) break;
         failed = true;
-        emitBleError(err);
+        // Web Bluetooth does not expose the negotiated MTU. Keep the original
+        // error and give a size hint only after an actual failure.
+        emitBleError(payload.length > 20
+          ? `${err?.message || err}. This ${payload.length}-byte command needs an ATT MTU of at least ${payload.length + 3}. Try a shorter command or reconnect.`
+          : err);
       }
       if (failed && entry.writeQueue.length === 0) {
         // The app already shows the lost change. Replace it with what the bulb has.
@@ -351,6 +364,7 @@
   function writeBle(id, bytes) {
     const entry = bleDevices.get(id);
     if (!entry) return false;
+    entry.activeAt = Date.now();
     const payload = new Uint8Array(bytes);
     const opcode = payload.length >= 2 ? payload[1] : -1;
     const lastIdx = entry.writeQueue.length - 1;
