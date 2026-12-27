@@ -3,7 +3,10 @@
 use std::time::{Duration, Instant};
 
 use bulb_client::{connect_ble, BulbController, BulbTransport, WsSimTransport};
-use bulb_core::{BuiltinPattern, Command, LightMode, Rgbw};
+use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
+use bulb_core::{
+    encode_command, BuiltinPattern, BulbState, Command, LightMode, Rgbw, MAX_PACKET_LEN,
+};
 use serde_json::json;
 
 use crate::report::{TestCaseResult, TestReport};
@@ -28,19 +31,108 @@ pub async fn run_ble_tests(
         (Box::new(t), label)
     };
 
-    let ctrl = BulbController::connect(transport)
-        .await
-        .map_err(|e| format!("initial SyncClock failed: {e}"))?;
+    run_connected(BulbController::from_transport(transport), target_label).await
+}
 
-    // Save initial state so the bulb is restored cleanly after test finishes
-    let orig_state = ctrl
+struct Snapshot {
+    state: BulbState,
+    sleeping: bool,
+    mode_command: Command,
+}
+
+async fn preflight(ctrl: &BulbController) -> Result<Snapshot, String> {
+    let state = ctrl
         .read_state()
         .await
         .map_err(|e| format!("initial state read failed: {e}"))?;
-    if orig_state.mode == LightMode::Unknown {
-        return Err("this tool can't restore the bulb's newer pattern, so pick another one".into());
+    let telemetry = ctrl
+        .read_telemetry()
+        .await
+        .map_err(|e| format!("initial telemetry read failed: {e}"))?;
+    if telemetry.sleep_remaining_secs != 0 || (state.power && state.sleep.timer_mins != 0) {
+        return Err("cannot restore a sleep timer or fade on an active bulb".into());
     }
+    if telemetry.is_sleeping && state.power {
+        return Err("inconsistent power and sleep readings, retry when stable".into());
+    }
+    if !(MIN_POWER_LIMIT_MA..=MAX_POWER_LIMIT_MA).contains(&state.power_limit_ma) {
+        return Err(format!(
+            "cannot restore power limit {} mA",
+            state.power_limit_ma
+        ));
+    }
+    let mode_command = match (state.mode, state.active_preset) {
+        (LightMode::Unknown, _) => return Err("cannot restore an unknown pattern".into()),
+        (_, Some(slot)) => Command::RecallPreset { slot },
+        (LightMode::Solid { color }, _) => Command::SetSolidColor { color },
+        (LightMode::Builtin { pattern, params }, _) => {
+            Command::SetBuiltinPattern { pattern, params }
+        }
+        (LightMode::Custom { custom }, _) => Command::SetCustomPattern { custom },
+    };
 
+    // The backend may report the default MTU even on a larger link. Probe with
+    // RequestState (the decoder ignores trailing bytes), never replay a mode
+    // here: even setting the same mode wakes the bulb and resets its timer.
+    let mut packet = [0; MAX_PACKET_LEN];
+    let len = encode_command(&mode_command, &mut packet)
+        .map_err(|e| format!("cannot encode original mode: {e:?}"))?;
+    if len > 20 {
+        packet.fill(0);
+        encode_command(&Command::RequestState, &mut packet)
+            .map_err(|e| format!("cannot encode probe: {e:?}"))?;
+        ctrl.transport()
+            .write_gatt_command(&packet[..len])
+            .await
+            .map_err(|e| format!("cannot verify {len}-byte restore write: {e}"))?;
+    }
+    ctrl.sync_clock_now()
+        .await
+        .map_err(|e| format!("initial SyncClock failed: {e}"))?;
+    Ok(Snapshot {
+        state,
+        sleeping: telemetry.is_sleeping,
+        mode_command,
+    })
+}
+
+async fn run_connected(ctrl: BulbController, target_label: String) -> Result<TestReport, String> {
+    let original = match preflight(&ctrl).await {
+        Ok(snapshot) => snapshot,
+        Err(mut error) => {
+            if let Err(e) = ctrl.disconnect().await {
+                error.push_str(&format!("; disconnect failed: {e}"));
+            }
+            return Err(error);
+        }
+    };
+
+    let mut cases = exercise(&ctrl, original.state.power_limit_ma).await;
+    let start = Instant::now();
+    let mut errors = restore(&ctrl, original).await;
+    if let Err(e) = ctrl.disconnect().await {
+        errors.push(format!("disconnect failed: {e}"));
+    }
+    cases.push(TestCaseResult {
+        id: "GATT-05".into(),
+        name: "Restore, verify and disconnect".into(),
+        passed: errors.is_empty(),
+        duration_ms: start.elapsed().as_millis() as u64,
+        detail: if errors.is_empty() {
+            "original settings and sleep state verified".into()
+        } else {
+            errors.join("; ")
+        },
+        metrics: None,
+    });
+    Ok(TestReport::from_cases(
+        "BLE GATT Tests",
+        target_label,
+        cases,
+    ))
+}
+
+async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseResult> {
     let mut cases = Vec::new();
 
     // 1. Telemetry & clock sync
@@ -153,25 +245,29 @@ pub async fn run_ble_tests(
 
     // 4. Power limit & Identify command
     let t0 = Instant::now();
+    // Exercise a different limit where possible without raising the user's cap.
+    let limit_ma = (original_limit - 1).clamp(MIN_POWER_LIMIT_MA, 300);
     let res = async {
-        ctrl.send_command(&Command::SetPowerLimit { limit_ma: 300 })
+        ctrl.send_command(&Command::SetPowerLimit { limit_ma })
             .await?;
         let st = ctrl.read_state().await?;
-        ctrl.identify().await?;
-        ctrl.send_command(&Command::SetPowerLimit {
-            limit_ma: orig_state.power_limit_ma,
-        })
-        .await?;
+        if st.power_limit_ma == limit_ma {
+            let identify = ctrl.identify().await;
+            // The six pulses take 1.68 s. Even a lost acknowledgement can
+            // mean they started. Keep the test limit until they finish.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            identify?;
+        }
         Ok::<_, bulb_client::BulbError>(st)
     }
     .await;
     match res {
-        Ok(st) if st.power_limit_ma == 300 => cases.push(TestCaseResult {
+        Ok(st) if st.power_limit_ma == limit_ma => cases.push(TestCaseResult {
             id: "GATT-04".into(),
             name: "SetPowerLimit & Identify".into(),
             passed: true,
             duration_ms: t0.elapsed().as_millis() as u64,
-            detail: "power_limit_ma=300 applied, identify sent, original limit restored".into(),
+            detail: format!("power_limit_ma={limit_ma} applied, identify sent"),
             metrics: None,
         }),
         other => cases.push(TestCaseResult {
@@ -184,27 +280,62 @@ pub async fn run_ble_tests(
         }),
     }
 
-    // Restore original brightness & mode cleanly
-    let _ = ctrl.set_brightness(orig_state.brightness).await;
-    match orig_state.mode {
-        LightMode::Solid { color } => {
-            let _ = ctrl.set_solid_color(color).await;
-        }
-        LightMode::Builtin { pattern, params } => {
-            let _ = ctrl.set_builtin_pattern(pattern, params).await;
-        }
-        LightMode::Custom { custom } => {
-            let _ = ctrl
-                .send_command(&Command::SetCustomPattern { custom })
-                .await;
-        }
-        LightMode::Unknown => {}
-    }
-    let _ = ctrl.set_power(orig_state.power).await;
-
-    Ok(TestReport::from_cases(
-        "BLE GATT Tests",
-        target_label,
-        cases,
-    ))
+    cases
 }
+
+async fn restore(ctrl: &BulbController, original: Snapshot) -> Vec<String> {
+    let state = original.state;
+    let mut errors = Vec::new();
+    // Recall can change brightness. All mode writes can wake the bulb.
+    for (field, command) in [
+        ("mode", original.mode_command),
+        (
+            "brightness",
+            Command::SetBrightness {
+                brightness: state.brightness,
+            },
+        ),
+        (
+            "power limit",
+            Command::SetPowerLimit {
+                limit_ma: state.power_limit_ma,
+            },
+        ),
+        ("power", Command::SetPower { on: state.power }),
+    ] {
+        if let Err(e) = ctrl.send_command(&command).await {
+            errors.push(format!("restore {field}: {e}"));
+        }
+    }
+    if original.sleeping {
+        if let Err(e) = ctrl
+            .send_command(&Command::SleepNow { fade_out_secs: 0 })
+            .await
+        {
+            errors.push(format!("restore sleep: {e}"));
+        }
+    }
+    match ctrl.read_state().await {
+        Ok(actual) if actual != state => errors.push(format!(
+            "state mismatch: expected {state:?}, got {actual:?}"
+        )),
+        Err(e) => errors.push(format!("verify state: {e}")),
+        _ => {}
+    }
+    match ctrl.read_telemetry().await {
+        Ok(actual) if actual.is_sleeping != original.sleeping => errors.push(format!(
+            "sleep mismatch: expected {}, got {}",
+            original.sleeping, actual.is_sleeping
+        )),
+        Ok(actual) if actual.sleep_remaining_secs != 0 => errors.push(format!(
+            "unexpected sleep countdown: {} s",
+            actual.sleep_remaining_secs
+        )),
+        Err(e) => errors.push(format!("verify sleep: {e}")),
+        _ => {}
+    }
+    errors
+}
+
+#[cfg(test)]
+mod tests;

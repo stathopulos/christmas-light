@@ -135,6 +135,21 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --md-report test-reports/ble-revA.md
    ```
    Keep other bulbs off here too. Bluetooth does not report the build ID, so BLE reports have none. The USB report from Step 5 does.
+
+   The suite syncs the clock, changes the lights and flashes Identify for about two seconds.
+   It never sets the current limit above the original setting. At the minimum (50 mA)
+   it can only write the same limit. Leave the controls alone until the report appears.
+
+   Even if a check fails, `GATT-05` attempts to restore the mode or active preset,
+   brightness, current limit, power and sleep status. It reads back State and Telemetry
+   before disconnecting. Clock sync stays in effect. If the link drops or you stop the
+   process, check the settings manually. A failed cleanup can leave test settings saved.
+
+   Before changing settings, the suite rejects unknown patterns, limits outside the
+   supported range, and running sleep timers or fades whose remaining time cannot be
+   set. For a custom mode that needs more than 20 bytes to restore, it first tries a
+   read-only RequestState command padded to the same length. If that write fails,
+   reconnect with a larger ATT MTU or select a shorter pattern.
 3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000, or about 20000 if a setting was just saved, and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
 4. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
 
