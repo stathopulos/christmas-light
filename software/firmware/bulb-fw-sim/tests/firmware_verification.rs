@@ -531,6 +531,26 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
 }
 
 #[test]
+fn usb_console_excludes_simulator_commands_even_inside_ble_inspection() {
+    use bulb_core::text_cmd::{parse_text_command, TextAction};
+
+    let mut board = VirtualBoard::new();
+    assert_eq!(
+        parse_text_command("sim tick 1s", board.app.state()),
+        Ok(TextAction::SimTickMs(1000))
+    );
+    for line in [
+        "sim tick 1s",
+        "SIM button",
+        "ble sim tick 1s",
+        r#"ble "sim battery 3500""#,
+    ] {
+        let (ok, out) = board.console_cmd(line);
+        assert!(!ok && out.contains("simulator-only"), "{line}: {out}");
+    }
+}
+
+#[test]
 fn usb_console_sleep_settings_survive_power_loss() {
     let mut board = VirtualBoard::new();
     let original = board.app.state().sleep;
