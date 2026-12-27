@@ -163,6 +163,11 @@ mod tests {
         let full = frame;
         apply_power_limit(&mut frame, hardware::MAX_POWER_LIMIT_MA);
         assert_eq!(frame, full, "the highest limit dims nothing");
+        apply_power_limit(&mut frame, 367);
+        assert_eq!(frame, full, "a frame at the limit stays unchanged");
+        apply_power_limit(&mut frame, 366);
+        assert!(estimate_led_current_ma(&frame) <= 366);
+        frame = full;
         apply_power_limit(&mut frame, 200);
         assert!((195..=200).contains(&estimate_led_current_ma(&frame)));
     }

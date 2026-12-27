@@ -207,6 +207,10 @@ fn channel_sums(frame: &[Rgbw; LED_COUNT]) -> (u32, u32) {
 /// Estimate the current (mA) that the LEDs draw from the 5 V rail to show a frame.
 pub fn estimate_led_current_ma(frame: &[Rgbw; LED_COUNT]) -> u16 {
     let (rgb, w) = channel_sums(frame);
+    rail_current_ma(rgb, w)
+}
+
+const fn rail_current_ma(rgb: u32, w: u32) -> u16 {
     if rgb + w == 0 {
         return 0;
     }
@@ -232,10 +236,15 @@ pub fn battery_current_ma(led_ma: u16) -> u16 {
 /// Dim all LEDs by the same factor if the frame would draw more than `limit_ma` from the 5 V rail.
 /// Zero means no limit.
 pub fn apply_power_limit(frame: &mut [Rgbw; LED_COUNT], limit_ma: u16) {
-    if limit_ma == 0 || estimate_led_current_ma(frame) <= limit_ma {
+    // At the default limit even a fully lit frame fits. Skip a pass over every animation frame.
+    const FULL: u32 = 255 * LED_COUNT as u32;
+    if limit_ma == 0 || limit_ma >= rail_current_ma(3 * FULL, FULL) {
         return;
     }
     let (rgb, w) = channel_sums(frame);
+    if rail_current_ma(rgb, w) <= limit_ma {
+        return;
+    }
     // Dimming does not change the idle current.
     let lit = (rgb * LED_COLOR_TENTH_MA + w * LED_WHITE_TENTH_MA) / 255;
     let allowed = (u32::from(limit_ma) * 10).saturating_sub(LED_IDLE_TENTH_MA * LED_COUNT as u32);

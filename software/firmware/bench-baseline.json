@@ -95,8 +95,8 @@
   },
   "minute/standby": {
     "heap_bytes": 0,
-    "instructions": 2516464,
-    "stack_bytes": 1580
+    "instructions": 2708921,
+    "stack_bytes": 2060
   },
   "save": {
     "heap_bytes": 0,
