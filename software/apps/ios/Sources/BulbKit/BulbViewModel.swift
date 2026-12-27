@@ -642,6 +642,12 @@ public final class BulbViewModel: ObservableObject {
                     bleWriteCommands.removeValue(forKey: tag)
                 }
             }
+            if kind == .ble, transportSession == session, enqueuedCount < items.count {
+                // A locally rejected command never gets a peripheral acknowledgement.
+                sent = rebuiltBleSnapshot()
+                awaitsUnknownPreset = bleAwaitsUnknownPreset
+                showPendingEdits()
+            }
         }
         do {
             for (index, item) in items.enumerated() {

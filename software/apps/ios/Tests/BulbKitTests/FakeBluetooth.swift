@@ -163,6 +163,10 @@ final class FakeBulb: BluetoothPeripheral {
     var updateWrites: [Data] = []
     var onUpdateRead: (() -> Data)?
     var onUpdateWrite: ((Data) -> Error?)?
+    var notificationLimit = Int.max
+    var readLimit = Int.max
+    var periodicTelemetry = true
+    private(set) var reads: [String] = []
     var maxWriteWithResponse = 128
     var maxWriteWithoutResponse = 128
     /// Whether iOS answers what was still waiting when the connection was lost. It may or may not.
@@ -330,7 +334,7 @@ final class FakeBulb: BluetoothPeripheral {
         self.link = link
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
             guard self.link === link else { return }
-            self.report(only: "telemetry")
+            if self.periodicTelemetry { self.report(only: "telemetry") }
             self.keepReporting(over: link)
         }
     }
@@ -340,7 +344,7 @@ final class FakeBulb: BluetoothPeripheral {
         let currentLink = link
         for characteristic in currentLink?.subscribed ?? [] {
             let name = name(characteristic)
-            guard only == nil || only == name, let value = try? value(name) else { continue }
+            guard only == nil || only == name, let value = try? value(name).prefix(notificationLimit) else { continue }
             reports += 1
             if let event = before.removeValue(forKey: "notify \(name)") {
                 radio.later {
@@ -399,8 +403,9 @@ final class FakeBulb: BluetoothPeripheral {
 
     func readValue(for characteristic: CBCharacteristic) {
         let name = name(characteristic)
+        reads.append(name)
         send("read \(name)") { error in
-            let result = Result { try error.map { throw $0 } ?? self.value(name) }
+            let result = Result { try error.map { throw $0 } ?? self.value(name).prefix(self.readLimit) }
             self.tell {
                 switch result {
                 case let .success(value):

@@ -35,6 +35,99 @@ final class BluetoothTests: XCTestCase {
         watching = nil
     }
 
+    private func connectSmallMTU() async throws {
+        mantel.periodicTelemetry = false
+        mantel.maxWriteWithoutResponse = 20 // ATT MTU 23, even though CoreBluetooth offers longer writes.
+        mantel.notificationLimit = 20
+        try await find()
+        pick(mantel)
+        try await until("Initial reads complete") { vm.bleTransport.isConnected }
+        try await settled()
+    }
+
+    func testSmallMTUSnapshotsAndQueuedWrites() async throws {
+        try await connectSmallMTU()
+        let link = vm.bleTransport
+        try mantel.change("brightness 81")
+        try mantel.change("sim battery 3900")
+        try await settled()
+        XCTAssertEqual(link.cachedState()?.brightness, 81)
+        XCTAssertEqual(link.cachedTelemetry()?.batteryMv, 3900)
+
+        let count = mantel.reads.count
+        let release = mantel.hold("write")
+        try await link.writeGattCommand(Data([1, 2, 100]))
+        try await link.writeGattCommand(Data([1, 2, 101]))
+        try mantel.change("brightness 33")
+        try await isBusy(mantel)
+        XCTAssertEqual(link.cachedState()?.brightness, 81)
+        release()
+        try await settled()
+        XCTAssertEqual(link.cachedState()?.brightness, 101)
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["state", "telemetry"])
+        XCTAssertFalse(link.hasPendingWrites)
+    }
+
+    func testSmallMTURefusesOversizedCommand() async throws {
+        try await connectSmallMTU()
+        let link = vm.bleTransport
+        let accepted = mantel.accepted
+        XCTAssertThrowsError(try link.enqueueCommand(Data(count: 21), tag: nil, expectsState: true)) {
+            XCTAssertTrue($0.localizedDescription.contains("20"))
+        }
+        XCTAssertFalse(link.hasPendingWrites)
+        try await settled()
+        let name = "123456789012345678"
+        let result = await link.execTextCommand("name " + name, currentState: vm.state)
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(result.message.contains("20"))
+        await vm.sendCommandNow(.setName(name: name))
+        said(result.message)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        XCTAssertEqual(mantel.accepted, accepted)
+
+        let fitting = String(name.dropLast())
+        await vm.sendCommandNow(.setName(name: fitting))
+        try await settled()
+        XCTAssertEqual(mantel.accepted.last?.count, 20)
+        XCTAssertEqual(link.cachedState()?.name, fitting)
+    }
+
+    func testSmallMTUClippedReadIsBounded() async throws {
+        try await connectSmallMTU()
+        let link = vm.bleTransport
+        link.initialReadTimeout = .milliseconds(100)
+        mantel.readLimit = 20
+        let count = mantel.reads.count
+        try await link.writeGattCommand(Data([1, 2, 77]))
+        try await settled()
+        try mantel.change("brightness 85")
+        try await until("Clipped reads time out") { !link.isConnected }
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["state", "telemetry"])
+        XCTAssertFalse(link.hasPendingWrites)
+    }
+
+    func testSmallMTUInvalidatedReadCannotRefreshNewService() async throws {
+        try await connectSmallMTU()
+        let old = try XCTUnwrap(mantel.services?.first?.characteristics?.first {
+            $0.uuid == CBUUID(string: BulbCoreBridge.stateUUID)
+        } as? CBMutableCharacteristic)
+        let stale = try mantel.bulb.readStateGatt()
+        let release = mantel.hold("read state")
+        try mantel.change("brightness 85")
+        try await until("Waiting for readback") { mantel.before.isEmpty }
+        mantel.invalidateLampService()
+        try await shows(mantel)
+        release()
+        let count = mantel.reads.count
+        for data in [stale, stale.prefix(20)] {
+            old.value = data
+            radio.delegate?.didUpdateValue(mantel, for: old, error: nil)
+        }
+        XCTAssertEqual(mantel.reads.count, count)
+        XCTAssertEqual(vm.bleTransport.cachedState()?.brightness, 85)
+    }
+
     func testServiceChangeDropsCommandsAndRefreshesFeaturesOnSameBulb() async throws {
         mantel.missing = ["update"]
         mantel.diagnostics = Data([1, 1, 0])
