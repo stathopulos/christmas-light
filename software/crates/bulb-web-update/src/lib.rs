@@ -182,9 +182,10 @@ impl Update {
             return Err("The bulb did not start the selected firmware. Check for rollback.".into());
         }
         confirming(bulb_update::CONFIRM_TIMEOUT.as_millis() as u32);
-        if let Err(error) = bulb_update::confirm(
+        if let Err(error) = bulb_update::confirm_in_slot(
             &Link,
             &self.image,
+            1 - self.original.slot,
             |d| delay(d.as_millis() as u32),
             |bytes| Ok(signer.sign(bytes)),
         )
