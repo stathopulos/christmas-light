@@ -10,6 +10,8 @@ on:
       - 'software/nix/**'
       - 'software/apps/flasher/**'
       - 'software/crates/bulb-web/**'
+      - 'software/crates/bulb-web-update/**'
+      - 'software/crates/bulb-update/**'
       - 'software/crates/bulb-core/**'
       - 'software/firmware/**'
       - 'software/Cargo.toml'
@@ -41,6 +43,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       firmware: ${{ steps.tested.outputs.firmware }}
+      application: ${{ steps.tested.outputs.application }}
       build_id: ${{ steps.tested.outputs.build_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -70,6 +73,7 @@ jobs:
       - id: tested
         run: |
           echo "firmware=$(sha256sum < "$RUNNER_TEMP/web/flash/firmware.bin" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "application=$(sha256sum < "$RUNNER_TEMP/web/flash/app.bin" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
           build_id=$(python3 -c '
           import struct, sys
           b = open(sys.argv[1], "rb").read()
@@ -140,16 +144,18 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
-          TESTED: ${{ needs.build.outputs.firmware }}
+          TESTED_USB: ${{ needs.build.outputs.firmware }}
+          TESTED_BLE: ${{ needs.build.outputs.application }}
         run: |
           # The CDN can keep the previous file for 10 minutes, whatever the query string.
-          url="${PAGE_URL%/}/flash/firmware.bin"
+          url="${PAGE_URL%/}/flash"
           for _ in {1..45}; do
-            if live=$(curl -fsS --max-time 60 "$url" | sha256sum | cut -d ' ' -f 1); then
-              echo "$live"
-              if [[ "$live" == "$TESTED" ]]; then exit 0; fi
+            if usb=$(curl -fsS --max-time 60 "$url/firmware.bin" | sha256sum | cut -d ' ' -f 1) &&
+               ble=$(curl -fsS --max-time 60 "$url/app.bin" | sha256sum | cut -d ' ' -f 1); then
+              echo "USB $usb, Bluetooth $ble"
+              if [[ "$usb" == "$TESTED_USB" && "$ble" == "$TESTED_BLE" ]]; then exit 0; fi
             fi
             sleep 20
           done
-          echo "::error::$url is not the firmware that was tested"
+          echo "::error::The USB and Bluetooth downloads at $url do not both match the tested build"
           exit 1

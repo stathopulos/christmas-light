@@ -50,6 +50,11 @@ See [software/docs/builds.md](software/docs/builds.md) for setup, downloads, iPh
 
 Plug the controller into a computer over USB-C and open the [web installer](https://stathopulos.github.io/christmas-light/flash/) in Chrome or Edge.
 
+Once you’ve [claimed the bulb over USB](software/docs/firmware.md#updates-over-bluetooth),
+you can [download app.bin](https://stathopulos.github.io/christmas-light/flash/app.bin)
+and install it with the [Bluetooth updater](https://stathopulos.github.io/christmas-light/update/)
+or the iPhone app. Use the encrypted key from the claim and keep the device nearby until the bulb restarts and confirms the update.
+
 ## Build and test firmware
 
 Build and test the ESP32-C3 firmware on Linux(x86-64) with [Nix](software/docs/builds.md#quick-start) (no board required). Run these from [`software/`](software/):

@@ -52,7 +52,7 @@ let
     pname = "bulb-web";
     CARGO_PROFILE_RELEASE_OPT_LEVEL = "z";
     CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
-    cargoExtraArgs = "--frozen -p bulb-web";
+    cargoExtraArgs = "--frozen -p bulb-web -p bulb-web-update";
     doCheck = false;
   };
   wasmDeps = rust.buildDepsOnly wasm;
@@ -68,7 +68,17 @@ let
         wasm-bindgen-cli = bindgen;
         trunkExtraBuildArgs = "--frozen=true --offline=true --minify=true";
         preBuild = "cd crates/bulb-web";
-        postBuild = "node --check dist/ble_bridge.js";
+        postBuild = ''
+          node --check dist/ble_bridge.js
+          cargo build --frozen --release -p bulb-web-update --target wasm32-unknown-unknown
+          mkdir dist/update
+          cp ../bulb-web-update/page/* dist/update/
+          node --check dist/update/page.js
+          node --check dist/update/worker.js
+          wasm-bindgen --target web --no-typescript --out-dir dist/update --out-name sender \
+            ../../target/wasm32-unknown-unknown/release/bulb_web_update.wasm
+          wasm-opt -Oz dist/update/sender_bg.wasm -o dist/update/sender_bg.wasm
+        '';
       }
     );
   flasher = pkgs.callPackage ./flasher.nix { firmware = firmware.production; };

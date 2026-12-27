@@ -1,0 +1,117 @@
+(async () => {
+  const $ = id => document.getElementById(id);
+  const report = body => fetch("/result", { method: "POST", body });
+  const wait = async predicate => {
+    for (let i = 0; i < 2000; i++) {
+      if (predicate()) return;
+      if (!$("again").hidden) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw Error($("status").textContent);
+  };
+  const select = (id, bytes) => {
+    const files = new DataTransfer();
+    files.items.add(new File([bytes], id));
+    $(id).files = files.files;
+    $(id).dispatchEvent(new Event("change"));
+  };
+  let links = 0, requests = 0, writes = 0, keptReads = 0, mismatch = false;
+  const check = ok => { if (!ok) mismatch = true; };
+  let busy = false, retried = false;
+  const install = fixture.writes.length - 2;
+  const channel = {
+    async readValue() {
+      if (!gatt.connected) throw Error();
+      const kept = writes === fixture.writes.length;
+      if (kept) keptReads++;
+      let bytes = scenario === "older" ? fixture.newer : fixture.installed;
+      if (scenario === "stale") bytes = fixture.stale;
+      if (links > 1) bytes = fixture[scenario] || fixture.trial;
+      if (busy) bytes = fixture.busy;
+      if (kept) bytes = fixture.kept;
+      return new DataView(new Uint8Array([99, ...bytes, 99]).buffer, 1, bytes.length);
+    },
+    async writeValueWithResponse(bytes) {
+      const expected = fixture.writes[writes++];
+      check(expected?.length === bytes.length && bytes.every((b, i) => b === expected[i]));
+      if (scenario === "cancel" && writes === 4) {
+        $("cancel").click();
+        return;
+      }
+      if (writes === fixture.writes.length && !retried) {
+        busy = retried = true;
+        writes--;
+        throw Error();
+      }
+      busy = false;
+      if ((scenario === "interrupt" && writes === 4) || writes === install || writes === fixture.writes.length) {
+        // Lose the link mid-transfer, the Install reply or the confirmation reply.
+        gatt.disconnect();
+        throw Error();
+      }
+    },
+  };
+  const gatt = {
+    disconnect() { this.connected = false; },
+    async connect() { links++; this.connected = true; return this; },
+    async getPrimaryService(uuid) {
+      check(uuid === fixture.service);
+      return { async getCharacteristic(id) {
+        check(id === fixture.characteristic);
+        return channel;
+      }};
+    },
+  };
+  Object.defineProperty(navigator, "bluetooth", { value: {
+    async requestDevice(options) {
+      requests++;
+      if (scenario === "picker") {
+        if (requests === 1) throw new DOMException("User cancelled", "NotFoundError");
+        if (requests === 2) throw new DOMException("Blocked", "SecurityError");
+      }
+      check(JSON.stringify(options) === JSON.stringify({ filters: [{ services: [fixture.service] }] }));
+      return { name: "Mantel", gatt };
+    },
+  }});
+  try {
+    await wait(() => !$("choose").disabled);
+    if (scenario === "picker") {
+      $("choose").click();
+      await wait(() => !$("choose").disabled);
+      $("choose").click();
+      await wait(() => !$("choose").disabled);
+      check(/permission/i.test($("status").textContent));
+    }
+    $("choose").click();
+    await wait(() => !$("files").hidden);
+    if (scenario === "picker") {
+      $("cancel").click();
+      return report(!mismatch && !gatt.connected && requests === 3 && !writes ? "passed" : "picker retry");
+    }
+    const expected = { older: "1.2.4", stale: "1.2.3" }[scenario] || "1.2.2";
+    check($("bulb").textContent.includes(expected));
+    select("image", new Uint8Array(fixture.image));
+    if (scenario === "older") {
+      await wait(() => !$("again").hidden);
+      return report(!mismatch && writes === 0 && $("status").textContent.includes("older") ? "passed" : "downgrade");
+    }
+    await wait(() => !$("credentials").hidden);
+    check($("target").textContent.includes("1.2.3"));
+    select("key", fixture.key);
+    $("password").value = "test";
+    $("password").dispatchEvent(new Event("input", { bubbles: true }));
+    $("send").click();
+    await wait(() => !$("again").hidden);
+    check(!$("password").value && !$("key").files.length && !gatt.connected && requests === 1);
+    check($("status").textContent.includes("Verified") === (scenario === "success"));
+    if (scenario === "success") check(links === 3 && keptReads > 0 && retried);
+    else if (scenario === "small") {
+      check(links === 4 && writes === install && $("status").textContent.includes("packets are too small"));
+    } else if (["stale", "wrong", "rollback"].includes(scenario)) {
+      check(links === 2 && writes === install);
+    } else check(writes === 4 && links === 1);
+    await report(mismatch ? "Unexpected GATT sequence or outcome: " + $("status").textContent : "passed");
+  } catch (error) {
+    await report(error.message);
+  }
+})();
