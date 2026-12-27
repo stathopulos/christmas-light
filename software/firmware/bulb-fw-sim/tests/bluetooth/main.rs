@@ -73,7 +73,7 @@ fn a_client_finds_the_bulb_and_everything_in_its_protocol() {
                 .iter()
                 .map(|c| c.handle)
                 .collect::<Vec<_>>(),
-            [9, 11, 14, 17, 20]
+            [12, 14, 17, 20, 23]
         );
         let characteristics: Vec<_> = bulb
             .characteristics
@@ -107,11 +107,15 @@ fn service_changed_is_indicate_only_and_subscriptions_do_not_cross_connections()
         assert_eq!(changes.len(), 1);
         let change = &changes[0];
         assert_eq!(change.uuid, "2a05");
+        // Adding more bulb characteristics must never move Service Changed.
+        assert_eq!((change.handle, change.settings), (8, Some(9)));
         assert_eq!(change.properties, 0x20); // Indicate
         assert!(client.read(change).await.is_err());
         assert!(client.write(change, &[1, 0, 0xff, 0xff]).await.is_err());
         let [lo, hi] = change.settings.expect("CCCD").to_le_bytes();
         let read = [0x0a, lo, hi];
+        // A Client Characteristic Configuration descriptor needs a Write Request.
+        client.send(&[0x52, lo, hi, 2, 0]);
         assert_eq!(client.request(&read).await.unwrap(), [0, 0]);
         assert_eq!(
             client.request(&[0x12, lo, hi, 2, 0]).await.unwrap(),

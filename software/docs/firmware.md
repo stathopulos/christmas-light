@@ -131,6 +131,12 @@ The code is in [crash.rs](../firmware/bulb-fw-core/src/crash.rs) and its [device
 > update yet. Don't claim a bulb that is closed up before the
 > [open checks of step 9](board-test.md#step-9-updates-over-bluetooth) have passed.
 
+**The first upgrade uses USB.** A bulb that predates Bluetooth updates needs the new bootloader
+and two app slots. After that install, select the bulb again in each app. Its name and saved
+settings stay the same, but it has a new Bluetooth address so that apps discover its update
+feature. Subsequent wireless updates keep that address. If you pass `--device`, select the new
+identifier from a fresh scan.
+
 A bulb only takes updates from its owner. To become the owner, connect the bulb over USB once.
 Whoever can plug in a cable can replace the firmware anyway, so the cable is proof enough.
 
@@ -140,7 +146,7 @@ bulb --transport ble update result/     # from then on, without one
 ```
 
 `result/` is a [production image](#production-images) or an unpacked download. An update takes about
-two and a half minutes. The bulb stays lit during the transfer, restarts, and keeps the new firmware
+three to four minutes on a Rev A board. The bulb stays lit during the transfer, restarts, and keeps the new firmware
 once `bulb` has reached it again. Until somebody claims a bulb, it refuses every update.
 
 **Your key.** The first claim makes a key pair. The bulb gets the public half. The private half
