@@ -52,5 +52,6 @@ Sometimes the old data isn't worth supporting. Then make sure it is refused and 
 | --- | --- |
 | `901da6e` | The first fixtures. None of these formats had changed since they were introduced, apart from the fuel gauge data that #18 added to `flash.json` and `sleep.json`. |
 | `6260e1d` | #26. Telemetry gained the charge current and the time to full. The fuel gauge saves the voltage that the charge current adds instead of the current, and a flag for the measured load. From firmware without that flag it only keeps the level, because the resistance and capacity were learned from about twice the real LED current. |
+| `a6b3b50` | #48. Bit 3 of the telemetry flags marks a standby estimate after disconnect. Only the new packet from the Bluetooth capture is included. |
 
-The messages in its `hub.json` were recorded between the real hub and the CLI, `ble_bridge.js` and the iPhone app's `WsSimTransport`. Its `state-file.json` was saved by the CLI, with only the line breaks changed.
+The messages in `6260e1d/hub.json` were recorded between the real hub and the CLI, `ble_bridge.js` and the iPhone app's `WsSimTransport`. Its `state-file.json` was saved by the CLI, with only the line breaks changed.
