@@ -909,7 +909,7 @@ mod tests {
         let mut tel_raw = [0u8; MAX_PACKET_LEN];
         let tel_len =
             unsafe { bulb_sim_read_telemetry_gatt(sim, tel_raw.as_mut_ptr(), tel_raw.len()) };
-        assert_eq!(tel_len, 23);
+        assert_eq!(tel_len as usize, bulb_core::TELEMETRY_LEN);
         let decoded_tel_str = unsafe {
             take_owned_c_string(bulb_decode_telemetry_json(
                 tel_raw.as_ptr(),
