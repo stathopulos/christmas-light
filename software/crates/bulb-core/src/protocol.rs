@@ -715,7 +715,12 @@ pub fn decode_state(input: &[u8]) -> Result<BulbState, ProtocolError> {
     })
 }
 
-/// Encode `DeviceTelemetry` into the BLE Telemetry characteristic payload (23 bytes).
+/// Bytes in an encoded `DeviceTelemetry`.
+pub const TELEMETRY_LEN: usize = 27;
+/// `None` in the optional telemetry fields.
+const UNKNOWN: u16 = u16::MAX;
+
+/// Encode `DeviceTelemetry` into the BLE Telemetry characteristic payload ([`TELEMETRY_LEN`]).
 pub fn encode_telemetry(t: &DeviceTelemetry, out: &mut [u8]) -> Result<usize, ProtocolError> {
     let mut w = Writer::new(out);
     w.push_u8(PROTOCOL_VERSION)?;
@@ -733,10 +738,16 @@ pub fn encode_telemetry(t: &DeviceTelemetry, out: &mut [u8]) -> Result<usize, Pr
     w.push_u8(t.fw_minor)?;
     w.push_u8(t.fw_patch)?;
     w.push_u8(t.hw_rev)?;
+    for value in [t.charge_ma, t.full_in_mins] {
+        w.push_u16(value.unwrap_or(UNKNOWN))?;
+    }
     Ok(w.pos)
 }
 
 /// Decode `DeviceTelemetry` from raw BLE Telemetry characteristic bytes.
+///
+/// Firmware before the charging fields sends 23 bytes, which leaves them `None`. Bytes after the
+/// known fields are ignored, so newer firmware can add more.
 pub fn decode_telemetry(input: &[u8]) -> Result<DeviceTelemetry, ProtocolError> {
     let mut r = Reader::new(input);
     let ver = r.take_u8()?;
@@ -755,6 +766,13 @@ pub fn decode_telemetry(input: &[u8]) -> Result<DeviceTelemetry, ProtocolError> 
     let fw_minor = r.take_u8()?;
     let fw_patch = r.take_u8()?;
     let hw_rev = r.take_u8()?;
+    let mut optional = [None; 2];
+    if r.pos < input.len() {
+        for value in &mut optional {
+            *value = Some(r.take_u16()?).filter(|&v| v != UNKNOWN);
+        }
+    }
+    let [charge_ma, full_in_mins] = optional;
     Ok(DeviceTelemetry {
         battery_mv,
         battery_pct,
@@ -770,6 +788,8 @@ pub fn decode_telemetry(input: &[u8]) -> Result<DeviceTelemetry, ProtocolError> 
         fw_minor,
         fw_patch,
         hw_rev,
+        charge_ma,
+        full_in_mins,
     })
 }
 

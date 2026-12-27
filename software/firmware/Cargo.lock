@@ -283,11 +283,11 @@ dependencies = [
  "async-trait",
  "btleplug",
  "bulb-core",
+ "bulb-update",
  "futures",
  "jiff",
  "serde",
  "serde_json",
- "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -382,6 +382,15 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "bulb-update"
+version = "0.1.0"
+dependencies = [
+ "bulb-core",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
