@@ -316,11 +316,15 @@ manifests. The top-level workspace has its own version.
 (cd firmware/bulb-fw-esp32c3 && cargo metadata --format-version 1 > /dev/null)
 ```
 
-Firmware CI builds the proposed merge and the current `main` separately with
-each checkout's locked Nix inputs. It reads the version from each app image.
-If another change lands first, update your branch and check the numbers again.
-On pushes to `main`, CI compares against the previous tip. To compare two
-production output directories locally, run this from `software/`.
+Firmware CI builds the proposed merge and its exact `main` parent separately
+with each checkout's locked Nix inputs. It reads the version from each app
+image. If another change lands first, update the branch before merging.
+Rerunning an old check still compares the same two commits. Requiring branches
+to be up to date in the `main` rules can enforce this step.
+
+On pushes to `main`, CI compares against the previous tip before listing a
+build for the installer. To compare two production output directories locally,
+run this from `software/`.
 
 ```sh
 python3 ../.github/scripts/firmware_version.py /path/to/main/result ./result
