@@ -140,10 +140,10 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 
 ## Step 7: Sleep and Button
 
-A sleeping bulb switches its radio and USB port off and on about 2,500 times a day. The emulator has neither, so repeat 1 to 3 after every change to sleep, the radio or their crates. `reset=` in `hw info` must stay the same throughout.
+At the default 30 s sleep interval, a sleeping bulb switches its radio and USB port off and on about 2,500 times a day. The emulator has neither, so repeat 1 to 3 after every change to sleep, the radio or their crates. `reset=` in `hw info` must stay the same throughout.
 
-1. **Over USB:** send `hw sleep light 10800`, which sleeps as if no computer were attached. The port comes back for 5 s in every 35 s. After three hours it stays, and `hw sleep status` should show about 300 `light_sleeps` and an `asleep_s` of about 9,000. `heap_used` in `hw perf` should be what it was before.
-   To exercise more radio restarts in one hour, note the current `ble_wake_s` from `hw sleep`. On firmware 0.1.2 or later, send `sleep blewake 1` over USB. Confirm `ble_wake_s=1` with `hw sleep`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore the original interval (normally `sleep blewake 30`) and verify it with `hw sleep`.
+1. **Over USB:** record `ble_wake_s` and `wake_on_btn` from `hw sleep`. For the baseline checks use `sleep blewake 30` and `sleep button on`. Send `hw sleep light 10800`, which sleeps as if no computer were attached. The port comes back for 5 s in every 35 s. After three hours it stays, and `hw sleep status` should show about 300 `light_sleeps` and an `asleep_s` of about 9,000. `heap_used` in `hw perf` should be what it was before.
+   To exercise more radio restarts in one hour, use a shorter interval. On firmware 0.1.2 or later, send `sleep blewake 1` over USB. Confirm `ble_wake_s=1` with `hw sleep`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore `sleep blewake 30` for the baseline checks and verify it with `hw sleep`.
 
    Firmware 0.1.2 also accepts `sleep button off`, `sleep button on` and `sleep fade 30s` over USB. On older firmware, run these settings from a terminal with the Bluetooth CLI, for example `bulb --transport ble sleep blewake 1` and `bulb --transport ble sleep blewake 30` to restore the default. USB still supports `hw sleep` for readback.
 
@@ -153,15 +153,19 @@ A sleeping bulb switches its radio and USB port off and on about 2,500 times a d
    | --- | --- |
    | Solid warm white (default) | 150 to 450 mA, depends on brightness |
    | Switched off, for the first 5 minutes | 60 to 90 mA |
-   | Then, and asleep | below 1 mA, and 60 to 90 mA for 5 s in every 35 s |
+   | Then, and asleep at the default interval | below 1 mA, and 60 to 90 mA for 5 s in every 35 s |
    | Low battery (lower the supply to 3.10 V) | below 80 µA within 2 minutes |
 
-3. **While it draws less than 1 mA**, both switched off and asleep:
+3. **While it draws less than 1 mA**, test each item separately with the bulb switched off and again asleep at the default settings. Disconnect clients and return to standby between checks.
    - `nix run .#cli -- --transport ble status` finds it within 40 s, and the LEDs stay dark.
    - A short press of `SW1` lights it.
    - After plugging in a computer, the port appears within 35 s.
-4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
-5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
+4. **Longer intervals and disabled Bluetooth wake.** Set `sleep blewake 300`, then `sleep now`, and disconnect USB and apps. Expect a 5 s window every 305 s. Run `nix run .#cli -- --transport ble --ble-timeout 320 status` and check that the LEDs stay dark. Repeat with `sleep blewake 600`, a 605 s cycle and `--ble-timeout 620`. Check USB separately after each change. Allow a full cycle for the port to appear.
+   - With `sleep blewake off` and the bulb asleep, check that Bluetooth stays hidden through a full 605 s cycle on confirmed firmware. A short press of `SW1` should wake it with button wake enabled. With both wake options off, connect a computer, wait up to about 605 s for the USB port and send `wake`.
+   - Switch the bulb off with `off` instead of `sleep now`. Even with both wake options off, repeat the checks in item 3 after five minutes.
+   - Restore the recorded settings and verify them with `hw sleep` after testing. A recorded `ble_wake_s=0` means `sleep blewake off`.
+5. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
+6. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
 
 ### Optional USB standby clock check
 
