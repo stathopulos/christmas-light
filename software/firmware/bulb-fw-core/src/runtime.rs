@@ -615,9 +615,15 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.reboot_requested
     }
 
-    /// Mark a software reset as pending so callers (e.g., USB Serial/JTAG) can flush responses first.
-    pub fn schedule_reboot(&mut self) {
+    /// Save settings and defer the reset until the console has sent its reply.
+    /// Recovery deliberately skips the settings scan. Discard its temporary changes
+    /// on restart, but still surface a failed scan or save on a normal boot.
+    pub fn schedule_reboot(&mut self) -> Result<(), FlashError> {
+        if !self.recovery {
+            self.flush_storage_now(true)?;
+        }
         self.reboot_requested = true;
+        Ok(())
     }
 
     /// Execute a pending software reset if scheduled.

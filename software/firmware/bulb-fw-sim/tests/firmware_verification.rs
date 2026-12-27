@@ -722,6 +722,7 @@ fn failed_boot_flash_scan_refuses_writes_and_preserves_existing_config() {
     );
     let (reb_ok, reb_msg) = bad_boot.console_cmd("reboot");
     assert!(!reb_ok && reb_msg.contains("ERR"));
+    assert!(!bad_boot.app.reboot_requested());
     assert!(!bad_boot.app.run_selfcheck(bad_boot.now_ms()).storage_ok);
     assert_eq!(bad_boot.app.hal().flash_ref().write_ops(), writes_before);
     assert_eq!(bad_boot.app.hal().flash_ref().total_erases(), erases_before);
@@ -1064,6 +1065,27 @@ fn third_quick_crash_is_a_temporary_boot_even_after_edits_and_clear() {
     assert!(!board.app.diagnostics().recovery);
     assert_eq!(board.app.state(), &saved);
     assert_eq!(board.app.presets(), &presets);
+}
+
+#[test]
+fn console_reboot_retries_saved_settings_without_flushing_recovery_edits() {
+    let mut board = VirtualBoard::new();
+    assert!(board.console_cmd("brightness 175").0);
+    assert!(board.console_cmd("hw flash save").0);
+    for _ in 0..3 {
+        board = board.crash(CrashRecord::new(CrashKind::Panic, 1, [0; 32]));
+    }
+    assert!(board.app.diagnostics().recovery);
+    let writes = board.app.hal().flash_ref().write_ops();
+    assert!(board.console_cmd("brightness 12").0);
+    let (ok, reply) = board.console_cmd("reboot");
+    assert!(ok && reply.contains("OK rebooting"), "{reply}");
+    assert!(board.app.reboot_requested());
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
+    board.app.execute_pending_reboot();
+    board = board.reboot(ResetReason::Software);
+    assert!(!board.app.diagnostics().recovery);
+    assert_eq!(board.app.state().brightness, 175);
 }
 
 #[test]
