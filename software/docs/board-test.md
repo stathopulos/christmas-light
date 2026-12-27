@@ -188,11 +188,10 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 
 ## Step 9: Updates over Bluetooth
 
-On one Rev A board, 3, 4, 6 and 7 worked, 4 also on battery, and so did 1 with `espflash`. Nobody has
-removed its power, used the web installer, watched the LEDs closely or tried 2, 8, 9 and 10. **Don't claim
-a bulb that is closed up before that has worked too**, because a mistake may only be fixable over USB.
-Use a board on the bench with its USB port in reach, and a throwaway key: add `--key "$HOME/bulb-test.key"` to
-`claim`, `status` and `update` below.
+Use a bench bulb with its USB port in reach. A failed test may need a USB repair.
+Keep the bulb accessible until you have checked interrupted updates and recovery.
+For this test, add `--key "$HOME/bulb-test.key"` to the `claim`, `status` and `update`
+commands below. Use a throwaway key and keep it outside the served web directory.
 
 The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
 [Step 2](#step-2-flash-firmware-and-check-serial-console-no-battery-no-led-board).
@@ -201,8 +200,9 @@ The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
    name and a color, wait 5 seconds, then install the new firmware as in Step 2, and once more with
    the web installer. Check that the name and color are still there and that the bulb starts by
    itself after losing power.
-2. **Without an owner.** The CLI unlocks the key before connecting. If the test key doesn't exist,
-   create it with `bulb owner claim --key "$HOME/bulb-test.key"` over USB, then `bulb owner release`.
+2. **Without an owner.** Start with an unclaimed test bulb. The CLI unlocks the key before connecting.
+   If the test key doesn't exist, run `bulb owner claim --key "$HOME/bulb-test.key"` over USB
+   followed by `bulb owner release`.
    `bulb --transport ble update result --key "$HOME/bulb-test.key"` must fail with "nobody owns this bulb".
 3. **Claim.** `bulb owner claim`, then `bulb owner status`. Remove power, and check the status again.
 4. **Update.** With a pattern running, run `bulb --transport ble update result`. Note how long it
@@ -256,9 +256,10 @@ you omitted `--key`). Keep it outside the served directory. Transfer it directly
    Wait five minutes, then check USB `hw info` and `update` for the actual build, slot and
    outcome before retrying. Restore the older build via Step 2 for the next client.
 
-Record client build, OS/browser versions, firmware build IDs, slots, elapsed time, interruption
-point, outcome, controls and UUID visibility before/after. Redact personal data, device identifiers
-and local paths. Record any cache workaround separately from the first result.
+Record the client build, OS and browser versions, firmware build IDs, slots, elapsed time and
+any interruption. Note whether the controls worked and which service UUIDs were visible before
+and after. Redact personal data, device identifiers and local paths. Record any cache workaround
+separately from the first result.
 
 ## Rev A Notes for Rev B
 
