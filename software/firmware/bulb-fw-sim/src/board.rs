@@ -6,7 +6,7 @@ use bulb_core::{
     DeviceTelemetry, ProtocolError, Rgbw, LED_COUNT, MAX_PACKET_LEN,
 };
 use bulb_fw_core::{
-    execute_console_line, CrashRecord, FirmwareApp, FixedResponse, ResetReason, StepOutcome,
+    execute_console_line, FirmwareApp, FixedResponse, ResetReason, StepOutcome,
     CONSOLE_RESPONSE_BYTES,
 };
 
@@ -107,26 +107,6 @@ impl VirtualBoard {
         self.app.set_ble_connection_state(false, false);
     }
 
-    /// Model the chip's crash handler and first boot, without the physical restart delay.
-    pub fn crash(mut self, mut record: CrashRecord) -> Self {
-        let previous = if matches!(
-            self.app.reset_reason(),
-            ResetReason::Crash | ResetReason::Watchdog
-        ) {
-            self.app.hal().rtc_crash.map_or(0, |c| c.in_a_row)
-        } else {
-            0
-        };
-        record.follow(previous, record.uptime_ms);
-        record.reported = false;
-        self.app.hal_mut().rtc_crash = Some(record);
-        self.reboot(if record.kind == bulb_fw_core::CrashKind::Hang {
-            ResetReason::Watchdog
-        } else {
-            ResetReason::Crash
-        })
-    }
-
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
     pub fn reboot(self, reason: ResetReason) -> Self {
         self.reboot_for(reason, 0)
@@ -134,12 +114,6 @@ impl VirtualBoard {
 
     /// Like [`Self::reboot`], for a restart that takes `ms`.
     pub fn reboot_for(self, reason: ResetReason, ms: u64) -> Self {
-        let ocv_uv = self.app.hal().battery_ocv_uv;
-        let usb_vbus = self.app.hal().usb_vbus_present;
-        let usb_host = self.app.hal().usb_host_attached;
-        let cap = self.app.hal().battery_capacity_mah;
-        let charge_ma = self.app.hal().charge_current_ma;
-        let mohm = self.app.hal().battery_internal_mohm;
         let rtc_retention = if matches!(
             reason,
             ResetReason::DeepSleepWakeTimer
@@ -150,21 +124,11 @@ impl VirtualBoard {
         } else {
             None
         };
-        // A bare watchdog reset has no new trace. Never present a previous
-        // boot's already reported RTC record as the cause of this reset.
-        let rtc_crash = match reason {
-            ResetReason::PowerOn => None,
-            ResetReason::Crash | ResetReason::Watchdog => self
-                .app
-                .hal()
-                .rtc_crash
-                .filter(|r| !r.reported)
-                .map(|mut r| {
-                    r.reported = true;
-                    r
-                }),
-            _ => self.app.hal().rtc_crash,
-        };
+        let rtc_crash = self
+            .app
+            .hal()
+            .rtc_crash
+            .filter(|_| reason != ResetReason::PowerOn);
         let now = self.now_ms;
 
         // Extract the HAL flash by replacing with an empty dummy flash inside a fresh boot
@@ -176,9 +140,6 @@ impl VirtualBoard {
         hal.reset_reason = reason;
         hal.rtc_retention = rtc_retention;
         hal.rtc_crash = rtc_crash;
-        hal.battery_capacity_mah = cap;
-        hal.charge_current_ma = charge_ma;
-        hal.battery_internal_mohm = mohm;
         hal.rtc_drift_pct = self.app.hal().rtc_drift_pct;
         hal.clock_note = self.app.hal().clock_note;
         if matches!(reason, ResetReason::PowerOn | ResetReason::Brownout) {
@@ -188,9 +149,11 @@ impl VirtualBoard {
             hal.rtc_ticks = self.app.hal().rtc_ticks;
         }
         hal.advance_rtc(ms);
-        hal.usb_vbus_present = usb_vbus;
-        hal.usb_host_attached = usb_host;
-        hal.set_battery_ocv_mv((ocv_uv / 1000) as u16);
+        let asleep_ms = match (reason, rtc_retention) {
+            (ResetReason::DeepSleepWakeTimer, Some(retained)) => retained.sleep_duration_ms,
+            _ => 0,
+        };
+        hal.keep_power_from(self.app.hal(), asleep_ms);
         Self::boot_with_hal(hal, now + ms)
     }
 
