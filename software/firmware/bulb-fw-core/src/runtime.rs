@@ -622,6 +622,8 @@ impl<H: BoardHal> FirmwareApp<H> {
         t.estimated_runtime_mins = if t.standby_runtime {
             let (grace, interval) = self.standby_policy();
             gauge.standby_mins(self.bulb.state.sleep.low_battery_mv, grace, interval)
+        } else if self.bulb.is_sleeping || battery.low_battery_cutoff {
+            u16::MAX
         } else {
             battery.runtime_mins
         };

@@ -689,6 +689,49 @@ fn dark(board: &mut VirtualBoard, interval: Option<u16>) {
     board.advance(2000, 100);
 }
 
+fn assert_unknown_runtime(board: &mut VirtualBoard) {
+    let t = board.app.telemetry();
+    assert!(t.is_sleeping);
+    assert!(!t.standby_runtime);
+    assert_eq!(t.estimated_runtime_mins, u16::MAX);
+    let (ok, line) = board.console_cmd("hw batt");
+    assert!(ok && line.contains(" runtime_min=65535 "), "{line}");
+}
+
+#[test]
+fn cutoff_hides_active_runtime_even_after_voltage_rebounds() {
+    let mut board = VirtualBoard::new();
+    board.app.hal_mut().set_battery_ocv_mv(3200);
+    board.advance(30_000, 250);
+    assert!(board.app.battery_reading().low_battery_cutoff);
+    assert_unknown_runtime(&mut board);
+
+    // Above the 3200 mV cutoff but below the 3320 mV recovery threshold.
+    board.app.hal_mut().set_battery_ocv_mv(3310);
+    // Repeated samples let the gauge recover while the cutoff stays latched.
+    for _ in 0..4 {
+        board = board.reboot(ResetReason::DeepSleepWakeTimer);
+        let reading = board.app.battery_reading();
+        assert!((3200..3320).contains(&reading.battery_mv));
+        assert!(reading.low_battery_cutoff);
+        assert_unknown_runtime(&mut board);
+        board.step_now();
+    }
+    assert!(board.app.battery_reading().runtime_mins > 0);
+}
+
+#[test]
+fn sleeping_with_test_leds_hides_active_runtime() {
+    let mut board = VirtualBoard::new();
+    dark(&mut board, Some(300));
+    assert!(board.app.telemetry().standby_runtime);
+    assert!(board.console_cmd("hw led red").0);
+    assert!(board.app.battery_reading().runtime_mins > 0);
+    assert_unknown_runtime(&mut board);
+    assert!(board.console_cmd("hw led resume").0);
+    assert!(board.app.telemetry().standby_runtime);
+}
+
 /// Let the firmware run its own wake windows and skip only the time it actually sleeps.
 fn standby_step(board: &mut VirtualBoard) {
     let step = board.app.hal().light_sleep_remaining_ms().unwrap_or(100);

@@ -963,6 +963,8 @@ mod tests {
         assert!(
             format_status(&BulbState::default(), &t).contains("45+ days standby after disconnect")
         );
+        t.estimated_runtime_mins = u16::MAX - 1;
+        assert_eq!(battery_time(&t).1, "~46 days");
         t.estimated_runtime_mins = 4320;
         assert_eq!(battery_time(&t).1, "~3 days");
         t.charging = true;

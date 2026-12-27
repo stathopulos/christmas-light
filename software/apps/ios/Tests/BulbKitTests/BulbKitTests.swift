@@ -83,6 +83,8 @@ final class BulbKitTests: XCTestCase {
         let standby = try BulbCoreBridge.decodeTelemetry(sleeping)
         XCTAssertEqual(standby.batteryTime.label, "Standby after disconnect")
         XCTAssertEqual(standby.batteryTime.value, "45+ days")
+        sleeping[7] = 254
+        XCTAssertEqual(try BulbCoreBridge.decodeTelemetry(sleeping).batteryTime.value, "~46 days")
         bulb.setCharging(true)
         let charging = try BulbCoreBridge.decodeTelemetry(try bulb.readTelemetryGatt())
         XCTAssertEqual(charging.chargeMa, 1500)
