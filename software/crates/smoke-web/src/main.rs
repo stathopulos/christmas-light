@@ -8,8 +8,9 @@ use axum::{
     Router,
 };
 use bulb_core::{
-    text_cmd::execute_text_on_sim, VirtualBulb, CHAR_COMMAND_UUID, CHAR_FRAME_UUID,
-    CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, MAX_PACKET_LEN, SERVICE_UUID,
+    diagnostics::CHAR_DIAGNOSTICS_UUID, text_cmd::execute_text_on_sim, VirtualBulb,
+    CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, MAX_PACKET_LEN,
+    SERVICE_UUID,
 };
 use std::{
     env,
@@ -99,7 +100,12 @@ async fn controls(dist: &Path) -> Result {
     }
 }
 
-type Bulb = State<Arc<Mutex<VirtualBulb>>>;
+struct FakeBulb {
+    bulb: VirtualBulb,
+    diagnostics: Option<Vec<u8>>,
+}
+
+type Bulb = State<Arc<Mutex<FakeBulb>>>;
 
 /// Control a bulb over Web Bluetooth. The page gets a fake radio that passes every read and
 /// write to a simulated bulb here, which answers with the code the firmware uses.
@@ -108,42 +114,57 @@ async fn bluetooth(dist: &Path) -> Result {
         State(bulb): Bulb,
         extract::Path(name): extract::Path<String>,
     ) -> std::result::Result<Vec<u8>, StatusCode> {
-        let bulb = bulb.lock().unwrap();
+        let state = bulb.lock().unwrap();
+        if name == "diagnostics" {
+            return state.diagnostics.clone().ok_or(StatusCode::NOT_FOUND);
+        }
         let mut packet = vec![0; MAX_PACKET_LEN];
         let len = match name.as_str() {
-            "state" => bulb.read_state_gatt(&mut packet),
-            "telemetry" => bulb.read_telemetry_gatt(&mut packet),
-            "frame" => bulb.read_frame_gatt(&mut packet),
+            "state" => state.bulb.read_state_gatt(&mut packet),
+            "telemetry" => state.bulb.read_telemetry_gatt(&mut packet),
+            "frame" => state.bulb.read_frame_gatt(&mut packet),
             _ => return Err(StatusCode::NOT_FOUND),
         };
         packet.truncate(len.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
         Ok(packet)
     }
     async fn write(State(bulb): Bulb, packet: Bytes) -> StatusCode {
-        match bulb.lock().unwrap().handle_gatt_write(&packet) {
+        match bulb.lock().unwrap().bulb.handle_gatt_write(&packet) {
             Ok(_) => StatusCode::OK,
             Err(_) => StatusCode::BAD_REQUEST,
         }
     }
     async fn console(State(bulb): Bulb, line: String) -> std::result::Result<String, String> {
-        let reply = execute_text_on_sim(&mut bulb.lock().unwrap(), &line)?;
+        let reply = execute_text_on_sim(&mut bulb.lock().unwrap().bulb, &line)?;
         serde_json::to_string(&reply).map_err(|err| err.to_string())
     }
     async fn lose_clock(State(bulb): Bulb) {
-        bulb.lock().unwrap().clock_synced = false;
+        bulb.lock().unwrap().bulb.clock_synced = false;
+    }
+    async fn set_diagnostics(State(bulb): Bulb, packet: Bytes) {
+        bulb.lock().unwrap().diagnostics = if packet.is_empty() {
+            None
+        } else {
+            Some(packet.to_vec())
+        };
     }
     let routes = Router::new()
         .route("/lose-clock", post(lose_clock))
+        .route("/diagnostics", post(set_diagnostics))
         .route("/gatt/command", post(write))
         .route("/gatt/{name}", get(read))
         .route("/console", post(console))
-        .with_state(Arc::new(Mutex::new(VirtualBulb::new("Mantel"))));
+        .with_state(Arc::new(Mutex::new(FakeBulb {
+            bulb: VirtualBulb::new("Mantel"),
+            diagnostics: None,
+        })));
     let uuids = serde_json::json!({
         "service": SERVICE_UUID,
         "command": CHAR_COMMAND_UUID,
         "state": CHAR_STATE_UUID,
         "telemetry": CHAR_TELEMETRY_UUID,
         "frame": CHAR_FRAME_UUID,
+        "diagnostics": CHAR_DIAGNOSTICS_UUID,
     });
     let script = format!("const GATT = {uuids};{}", include_str!("bluetooth.js"));
     let result = run_page(dist, &script, routes, Duration::from_secs(60)).await;

@@ -246,6 +246,92 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
     }
 
+    func testCrashAcknowledgementSurvivesReconnectAndRelaunch() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        vm = BulbViewModel(startBackgroundTick: false, defaults: defaults)
+        useRadio()
+        var packet = Data([1, 0, 1, 3, 1]) + Data(repeating: 0, count: 48)
+        mantel.diagnostics = packet
+        try porch.change("name Mantel")
+        porch.diagnostics = packet
+        try await find()
+        try await connected(to: mantel)
+        XCTAssertTrue(vm.hasNewCrash)
+        XCTAssertEqual(vm.diagnostics?.recovery, false)
+        XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true)
+        let id = vm.activeDeviceId
+        let token = try XCTUnwrap(vm.diagnostics?.token)
+        vm.reportShown(deviceId: id, token: token)
+        XCTAssertFalse(vm.hasNewCrash)
+        XCTAssertEqual(defaults.persistentDomain(forName: suite) as? [String: String], ["lastViewedCrash." + id: token])
+
+        mantel.drop()
+        try await until("Disconnect") { vm.canReconnectBluetooth }
+        XCTAssertNil(vm.diagnostics)
+        packet[1] = 1
+        mantel.diagnostics = packet + Data([255])
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        XCTAssertTrue(vm.diagnostics?.recovery == true)
+        XCTAssertFalse(vm.hasNewCrash)
+        vm.selectSimDevice("sim-1")
+        XCTAssertNil(vm.diagnostics)
+        try await connected(to: porch)
+        vm.reportShown(deviceId: id, token: token)
+        XCTAssertTrue(vm.hasNewCrash)
+
+        vm.disconnectBLEDevice()
+        try await settled()
+        vm = BulbViewModel(startBackgroundTick: false, defaults: defaults)
+        useRadio()
+        try await find()
+        try await connected(to: mantel)
+        XCTAssertFalse(vm.hasNewCrash)
+        XCTAssertNotNil(vm.diagnostics?.record)
+        packet[4] = 2
+        mantel.diagnostics = packet
+        _ = try await vm.bleTransport.readState()
+        try await settled()
+        XCTAssertTrue(vm.hasNewCrash)
+        vm.reportShown(deviceId: id, token: token)
+        XCTAssertTrue(vm.hasNewCrash)
+    }
+
+    func testOptionalDiagnosticsAndRecoveryWithoutRecord() async throws {
+        let packet = Data([1, 0, 1, 1]) + Data(repeating: 0, count: 49)
+        try await find()
+        try await connected(to: mantel)
+        XCTAssertNil(vm.diagnostics)
+        vm.disconnectBLEDevice()
+        mantel.diagnostics = packet
+        try await connected(to: mantel)
+        let token = try XCTUnwrap(vm.diagnostics?.token)
+        vm.reportShown(deviceId: vm.activeDeviceId, token: token)
+        mantel.fail("read diagnostics")
+        for bytes in [packet, Data([2, 0, 0]), packet.dropLast()] {
+            mantel.diagnostics = bytes
+            _ = try await vm.bleTransport.readState()
+            try await settled()
+            XCTAssertNil(vm.diagnostics)
+            XCTAssertTrue(vm.readyForCommands)
+        }
+        mantel.diagnostics = packet + Data([123])
+        _ = try await vm.bleTransport.readState()
+        try await settled()
+        XCTAssertEqual(vm.diagnostics?.token, token)
+        XCTAssertFalse(vm.hasNewCrash)
+        mantel.diagnostics = Data([1, 1, 0])
+        _ = try await vm.bleTransport.readState()
+        try await settled()
+        XCTAssertEqual(vm.diagnostics, BulbDiagnostics(recovery: true, token: nil, record: nil))
+        mantel.diagnostics = packet
+        _ = try await vm.bleTransport.readState()
+        try await settled()
+        XCTAssertTrue(vm.hasNewCrash)
+    }
+
     // MARK: - Bulbs that drop out
 
     func testBulbThatDropsOutWhileIdleAndComesBack() async throws {

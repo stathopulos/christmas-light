@@ -8,6 +8,8 @@
   let link = null; // The bulb accepts one connection at a time.
   let writes = 0;
   let reports = 0;
+  let hasDiagnostics = false;
+  let opLog = [];
   // One-time events right before an operation. They can fail it, delay it or cut the connection.
   const before = new Map();
   const step = async name => {
@@ -28,6 +30,7 @@
     if (!on || link !== on) throw gone();
     if (on.busy) throw error("NetworkError", "GATT operation already in progress.");
     on.busy = true;
+    opLog.push(name);
     try {
       return await Promise.race([on.lost, (async () => {
         await step(name);
@@ -42,6 +45,7 @@
     const it = new EventTarget();
     const update = async () => {
       const response = await fetch(`/gatt/${name}`);
+      if (!response.ok) throw error("NetworkError", "GATT operation failed for unknown reason.");
       const buffer = await response.arrayBuffer();
       if (link !== on) return;
       it.value = new DataView(buffer);
@@ -85,50 +89,64 @@
     return on.reported;
   };
 
+  let activeDevice;
   const drop = () => {
     const { lose } = link;
     link = null;
     lose(gone());
-    device.dispatchEvent(new Event("gattserverdisconnected"));
+    activeDevice.dispatchEvent(new Event("gattserverdisconnected"));
   };
 
-  const device = Object.assign(new EventTarget(), {
-    id: "bulb-1",
-    name: "Mantel",
-    gatt: {
-      get connected() {
-        return !!link;
+  const makeDevice = (id, name) => {
+    const dev = Object.assign(new EventTarget(), {
+      id,
+      name,
+      gatt: {
+        get connected() {
+          return !!link && activeDevice === dev;
+        },
+        async connect() {
+          await step("connect");
+          if (link && activeDevice === dev) return dev.gatt;
+          const on = { subscribed: new Set(), found: {}, reporting: 0, sent: Promise.resolve(), reported: Promise.resolve() };
+          on.lost = new Promise((_, reject) => on.lose = reject);
+          on.lost.catch(() => {});
+          activeDevice = dev;
+          link = on;
+          return dev.gatt;
+        },
+        disconnect: () => link && activeDevice === dev && drop(),
+        async getPrimaryService(service) {
+          const on = link;
+          return operation(on, "find service", () => {
+            if (service !== GATT.service) throw error("NotFoundError", "No Services found in device.");
+            return {
+              getCharacteristic(uuid) {
+                const charName = Object.keys(GATT).find(key => GATT[key] === uuid);
+                return operation(on, `find ${charName}`, () => {
+                  if (charName === "diagnostics" && !hasDiagnostics) {
+                    throw error("NotFoundError", "No Characteristics matching UUID found in Service.");
+                  }
+                  return on.found[charName] ??= characteristic(on, charName);
+                });
+              },
+            };
+          });
+        },
       },
-      async connect() {
-        await step("connect");
-        if (link) return device.gatt;
-        const on = { subscribed: new Set(), found: {}, reporting: 0, sent: Promise.resolve(), reported: Promise.resolve() };
-        on.lost = new Promise((_, reject) => on.lose = reject);
-        on.lost.catch(() => {});
-        link = on;
-        return device.gatt;
-      },
-      disconnect: () => link && drop(),
-      async getPrimaryService(service) {
-        const on = link;
-        return operation(on, "find service", () => {
-          if (service !== GATT.service) throw error("NotFoundError", "No Services found in device.");
-          return {
-            getCharacteristic(uuid) {
-              const name = Object.keys(GATT).find(key => GATT[key] === uuid);
-              return operation(on, `find ${name}`, () => on.found[name] ??= characteristic(on, name));
-            },
-          };
-        });
-      },
-    },
-  });
+    });
+    return dev;
+  };
+  const device = makeDevice("bulb-1", "Mantel");
+  const twinDevice = makeDevice("bulb-2", "Mantel");
+  let chosenDevice = device;
+  activeDevice = device;
   Object.defineProperty(navigator, "bluetooth", {
     value: {
       async requestDevice({ filters }) {
         await step("choose");
         if (filters[0].services[0] !== GATT.service) throw new Error("The chooser would hide the bulb");
-        return device;
+        return chosenDevice;
       },
     },
   });
@@ -439,6 +457,251 @@
       // The app can miss its first look at the bulb and still catch up.
       fail("read state", error("NetworkError", "GATT operation failed for unknown reason."));
       await connected("Indigo");
+    },
+
+    async "show diagnostics, recovery warning, copy fallback, reconnect and blocked storage"() {
+      const hexToBytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
+      const setDiagnostics = async bytes => {
+        hasDiagnostics = bytes !== null;
+        await fetch("/diagnostics", {
+          method: "POST",
+          body: bytes ?? new Uint8Array(0),
+        });
+      };
+      // Fixture from crates/bulb-testkit/fixtures/e77feae/diagnostics.json (recovery cleared first).
+      const fixtureCrash = hexToBytes(
+        "0100020301020304050607083930000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f024223014234123840"
+      );
+      const expectedReport =
+        "crash=exception uptime_ms=12345 in_a_row=3 build_id=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n" +
+        "CRASH text withheld\n" +
+        "CRASH pc 0x42012342 0x40381234";
+
+      // Older firmware without Diagnostics shows no banner or settings diagnostics section.
+      check(element("diag-banner").hidden, "Older firmware should show no diagnostics banner");
+      click("btn-settings");
+      check(element("diag-section").hidden, "Older firmware should hide settings diagnostics");
+      element("settings").close();
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      // Clean no-record diagnostics ([1, 0, 0]) shows no warning and reads after telemetry, before clock sync.
+      await setDiagnostics(Uint8Array.of(1, 0, 0));
+      opLog = [];
+      await connected("Indigo");
+      await until(async () => (await bulb()).telemetry.clock_synced, "Clock should sync after diagnostics read");
+      const orderOk = () => {
+        const rs = opLog.indexOf("read state");
+        const rt = opLog.indexOf("read telemetry");
+        const rd = opLog.indexOf("read diagnostics");
+        const wr = opLog.indexOf("write");
+        return rs >= 0 && rs < rt && rt < rd && rd < wr;
+      };
+      check(orderOk(), `Unexpected connect GATT order: ${JSON.stringify(opLog)}`);
+      check(element("diag-banner").hidden, "Clean diagnostics should hide banner");
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      // Recovery active without crash record ([1, 1, 0]) shows persistent temporary settings warning.
+      await setDiagnostics(Uint8Array.of(1, 1, 0));
+      await connected("Indigo");
+      check(!element("diag-banner").hidden && !element("diag-banner-recovery").hidden,
+        "Recovery warning should be visible on main screen");
+      check(element("diag-banner-crash").hidden, "No crash notice without a record");
+      click("diag-banner");
+      check(element("settings").open && !element("diag-recovery").hidden && element("diag-report-details").hidden,
+        "Recovery settings should show warning without crash report");
+      element("settings").close();
+      check(!element("diag-banner").hidden && !element("diag-banner-recovery").hidden,
+        "Recovery warning must remain visible after closing settings");
+      disconnect();
+      await said("Bluetooth disconnected");
+      check(element("diag-banner").hidden, "Recovery warning must clear on disconnect");
+
+      // New crash report: notice stays until viewed, localStorage stores only token, not full report.
+      localStorage.clear();
+      await setDiagnostics(fixtureCrash);
+      await connected("Indigo");
+      check(!element("diag-banner").hidden && !element("diag-banner-crash").hidden,
+        "New crash notice should show");
+      check(element("diag-banner-recovery").hidden, "Recovery should be hidden when flag is clear");
+      check(localStorage.getItem("lastViewedCrash.bulb-1") === null,
+        "Crash must not be acknowledged before viewing");
+
+      // Opening Settings alone must not acknowledge the crash until the report is opened.
+      click("btn-settings");
+      check(!element("diag-report-details").hidden && !element("diag-report-details").open,
+        "Crash report should start collapsed when opening Settings directly");
+      check(!element("diag-new-badge").hidden, "Unviewed report should show New badge");
+      check(localStorage.getItem("lastViewedCrash.bulb-1") === null,
+        "Opening Settings without expanding report must not acknowledge crash");
+      element("settings").close();
+      check(!element("diag-banner").hidden, "Crash notice should still show until report is viewed");
+
+      // Opening the report via the banner reveals the redacted report and acknowledges per-device token.
+      click("diag-banner");
+      check(element("settings").open && element("diag-report-details").open,
+        "Banner should open Settings with the crash report expanded");
+      check(element("diag-report").textContent === expectedReport,
+        `Unexpected report text: ${JSON.stringify(element("diag-report").textContent)}`);
+      check(localStorage.getItem("lastViewedCrash.bulb-1") === "0102030405060708",
+        "Viewed crash should persist only its event token");
+      for (let i = 0; i < localStorage.length; i++) {
+        const val = localStorage.getItem(localStorage.key(i)) || "";
+        check(!val.includes("CRASH") && !val.includes("uptime_ms"),
+          "Full crash report must never be persisted in localStorage");
+      }
+      check(element("diag-banner").hidden, "Crash notice should disappear once viewed");
+
+      // Copy button works through clipboard fallback when navigator.clipboard rejects.
+      const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      const origExec = document.execCommand;
+      let copiedFallback = false;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async () => { throw new Error("blocked"); } },
+      });
+      document.execCommand = cmd => {
+        if (cmd === "copy") {
+          const active = document.activeElement;
+          check(active?.tagName === "TEXTAREA" && active.value === expectedReport,
+            "Fallback copy should select a textarea with the exact report");
+          copiedFallback = true;
+          return true;
+        }
+        return false;
+      };
+      try {
+        click("btn-copy-report");
+        await said("Crash report copied");
+        check(copiedFallback, "Clipboard fallback should run when Clipboard API rejects");
+        check(element("copy-report-label").textContent === "Copied", "Copy button should show Copied");
+      } finally {
+        document.execCommand = origExec;
+        if (origClipboard) Object.defineProperty(navigator, "clipboard", origClipboard);
+        else delete navigator.clipboard;
+      }
+      element("settings").close();
+
+      // Switching to simulator must not leak report or warning.
+      click("btn-device");
+      document.querySelector("[data-device='local-1']").click();
+      check(element("diag-banner").hidden && element("diag-report").textContent === "",
+        "Switching to simulator leaked diagnostics");
+      click("btn-device");
+      document.querySelector("[data-device='ble:bulb-1']").click();
+
+      // Drop out and reconnect with recovery bit toggled ON + trailing extension bytes:
+      // recovery warning shows, same crash stays acknowledged, GATT order stays serialized.
+      const withRecoveryAndExt = Uint8Array.of(...fixtureCrash, 0xff, 0x01);
+      withRecoveryAndExt[1] = 1;
+      await setDiagnostics(withRecoveryAndExt);
+      drop();
+      await said("Bluetooth paused. Reconnect from the bulb list.");
+      check(element("diag-banner").hidden && element("diag-report").textContent === "",
+        "Disconnecting leaked diagnostics");
+      opLog = [];
+      click("btn-device");
+      document.querySelector("[data-reconnect]").click();
+      await showsBulb("Indigo");
+      await said("Connected to Mantel");
+      await until(async () => (await bulb()).telemetry.clock_synced, "Clock should sync on reconnect");
+      check(orderOk(), `Unexpected reconnect GATT order: ${JSON.stringify(opLog)}`);
+      check(!element("diag-banner-recovery").hidden && element("diag-banner-crash").hidden,
+        "Toggling recovery and adding extension bytes must not re-alert the same crash");
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      // Truncated / malformed packet shows no warning and retains the acknowledged token.
+      await setDiagnostics(fixtureCrash.slice(0, -1));
+      await connected("Indigo");
+      check(element("diag-banner").hidden, "Truncated diagnostics must not show a warning");
+      check(localStorage.getItem("lastViewedCrash.bulb-1") === "0102030405060708",
+        "Malformed diagnostics must retain acknowledged token");
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      await setDiagnostics(fixtureCrash);
+      await connected("Indigo");
+      check(element("diag-banner").hidden, "Same crash after malformed read should remain acknowledged");
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      // Successful no-record read clears the acknowledged token so a later matching event is new.
+      await setDiagnostics(Uint8Array.of(1, 0, 0));
+      await connected("Indigo");
+      check(localStorage.getItem("lastViewedCrash.bulb-1") === null,
+        "Successful no-record read should clear localStorage acknowledgement");
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      await setDiagnostics(fixtureCrash);
+      await connected("Indigo");
+      check(!element("diag-banner-crash").hidden,
+        "Crash after a successful no-record clear should alert again");
+      click("diag-banner");
+      element("settings").close();
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      // Changing only the event ID marks a new crash; expanding it via Settings summary acknowledges it.
+      const nextEvent = fixtureCrash.slice();
+      nextEvent[4] = 9;
+      await setDiagnostics(nextEvent);
+      await connected("Indigo");
+      check(!element("diag-banner-crash").hidden, "New event ID should show a new crash notice");
+      click("btn-settings");
+      check(!element("diag-report-details").open && localStorage.getItem("lastViewedCrash.bulb-1") === "0102030405060708",
+        "Opening Settings alone should keep the previous token until the new report is expanded");
+      click("diag-report-summary");
+      await until(() => element("diag-banner").hidden && localStorage.getItem("lastViewedCrash.bulb-1") === "0902030405060708",
+        "Expanding the report summary in Settings should acknowledge the new crash");
+      element("settings").close();
+      disconnect();
+      await said("Bluetooth disconnected");
+
+      // Another bulb with the same name ("Mantel") has its own per-device acknowledgement.
+      chosenDevice = twinDevice;
+      await setDiagnostics(nextEvent);
+      await connected("Indigo");
+      check(!element("diag-banner-crash").hidden,
+        "A second bulb with the same name must not inherit bulb-1 acknowledgement");
+      disconnect();
+      await said("Bluetooth disconnected");
+      chosenDevice = device;
+
+      // Blocked localStorage must not break diagnostics, in-session acknowledgement, or no-record clearing.
+      const origGet = Storage.prototype.getItem;
+      const origSet = Storage.prototype.setItem;
+      const origRemove = Storage.prototype.removeItem;
+      const blocked = () => { throw error("SecurityError", "Storage blocked"); };
+      Storage.prototype.getItem = blocked;
+      Storage.prototype.setItem = blocked;
+      Storage.prototype.removeItem = blocked;
+      try {
+        const blockedEvent = fixtureCrash.slice();
+        blockedEvent[4] = 77;
+        await setDiagnostics(blockedEvent);
+        await connected("Indigo");
+        check(!element("diag-banner-crash").hidden, "Blocked storage should still show new crash");
+        click("diag-banner");
+        check(element("diag-banner").hidden, "Blocked storage should still acknowledge in session");
+        element("settings").close();
+        drop();
+        await said("Bluetooth paused. Reconnect from the bulb list.");
+        click("btn-device");
+        document.querySelector("[data-reconnect]").click();
+        await showsBulb("Indigo");
+        await said("Connected to Mantel");
+        check(element("diag-banner").hidden, "Blocked storage should keep in-session acknowledgement on reconnect");
+        disconnect();
+        await said("Bluetooth disconnected");
+      } finally {
+        Storage.prototype.getItem = origGet;
+        Storage.prototype.setItem = origSet;
+        Storage.prototype.removeItem = origRemove;
+        await setDiagnostics(null);
+      }
     },
   };
 
