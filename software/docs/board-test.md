@@ -237,6 +237,7 @@ you omitted `--key`). Keep it outside the served directory. Transfer it directly
    again (its address changes once).
 2. For [service discovery](protocol.md#discovering-new-features), start with an update-capable
    build claimed as in Step 9.3 and a newer one that adds a known service or characteristic.
+   See the [pinned Diagnostics upgrade](#pinned-diagnostics-upgrade) for a tested pair of builds.
    Record the starting slot with USB `update`. Connect each client, change brightness and
    disconnect. On the same phone or computer, use a BLE inspector to check that UUID is
    absent, then disconnect. Keep the Bluetooth cache intact. With only one release, test a
@@ -254,12 +255,61 @@ you omitted `--key`). Keep it outside the served directory. Transfer it directly
    Check the old build still runs and restart from byte zero once idle. Interrupt again during
    reconnect (background the app or close the tab). Confirmation may already have arrived.
    Wait five minutes, then check USB `hw info` and `update` for the actual build, slot and
-   outcome before retrying. Restore the older build via Step 2 for the next client.
+   outcome before retrying. For another discovery run, start with a scratch bulb
+   on the earlier build whose newer table the next client has never seen.
 
 Record the client build, OS and browser versions, firmware build IDs, slots, elapsed time and
 any interruption. Note whether the controls worked and which service UUIDs were visible before
 and after. Redact personal data, device identifiers and local paths. Record any cache workaround
 separately from the first result.
+
+### Pinned Diagnostics upgrade
+
+To check a real iPhone or Android cache independently of the phone updater, let the
+computer send the update. Use a Rev A test bulb that the phone has never seen, or one
+it knows only on the earlier table. Start with a blank board or one already running
+the earlier build. A reinstall of the newer build cannot demonstrate discovery.
+
+From `software/` in a clone containing both commits, with [Nix enabled](builds.md#quick-start),
+build both releases without switching branches or touching hardware.
+
+```sh
+repo="git+file://$(git rev-parse --show-toplevel)"
+before=c5fed8b394735ab41147549cd84652ef424570ca
+after=5897a08221a7c50d12ed0a73164e436e7d8794a2
+nix build --no-update-lock-file -o result-before "$repo?rev=$before&dir=software#firmware" &&
+nix build --no-update-lock-file -o result-after "$repo?rev=$after&dir=software#firmware" &&
+(cd result-before && shasum -a 256 -c SHA256SUMS) &&
+(cd result-after && shasum -a 256 -c SHA256SUMS) &&
+python3 ../.github/scripts/firmware_version.py result-before result-after
+```
+
+Expect `app.bin, merged.bin changed (0.1.0 -> 0.1.1)`. Check USB `hw info` against
+these `build_id` prefixes at each stage. Other builds also report 0.1.0.
+
+| Bundle | Version | Build ID starts with | Diagnostics |
+| --- | --- | --- | --- |
+| `result-before` | 0.1.0 | `f5176d91fb05ecb4` | Absent |
+| `result-after` | 0.1.1 | `ce33a905e40bcb13` | Readable |
+
+1. On a blank scratch board, follow Step 2 with `result-before` in place of `result`,
+   then claim it once as in Step 9.3. If already claimed on that build, use its
+   existing key throughout in place of the test key.
+   Check `bulb owner status --key "$HOME/bulb-test.key"` and the slot with USB `update`.
+2. Connect a BLE inspector on the phone. Both builds use the same [post-migration
+   address](protocol.md#discovering-new-features). Record the device identifier locally.
+   Check Service Changed (`1801` / `2A05`, Indicate) if the OS exposes it. Under the
+   [bulb service](protocol.md#2-ble-gatt-service--characteristics), verify Update
+   (`c1050006-b01b-4c48-9a54-786d61730001`, Read/Write) is present and Diagnostics
+   (`c1050007-b01b-4c48-9a54-786d61730001`) is absent. Disconnect.
+3. Run `bulb --transport ble update result-after --key "$HOME/bulb-test.key"` and wait
+   for confirmation. For the phone or browser sender test above, use `result-after/app.bin`
+   instead. Verify the new build ID, opposite slot, `last=Kept` and same owner key.
+4. Reconnect to the same bulb in the same phone inspector without refreshing the cache,
+   forgetting the device or toggling Bluetooth. Read Diagnostics. Expect `01 00 00` on
+   a healthy board with no crash record, or decode the [record](protocol.md#crash-and-recovery).
+   Record a missing UUID or failed read before any workaround. An indication during the
+   disconnected restart isn't required.
 
 ## Rev A Notes for Rev B
 
