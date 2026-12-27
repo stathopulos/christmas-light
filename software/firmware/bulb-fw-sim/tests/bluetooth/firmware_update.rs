@@ -31,6 +31,25 @@ async fn link(client: Arc<Client>) -> ClientTransport {
 }
 
 #[test]
+fn an_unacknowledged_write_cannot_change_the_update_session() {
+    simulate(|sim| async move {
+        claimed(&sim).await;
+        let link = link(sim.client(1)).await;
+        let before = read_status(&link).await.unwrap();
+        let mut bytes = [0; MAX_UPDATE_LEN];
+        let len = UpdateRequest::Challenge.encode(&mut bytes).unwrap();
+        link.client
+            .write_without_response(&link.bulb.update, &bytes[..len]);
+        assert_eq!(read_status(&link).await.unwrap(), before);
+        link.client
+            .write(&link.bulb.update, &bytes[..len])
+            .await
+            .unwrap();
+        assert_ne!(read_status(&link).await.unwrap().nonce, before.nonce);
+    });
+}
+
+#[test]
 fn an_update_arrives_over_the_radio() {
     simulate(|sim| async move {
         let key = claimed(&sim).await;
@@ -72,6 +91,14 @@ fn a_stranger_is_refused_over_the_radio_and_learns_why() {
         );
         // The connection still works for everything else.
         assert!(link.client.read(&link.bulb.state).await.is_ok());
+        assert_eq!(
+            read_status(&link).await.unwrap().error,
+            Some(UpdateError::BadSignature)
+        );
+        link.client.disconnect();
+        Timer::after(Duration::from_secs(1)).await;
+        let second = self::link(sim.client(2)).await;
+        assert_eq!(read_status(&second).await.unwrap().error, None);
     });
 }
 
