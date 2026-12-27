@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::VecDeque, future::ready};
+use std::{cell::RefCell, collections::VecDeque, future::ready, time::Duration};
 
 use bulb_core::update::*;
 use bulb_update::{confirm, send, Error, FirmwareImage, UpdateTransport};
@@ -35,6 +35,7 @@ struct Link {
     reads: RefCell<VecDeque<UpdateStatus>>,
     replies: RefCell<VecDeque<Result<(), Error<&'static str>>>>,
     writes: RefCell<Vec<Vec<u8>>>,
+    max_write: usize,
 }
 
 impl Link {
@@ -46,12 +47,17 @@ impl Link {
             reads: reads.into().into(),
             replies: replies.into().into(),
             writes: RefCell::default(),
+            max_write: MAX_UPDATE_LEN,
         }
     }
 }
 
 impl UpdateTransport for Link {
     type Error = &'static str;
+
+    fn write_limit(&self) -> usize {
+        self.max_write
+    }
 
     async fn read_update(&self) -> Result<Vec<u8>, Error<Self::Error>> {
         Ok(self
@@ -86,7 +92,7 @@ fn resumes_at_acknowledged_offset_and_sends_unaligned_tail() {
         ..start
     };
     let link = Link::new(
-        [start, ack, ack],
+        [start, ack],
         [
             Ok(()),
             Ok(()),
@@ -231,7 +237,14 @@ fn busy_reuses_only_the_same_trial_nonce() {
         signed,
         [status, next].map(|s| confirm_signed_bytes(&s.nonce, &s.image_id))
     );
-    assert_eq!(waits, [std::time::Duration::from_millis(500); 2]);
+    assert_eq!(
+        waits,
+        [
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+            Duration::from_millis(500)
+        ]
+    );
     let writes = link.writes.borrow();
     assert_eq!(writes[1], writes[2]);
     assert_ne!(writes[2], writes[4]);
@@ -287,4 +300,151 @@ fn import_encrypted_owner_and_verify_both_signatures() {
         public.verify_strict(message, &signature).unwrap();
         assert!(public.verify_strict(b"other", &signature).is_err());
     }
+}
+
+#[test]
+fn local_and_remote_packet_limits_are_checked_before_signing() {
+    let image = image();
+    let mut link = Link::new([], []);
+    link.max_write = BEGIN_LEN - 1;
+    assert!(matches!(
+        block_on(send(&link, &image, |_| panic!("signed"), |_| {})),
+        Err(Error::Transport(_))
+    ));
+    assert!(link.writes.borrow().is_empty());
+
+    for (local, remote) in [
+        (CONFIRM_LEN - 1, 100),
+        (200, CONFIRM_LEN - DATA_HEADER_LEN - 1),
+    ] {
+        let mut status = trial(&image);
+        status.max_data = remote as u8;
+        let mut link = Link::new([status], []);
+        link.max_write = local;
+        assert!(matches!(
+            block_on(confirm(
+                &link,
+                &image,
+                |_| async { panic!("waited") },
+                |_| panic!("signed")
+            )),
+            Err(Error::Transport(_))
+        ));
+        assert!(link.writes.borrow().is_empty());
+    }
+}
+
+#[test]
+fn an_acknowledgement_cannot_skip_bytes_or_continue_a_busy_transfer() {
+    let image = image();
+    let start = UpdateStatus {
+        phase: UpdatePhase::Idle,
+        ..trial(&image)
+    };
+    for (received, error) in [
+        (4, None),
+        (104, None),
+        (u32::MAX, None),
+        (0, Some(UpdateError::Busy)),
+    ] {
+        let status = UpdateStatus {
+            phase: UpdatePhase::Receiving,
+            received,
+            error,
+            ..start
+        };
+        let link = Link::new(
+            [start, status],
+            [Ok(()), Ok(()), Err(Error::Adapter("lost reply"))],
+        );
+        let result = block_on(send(
+            &link,
+            &image,
+            |_| Ok([4; SIGNATURE_LEN]),
+            |_| panic!("invalid progress"),
+        ));
+        if let Some(reason) = error {
+            assert!(matches!(result, Err(Error::Update(x)) if x == reason));
+        } else {
+            assert!(matches!(result, Err(Error::Transport(_))));
+        }
+        assert_eq!(link.writes.borrow().len(), 3);
+    }
+}
+
+#[test]
+fn lost_install_reply_requires_the_matching_image_to_be_restarting_or_on_trial() {
+    let image = image();
+    let start = UpdateStatus {
+        phase: UpdatePhase::Idle,
+        ..trial(&image)
+    };
+    for (phase, ours, accepted) in [
+        (UpdatePhase::Restarting, true, true),
+        (UpdatePhase::Trial, true, true),
+        (UpdatePhase::Restarting, false, false),
+        (UpdatePhase::Idle, true, false),
+        (UpdatePhase::Receiving, true, false),
+    ] {
+        let report = UpdateStatus {
+            phase,
+            outcome: if phase == UpdatePhase::Idle {
+                UpdateOutcome::Kept
+            } else {
+                UpdateOutcome::None
+            },
+            image_id: if ours {
+                start.image_id
+            } else {
+                [0; IMAGE_ID_LEN]
+            },
+            ..start
+        };
+        let link = Link::new(
+            [start, report],
+            [
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                Ok(()),
+                Err(Error::Adapter("lost install reply")),
+            ],
+        );
+        let result = block_on(send(&link, &image, |_| Ok([4; SIGNATURE_LEN]), |_| {}));
+        assert_eq!(result.is_ok(), accepted, "{phase:?} {ours}");
+        assert_eq!(link.writes.borrow().len(), 7);
+    }
+}
+
+#[test]
+fn smallest_transport_handles_aligned_packets_and_exact_confirmation_limit() {
+    let image = image();
+    let mut start = trial(&image);
+    start.max_data = 236;
+    let mut link = Link::new([start], (0..7).map(|_| Ok(())).collect::<VecDeque<_>>());
+    link.max_write = BEGIN_LEN;
+    let mut sent = Vec::new();
+    block_on(send(
+        &link,
+        &image,
+        |_| Ok([1; SIGNATURE_LEN]),
+        |n| sent.push(n),
+    ))
+    .unwrap();
+    assert_eq!(sent, [96, 192, 288, 307]);
+    assert!(link.writes.borrow().iter().all(|m| m.len() <= BEGIN_LEN));
+
+    start.max_data = (CONFIRM_LEN - DATA_HEADER_LEN) as u8;
+    let mut link = Link::new([start, start], [Ok(()), Ok(())]);
+    link.max_write = CONFIRM_LEN;
+    block_on(confirm(
+        &link,
+        &image,
+        |_| ready(()),
+        |_| Ok([2; SIGNATURE_LEN]),
+    ))
+    .unwrap();
+    assert_eq!(link.writes.borrow()[1].len(), CONFIRM_LEN);
 }

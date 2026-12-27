@@ -11,6 +11,10 @@ use bulb_update::{Error, CONFIRM_TIMEOUT};
 /// A connection that reaches the update characteristic.
 #[async_trait]
 pub trait UpdateTransport: Send + Sync {
+    /// On a console a Busy reply comes back immediately, so polling can start at once.
+    fn trial_delay(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     /// Write one message and wait until the bulb has handled it.
     async fn write_update(&self, message: &[u8]) -> Result<(), BulbError>;
     async fn read_update(&self) -> Result<Vec<u8>, BulbError>;
@@ -62,6 +66,9 @@ struct Native<'a>(&'a dyn UpdateTransport);
 
 impl bulb_update::UpdateTransport for Native<'_> {
     type Error = BulbError;
+    fn trial_delay(&self) -> std::time::Duration {
+        self.0.trial_delay()
+    }
     async fn write_update(&self, message: &[u8]) -> Result<(), Failure> {
         self.0.write_update(message).await.map_err(wrap)
     }

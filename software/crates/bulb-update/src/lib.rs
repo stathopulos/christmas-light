@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use bulb_core::update::{
     confirm_signed_bytes, ImageInfo, UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest,
-    UpdateStatus, BEGIN_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN, NONCE_LEN, SIGNATURE_LEN,
+    UpdateStatus, BEGIN_LEN, CONFIRM_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN, NONCE_LEN,
+    SIGNATURE_LEN,
 };
 use sha2::{Digest, Sha256};
 
@@ -15,6 +16,8 @@ use sha2::{Digest, Sha256};
 pub mod owner;
 
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+/// A new image must run for this long before the firmware will accept a confirmation.
+pub const TRIAL_SETTLE_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error<E> {
@@ -33,6 +36,15 @@ pub enum Error<E> {
 #[allow(async_fn_in_trait)]
 pub trait UpdateTransport {
     type Error;
+    /// Local acknowledged write limit, including the update header.
+    fn write_limit(&self) -> usize {
+        MAX_UPDATE_LEN
+    }
+    /// Some Bluetooth stacks take a full transport timeout to return a rejected write.
+    /// Avoid asking a fresh trial to confirm while it would still return Busy.
+    fn trial_delay(&self) -> Duration {
+        TRIAL_SETTLE_TIME
+    }
     /// Write with response, waiting for the bulb to handle the request.
     async fn write_update(&self, message: &[u8]) -> Result<(), Error<Self::Error>>;
     async fn read_update(&self) -> Result<Vec<u8>, Error<Self::Error>>;
@@ -108,8 +120,7 @@ pub async fn read_status<T: UpdateTransport>(
         .ok_or_else(|| Error::Transport("unreadable update status from the bulb".into()))
 }
 
-/// Write one message. If the bulb refuses it, ask why.
-async fn request<T: UpdateTransport>(
+async fn write<T: UpdateTransport>(
     transport: &T,
     request: UpdateRequest<'_>,
 ) -> Result<(), Error<T::Error>> {
@@ -117,7 +128,15 @@ async fn request<T: UpdateTransport>(
     let len = request
         .encode(&mut message)
         .ok_or_else(|| Error::Transport("update message too long".into()))?;
-    let Err(err) = transport.write_update(&message[..len]).await else {
+    transport.write_update(&message[..len]).await
+}
+
+/// Write one message. If the bulb refuses it, ask why.
+async fn request<T: UpdateTransport>(
+    transport: &T,
+    message: UpdateRequest<'_>,
+) -> Result<(), Error<T::Error>> {
+    let Err(err) = write(transport, message).await else {
         return Ok(());
     };
     match read_status(transport).await {
@@ -137,12 +156,22 @@ pub async fn send<T: UpdateTransport>(
     sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
     mut progress: impl FnMut(usize),
 ) -> Result<(), Error<T::Error>> {
+    if transport.write_limit() < BEGIN_LEN {
+        return Err(Error::Transport(
+            "this connection's packets are too small for an update".into(),
+        ));
+    }
     request(transport, UpdateRequest::Challenge).await?;
     let status = read_status(transport).await?;
     if !status.claimed {
         return Err(Error::Update(UpdateError::Unclaimed));
     }
-    let step = usize::from(status.max_data).min((MAX_UPDATE_LEN - DATA_HEADER_LEN) & !3) & !3;
+    let step = usize::from(status.max_data).min(
+        transport
+            .write_limit()
+            .min(MAX_UPDATE_LEN)
+            .saturating_sub(DATA_HEADER_LEN),
+    ) & !3;
     if step + DATA_HEADER_LEN < BEGIN_LEN {
         return Err(Error::Transport(
             "this connection's packets are too small for an update".into(),
@@ -162,24 +191,57 @@ pub async fn send<T: UpdateTransport>(
     while sent < image.bytes.len() {
         let bytes = &image.bytes[sent..image.bytes.len().min(sent + step)];
         let offset = sent as u32;
-        match request(transport, UpdateRequest::Data { offset, bytes }).await {
+        match write(transport, UpdateRequest::Data { offset, bytes }).await {
             Ok(()) => {
                 sent += bytes.len();
                 failures = 0;
             }
             Err(err) => {
                 // Either the message or its reply got lost, and the bulb knows which.
-                failures += 1;
                 let status = read_status(transport).await?;
-                if failures > RETRIES || status.phase != UpdatePhase::Receiving {
+                if let Some(reason) = status.error {
+                    if reason != UpdateError::OutOfOrder {
+                        return Err(Error::Update(reason));
+                    }
+                }
+                if status.phase != UpdatePhase::Receiving {
                     return Err(err);
                 }
-                sent = status.received as usize;
+                // Writes are acknowledged one at a time. Only this packet can be in doubt.
+                let received = status.received as usize;
+                if received == sent + bytes.len() {
+                    sent = received;
+                    failures = 0;
+                } else if received == sent {
+                    failures += 1;
+                    if failures > RETRIES {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(Error::Transport("unexpected firmware update offset".into()));
+                }
             }
         }
         progress(sent);
     }
-    request(transport, UpdateRequest::Install).await
+    let Err(err) = write(transport, UpdateRequest::Install).await else {
+        return Ok(());
+    };
+    // A restart can race the last reply. Never repeat Install or attribute an
+    // earlier successful installation of the same image to this transfer.
+    match read_status(transport).await {
+        Ok(status)
+            if status.image_id == info.id()
+                && matches!(status.phase, UpdatePhase::Restarting | UpdatePhase::Trial) =>
+        {
+            Ok(())
+        }
+        Ok(UpdateStatus {
+            error: Some(reason),
+            ..
+        }) => Err(Error::Update(reason)),
+        _ => Err(err),
+    }
 }
 
 /// Ask a bulb that restarted into `image` to keep it, signing the trial confirmation nonce with
@@ -201,6 +263,17 @@ pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
             (UpdatePhase::Trial, _) if ours => {
                 if !status.claimed {
                     return Err(Error::Update(UpdateError::Unclaimed));
+                }
+                if transport.write_limit() < CONFIRM_LEN
+                    || usize::from(status.max_data) + DATA_HEADER_LEN < CONFIRM_LEN
+                {
+                    return Err(Error::Transport(
+                        "this connection's packets are too small to confirm the update".into(),
+                    ));
+                }
+                let delay = transport.trial_delay();
+                if cached_sig.is_none() && !delay.is_zero() {
+                    sleep(delay).await;
                 }
                 let signature = match cached_sig {
                     Some((nonce, sig)) if status.nonce == nonce && nonce != [0; NONCE_LEN] => sig,
