@@ -77,7 +77,8 @@ can't be sent, because the bulb doesn't support queued writes.
 
 With bit 3 set, assume the app and USB disconnect now and the bulb stays dark.
 The estimate includes the initial active period and periodic wake windows.
-At the 16-bit limit (`0xFFFF` minutes), display “45+ days”. Without bit 3,
+Display “45+ days” from 64,800 minutes through the 16-bit limit (`0xFFFF`).
+This avoids rounding down from “~46 days” at saturation. Without bit 3,
 treat `0xFFFF` or a sleeping bulb as unknown. Earlier firmware can report
 continuous active draw when switched off. It never sets bit 3.
 The JSON field `standby_runtime` defaults to false when absent.

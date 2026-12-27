@@ -727,7 +727,7 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
             return ("Time to full", "~\(Self.format(minutes: fullInMins))\(current)")
         }
         if standbyRuntime == true {
-            let time = estimatedRuntimeMins == .max ? "45+ days" : "~\(Self.format(minutes: estimatedRuntimeMins))"
+            let time = estimatedRuntimeMins >= 45 * 1440 ? "45+ days" : "~\(Self.format(minutes: estimatedRuntimeMins))"
             return ("Standby after disconnect", time)
         }
         if isSleeping || estimatedRuntimeMins == .max { return ("Estimated runtime", "—") }

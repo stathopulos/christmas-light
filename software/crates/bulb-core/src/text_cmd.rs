@@ -332,7 +332,8 @@ pub fn battery_time(t: &DeviceTelemetry) -> (&'static str, String) {
         };
         ("Time to full", value)
     } else if t.standby_runtime {
-        let value = if t.estimated_runtime_mins == u16::MAX {
+        // The wire value saturates just past 45 days. Don't round a shorter estimate up to 46.
+        let value = if t.estimated_runtime_mins >= 45 * 1440 {
             "45+ days".to_string()
         } else {
             format!("~{}", format_minutes(t.estimated_runtime_mins))
@@ -963,8 +964,12 @@ mod tests {
         assert!(
             format_status(&BulbState::default(), &t).contains("45+ days standby after disconnect")
         );
-        t.estimated_runtime_mins = u16::MAX - 1;
-        assert_eq!(battery_time(&t).1, "~46 days");
+        for minutes in [u16::MAX - 1, 45 * 1440] {
+            t.estimated_runtime_mins = minutes;
+            assert_eq!(battery_time(&t).1, "45+ days");
+        }
+        t.estimated_runtime_mins = 45 * 1440 - 1;
+        assert_eq!(battery_time(&t).1, "~45 days");
         t.estimated_runtime_mins = 4320;
         assert_eq!(battery_time(&t).1, "~3 days");
         t.charging = true;
