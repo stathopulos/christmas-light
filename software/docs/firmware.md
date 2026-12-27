@@ -174,7 +174,9 @@ had the bulb before can't change its firmware any more. A damaged claim counts a
 
 **Older firmware and replays.** Each signature covers a random number that the bulb makes for that
 update, so somebody who records an update can't send it again later. The owner can go back to an
-older version on purpose with `--allow-older`.
+older version on purpose with `--allow-older`. Before sending, `bulb update` shows both versions,
+for example `Updating firmware from 0.1.0 to 0.1.1.` It reports success only after confirmation.
+You can reinstall the same version.
 
 **If the new firmware is broken.** The image goes to the app slot that isn't running. Its first 256
 bytes are written last, after the signature and SHA-256 were checked, so the bootloader never sees
@@ -242,10 +244,37 @@ artifact=/path/to/extracted-artifact
 
 The GitHub ZIP, commit record and timed test reports are outside the reproducible
 output. A checksum alone cannot identify the source revision. The build
-identity comes from the locked inputs and the derivation. When releasing a new
-version, update `firmware/Cargo.toml`, `firmware/bulb-fw-esp32c3/Cargo.toml` and
-both lockfiles together. The device rejects a version that disagrees with BLE
-and serial telemetry.
+identity comes from the locked inputs and the derivation.
+
+## When to raise the firmware version
+
+If a pull request changes any byte of the production `app.bin` or `merged.bin`,
+raise the version in that pull request. This includes bootloader, partition,
+dependency and toolchain changes that affect the installed bytes. Leave it
+alone for identical images, even if the commit, reports or debug files differ.
+
+Use the next patch number for fixes, minor for new features and major for
+incompatible changes. Use three decimal numbers from 0 to 255 without suffixes
+because the bulb reports three bytes. Edit `workspace.package.version` in
+`firmware/Cargo.toml` and `package.version` in `firmware/bulb-fw-esp32c3/Cargo.toml`.
+The device build checks that the image version matches BLE and serial telemetry.
+From `software/`, refresh and commit both firmware lockfiles alongside the
+manifests. The top-level workspace has its own version.
+
+```sh
+(cd firmware && cargo metadata --format-version 1 > /dev/null)
+(cd firmware/bulb-fw-esp32c3 && cargo metadata --format-version 1 > /dev/null)
+```
+
+Firmware CI builds the proposed merge and the current `main` separately with
+each checkout's locked Nix inputs. It reads the version from each app image.
+If another change lands first, update your branch and check the numbers again.
+On pushes to `main`, CI compares against the previous tip. To compare two
+production output directories locally, run this from `software/`.
+
+```sh
+python3 ../.github/scripts/firmware_version.py /path/to/main/result ./result
+```
 
 ## Running Automated Tests (No Hardware Needed)
 
