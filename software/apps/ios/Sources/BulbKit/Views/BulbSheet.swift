@@ -72,7 +72,7 @@ struct BulbSheet: View {
 
 struct BluetoothWakeHint: View {
     var body: some View {
-        Text("Sleeping bulbs appear briefly every 30 seconds by default. The gap can be up to 10 minutes. If Bluetooth wake is off, use the button (if enabled) or the USB console. Disconnect other apps first.")
+        Text("Disconnect other apps first. A sleeping bulb can take 35 seconds to appear by default, or up to 10 minutes with longer intervals. If Bluetooth wake is off, use the button (if enabled) or the USB console.")
             .font(.subheadline)
             .foregroundStyle(BulbTheme.muted)
     }
