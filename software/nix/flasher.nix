@@ -38,6 +38,8 @@ runCommand "bulb-flasher" { } ''
   cp esptool/bundle.js "$out/esptool.js"
   cp md5/build/md5.min.mjs "$out/md5.js"
   tail -n +1 esptool/LICENSE pako/LICENSE pako/lib/zlib/README md5/LICENSE.txt > "$out/LICENSES.txt"
+  # The owner signs only the application for Bluetooth. Both downloads come from one build.
+  cp ${firmware}/app.bin "$out/app.bin"
   # merged.bin is padded to the size of the flash. Keep the verified bytes up to the end of the app.
   head -c $((0x10000 + $(stat -c %s ${firmware}/app.bin))) ${firmware}/merged.bin > "$out/firmware.bin"
 ''

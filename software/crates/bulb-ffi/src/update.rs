@@ -5,7 +5,8 @@ use bulb_core::update::{UpdateError, UpdatePhase, BEGIN_LEN, DATA_HEADER_LEN, MA
 use bulb_update::{
     confirm_in_slot,
     owner::{OwnerFile, OwnerSigner},
-    read_status, send, Error, FirmwareImage, UpdateTransport, CONFIRM_TIMEOUT,
+    read_status, send_with_status, Error, FirmwareImage, FirmwareVersion, UpdateTransport,
+    CONFIRM_TIMEOUT,
 };
 use serde_json::{json, Value};
 use std::{
@@ -65,28 +66,11 @@ impl UpdateTransport for Link {
     }
 }
 
-/// Strictly parse `x.y.z` (with optional `-prerelease` / `+build` suffix) into
-/// numeric `u8` components, matching `bulb-cli`.
-fn parse_version(version: &str) -> Option<[u8; 3]> {
-    let core = version.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
-}
-
-fn is_downgrade(current: [u8; 3], candidate: &str) -> bool {
-    parse_version(candidate).is_some_and(|new| new < current)
-}
-
 async fn run(
     link: Link,
-    input: Result<(FirmwareImage, OwnerSigner), Failure>,
+    input: Result<(FirmwareImage, FirmwareVersion, OwnerSigner), Failure>,
 ) -> Result<(), Failure> {
-    let (image, signer) = input?;
+    let (image, target, signer) = input?;
     if link.write_limit() < BEGIN_LEN {
         return Err(Error::Transport(
             "this connection's packets are too small for an update".into(),
@@ -120,13 +104,23 @@ async fn run(
         "current": format!("{a}.{b}.{c}"),
         "version": image.version(),
         "total": total,
-        "downgrade": is_downgrade(status.fw_version, image.version()),
+        "downgrade": target.is_downgrade_from(status.fw_version),
     }))
     .await?;
-    send(
+    send_with_status(
         &link,
         &image,
-        |bytes| Ok(signer.sign(bytes)),
+        |challenge, bytes| {
+            if challenge.phase != status.phase
+                || challenge.slot != status.slot
+                || challenge.fw_version != status.fw_version
+            {
+                return Err(Error::Command(
+                    "Firmware status changed. Review the update again.".into(),
+                ));
+            }
+            Ok(signer.sign(bytes))
+        },
         |n| link.port.lock().unwrap().sent = n,
     )
     .await?;
@@ -194,12 +188,14 @@ impl BulbUpdate {
     fn new(image: &[u8], key: &[u8], password: &[u8], limit: usize) -> Self {
         let input = (|| {
             let image = FirmwareImage::parse(image.to_vec()).map_err(Error::Command)?;
+            let target = FirmwareVersion::parse(image.version())
+                .ok_or_else(|| Error::Command("Invalid firmware version in app.bin".into()))?;
             let password = std::str::from_utf8(password)
                 .map_err(|_| Error::Adapter("Invalid password encoding"))?;
             let signer = OwnerFile::parse(key)
                 .and_then(|file| file.unlock(password))
                 .map_err(|e| Error::Command(e.to_string()))?;
-            Ok((image, signer))
+            Ok((image, target, signer))
         })();
         let port = Arc::new(Mutex::new(Port {
             limit,
@@ -491,33 +487,70 @@ mod tests {
     }
 
     #[test]
-    fn parses_numeric_versions_strictly_like_cli() {
-        assert_eq!(parse_version("0.2.0"), Some([0, 2, 0]));
-        assert_eq!(parse_version("0.2.0-rc.1"), Some([0, 2, 0]));
-        assert_eq!(parse_version("1.3.4+build.9"), Some([1, 3, 4]));
-        assert_eq!(parse_version("1.3.4-beta.2+abc"), Some([1, 3, 4]));
-        assert_eq!(parse_version("0.2"), None);
-        assert_eq!(parse_version("1.2.3.4"), None);
-        assert_eq!(parse_version("v0.9.0"), None);
-        assert_eq!(parse_version("1.256.0"), None);
-        assert_eq!(parse_version("+1.2.3"), None);
+    fn review_compares_numeric_version_components() {
+        for (current, version, downgrade) in [
+            ([1, 10, 0], "1.2.0", true),
+            ([1, 2, 0], "1.10.0", false),
+            ([1, 2, 1], "1.2.0-rc.1", true),
+            ([1, 2, 0], "1.2.0-rc.1", true),
+            ([1, 2, 0], "1.2.0+local", false),
+        ] {
+            let bytes = image_with_version(version);
+            let mut status = idle_status(&bytes);
+            status.fw_version = current;
+            let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 128);
+            assert_eq!(session.step(true, &[])["kind"], "read");
+            let review = session.step(true, &status.encode());
+            assert_eq!(review["kind"], "review");
+            let [a, b, c] = current;
+            assert_eq!(review["current"], format!("{a}.{b}.{c}"));
+            assert_eq!(review["version"], version);
+            assert_eq!(review["downgrade"], downgrade);
+        }
+    }
 
-        assert!(is_downgrade([1, 10, 0], "1.2.0"));
-        assert!(!is_downgrade([1, 2, 0], "1.10.0"));
-        assert!(is_downgrade([1, 2, 1], "1.2.0-rc.1"));
-        assert!(!is_downgrade([1, 2, 0], "1.2.0-rc.1"));
-        assert!(!is_downgrade([1, 0, 0], "v0.9.0"));
+    #[test]
+    fn invalid_target_version_fails_before_io() {
+        let mut session =
+            BulbUpdate::new(&image_with_version("v0.9.0"), &key(true), b"fixture", 128);
+        let result = session.step(true, &[]);
+        assert_eq!(result["kind"], "failed");
+        assert_eq!(result["uncertain"], false);
+        assert!(result["message"]
+            .as_str()
+            .unwrap()
+            .contains("firmware version"));
+    }
 
-        let bytes = image_with_version("1.2.0");
-        let mut status = idle_status(&bytes);
-        status.fw_version = [1, 10, 0];
-        let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 128);
-        assert_eq!(session.step(true, &[])["kind"], "read");
-        let review = session.step(true, &status.encode());
-        assert_eq!(review["kind"], "review");
-        assert_eq!(review["current"], "1.10.0");
-        assert_eq!(review["version"], "1.2.0");
-        assert_eq!(review["downgrade"], true);
+    #[test]
+    fn changed_challenge_after_approval_never_sends_begin() {
+        let bytes = image();
+        let status = idle_status(&bytes);
+        for challenge in [
+            UpdateStatus { slot: 0, ..status },
+            UpdateStatus {
+                fw_version: [1, 2, 4],
+                ..status
+            },
+            UpdateStatus {
+                phase: UpdatePhase::Receiving,
+                ..status
+            },
+        ] {
+            let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 128);
+            assert_eq!(session.step(true, &[])["kind"], "read");
+            assert_eq!(session.step(true, &status.encode())["kind"], "review");
+            let raw = packet(&session.step(true, &[]));
+            assert!(matches!(
+                UpdateRequest::decode(&raw),
+                Some(UpdateRequest::Challenge)
+            ));
+            assert_eq!(session.step(true, &[])["kind"], "read");
+            let result = session.step(true, &challenge.encode());
+            assert_eq!(result["kind"], "failed");
+            assert_eq!(result["uncertain"], false);
+            assert!(result["message"].as_str().unwrap().contains("changed"));
+        }
     }
 
     #[test]

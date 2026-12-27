@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use bulb_client::update::{confirm_in_slot, read_status, send_with_status};
 use bulb_client::{BulbError, FirmwareImage, UpdateTransport};
 use bulb_core::update::{UpdatePhase, SIGNATURE_LEN};
+use bulb_update::FirmwareVersion;
 use clap::Args;
 
 use crate::owner::{self, KeyArg, Signer};
@@ -183,9 +184,9 @@ fn next_slot(phase: UpdatePhase, slot: u8) -> Result<u8, BulbError> {
 fn check_version(current: [u8; 3], target: &str, allow_older: bool) -> Result<String, BulbError> {
     let [major, minor, patch] = current;
     let previous = format!("{major}.{minor}.{patch}");
-    let new = parse_version(target)
+    let new = FirmwareVersion::parse(target)
         .ok_or_else(|| BulbError::Command("invalid firmware version in app.bin".into()))?;
-    if !allow_older && new < current {
+    if !allow_older && new.is_downgrade_from(current) {
         return Err(BulbError::Command(format!(
             "the bulb has version {previous}, which is newer than {target}. Add \
              --allow-older to go back"
@@ -203,13 +204,6 @@ fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
     let bytes = fs::read(&file)
         .map_err(|err| BulbError::Command(format!("can't read {}: {err}", file.display())))?;
     FirmwareImage::parse(bytes)
-}
-
-fn parse_version(version: &str) -> Option<[u8; 3]> {
-    let core = version.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|part| part.parse().ok());
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
 }
 
 #[cfg(test)]
@@ -364,17 +358,10 @@ mod tests {
             check_version(current, "0.9.0", true).unwrap(),
             "from 0.9.1 to 0.9.0"
         );
-        for target in ["", "1.2", "256.0.0", "1.x.0"] {
+        assert!(check_version(current, "0.9.1-rc.1", false).is_err());
+        assert!(check_version(current, "0.9.1-rc.1", true).is_ok());
+        for target in ["", "1.2", "256.0.0", "1.x.0", "0.9.1-", "01.0.0"] {
             assert!(check_version(current, target, true).is_err());
         }
-    }
-
-    #[test]
-    fn parses_release_and_prerelease_versions() {
-        assert_eq!(parse_version("0.2.0"), Some([0, 2, 0]));
-        assert_eq!(parse_version("0.2.0-rc.1"), Some([0, 2, 0]));
-        assert_eq!(parse_version("1.3.4+build.9"), Some([1, 3, 4]));
-        assert_eq!(parse_version("1.3.4-beta.2+abc"), Some([1, 3, 4]));
-        assert_eq!(parse_version("0.2"), None);
     }
 }

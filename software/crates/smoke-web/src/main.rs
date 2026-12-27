@@ -25,12 +25,18 @@ use std::{
 use tokio::{net::TcpListener, process::Command, sync::mpsc, time::timeout};
 use tower_http::services::ServeDir;
 
+mod updater;
+
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 /// Download limits in bytes, 5 to 7% above the sizes when they were set. Raise one when a feature
 /// is worth the download.
 const MAX_CONTROLLER_BYTES: u64 = 600_000;
 const MAX_INSTALLER_BYTES: u64 = 370_000;
+const MAX_UPDATER_BYTES: u64 = 385_000;
+
+/// First app slot in the USB image. Bluetooth writes the app to the inactive slot.
+const APP: usize = 0x10000;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result {
@@ -40,10 +46,25 @@ async fn main() -> Result {
             .ok_or("usage: smoke-web <bundle> [<esp-qemu>]")?,
     );
     let installer = dist.join("flash");
-    check_size(&dist, "flash", MAX_CONTROLLER_BYTES)?;
+    check_size(&dist, &["flash", "update"], MAX_CONTROLLER_BYTES)?;
+    let update = dist.join("update");
+    if update.is_dir() || installer.is_dir() {
+        check_size(&update, &[], MAX_UPDATER_BYTES)?;
+        updater::check(&update).await?;
+    }
     if installer.is_dir() {
         // The firmware benchmarks limit the size of the image.
-        check_size(&installer, "firmware.bin", MAX_INSTALLER_BYTES)?;
+        check_size(
+            &installer,
+            &["firmware.bin", "app.bin"],
+            MAX_INSTALLER_BYTES,
+        )?;
+        let app = fs::read(installer.join("app.bin"))?;
+        let image = fs::read(installer.join("firmware.bin"))?;
+        if image.get(APP..) != Some(app.as_slice()) {
+            return Err("the Bluetooth download differs from the USB application".into());
+        }
+        bulb_update::FirmwareImage::parse(app)?;
     }
     controls(&dist).await?;
     bluetooth(&dist).await?;
@@ -53,12 +74,12 @@ async fn main() -> Result {
     Ok(())
 }
 
-/// Limit the total size of the files in `dist`, leaving out the entry named `skip`.
-fn check_size(dist: &Path, skip: &str, max: u64) -> Result {
+/// Limit the total size of the files in `dist`, leaving out the entries in `skip`.
+fn check_size(dist: &Path, skip: &[&str], max: u64) -> Result {
     let mut total = 0;
     let mut paths = vec![dist.to_path_buf()];
     while let Some(path) = paths.pop() {
-        if path == dist.join(skip) {
+        if skip.iter().any(|name| path == dist.join(name)) {
             continue;
         }
         if path.is_dir() {
@@ -71,7 +92,7 @@ fn check_size(dist: &Path, skip: &str, max: u64) -> Result {
         println!("{bytes:>8} {}", path.strip_prefix(dist)?.display());
         total += bytes;
     }
-    println!("{total:>8} total without {skip}, {max} allowed");
+    println!("{total:>8} total without {skip:?}, {max} allowed");
     if total > max {
         return Err(format!("{} is over its size limit", dist.display()).into());
     }
@@ -178,7 +199,6 @@ async fn bluetooth(dist: &Path) -> Result {
 async fn install(dist: &Path, qemu: &OsStr) -> Result {
     // Offsets from partitions.csv.
     const NVS: usize = 0x9000;
-    const APP: usize = 0x10000;
     const BUILD_ID: usize = APP + 0xb0;
     const BOOT_SELECTION: std::ops::Range<usize> = 0x3d0000..0x3d2000;
     const FLASH_SIZE: usize = 4 << 20;
@@ -294,7 +314,18 @@ async fn serve(dist: &Path, script: &str, routes: Router) -> Result<String> {
     // The script registers before Trunk's deferred module runs.
     let mut page =
         fs::read_to_string(&index).map_err(|err| format!("{}: {err}", index.display()))?;
-    page.push_str(&format!("<script>{script}</script>"));
+    // The updater allows only same-origin external scripts.
+    page.push_str(r#"<script src="/smoke.js"></script>"#);
+    let script = script.to_owned();
+    let routes = routes.route(
+        "/smoke.js",
+        get(move || async move {
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+                script,
+            )
+        }),
+    );
     let app = routes
         .route("/", get(move || async move { Html(page) }))
         .fallback_service(ServeDir::new(dist));
