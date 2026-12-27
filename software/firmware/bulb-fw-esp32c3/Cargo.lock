@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "bulb-fw-esp32c3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bulb-core",
  "bulb-fw-core",
