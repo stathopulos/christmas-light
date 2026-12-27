@@ -1,5 +1,8 @@
 [package]
 name = "bulb-fw-core"
+# The standalone device build also depends on the outer software workspace.
+# Always inherit the version from the firmware workspace.
+workspace = ".."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

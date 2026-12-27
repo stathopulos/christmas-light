@@ -726,8 +726,10 @@ pub fn encode_telemetry(t: &DeviceTelemetry, out: &mut [u8]) -> Result<usize, Pr
     w.push_u8(PROTOCOL_VERSION)?;
     w.push_u16(t.battery_mv)?;
     w.push_u8(t.battery_pct)?;
-    let flags =
-        u8::from(t.charging) | (u8::from(t.is_sleeping) << 1) | (u8::from(t.clock_synced) << 2);
+    let flags = u8::from(t.charging)
+        | (u8::from(t.is_sleeping) << 1)
+        | (u8::from(t.clock_synced) << 2)
+        | (u8::from(t.standby_runtime) << 3);
     w.push_u8(flags)?;
     w.push_u16(t.estimated_ma)?;
     w.push_u16(t.estimated_runtime_mins)?;
@@ -781,6 +783,7 @@ pub fn decode_telemetry(input: &[u8]) -> Result<DeviceTelemetry, ProtocolError> 
         clock_synced: (flags & 0x04) != 0,
         estimated_ma,
         estimated_runtime_mins,
+        standby_runtime: flags & 8 != 0,
         uptime_secs,
         sleep_remaining_secs,
         local_minute_of_day,
