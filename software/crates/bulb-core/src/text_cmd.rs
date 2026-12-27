@@ -57,6 +57,18 @@ pub struct TextResult {
 /// Parse a single text command line using `current_state` for contextual defaults (e.g. modifying
 /// sleep settings or painting on top of the current 3×3 canvas).
 pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
+    parse_command::<true>(input, current)
+}
+
+/// Parse USB console input without linking the simulator command handlers into firmware.
+pub fn parse_device_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
+    parse_command::<false>(input, current)
+}
+
+fn parse_command<const ALLOW_SIM: bool>(
+    input: &str,
+    current: &BulbState,
+) -> Result<TextAction, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("empty command (try 'help')".to_string());
@@ -160,7 +172,7 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
                         .1
                 }
             };
-            match parse_text_command(inner, current)? {
+            match parse_command::<ALLOW_SIM>(inner, current)? {
                 TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
                 TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
                     on: !current.power,
@@ -168,7 +180,8 @@ pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction
                 _ => Err("ble inspect requires a control command".to_string()),
             }
         }
-        "sim" => parse_sim_cmd(rest),
+        "sim" if ALLOW_SIM => parse_sim_cmd(rest),
+        "sim" => Err("'sim ...' commands are simulator-only; use 'hw ...' on firmware".to_string()),
         _ => Err(format!("unknown command '{head}' (try 'help')")),
     }
 }
