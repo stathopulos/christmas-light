@@ -752,6 +752,36 @@ fn full_dark_board(interval: Option<u16>, noise_mv: u16) -> VirtualBoard {
 }
 
 #[test]
+fn a_low_resistance_pack_finishes_charging_during_sparse_wakes() {
+    for interval in [300, 600, 0] {
+        let mut board = VirtualBoard::new();
+        board.app.hal_mut().battery_internal_mohm = 80;
+        board.app.hal_mut().set_battery_ocv_mv(3800);
+        let mut board = board.reboot(ResetReason::PowerOn);
+        board.advance(300_000, 100);
+        board.app.hal_mut().adc_noise_mv = 8;
+        board.app.hal_mut().usb_vbus_present = true;
+        board.advance(600_000, 1000);
+        assert!(board.app.telemetry().charging);
+        assert!(!board.app.fuel_gauge().charge_finished());
+
+        // Stay on a wall charger through taper, termination and a long idle period.
+        dark(&mut board, Some(interval));
+        let start = board.now_ms();
+        let slept = board.app.hal().light_sleep_ms;
+        while board.now_ms() - start < 12 * 3_600_000 {
+            standby_step(&mut board);
+            let t = board.app.telemetry();
+            assert!(t.charging, "{interval}s");
+            if board.now_ms() - start >= 5 * 3_600_000 {
+                assert_eq!((t.charge_ma, t.full_in_mins), (Some(0), Some(0)));
+            }
+        }
+        assert!(board.app.hal().light_sleep_ms - slept > 11 * 3_600_000);
+    }
+}
+
+#[test]
 fn sparse_wakes_distinguish_unplugging_from_a_finished_wall_charger() {
     // On this 170 mohm pack waking costs about 12 mV on battery. One sample
     // can be noisier than that. Allow two dozen windows to accumulate evidence.
