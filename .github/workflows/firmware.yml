@@ -71,7 +71,7 @@ jobs:
         id: baseline
         env:
           BEFORE: ${{ github.event.before }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           ref=refs/heads/main
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
@@ -79,10 +79,12 @@ jobs:
             if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then exit 0; fi
             ref=${BEFORE:?}
           elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            # Pin the same main commit GitHub used for this proposed merge, including on reruns.
-            ref=$(git rev-parse HEAD^1)
-            if [[ "$ref" != "${PR_BASE:?}" ]]; then
-              echo "::error::The proposed merge does not match the pull request base."
+            # The event's base SHA can predate the merge. Use the first parent
+            # of this run's exact proposed merge, including on reruns.
+            commits=$(git rev-list --parents -n 1 HEAD)
+            read -r merge ref head extra <<< "$commits"
+            if [[ "$merge" != "${GITHUB_SHA:?}" || "$head" != "${PR_HEAD:?}" || -n "$extra" ]]; then
+              echo "::error::Expected the run's two-parent merge with the PR head as its second parent."
               exit 1
             fi
           elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
