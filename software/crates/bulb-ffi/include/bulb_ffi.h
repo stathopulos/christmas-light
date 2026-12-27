@@ -30,6 +30,7 @@ const char *bulb_char_command_uuid(void);
 const char *bulb_char_state_uuid(void);
 const char *bulb_char_telemetry_uuid(void);
 const char *bulb_char_frame_uuid(void);
+const char *bulb_char_diagnostics_uuid(void);
 
 /* =========================================================================
  * Memory Management
@@ -57,6 +58,10 @@ char *bulb_decode_state_json(const uint8_t *data, size_t len);
 /* Decode raw BLE Telemetry characteristic bytes into a newly allocated JSON
  * string of `DeviceTelemetry` (free with `bulb_string_free`), or NULL on error. */
 char *bulb_decode_telemetry_json(const uint8_t *data, size_t len);
+
+/* Decode Diagnostics into JSON with recovery, token and redacted record.
+ * Free with bulb_string_free. Returns NULL on error. */
+char *bulb_decode_diagnostics_json(const uint8_t *data, size_t len);
 
 /* Parse a `bulb_core::text_cmd` command line into raw BLE GATT command bytes.
  * `state_json` provides current BulbState context (may be NULL for default state).

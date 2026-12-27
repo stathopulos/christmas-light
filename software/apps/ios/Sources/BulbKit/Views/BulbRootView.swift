@@ -6,7 +6,7 @@ public struct BulbRootView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     enum Sheet: String, Identifiable {
-        case bulbs, settings, presets, timer
+        case bulbs, settings, presets, timer, diagnostics
         var id: Self { self }
     }
 
@@ -104,6 +104,23 @@ public struct BulbRootView: View {
         VStack(alignment: .leading, spacing: 6) {
             headerActions
             if typeSize.isAccessibilitySize { connectionStatus }
+            if let info = viewModel.diagnostics, info.recovery || viewModel.hasNewCrash {
+                Button { sheet = .diagnostics } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if info.recovery {
+                            Label("Temporary recovery · Changes won’t be saved", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                        }
+                        if viewModel.hasNewCrash {
+                            Label("Bulb crashed · View report", systemImage: "doc.text")
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .multilineTextAlignment(.leading)
+                    .padding(.vertical, 4)
+                }
+                .tint(BulbTheme.accent)
+            }
         }
     }
 
