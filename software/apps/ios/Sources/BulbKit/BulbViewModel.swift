@@ -857,6 +857,47 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Sleep, Schedule, Presets & Device Settings
 
+    enum WakeEdit {
+        case button(Bool)
+        case bluetooth(UInt16)
+
+        func applying(to sleep: SleepConfig) -> SleepConfig {
+            var next = sleep
+            switch self {
+            case .button(let enabled): next.wakeOnButton = enabled
+            case .bluetooth(let seconds): next.bleWakeIntervalSecs = seconds
+            }
+            return next
+        }
+    }
+
+    struct WakeConfirmation: Identifiable {
+        let id = UUID()
+        fileprivate let session: UInt64
+        fileprivate let connection: UInt64
+        fileprivate let edit: WakeEdit
+    }
+
+    func requestWakeEdit(_ edit: WakeEdit) -> WakeConfirmation? {
+        guard readyForCommands else { return nil }
+        let next = edit.applying(to: state.sleep)
+        guard next != state.sleep else { return nil }
+        if !next.wakeOnButton && next.bleWakeIntervalSecs == 0 {
+            return WakeConfirmation(session: transportSession, connection: connectionGeneration, edit: edit)
+        }
+        sendCommand(.setSleepConfig(sleep: next))
+        return nil
+    }
+
+    func confirmWakeEdit(_ confirmation: WakeConfirmation) {
+        // Reconnecting to a hub can reuse the same device ID and transport.
+        guard readyForCommands, confirmation.session == transportSession,
+              confirmation.connection == connectionGeneration else { return }
+        let next = confirmation.edit.applying(to: state.sleep)
+        guard next != state.sleep else { return }
+        sendCommand(.setSleepConfig(sleep: next))
+    }
+
     public func setSleepTimer(minutes: UInt16) {
         var cfg = state.sleep
         cfg.timerMins = minutes

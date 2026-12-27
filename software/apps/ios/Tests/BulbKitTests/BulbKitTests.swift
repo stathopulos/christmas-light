@@ -255,6 +255,48 @@ final class BulbKitTests: XCTestCase {
     // MARK: - BulbViewModel State Transitions
 
     @MainActor
+    func testSimulatorWakeChoicesAndConfirmation() async throws {
+        let vm = BulbViewModel(startBackgroundTick: false)
+        let bulb = try XCTUnwrap(vm.simTransport.bulb())
+        XCTAssertEqual(TimerView.intervals, [5, 30, 60, 300, 600, 0])
+        XCTAssertEqual(TimerView.intervalTitle(65), "65 seconds")
+        XCTAssertEqual(TimerView.intervalTitle(900), "10 min (capped)")
+        var expected = SleepConfig(timerMins: 15, schedule: DailySchedule(enabled: true),
+                                   lowBatteryMv: 3300, bleWakeIntervalSecs: 900)
+        await vm.sendCommandNow(.setSleepConfig(sleep: expected))
+        XCTAssertNil(vm.requestWakeEdit(.button(false)))
+        expected.wakeOnButton = false
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertNil(vm.requestWakeEdit(.button(true)))
+        expected.wakeOnButton = true
+        for seconds in TimerView.intervals {
+            XCTAssertNil(vm.requestWakeEdit(.bluetooth(seconds)))
+            expected.bleWakeIntervalSecs = seconds
+            XCTAssertEqual(vm.state.sleep, expected)
+        }
+        let request = try XCTUnwrap(vm.requestWakeEdit(.button(false)))
+        XCTAssertNil(vm.requestWakeEdit(.bluetooth(30)))
+        vm.confirmWakeEdit(request)
+        expected.bleWakeIntervalSecs = 30
+        expected.wakeOnButton = false
+        XCTAssertEqual(vm.state.sleep, expected)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while try bulb.state().sleep != expected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(try bulb.state().sleep, expected)
+
+        let stale = try XCTUnwrap(vm.requestWakeEdit(.bluetooth(0)))
+        vm.selectSimDevice("sim-2")
+        let other = vm.state.sleep
+        vm.confirmWakeEdit(stale)
+        XCTAssertEqual(vm.state.sleep, other)
+        vm.selectSimDevice("sim-1")
+        vm.confirmWakeEdit(stale)
+        XCTAssertEqual(vm.state.sleep, expected)
+    }
+
+    @MainActor
     func testSleepConsoleIncludesPendingSliderEdit() async throws {
         let vm = BulbViewModel(startBackgroundTick: false)
         vm.debounceNanoseconds = 10_000_000_000

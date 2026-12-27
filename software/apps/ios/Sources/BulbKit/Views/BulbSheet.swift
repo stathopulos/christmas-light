@@ -54,7 +54,7 @@ struct BulbSheet: View {
         case .bulbs: return 420
         case .diagnostics: return 460
         case .settings: return 580
-        case .timer: return viewModel.state.sleep.schedule.enabled ? 484 : 384
+        case .timer: return viewModel.state.sleep.schedule.enabled ? 664 : 564
         case .presets: return 350
         }
     }

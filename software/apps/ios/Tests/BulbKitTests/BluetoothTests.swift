@@ -1324,6 +1324,60 @@ final class BluetoothTests: XCTestCase {
         try await showsNothing(of: mantel)
     }
 
+    func testWakeEditsOnSmallMTU() async throws {
+        mantel.maxWriteWithResponse = 20
+        try mantel.change("sleep blewake 65s")
+        try await connectSmallMTU()
+        let count = mantel.accepted.count
+        vm.debounceNanoseconds = 10_000_000_000
+        vm.setFadeOutSecs(45)
+        var expected = vm.state.sleep
+        expected.wakeOnButton = false
+        XCTAssertNil(vm.requestWakeEdit(.button(false)))
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(mantel.accepted.count, count + 1)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(mantel.accepted.last).count, 20)
+
+        // Cancelling the alert discards the request without changing the switch or bulb.
+        XCTAssertNotNil(vm.requestWakeEdit(.bluetooth(0)))
+        try await settled()
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(mantel.accepted.count, count + 1)
+
+        let request = try XCTUnwrap(vm.requestWakeEdit(.bluetooth(0)))
+        vm.setFadeOutSecs(55)
+        vm.confirmWakeEdit(request)
+        expected.fadeOutSecs = 55
+        expected.bleWakeIntervalSecs = 0
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(mantel.accepted.count, count + 2)
+
+        mantel.fail("write")
+        XCTAssertNil(vm.requestWakeEdit(.bluetooth(30)))
+        try await until("Failed edit reported") { !errors.isEmpty }
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(errors.count, 1)
+        errors = []
+    }
+
+    func testWakeConfirmationExpiresOnReconnect() async throws {
+        try mantel.change("sleep blewake off")
+        try await connectSmallMTU()
+        let request = try XCTUnwrap(vm.requestWakeEdit(.button(false)))
+        mantel.drop()
+        try await until("Disconnected") { vm.canReconnectBluetooth }
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        let count = mantel.accepted.count
+        vm.confirmWakeEdit(request)
+        try await settled()
+        XCTAssertEqual(mantel.accepted.count, count)
+        XCTAssertTrue(vm.state.sleep.wakeOnButton)
+    }
+
     func testSleepConsoleEditsPreservePendingFadeAndUnreportedSettings() async throws {
         try await find()
         try await connected(to: mantel)

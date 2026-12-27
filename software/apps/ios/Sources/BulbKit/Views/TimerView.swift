@@ -4,6 +4,8 @@ struct TimerView: View {
     @ObservedObject var viewModel: BulbViewModel
     @Environment(\.dismiss) private var dismiss
 
+    @State private var confirmation: BulbViewModel.WakeConfirmation?
+
     var body: some View {
         let sleep = viewModel.state.sleep
         let schedule = sleep.schedule
@@ -37,6 +39,55 @@ struct TimerView: View {
         .buttonStyle(ControlButtonStyle())
 
         Divider()
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Button wake", isOn: Binding(
+                get: { viewModel.state.sleep.wakeOnButton },
+                set: { confirmation = viewModel.requestWakeEdit(.button($0)) }
+            ))
+            LabeledContent("Bluetooth wake") {
+                Picker("Bluetooth wake", selection: Binding(
+                    get: { viewModel.state.sleep.bleWakeIntervalSecs },
+                    set: { confirmation = viewModel.requestWakeEdit(.bluetooth($0)) }
+                )) {
+                    let current = sleep.bleWakeIntervalSecs
+                    if !Self.intervals.contains(current) {
+                        Text(Self.intervalTitle(current)).tag(current).disabled(true)
+                    }
+                    ForEach(Self.intervals, id: \.self) { seconds in
+                        Text(Self.intervalTitle(seconds)).tag(seconds)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+            Group {
+                if sleep.bleWakeIntervalSecs == 0 {
+                    Text(sleep.wakeOnButton
+                         ? "A sleeping bulb is hidden from apps. Press its button to wake it."
+                         : "Both wake options are off. Use a schedule or the USB console to wake the bulb.")
+                } else if sleep.bleWakeIntervalSecs > 600 {
+                    Text("Set to \(sleep.bleWakeIntervalSecs) seconds. The bulb limits the wait between Bluetooth windows to 10 minutes.")
+                } else {
+                    Text("During sleep, the bulb is visible for 5 seconds at a time. Longer waits save battery.")
+                }
+                if sleep.timerMins > 0 {
+                    Text("Changing sleep settings restarts the timer.")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+        .disabled(!viewModel.readyForCommands)
+        .alert(item: $confirmation) { request in
+            Alert(
+                title: Text("Turn off the last wake method?"),
+                message: Text("The button and apps won’t wake the sleeping bulb. Use a schedule or the USB console to wake it."),
+                primaryButton: .destructive(Text("Turn Off")) { viewModel.confirmWakeEdit(request) },
+                secondaryButton: .cancel()
+            )
+        }
+
+        Divider()
         Toggle("Daily schedule", isOn: Binding(
             get: { schedule.enabled },
             set: { enabled in
@@ -57,6 +108,20 @@ struct TimerView: View {
             time("Turn off", minute: schedule.offMinute) {
                 viewModel.setSchedule(enabled: true, onMinute: schedule.onMinute, offMinute: $0)
             }
+        }
+    }
+
+    static let intervals: [UInt16] = [5, 30, 60, 300, 600, 0]
+
+    static func intervalTitle(_ seconds: UInt16) -> String {
+        switch seconds {
+        case 0: "Off"
+        case 1: "1 second"
+        case 30: "30 sec (default)"
+        case 60: "1 minute"
+        case 601...: "10 min (capped)"
+        case let value where value % 60 == 0: "\(value / 60) minutes"
+        default: "\(seconds) seconds"
         }
     }
 
