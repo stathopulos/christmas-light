@@ -62,6 +62,7 @@
     if (!isOpen(entry)) return false;
     bleDevices.delete(entry.id);
     entry.writeQueue.length = 0;
+    entry.snapshots.clear();
     try {
       if (entry.device.gatt.connected) entry.device.gatt.disconnect();
     } catch (_) {}
@@ -108,7 +109,9 @@
       stateChar: null,
       ready: false,
       rereading: false,
-      writing: false,
+      snapshots: new Map(),
+      reading: null,
+      busy: false,
       writeQueue: [],
     };
     bleDevices.set(id, entry);
@@ -173,6 +176,23 @@
             if (kind === "state" && entry.rereading) return;
             const val = ev.target && ev.target.value;
             if (!val) return;
+            if (kind === "state" || kind === "telemetry") {
+              // At ATT MTU 23 only 20 bytes fit. Even the shortest v1 snapshots
+              // need more. A full notification supersedes a pending read.
+              if (entry.reading?.kind === kind) {
+                // readValue itself can fire this event. Never enqueue from it.
+                entry.reading.latest = val;
+                return;
+              }
+              if (val.byteLength === 20) {
+                if (!entry.snapshots.has(kind)) {
+                  entry.snapshots.set(kind, ch);
+                  if (entry.ready) queueMicrotask(() => flushBle(entry));
+                }
+                return;
+              }
+              entry.snapshots.delete(kind);
+            }
             const bytes = dataViewToBytes(val);
             if (!entry.ready) {
               if (kind === "state") initState = bytes;
@@ -196,9 +216,11 @@
       // If one fails, the bulb's answer to that write has the same values.
       try {
         initState = dataViewToBytes(await entry.stateChar.readValue());
+        entry.snapshots.delete("state");
       } catch (_) {}
       try {
         initTelem = dataViewToBytes(await telemChar.readValue());
+        entry.snapshots.delete("telemetry");
       } catch (_) {}
       let initDiag = null;
       if (diagChar && isOpen(entry)) {
@@ -214,6 +236,7 @@
       if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
       if (initTelem) invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
       if (initDiag) invokeAsync(callbacks.onBleNotify, id, "diagnostics", initDiag);
+      if (entry.snapshots.size) queueMicrotask(() => flushBle(entry));
     } catch (err) {
       // A disconnect was already reported.
       if (closeBle(entry)) emitBleError(err);
@@ -235,12 +258,48 @@
     }
   }
 
-  async function flushBleWrite(entry) {
-    if (entry.writing) return;
-    entry.writing = true;
+  async function flushBle(entry) {
+    if (entry.busy) return;
+    entry.busy = true;
     let failed = false;
+    const followedUp = new Set();
     // Disconnecting empties the queue.
-    while (entry.writeQueue.length > 0) {
+    while (entry.writeQueue.length || entry.snapshots.size) {
+      if (!entry.writeQueue.length) {
+        const [kind, ch] = entry.snapshots.entries().next().value;
+        entry.snapshots.delete(kind);
+        const read = { kind, latest: null };
+        entry.reading = read;
+        let value;
+        try {
+          value = await ch.readValue();
+        } catch (_) {
+          // Wait for another notification instead of retrying a failed read.
+        } finally {
+          entry.reading = null;
+        }
+        if (!isOpen(entry)) break;
+        if (kind === "state" && entry.writeQueue.length) {
+          // A newer optimistic edit arrived during the read.
+          entry.snapshots.set(kind, ch);
+          continue;
+        }
+        // A clipped update during a full read may be newer. Follow up once
+        // per kind at most, even if every read fires a clipped event.
+        if (read.latest?.byteLength === 20) {
+          if (value?.byteLength > 20 && !followedUp.has(kind)) {
+            followedUp.add(kind);
+            entry.snapshots.set(kind, ch);
+            continue;
+          }
+        } else if (read.latest) {
+          value = read.latest;
+        }
+        if (value && value.byteLength > 20) {
+          invokeAsync(callbacks.onBleNotify, entry.id, kind, dataViewToBytes(value));
+        }
+        continue;
+      }
       try {
         await writeCharacteristic(entry.cmdChar, entry.writeQueue.shift());
       } catch (err) {
@@ -257,6 +316,7 @@
           attempt < 2 && isOpen(entry) && entry.writeQueue.length === 0;
           attempt++
         ) {
+          entry.snapshots.delete("state");
           entry.rereading = true;
           try {
             const state = dataViewToBytes(await entry.stateChar.readValue());
@@ -285,7 +345,7 @@
         }
       }
     }
-    entry.writing = false;
+    entry.busy = false;
   }
 
   function writeBle(id, bytes) {
@@ -305,7 +365,7 @@
     } else {
       entry.writeQueue.push(payload);
     }
-    flushBleWrite(entry);
+    flushBle(entry);
     return true;
   }
 
