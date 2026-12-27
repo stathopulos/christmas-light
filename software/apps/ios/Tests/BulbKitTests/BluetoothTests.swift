@@ -35,6 +35,109 @@ final class BluetoothTests: XCTestCase {
         watching = nil
     }
 
+    func testServiceChangeDropsCommandsAndRefreshesFeaturesOnSameBulb() async throws {
+        mantel.missing = ["update"]
+        mantel.diagnostics = Data([1, 1, 0])
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        XCTAssertFalse(link.supportsFirmwareUpdate)
+        XCTAssertNotNil(vm.diagnostics)
+        let old = try XCTUnwrap(mantel.services?.first)
+        let accepted = mantel.accepted
+        let finish = mantel.hold("write")
+        var result: TextResult?
+        Task { result = await link.execTextCommand("color warm", currentState: vm.state) }
+        try await until("Text write started") { self.mantel.before.isEmpty }
+        try link.enqueueCommand(Data([1, 2, 77]), tag: nil, expectsState: true)
+        radio.delegate?.didModifyServices(mantel, invalidatedServices: [CBMutableService(type: CBUUID(string: "180F"), primary: true)])
+        XCTAssertTrue(link.hasPendingWrites)
+        XCTAssertTrue(vm.readyForCommands)
+
+        mantel.missing = []
+        mantel.diagnostics = nil
+        let resume = mantel.hold("find characteristics")
+        mantel.invalidateLampService()
+        try await until("Rediscovery started and text command failed") { self.mantel.before.isEmpty && result != nil }
+        XCTAssertEqual(result?.ok, false)
+        XCTAssertFalse(link.hasPendingWrites)
+        XCTAssertFalse(vm.readyForCommands)
+        XCTAssertNil(vm.diagnostics)
+        XCTAssertThrowsError(try link.enqueueCommand(Data(), tag: nil, expectsState: true))
+        finish()
+        radio.delegate?.didDiscoverCharacteristics(mantel, for: old, error: FakeBulb.lost)
+        try mantel.change("brightness 82")
+        resume()
+        try await shows(mantel)
+        radio.delegate?.didModifyServices(mantel, invalidatedServices: [old])
+        XCTAssertTrue(link.supportsFirmwareUpdate)
+        XCTAssertNil(vm.diagnostics)
+        XCTAssertEqual(mantel.accepted, accepted)
+        XCTAssertTrue(porch.accepted.isEmpty)
+        vm.setBrightness(62)
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, accepted.count + 1)
+    }
+
+    func testServiceChangeDuringSetupKeepsOriginalConnect() async throws {
+        try await find()
+        let finish = mantel.hold("read state")
+        pick(mantel)
+        try await until("Reading initial state") { self.mantel.before.isEmpty }
+        mantel.invalidateLampService()
+        try await shows(mantel)
+        finish()
+        // The clock write queued behind the stalled read was lost too.
+        XCTAssertTrue(mantel.accepted.isEmpty)
+    }
+
+    func testStalledRediscoveryTimesOutAndCannotDisplaceNewSelection() async throws {
+        try await find()
+        try await connected(to: mantel)
+        vm.bleTransport.initialReadTimeout = .milliseconds(100)
+        let finish = mantel.hold("find service")
+        mantel.invalidateLampService()
+        try await until("Stalled rediscovery should release the bulb") { self.vm.canReconnectBluetooth }
+        finish()
+        try await isFree(mantel)
+        try await connected(to: mantel)
+
+        let resume = mantel.hold("find characteristics")
+        mantel.invalidateLampService()
+        try await until("Rediscovery started") { self.mantel.before.isEmpty }
+        try await connected(to: porch)
+        resume()
+        try await isFree(mantel)
+        try await shows(porch)
+    }
+
+    func testServiceChangeDuringUpdateFailsRequestAndLeavesReconnectToSender() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let id = vm.activeDeviceId
+        _ = try link.reserveUpdate(id)
+        let finish = mantel.hold("write update")
+        let pending = Task { try await link.updateRequest(Data([1]), until: .now + .seconds(2)) }
+        try await until("Update write started") { self.mantel.before.isEmpty }
+        mantel.invalidateLampService()
+        do {
+            _ = try await pending.value
+            XCTFail("Invalidated write succeeded")
+        } catch { XCTAssertEqual(error as? BulbTransportError, .notConnected) }
+        finish()
+        try await isFree(mantel)
+        XCTAssertFalse(link.supportsFirmwareUpdate)
+        mantel.updateStatus = Data([3])
+        try await link.reconnectUpdate()
+        let reply = try await link.updateRequest(nil)
+        XCTAssertEqual(reply, mantel.updateStatus)
+        XCTAssertEqual(link.activeDeviceId, id)
+        XCTAssertTrue(mantel.updateWrites.isEmpty)
+        XCTAssertTrue(porch.accepted.isEmpty)
+        link.releaseUpdate()
+    }
+
     func testInvalidFirmwareClearsPasswordAndAllowsRetryWithoutWriting() async throws {
         try await find()
         try await connected(to: mantel)
@@ -1213,6 +1316,7 @@ final class BluetoothTests: XCTestCase {
             "centralManager:didFailToConnectPeripheral:error:",
             "centralManager:didDisconnectPeripheral:error:",
             "peripheral:didDiscoverServices:",
+            "peripheral:didModifyServices:",
             "peripheral:didDiscoverCharacteristicsForService:error:",
             "peripheral:didUpdateNotificationStateForCharacteristic:error:",
             "peripheral:didUpdateValueForCharacteristic:error:",

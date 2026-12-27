@@ -54,10 +54,16 @@ The bulb serves one client at a time. After ten minutes without a client read or
 | Update | `c1050006-b01b-4c48-9a54-786d61730001` | Read, Write | [Firmware updates](#firmware-updates) |
 | Diagnostics | `c1050007-b01b-4c48-9a54-786d61730001` | Read | [Crash and recovery](#crash-and-recovery) (3 to 133 B) |
 
-Clients should raise the ATT MTU, as phones, computers and browsers do by
-themselves. With the default of 23 bytes, a notification carries only the first 20
-bytes of a value, and the client has to read the rest. Commands over 20 bytes
-can't be sent, because the bulb doesn't support queued writes.
+Clients should raise the ATT MTU, as phones, computers and browsers usually do.
+At the default MTU of 23, a notification carries at most 20 bytes. If State or
+Telemetry is clipped, read the complete value (including Read Blob continuations).
+Use the new snapshot on its own. Its contents can change after the notification.
+These reads restart the bulb's idle timer, so clients that recover notifications
+automatically should release the connection after ten minutes without user input.
+
+A command must fit in one write. Its minimum ATT MTU is the encoded length plus
+three bytes. At MTU 23, commands longer than 20 bytes cannot be sent because the
+bulb doesn't support queued writes. Never split a command across ordinary writes.
 
 ### Telemetry
 

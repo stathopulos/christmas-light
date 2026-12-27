@@ -399,6 +399,22 @@ impl UpdateTransport for BtleplugTransport {
     }
 }
 
+// A backend may report the default MTU even when longer writes work. Always
+// try the whole command first. The bulb doesn't support queued writes.
+fn command_write_result(len: usize, result: btleplug::Result<()>) -> Result<(), BulbError> {
+    result.map_err(|e| {
+        if len > 20 {
+            BulbError::Ble(format!(
+                "GATT command write failed: {e}. This {len}-byte command needs an ATT MTU of at least {}. \
+                 The default MTU allows only 20 bytes. Try a shorter command or reconnect with a larger MTU.",
+                len + 3
+            ))
+        } else {
+            BulbError::Ble(format!("GATT command write failed: {e}"))
+        }
+    })
+}
+
 #[async_trait]
 impl BulbTransport for BtleplugTransport {
     fn info(&self) -> BulbDeviceInfo {
@@ -414,10 +430,11 @@ impl BulbTransport for BtleplugTransport {
         } else {
             WriteType::WithoutResponse
         };
-        self.peripheral
+        let result = self
+            .peripheral
             .write(&self.cmd_char, payload, write_type)
-            .await
-            .map_err(|e| BulbError::Ble(format!("GATT command write failed: {e}")))
+            .await;
+        command_write_result(payload.len(), result)
     }
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
@@ -463,7 +480,22 @@ impl BulbTransport for BtleplugTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::rank_ble_candidate;
+    use super::{command_write_result, rank_ble_candidate};
+
+    #[test]
+    fn only_failed_long_commands_get_an_mtu_hint() {
+        assert!(command_write_result(21, Ok(())).is_ok());
+        let failed = || Err(btleplug::Error::RuntimeError("write rejected".into()));
+        let short = command_write_result(20, failed()).unwrap_err().to_string();
+        assert!(short.contains("write rejected"));
+        assert!(!short.contains("MTU"));
+
+        let long = command_write_result(21, failed()).unwrap_err().to_string();
+        assert!(long.contains("write rejected"));
+        assert!(long.contains("21-byte"));
+        assert!(long.contains("MTU of at least 24"));
+        assert!(long.contains("shorter command"));
+    }
 
     #[test]
     fn ble_candidate_ranking_prioritizes_service_and_exact_matches() {
