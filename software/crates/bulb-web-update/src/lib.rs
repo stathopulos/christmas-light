@@ -134,19 +134,25 @@ impl Update {
 
     pub async fn send(&self) -> Result<(), String> {
         let signer = self.signer.as_ref().ok_or("Key locked")?;
-        if ready(
+        let check = |status| {
+            if ready(status)? != self.original {
+                return Err("Installed firmware changed. Choose the bulb again.".to_string());
+            }
+            Ok(())
+        };
+        check(
             bulb_update::read_status(&Link)
                 .await
                 .map_err(|e| e.to_string())?,
-        )? != self.original
-        {
-            return Err("Installed firmware changed. Choose the bulb again.".into());
-        }
+        )?;
         let mut complete = false;
-        let result = bulb_update::send(
+        let result = bulb_update::send_with_status(
             &Link,
             &self.image,
-            |bytes| Ok(signer.sign(bytes)),
+            |challenge, bytes| {
+                check(*challenge).map_err(Error::Command)?;
+                Ok(signer.sign(bytes))
+            },
             |sent| {
                 complete = sent == self.image.bytes().len();
                 progress(sent, self.image.bytes().len());

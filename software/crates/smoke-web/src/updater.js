@@ -19,12 +19,15 @@
   const check = ok => { if (!ok) mismatch = true; };
   let busy = false, retried = false;
   const install = fixture.writes.length - 2;
+  const changedChallenge = ["switched", "newer", "receiving"].includes(scenario);
   const channel = {
     async readValue() {
       if (!gatt.connected) throw Error();
       const kept = writes === fixture.writes.length;
       if (kept) keptReads++;
       let bytes = scenario === "older" ? fixture.newer : fixture.installed;
+      // Both the initial review and the post-unlock read must still pass.
+      if (changedChallenge && writes === 1) bytes = fixture[scenario];
       if (scenario === "stale") bytes = fixture.stale;
       if (links > 1) bytes = fixture[scenario] || fixture.trial;
       if (busy) bytes = fixture.busy;
@@ -105,7 +108,9 @@
     check(!$("password").value && !$("key").files.length && !gatt.connected && requests === 1);
     check($("status").textContent.includes("Verified") === (scenario === "success"));
     if (scenario === "success") check(links === 3 && keptReads > 0 && retried);
-    else if (scenario === "small") {
+    else if (changedChallenge) {
+      check(links === 1 && writes === 1 && /changed|already in progress/.test($("status").textContent));
+    } else if (scenario === "small") {
       check(links === 4 && writes === install && $("status").textContent.includes("packets are too small"));
     } else if (["stale", "wrong", "rollback"].includes(scenario)) {
       check(links === 2 && writes === install);
