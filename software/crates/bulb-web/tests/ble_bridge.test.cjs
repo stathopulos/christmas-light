@@ -37,7 +37,7 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   const window = {};
   const bluetooth = { async requestDevice() { choices++; return device; } };
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-    window, navigator: { bluetooth }, queueMicrotask,
+    window, navigator: { bluetooth }, queueMicrotask, setTimeout, clearTimeout,
   });
   const bridge = window.BulbBridge;
   const errors = [];
@@ -129,6 +129,7 @@ test("diagnostics is read after state and telemetry, before clock sync, on conne
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
     window,
     navigator: { bluetooth },
+    setTimeout, clearTimeout,
     queueMicrotask,
   });
   const bridge = window.BulbBridge;
@@ -215,6 +216,7 @@ test("missing or failing optional diagnostics emits no warning and disconnect du
     runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
       window,
       navigator: { bluetooth: { async requestDevice() { return device; } } },
+      setTimeout, clearTimeout,
       queueMicrotask,
     });
     const events = { connected: [], notifies: [], errors: [] };
@@ -361,6 +363,23 @@ test("copyText uses Clipboard API and falls back to textarea inside an open moda
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function fakeTimers() {
+  const pending = new Set();
+  return {
+    pending,
+    setTimeout(fn, ms) {
+      assert.equal(ms, 5000);
+      pending.add(fn);
+      return fn;
+    },
+    clearTimeout(fn) { pending.delete(fn); },
+    current() {
+      assert.equal(pending.size, 1);
+      return [...pending][0];
+    },
+  };
+}
 
 async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout }) {
   const ops = [];
@@ -575,15 +594,8 @@ test("disconnect discards pending reads, late results and old events", async () 
 });
 
 test("a stalled recovery releases the link and drops queued commands", async () => {
-  const timers = new Set();
-  const { bridge, ops, reports, state, device } = await snapshotLink(Date.now, {
-    setTimeout(fn, ms) {
-      assert.equal(ms, 5000);
-      timers.add(fn);
-      return fn;
-    },
-    clearTimeout(fn) { timers.delete(fn); },
-  });
+  const timers = fakeTimers();
+  const { bridge, ops, reports, state, device } = await snapshotLink(Date.now, timers);
   const disconnects = [];
   bridge.registerCallbacks({ onBleDisconnected: (_, resume) => disconnects.push(resume) });
   let finish;
@@ -591,10 +603,9 @@ test("a stalled recovery releases the link and drops queued commands", async () 
   state.notify(20);
   await Promise.resolve();
   bridge.writeBle("bulb", [1, 2, 99]);
-  assert.equal(timers.size, 1);
-  for (const fire of [...timers]) fire();
+  timers.current()();
   await settle();
-  assert.equal(timers.size, 0);
+  assert.equal(timers.pending.size, 0);
   assert.equal(device.gatt.connected, false);
   assert.equal(disconnects.length, 1);
   assert.deepEqual(ops, []);
@@ -656,4 +667,127 @@ test("even repeated clipped events from full reads have a bounded follow-up", as
   await settle();
   assert.deepEqual(ops, ["read", "read"]);
   assert.deepEqual(reports, [["state", 27, 0]]);
+});
+
+for (const stall of ["service", "find:frame", "sub:state", "sub:telemetry", "sub:frame",
+                     "read:state", "read:telemetry", "read:diag"]) {
+  test(`stalled setup at ${stall} releases the bulb and ignores late completion`, async () => {
+    const timers = fakeTimers();
+    const { bridge, device, reports, ops } = await snapshotLink(Date.now, timers);
+    bridge.disconnectBle(device.id);
+    await settle();
+    const errors = [];
+    const connected = [];
+    bridge.registerCallbacks({
+      onBleError: msg => errors.push(msg),
+      onBleConnected: id => connected.push(id),
+    });
+    const gatt = device.gatt;
+    const original = { ...gatt };
+    let wake, finish;
+    gatt.connect = () => new Promise(resolve => {
+      wake = () => resolve(original.connect.call(gatt));
+    });
+    const hang = () => new Promise(resolve => { finish = resolve; });
+    if (stall === "service") gatt.getPrimaryService = hang;
+    gatt.getCharacteristic = async kind => {
+      if (stall === "find:" + kind) return hang();
+      const ch = await original.getCharacteristic(kind);
+      if (stall === "sub:" + kind) ch.startNotifications = hang;
+      if (stall === "read:" + kind) ch.readValue = hang;
+      return ch;
+    };
+    const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
+    const opening = connect();
+    await settle();
+    assert.equal(timers.pending.size, 0); // waiting for the OS to connect
+    wake();
+    await settle();
+    assert.equal(typeof finish, "function");
+    assert.equal(bridge.writeBle(device.id, [1, 2, 42]), false);
+    const expire = timers.current();
+    expire();
+    assert.equal(gatt.connected, false);
+    await opening;
+    assert.equal(timers.pending.size, 0);
+    assert.deepEqual(connected, []);
+    assert.deepEqual(reports, []);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /setup timed out.*retry/i);
+
+    Object.assign(gatt, original);
+    await connect();
+    ops.length = reports.length = 0;
+    expire();
+    finish(new DataView(new ArrayBuffer(27)));
+    await settle();
+    assert.deepEqual(connected, [device.id]);
+    assert.equal(errors.length, 1);
+    assert.deepEqual(ops, []);
+    assert.deepEqual(reports, []);
+    assert.equal(gatt.connected, true);
+    assert.equal(timers.pending.size, 0);
+  });
+}
+
+for (const method of ["writeValueWithResponse", "writeValue"]) {
+  test(`stalled ${method} warns after pausing and never replays queued edits`, async () => {
+    const timers = fakeTimers();
+    const { bridge, device, cmd, state, ops, reports } = await snapshotLink(Date.now, timers);
+    const events = [];
+    bridge.registerCallbacks({
+      onBleDisconnected: (_, resume) => events.push(resume),
+      onBleError: msg => events.push(msg),
+    });
+    let fail;
+    delete cmd.writeValueWithResponse;
+    cmd[method] = () => new Promise((_, reject) => { fail = reject; });
+    device.gatt.disconnect = function () { this.connected = false; };
+    bridge.writeBle(device.id, [1, 2, 1]);
+    bridge.writeBle(device.id, [1, 2, 2]);
+    state.notify(20);
+    const expire = timers.current();
+    expire();
+    assert.equal(device.gatt.connected, false);
+    assert.equal(bridge.writeBle(device.id, [1, 2, 3]), false);
+    await settle();
+    assert.equal(timers.pending.size, 0);
+    assert.equal(events.length, 2);
+    assert.match(events[1], /write timed out.*may have applied.*reconnect/i);
+    assert.deepEqual(ops, []);
+    await events[0]();
+    ops.length = reports.length = 0;
+    device.dispatchEvent(new Event("gattserverdisconnected"));
+    expire();
+    fail(new Error("late rejection"));
+    state.notify();
+    await settle();
+    assert.deepEqual(ops, []);
+    assert.deepEqual(reports, []);
+    assert.equal(events.length, 2);
+    assert.equal(bridge.writeBle(device.id, [1, 2, 4]), true);
+    await settle();
+    assert.deepEqual(ops, ["write"]);
+    assert.equal(timers.pending.size, 0);
+  });
+}
+
+test("manual disconnect cancels a pending write without a later timeout warning", async () => {
+  const timers = fakeTimers();
+  const { bridge, device, cmd } = await snapshotLink(Date.now, timers);
+  const events = [];
+  bridge.registerCallbacks({
+    onBleDisconnected: (_, resume) => events.push(resume),
+    onBleError: msg => events.push(msg),
+  });
+  let finish;
+  cmd.writeValueWithResponse = () => new Promise(resolve => { finish = resolve; });
+  bridge.writeBle(device.id, [1, 2, 1]);
+  const expire = timers.current();
+  bridge.disconnectBle(device.id);
+  assert.equal(timers.pending.size, 0);
+  expire();
+  finish();
+  await settle();
+  assert.deepEqual(events, [undefined]);
 });

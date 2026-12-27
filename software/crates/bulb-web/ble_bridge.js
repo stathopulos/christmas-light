@@ -63,14 +63,45 @@
     bleDevices.delete(entry.id);
     entry.writeQueue.length = 0;
     entry.snapshots.clear();
-    if (entry.reading?.timer != null) {
-      clearTimeout(entry.reading.timer);
-      entry.reading.timer = null;
+    if (entry.operation) {
+      clearTimeout(entry.operation.timer);
+      entry.operation.reject(new Error("Bluetooth disconnected"));
     }
+    entry.device.removeEventListener("gattserverdisconnected", entry.onDisconnect);
     try {
       if (entry.device.gatt.connected) entry.device.gatt.disconnect();
     } catch (_) {}
     return true;
+  }
+
+  // Setup and the command queue each run one GATT operation at a time. The
+  // browser cannot cancel an individual operation, so release the whole link
+  // and unblock our caller even if the browser promise never settles.
+  async function runGatt(entry, start, writing = false) {
+    if (!isOpen(entry)) throw new Error("Bluetooth disconnected");
+    const operation = {};
+    entry.operation = operation;
+    try {
+      return await new Promise((resolve, reject) => {
+        operation.reject = reject;
+        operation.timer = setTimeout(() => {
+          if (!isOpen(entry) || entry.operation !== operation) return;
+          if (!entry.ready) {
+            closeBle(entry);
+            emitBleError("Bluetooth setup timed out. Connect again to retry.");
+            return;
+          }
+          entry.onDisconnect();
+          if (writing) {
+            emitBleError("Bluetooth write timed out. The change may have applied. Reconnect to check.");
+          }
+        }, 5000);
+        Promise.resolve(start()).then(resolve, reject);
+      });
+    } finally {
+      clearTimeout(operation.timer);
+      entry.operation = null;
+    }
   }
 
   async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid) {
@@ -114,6 +145,7 @@
       ready: false,
       activeAt: Date.now(),
       onDisconnect: null,
+      operation: null,
       snapshots: new Map(),
       reading: null,
       busy: false,
@@ -123,7 +155,14 @@
 
     try {
       const server = await device.gatt.connect();
-      entry.onDisconnect = () => {
+      if (!isOpen(entry)) {
+        // A cancelled OS connection may complete after the user has left.
+        if (!bleDevices.has(id) && device.gatt.connected) device.gatt.disconnect();
+        return;
+      }
+      entry.onDisconnect = (event) => {
+        // A previous disconnect event can arrive after a manual reconnect.
+        if (event && device.gatt.connected) return;
         if (!closeBle(entry)) return;
         if (!entry.ready) {
           emitBleError("Bluetooth disconnected");
@@ -144,15 +183,15 @@
         );
         invokeAsync(callbacks.onBleDisconnected, id, reconnect);
       };
-      device.addEventListener("gattserverdisconnected", entry.onDisconnect, { once: true });
-      const service = await server.getPrimaryService(serviceUuid);
-      entry.cmdChar = await service.getCharacteristic(cmdUuid);
-      entry.stateChar = await service.getCharacteristic(stateUuid);
-      const telemChar = await service.getCharacteristic(telemUuid);
+      device.addEventListener("gattserverdisconnected", entry.onDisconnect);
+      const service = await runGatt(entry, () => server.getPrimaryService(serviceUuid));
+      entry.cmdChar = await runGatt(entry, () => service.getCharacteristic(cmdUuid));
+      entry.stateChar = await runGatt(entry, () => service.getCharacteristic(stateUuid));
+      const telemChar = await runGatt(entry, () => service.getCharacteristic(telemUuid));
 
       let frameChar = null;
       try {
-        frameChar = await service.getCharacteristic(frameUuid);
+        frameChar = await runGatt(entry, () => service.getCharacteristic(frameUuid));
       } catch (_) {
         frameChar = null;
       }
@@ -160,7 +199,7 @@
       let diagChar = null;
       if (diagUuid) {
         try {
-          diagChar = await service.getCharacteristic(diagUuid);
+          diagChar = await runGatt(entry, () => service.getCharacteristic(diagUuid));
         } catch (_) {
           diagChar = null;
         }
@@ -172,7 +211,8 @@
       const attachNotify = async (ch, kind, required = false) => {
         if (!ch) return;
         try {
-          await ch.startNotifications();
+          await runGatt(entry, () => ch.startNotifications());
+          if (!isOpen(entry)) return;
           ch.addEventListener("characteristicvaluechanged", (ev) => {
             if (!isOpen(entry)) return;
             const val = ev.target && ev.target.value;
@@ -226,7 +266,7 @@
       let initDiag = null;
       if (diagChar && isOpen(entry)) {
         try {
-          const val = await diagChar.readValue();
+          const val = await runGatt(entry, () => diagChar.readValue());
           if (val) initDiag = dataViewToBytes(val);
         } catch (_) {}
       }
@@ -264,23 +304,15 @@
   // and coalesce any clipped ones into at most one follow-up per queue drain.
   async function readSnapshot(entry, kind, ch, followUp = true) {
     entry.snapshots.delete(kind);
-    const read = { kind, clipped: false, latest: null, timer: null };
+    const read = { kind, clipped: false, latest: null };
     entry.reading = read;
-    if (entry.ready) {
-      // A stalled recovery holds up every queued write. Web Bluetooth cannot
-      // cancel one read, so let the user reconnect with a fresh queue.
-      read.timer = setTimeout(() => {
-        if (isOpen(entry) && entry.reading === read) entry.onDisconnect();
-      }, 5000);
-    }
     try {
-      const value = await ch.readValue();
+      const value = await runGatt(entry, () => ch.readValue());
       if (read.clipped && followUp && value.byteLength > 20 && isOpen(entry)) {
         entry.snapshots.set(kind, ch);
       }
       return read.latest || value;
     } finally {
-      if (read.timer != null) clearTimeout(read.timer);
       entry.reading = null;
     }
   }
@@ -325,7 +357,7 @@
       }
       const payload = entry.writeQueue.shift();
       try {
-        await writeCharacteristic(entry.cmdChar, payload);
+        await runGatt(entry, () => writeCharacteristic(entry.cmdChar, payload), true);
       } catch (err) {
         // A disconnect was already reported.
         if (!isOpen(entry)) break;
@@ -376,7 +408,7 @@
 
   function writeBle(id, bytes) {
     const entry = bleDevices.get(id);
-    if (!entry) return false;
+    if (!entry?.ready) return false;
     entry.activeAt = Date.now();
     const payload = new Uint8Array(bytes);
     const opcode = payload.length >= 2 ? payload[1] : -1;
