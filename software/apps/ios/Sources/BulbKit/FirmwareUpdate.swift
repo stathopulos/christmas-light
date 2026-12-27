@@ -36,17 +36,38 @@ struct FirmwareAction: Decodable {
 
 final class FileCoordinatorBox: @unchecked Sendable {
     let coordinator = NSFileCoordinator()
-    func cancel() { coordinator.cancel() }
+    private let lock = NSLock()
+    private var cancelled = false
+
+    // Foundation runs the accessor outside the Swift task, including during chunked reads.
+    func checkCancellation() throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+        coordinator.cancel()
+    }
 }
 
 struct FirmwareFileHooks: Sendable {
     var startAccessing: @Sendable (URL) -> Bool = { $0.startAccessingSecurityScopedResource() }
     var stopAccessing: @Sendable (URL) -> Void = { $0.stopAccessingSecurityScopedResource() }
-    var coordinateRead: @Sendable (URL, FileCoordinatorBox, @escaping (URL) -> Void) throws -> Void = { url, box, accessor in
-        var coordinationError: NSError?
-        box.coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError, byAccessor: accessor)
-        if let coordinationError {
-            throw coordinationError
+    var coordinateRead: @Sendable (URL, FileCoordinatorBox, @escaping @Sendable (URL) throws -> Data) async throws -> Data = { url, box, accessor in
+        let intent = NSFileAccessIntent.readingIntent(with: url, options: [])
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        return try await withCheckedThrowingContinuation { continuation in
+            box.coordinator.coordinate(with: [intent], queue: queue) { error in
+                // Read inside the accessor while Foundation guarantees access.
+                continuation.resume(with: Result {
+                    if let error { throw error }
+                    try box.checkCancellation()
+                    return try accessor(intent.url)
+                })
+            }
+            // Cancellation may have raced registration of the intent.
+            if Task.isCancelled { box.cancel() }
         }
     }
 }
@@ -87,26 +108,22 @@ enum FirmwareFileAccess {
             let scoped = hooks.startAccessing(url)
             defer { if scoped { hooks.stopAccessing(url) } }
             try rejectNonRegularLocalItemIfPresent(at: url)
-            var readResult: Result<Data, Error>?
+            try Task.checkCancellation()
             do {
-                try hooks.coordinateRead(url, box) { coordinatedURL in
-                    readResult = Result {
-                        try readRegularFile(at: coordinatedURL, limit: limit)
-                    }
+                let data = try await hooks.coordinateRead(url, box) { coordinatedURL in
+                    try readRegularFile(at: coordinatedURL, limit: limit, box: box)
                 }
+                try Task.checkCancellation()
+                return data
             } catch {
                 try Task.checkCancellation()
+                if error is FirmwareFailure || error is CancellationError { throw error }
                 let nsError = error as NSError
                 if nsError.domain == NSCocoaErrorDomain, nsError.code == NSUserCancelledError {
                     throw CancellationError()
                 }
                 throw FirmwareFailure("Could not open selected file: \(error.localizedDescription)")
             }
-            try Task.checkCancellation()
-            guard let readResult else {
-                throw FirmwareFailure("Could not open selected file.")
-            }
-            return try readResult.get()
         }
         return try await withTaskCancellationHandler {
             try await worker.value
@@ -144,7 +161,7 @@ enum FirmwareFileAccess {
         }
     }
 
-    static func readRegularFile(at url: URL, limit: Int) throws -> Data {
+    private static func readRegularFile(at url: URL, limit: Int, box: FileCoordinatorBox) throws -> Data {
         guard url.isFileURL else {
             throw FirmwareFailure("Selected item is not a local file.")
         }
@@ -202,7 +219,7 @@ enum FirmwareFileAccess {
         data.reserveCapacity(min(Int(st.st_size), limit))
         var chunk = [UInt8](repeating: 0, count: min(65_536, maxRead))
         while data.count < maxRead {
-            try Task.checkCancellation()
+            try box.checkCancellation()
             let remaining = maxRead - data.count
             let toRead = min(chunk.count, remaining)
             let count = chunk.withUnsafeMutableBytes { buf -> Int in
