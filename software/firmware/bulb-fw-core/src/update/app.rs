@@ -49,6 +49,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.set_owner(None).map_err(|_| FlashError::IoError)
     }
 
+    #[cold]
     pub(crate) fn tick_update(&mut self, now_ms: u64) {
         if self.update.tick(now_ms) == UpdateAction::Restart {
             if !self.update.on_trial() {

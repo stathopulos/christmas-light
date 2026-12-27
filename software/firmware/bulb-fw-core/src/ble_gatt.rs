@@ -58,8 +58,9 @@ const NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
 #[gatt_server]
 struct BulbGattServer {
-    bulb: BulbService,
+    // Service Changed and its CCCD must stay put as the bulb service grows.
     _gatt: GenericAttributeService,
+    bulb: BulbService,
 }
 
 // The database is fixed for the lifetime of a connection. Firmware changes require a
@@ -574,15 +575,9 @@ pub async fn run_ble_peripheral<R: Radio, H: BoardHal>(
                 &mut name_store,
             )
             .build();
-        // Keep the bulb service at handle 7. The old empty GATT service took handle 6.
         gap.add_characteristic_ro(
             characteristic::APPEARANCE,
             &appearance::light_fixtures::GENERIC_LIGHT_FIXTURES,
-        )
-        .add_descriptor_ro(
-            descriptors::CHARACTERISTIC_USER_DESCRIPTION,
-            PermissionLevel::Allowed,
-            "Light fixture",
         );
         gap.build();
         ch
@@ -1429,6 +1424,12 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                                 write_ev.reject(AttErrorCode::VALUE_NOT_ALLOWED)
                             {
                                 send_reply(&replies, reply, is_command).await;
+                            }
+                        } else if is_command {
+                            // Only the lighting command characteristic supports writes without
+                            // responses. Never change a subscription or flash on a Write Command.
+                            if let Ok(reply) = write_ev.reject(AttErrorCode::WRITE_NOT_PERMITTED) {
+                                send_reply(&replies, reply, true).await;
                             }
                         } else if handle == update_handle {
                             read_cont.clear(server, device_name_char, handle);
