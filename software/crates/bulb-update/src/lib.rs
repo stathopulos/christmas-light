@@ -154,6 +154,16 @@ pub async fn send<T: UpdateTransport>(
     transport: &T,
     image: &FirmwareImage,
     sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+    progress: impl FnMut(usize),
+) -> Result<(), Error<T::Error>> {
+    send_with_status(transport, image, |_, bytes| sign(bytes), progress).await
+}
+
+/// Like [`send`], with the challenge status available for review before signing.
+pub async fn send_with_status<T: UpdateTransport>(
+    transport: &T,
+    image: &FirmwareImage,
+    sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
     mut progress: impl FnMut(usize),
 ) -> Result<(), Error<T::Error>> {
     if transport.write_limit() < BEGIN_LEN {
@@ -179,7 +189,7 @@ pub async fn send<T: UpdateTransport>(
     }
 
     let info = image.info();
-    let signature = sign(&info.signed_bytes(&status.nonce))?;
+    let signature = sign(&status, &info.signed_bytes(&status.nonce))?;
     let begin = UpdateRequest::Begin {
         image: info,
         signature: &signature,

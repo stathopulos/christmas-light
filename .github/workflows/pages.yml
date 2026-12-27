@@ -121,9 +121,9 @@ jobs:
             echo "::error::invalid embedded build ID: $BUILD_ID"
             exit 1
           fi
-          # Wait up to 30 minutes for Firmware CI to verify all platforms and append the ID to
+          # Wait up to 60 minutes for Firmware CI to verify all platforms and append the ID to
           # builds.txt. Web-only changes match an already-listed ID on the first try.
-          for _ in {1..90}; do
+          for _ in {1..180}; do
             if gh api "repos/${GITHUB_REPOSITORY}/contents/builds.txt?ref=builds" \
               -H "Accept: application/vnd.github.raw+json" 2>/dev/null | grep -q "^${BUILD_ID} "; then
               echo "Build ${BUILD_ID} is listed in builds.txt"

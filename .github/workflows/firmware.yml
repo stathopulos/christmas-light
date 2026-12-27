@@ -13,9 +13,8 @@ on:
       - 'software/Cargo.toml'
       - 'software/rust-toolchain.toml'
       - 'software/flake.*'
-      - 'software/nix/default.nix'
-      - 'software/nix/firmware.nix'
-      - 'software/nix/esp-qemu.nix'
+      - 'software/nix/**'
+      - '.github/scripts/*firmware_version.py'
       - '.github/actions/setup-nix/**'
       - '.github/workflows/firmware.yml'
   pull_request:
@@ -38,11 +37,13 @@ jobs:
   firmware:
     name: ESP32-C3 reproducibility and emulation
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       build: ${{ steps.export.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2 # Check the first parent of the proposed merge.
       - uses: ./.github/actions/setup-nix
         with:
           dependency-hash: >-
@@ -64,6 +65,43 @@ jobs:
         run: |
           nix build -L .#firmware
           nix build -L --no-link --rebuild .#firmware
+      - name: Test the firmware version policy
+        run: python3 -B -m unittest discover -s ../.github/scripts -p test_firmware_version.py
+      - name: Select the production baseline
+        id: baseline
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          ref=refs/heads/main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # A newly created main has no previous release to compare.
+            if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then exit 0; fi
+            ref=${BEFORE:?}
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Pin the same main commit GitHub used for this proposed merge, including on reruns.
+            ref=$(git rev-parse HEAD^1)
+            if [[ "$ref" != "${PR_BASE:?}" ]]; then
+              echo "::error::The proposed merge does not match the pull request base."
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
+            ref=$(git rev-parse HEAD^1)
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Check out the production baseline
+        if: steps.baseline.outputs.ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.baseline.outputs.ref }}
+          path: firmware-baseline
+          persist-credentials: false
+      - name: Require a higher version for changed production bytes
+        if: steps.baseline.outputs.ref
+        run: |
+          echo "Comparing against $(git -C ../firmware-baseline rev-parse HEAD)"
+          (cd ../firmware-baseline/software && nix build -L --no-update-lock-file .#firmware)
+          python3 ../.github/scripts/firmware_version.py ../firmware-baseline/software/result result
       - name: Audit and boot the production image and run the simulator, QEMU tests and benchmarks
         run: nix run -L .#verify-firmware -- --report-dir "$RUNNER_TEMP/verified-firmware/test-reports"
       - name: Show the benchmarks in the job summary and point out changes
