@@ -23,7 +23,7 @@ nix run .#headless -- --state-file none status
 | Web development | `nix develop .#web` |
 | Board development and serial tools | `nix develop .#firmware` |
 | Run the checks for this system | `nix flake check -L` |
-| Build a release for the ESP32-C3 | [Firmware instructions](firmware.md#production-images) (x86-64 Linux) |
+| Build a release for the ESP32-C3 | [Firmware instructions](firmware.md#production-images) |
 
 The first build downloads tools and crates. Nix reuses them on later builds.
 Use `git add` for new source files so Nix sees them. The shells also support
@@ -44,6 +44,7 @@ bulb sim-server
 The hub listens on loopback. On your laptop, use
 `ssh -L 9753:127.0.0.1:9753 user@vps` and connect to `ws://127.0.0.1:9753/ws`.
 Use `nix run .#headless -- sim-server` for a temporary instance.
+`bulb update` installs new firmware on [a bulb that you own](firmware.md#updates-over-bluetooth).
 The Nix CLI packages depend on their store closures. Use the downloadable
 archives below to run outside Nix.
 
@@ -73,23 +74,21 @@ Serve the contents of `result-web/` over HTTPS or localhost for Web Bluetooth.
 ## Web installer
 
 [apps/flasher](../apps/flasher/) is a static page that writes the production
-firmware to the controller over Web Serial. On x86-64 Linux, build it with the
-image it installs, then serve `result-flasher/` over HTTPS or localhost.
+firmware to the controller over Web Serial. Build it with the image it installs,
+then serve `result-flasher/` over HTTPS or localhost.
 
 ```sh
 nix build .#flasher --out-link result-flasher
 ```
-
-On another system, use the `flash` directory of the `bulb-web`
-[download](#download-builds).
 
 The [Pages workflow](../../.github/workflows/pages.yml) serves the controller with
 the installer under `flash/` (`nix build .#site`). Before a deploy it verifies
 the firmware and tests the finished site in Chrome for Testing. The test
 exercises [color, sequence and preset controls](controls.md), then installs the
 firmware from the page onto an ESP32-C3 in QEMU. Only successful runs on `main`
-can deploy the tested directory. Browser execution happens outside the Nix
-build sandbox.
+can deploy the tested directory. After a deploy, the workflow downloads the
+installer's firmware from the live site and compares it with the tested file.
+Browser execution happens outside the Nix build sandbox.
 
 ## Embed the web tools
 
@@ -215,6 +214,9 @@ cases with `PROPTEST_CASES=5000 cargo nextest run --workspace` here and in
 for both workspaces. Start there when adding a command, field or mode. The
 Swift copy is in
 [ProtocolPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ProtocolPropertyTests.swift).
+[ViewModelPropertyTests.swift](../apps/ios/Tests/BulbKitTests/ViewModelPropertyTests.swift)
+checks that what the iPhone app shows after a tap is what the bulb then does.
+For more cases there, use `BULB_TEST_CASES=2000 swift test --package-path apps/ios`.
 
 A failure prints the smallest input it can find and saves its seed in a
 `.regressions` file beside the test. Later runs replay it. Fix the bug or the
@@ -310,6 +312,9 @@ For iOS use an Apple silicon Mac with Xcode and rustup outside the Nix shell.
 Run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`. CI uses
 macOS 26 and Xcode 26.6. `cargo xtask ios` builds the XCFramework and
 `cargo xtask check-ios` also runs Swift tests and builds the simulator app.
+Those tests connect the app to a simulated bulb through a
+[fake Bluetooth radio](../apps/ios/Tests/BulbKitTests/FakeBluetooth.swift), so they
+need neither an iPhone nor a bulb.
 
 ### Download builds
 
@@ -318,7 +323,8 @@ Open the successful [CI](https://github.com/stathopulos/christmas-light/actions/
 or [Firmware](https://github.com/stathopulos/christmas-light/actions/workflows/firmware.yml)
 run for the commit you want. Sign in to GitHub and scroll to **Artifacts**.
 Workflows run for relevant changes and can also be started manually.
-Downloads expire after 14 days.
+Downloads expire after 14 days. To identify firmware later, use its
+[build ID](firmware.md#find-the-commit-behind-a-build).
 
 | Artifact | Contents |
 | --- | --- |
@@ -327,7 +333,7 @@ Downloads expire after 14 days.
 | `coverage.lcov` | Rust workspace coverage from the Linux test run |
 | `firmware-coverage.lcov` | Firmware job. Coverage of the firmware logic, board simulator and test tool |
 | `bulb-web` | GitHub Pages job. Web controller, with the installer and its firmware in `flash`. Serve over HTTPS or localhost |
-| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, partition table, build info, checksums and test reports |
+| `bulb-fw-esp32c3` | Firmware job. Production ELF, app and merged images, bootloader, partition table, build info, checksums and test reports |
 | `ChristmasBulb-unsigned.ipa` | Release build for physical iPhones running iOS 17 or later, requires signing |
 | `bulb-apple.tar.gz` | BulbFFI XCFramework and unsigned debug app for the Apple silicon iOS Simulator |
 

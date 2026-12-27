@@ -9,7 +9,7 @@ use bulb_fw_core::adc::LOW_BATT_HYSTERESIS_MV;
 use bulb_fw_core::{
     compute_next_wake_ms, decode_and_verify_spi_waveform, encode_frame_spi, BatteryMonitor,
     BoardHal, FixedResponse, LineBuffer, PersistedConfig, ResetReason, SleepMode, StorageManager,
-    WakeEvent, ADC_SAMPLE_INTERVAL_MS, BLE_WAKE_WINDOW_MS, SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
+    ADC_SAMPLE_INTERVAL_MS, BLE_WAKE_WINDOW_MS, SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
     SK6812_SPI_HZ,
 };
 use bulb_fw_sim::{FlashFault, VirtualBoard, VirtualNorFlash};
@@ -146,10 +146,11 @@ proptest! {
         let mut clock_ms = u64::from(minute) * 60_000 + secs * 1000;
         if depleted {
             board.app.hal_mut().set_battery_ocv_mv(3_000);
-        } else {
-            send(&mut board, &[Command::SleepNow { fade_out_secs: 0 }]);
         }
         for _ in 0..4 {
+            if !depleted {
+                board.console_cmd(&format!("hw sleep deep {interval}"));
+            }
             let before = board.now_ms();
             let asleep_ms = until_deep_sleep(&mut board);
             prop_assert_eq!(asleep_ms, if depleted { 30 * 60_000 } else { u64::from(interval) * 1000 });
@@ -259,7 +260,6 @@ fn a_wake_from_low_battery_sleep_checks_for_recovery() {
 #[test]
 fn a_connected_app_cannot_keep_a_depleted_bulb_awake() {
     let mut board = VirtualBoard::new();
-    board.app.hal_mut().next_light_sleep_wake = WakeEvent::Timer;
     send(
         &mut board,
         &[
@@ -277,8 +277,8 @@ fn a_connected_app_cannot_keep_a_depleted_bulb_awake() {
     }
     assert!(!board.app.hal().sleep_log.is_empty(), "never entered sleep");
     // The app connects in the Bluetooth window after the first wake.
-    board.advance(1_000, 100);
-    board.app.set_ble_connection_state(true, false);
+    board.advance(31_000, 100);
+    assert!(board.connect_ble());
     board.advance(2 * BLE_WAKE_WINDOW_MS, 100);
     assert_eq!(board.app.hal().sleep_log.len(), 1, "dropped the app");
 
@@ -297,7 +297,6 @@ fn a_connected_app_cannot_keep_a_depleted_bulb_awake() {
 #[test]
 fn a_sleeping_bulb_is_discoverable_briefly_and_regularly() {
     let mut board = VirtualBoard::new();
-    board.app.hal_mut().next_light_sleep_wake = WakeEvent::BleOrConsole;
     let sleep = SleepConfig {
         ble_wake_interval_secs: 60,
         ..plain_sleep()
@@ -313,7 +312,7 @@ fn a_sleeping_bulb_is_discoverable_briefly_and_regularly() {
     let mut on_air_ms = 0;
     for _ in 0..13_000 {
         board.advance(100, 20);
-        on_air_ms += 100 * u64::from(board.app.should_ble_advertise(board.now_ms()));
+        on_air_ms += 100 * u64::from(board.app.should_ble_advertise());
     }
     // 1,300 s hold 20 intervals of 60 s plus a 5 s window each.
     let windows = on_air_ms / BLE_WAKE_WINDOW_MS;
@@ -349,7 +348,7 @@ fn dragging_a_slider_saves_once() {
 fn a_failing_save_is_not_retried_at_every_frame() {
     for asleep in [false, true] {
         let mut board = VirtualBoard::new();
-        board.app.hal_mut().next_light_sleep_wake = WakeEvent::BleOrConsole;
+        board.app.hal_mut().stuck_wake_lock = true;
         board.advance(SAVE_DEBOUNCE_MS + 100, 20);
         send(&mut board, &[Command::SetBrightness { brightness: 90 }]);
         if asleep {
@@ -382,12 +381,12 @@ fn a_failing_save_is_not_retried_at_every_frame() {
 #[test]
 fn deep_sleep_gets_one_final_save_retry_and_erase_clears_backoff() {
     let mut board = VirtualBoard::new();
-    let deep_sleep = SleepConfig {
-        wake_on_button: false,
-        ble_wake_interval_secs: 60,
-        ..plain_sleep()
-    };
-    send(&mut board, &[Command::SetSleepConfig { sleep: deep_sleep }]);
+    send(
+        &mut board,
+        &[Command::SetSleepConfig {
+            sleep: plain_sleep(),
+        }],
+    );
     board.advance(SAVE_DEBOUNCE_MS + 100, 20);
 
     // Trigger one failed debounced save, then let flash recover and enter deep sleep within 2 s.
@@ -404,14 +403,19 @@ fn deep_sleep_gets_one_final_save_retry_and_erase_clears_backoff() {
     assert!(board.app.storage_stats().dirty);
 
     board.app.hal_mut().flash().clear_fault();
-    send(&mut board, &[Command::SleepNow { fade_out_secs: 0 }]);
+    board.console_cmd("hw sleep deep 60");
     until_deep_sleep(&mut board);
     let board = board.reboot(ResetReason::DeepSleepWakeTimer);
     assert_eq!(board.app.state().brightness, 135);
 
     // If flash stays broken, deep sleep spends at most one last-chance retry rather than looping.
     let mut board = VirtualBoard::new();
-    send(&mut board, &[Command::SetSleepConfig { sleep: deep_sleep }]);
+    send(
+        &mut board,
+        &[Command::SetSleepConfig {
+            sleep: plain_sleep(),
+        }],
+    );
     board.advance(SAVE_DEBOUNCE_MS + 100, 20);
     send(&mut board, &[Command::SetBrightness { brightness: 125 }]);
     let bad_cell = FlashFault::BitFlipAfterWrite {
@@ -421,7 +425,7 @@ fn deep_sleep_gets_one_final_save_retry_and_erase_clears_backoff() {
     board.app.hal_mut().flash().inject_fault(bad_cell);
     board.advance(SAVE_DEBOUNCE_MS + 20, 20);
     let writes_after_first_fail = board.app.hal().flash_ref().write_ops();
-    send(&mut board, &[Command::SleepNow { fade_out_secs: 0 }]);
+    board.console_cmd("hw sleep deep 60");
     for _ in 0..25 {
         board.app.hal_mut().flash().inject_fault(bad_cell);
         board.advance(20, 20);
@@ -431,7 +435,7 @@ fn deep_sleep_gets_one_final_save_retry_and_erase_clears_backoff() {
         writes_after_first_fail + 1
     );
 
-    // An erase clears any prior failure backoff so a new edit saves before light sleep within 2 s.
+    // An erase clears any prior failure backoff so a new edit saves before deep sleep within 2 s.
     let mut board = VirtualBoard::new();
     send(&mut board, &[Command::SetBrightness { brightness: 77 }]);
     board
@@ -453,16 +457,10 @@ fn deep_sleep_gets_one_final_save_retry_and_erase_clears_backoff() {
                 sleep: plain_sleep(),
             },
             Command::SetBrightness { brightness: 145 },
-            Command::SleepNow { fade_out_secs: 0 },
         ],
     );
-    for _ in 0..50 {
-        if !board.app.hal().sleep_log.is_empty() {
-            break;
-        }
-        board.advance(20, 20);
-    }
-    assert!(!board.app.hal().sleep_log.is_empty(), "never entered sleep");
+    board.console_cmd("hw sleep deep 60");
+    until_deep_sleep(&mut board);
     let board = board.reboot(ResetReason::PowerOn);
     assert_eq!(board.app.state().brightness, 145);
 }
@@ -670,16 +668,7 @@ fn a_long_sleep_after_a_charge_does_not_change_the_level() {
     board.app.hal_mut().usb_vbus_present = false;
     board.advance(60_000, 100);
     let before = board.app.telemetry();
-    let sleep = SleepConfig {
-        wake_on_button: false,
-        ble_wake_interval_secs: 4 * 3_600,
-        ..plain_sleep()
-    };
-    let commands = [
-        Command::SetSleepConfig { sleep },
-        Command::SleepNow { fade_out_secs: 0 },
-    ];
-    send(&mut board, &commands);
+    assert!(board.console_cmd("hw sleep deep 14400").0);
     until_deep_sleep(&mut board);
     let mut board = board.reboot(ResetReason::DeepSleepWakeTimer);
     board.advance(3_000, 100);
@@ -789,11 +778,11 @@ fn console_overrides_end_when_asked_to() {
         "there is no LED 9"
     );
     assert!(board.console_cmd("hw boost auto").0);
-    assert!(board.console_cmd("hw sleep light 7").0);
+    assert!(board.console_cmd("hw sleep deep 7").0);
     board.advance(200, 4);
     assert!(matches!(
         board.app.hal().sleep_log[0].mode,
-        SleepMode::Light {
+        SleepMode::Deep {
             wake_after_ms: Some(7_000),
             ..
         }

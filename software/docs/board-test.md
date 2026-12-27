@@ -48,7 +48,8 @@ Run the `nix` commands from the `software/` directory. Do the steps in order. Th
 1. From the `software/` directory, use a [verified production bundle](firmware.md#production-images). Replace `result` with the extracted directory if using a CI download.
    ```bash
    nix develop .#firmware
-   espflash flash --chip esp32c3 --flash-size 4mb --partition-table result/partitions.csv result/firmware.elf
+   espflash flash --chip esp32c3 --flash-size 4mb --bootloader result/bootloader.bin \
+     --partition-table result/partitions.csv --erase-parts otadata result/firmware.elf
    ```
 2. Open the serial port (`/dev/cu.usbmodem*`) or run `espflash monitor`. Send:
    ```text
@@ -56,8 +57,13 @@ Run the `nix` commands from the `software/` directory. Do the steps in order. Th
    hw flash verify
    ```
 3. Check that:
-   - `hw info` reports the expected firmware version, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
+   - `hw info` reports the `build_id` that `sha256sum result/firmware.elf` prints, `hw_rev=1` and `chip=ESP32-C3-MINI-1-N4`.
    - `hw flash verify` prints `OK flash_verify seq=...`.
+4. Check that a [restart keeps the clock](firmware.md#clock-and-daily-schedule). The emulator has no RTC timer. `clock_ms` in `diag state` is the time in milliseconds since midnight.
+   - It is `null` after connecting power. Send `clock 12:00` when a watch shows a full minute, then `reboot` ten times. It should be less than a second off the watch.
+   - Send `off`, `sleep schedule 17:00 23:00` and `clock 16:59`. Wait 59 seconds and send `reboot`. Afterwards `status` should say `[ON]`.
+   - Flash the firmware again. The time should still be right.
+   - Press `SW2`. The time should be `null`.
 
 Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guided USB checks with the battery or bench supply and LED board connected. Test `USB-02` expects a `2.40–4.35 V` battery voltage on `+BATT` (`IO4` reads half the battery voltage through `R16`/`R15`, or `1.20–2.18 V`), and `USB-04` checks the 9 LEDs.
 
@@ -113,11 +119,11 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
    - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps.
    - After a full charge, check that the level is 100% and that the cell measures about `4.1 V`. `VSET` is open, so `4.2 V` is not expected.
-5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks:
+5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks. They stop if the board runs a different build than `result`. Keep other bulbs off, because the BLE checks use the one with the strongest signal:
    ```bash
-   nix run .#fw-test -- flash-and-test --skip-flash --interactive --ble
+   nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble
    ```
-   For USB only, run `nix run .#fw-test -- usb --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
+   For USB only, run `nix run .#fw-test -- usb --firmware result --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
 
 ## Step 6: BLE Tests and 3.3 V Supply Droop Check
 
@@ -128,26 +134,85 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --json-report test-reports/ble-revA.json \
      --md-report test-reports/ble-revA.md
    ```
+   Keep other bulbs off here too. Bluetooth does not report the build ID, so BLE reports have none. The USB report from Step 5 does.
 3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000, or about 20000 if a setting was just saved, and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
 4. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
 
-## Step 7: Sleep Current and Button Checks
+## Step 7: Sleep and Button
 
-1. Disconnect USB-C and measure battery current in series with `J1` (`+BATT`):
-   - **Solid warm white (default)**: ~150–450 mA (depends on brightness)
-   - **BLE idle (LEDs off, `BOOST_EN = LOW`)**: ~25–45 mA
-   - **Normal sleep (`wake_on_button = true`)**: currently active-idle standby (5 V boost rail off, BLE advertising paused outside wake windows) because `UsbSerialJtag` and `BleConnector` hold wake locks in `esp-hal 1.3.0` / `esp-radio 1.0.0-rc.0`. Do not expect sub-milliamp light sleep until wake-lock release is validated on Rev A hardware.
-   - **Deep sleep (`wake_on_button = false` or low battery)**: target `< 80 µA`
-2. Check `SW1` button actions:
-   - Short press: toggle power, or wake from light sleep.
-   - 1.5 s hold: next preset.
-   - 3 s hold: flash Identify.
-   - 8 s hold: factory reset.
+A sleeping bulb switches its radio and USB port off and on about 2,500 times a day. The emulator has neither, so repeat 1 to 3 after every change to sleep, the radio or their crates. `reset=` in `hw info` must stay the same throughout.
+
+1. **Over USB:** send `hw sleep light 10800`, which sleeps as if no computer were attached. The port comes back for 5 s in every 35 s. After three hours it stays, and `hw sleep status` should show about 300 `light_sleeps` and an `asleep_s` of about 9,000. `heap_used` in `hw perf` should be what it was before.
+   To exercise more radio restarts in one hour, note the current `ble_wake_s` from `hw sleep`. In a terminal run `bulb --transport ble sleep blewake 1`. This command belongs to the Bluetooth CLI. On the USB console confirm `ble_wake_s=1`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore the original interval through the CLI (normally `bulb --transport ble sleep blewake 30`) and verify it over USB.
+
+2. **On battery:** disconnect USB-C and all apps, and measure the current in series with `J1` (`+BATT`).
+
+   | State | Expected |
+   | --- | --- |
+   | Solid warm white (default) | 150 to 450 mA, depends on brightness |
+   | Switched off, for the first 5 minutes | 25 to 45 mA |
+   | Then, and asleep | below 1 mA, and 25 to 45 mA for 5 s in every 35 s |
+   | Low battery (lower the supply to 3.10 V) | below 80 µA within 2 minutes |
+
+3. **While it draws less than 1 mA**, both switched off and asleep:
+   - `nix run .#cli -- --transport ble status` finds it within 40 s, and the LEDs stay dark.
+   - A short press of `SW1` lights it.
+   - After plugging in a computer, the port appears within 35 s.
+4. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
+5. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
+
+## Step 8: Crash Records
+
+The emulator checks [crash records](firmware.md#7-crash-records), but it does not have the LED power, USB or the stack overflow detection of the real chip. The production firmware has no command that crashes it, so use a scratch build that panics on a button press, for example.
+
+1. Light the LEDs, cause a panic and watch them. They should go dark, and the bulb should be back within a second or two with the same settings.
+2. Measure `J3` (`+5V`) during the restart. See [note 4](#rev-a-notes-for-rev-b).
+3. Check that the serial monitor shows the record after the restart, and that `nix run .#fw-test -- crash <dir>` names the function.
+4. Repeat with an endless loop and with a function that calls itself until the stack is full. The record should say `hang` after 10 seconds, and `exception` with `stack` in the message.
+5. Crash it three times in a row. The third restart should wait 10 seconds with `J3` below 0.2 V, and pressing and releasing `SW1` should end the wait without switching the light off.
+6. Press `SW2`, then remove all power. `hw crash` should still have the record. Then send `hw crash clear`.
+
+## Step 9: Updates over Bluetooth
+
+On one Rev A board, 3, 4, 6 and 7 worked, 4 also on battery, and so did 1 with `espflash`. Nobody has
+removed its power, used the web installer, watched the LEDs closely or tried 2, 8, 9 and 10. **Don't claim
+a bulb that is closed up before that has worked too**, because a mistake may only be fixable over USB.
+Use a board on the bench with its USB port in reach, and a throwaway key: add `--key test.key` to
+`claim`, `status` and `update` below.
+
+The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
+[Step 2](#step-2-flash-firmware-and-check-serial-console-no-battery-no-led-board).
+
+1. **Move from the old flash layout.** On a board that still has firmware from before updates, set a
+   name and a color, wait 5 seconds, then install the new firmware as in Step 2, and once more with
+   the web installer. Check that the name and color are still there and that the bulb starts by
+   itself after losing power.
+2. **Without an owner.** `bulb --transport ble update result` must fail with "nobody owns this bulb".
+   If it says that the firmware is too old, turn the computer's Bluetooth off and on. It may remember
+   the characteristics from before.
+3. **Claim.** `bulb owner claim`, then `bulb owner status`. Remove power, and check the status again.
+4. **Update.** With a pattern running, run `bulb --transport ble update result`. Note how long it
+   takes, and watch the LEDs for more than an occasional short stop. `update` on the console shows
+   the running slot. Do it twice, so that both slots have been used. Settings and owner must survive.
+5. **On battery.** Repeat it on battery at about 50%, and with a weak signal from another room.
+6. **Broken firmware.** Build firmware with `panic!()` as the first line of `main`, then one with
+   `loop {}` there instead, and one with `loop {}` right after `start_watchdog`. Send each with
+   `bulb update`. The previous firmware must come back by itself within about 20 seconds, and
+   `update` must show `last=RolledBack`. QEMU can't show the first `loop {}`, because only the chip
+   has the watchdog that the bootloader starts.
+7. **Not confirmed.** Stop `bulb update` with Ctrl-C when it says that the bulb restarts. After 5
+   minutes the bulb must restart into the previous firmware.
+8. **Power cuts.** Remove power at a few moments during the transfer, right after it, and in the first
+   10 seconds of the new firmware. The bulb must always start.
+9. **USB after Bluetooth.** After an update that left the bulb in slot 1, install over USB with the
+   web installer. `update` on the console must show `slot=0`.
+10. **Pass it on.** `bulb owner release`. The next update must be refused.
 
 ## Rev A Notes for Rev B
 
 These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
 
-1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. When `wake_on_button = true`, the firmware requests Light Sleep (currently running active-idle standby with paused BLE advertising while `UsbSerialJtag` and `BleConnector` hold wake locks). For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
+1. **`SW1` is on `IO9` (not an RTC pin)**: Only `GPIO0..=GPIO5` can wake the ESP32-C3 from Deep Sleep. The firmware uses [Light Sleep](firmware.md#6-sleep-policy-and-sw1-io9) instead, which draws more and has to stop the radio and the USB console first. For Rev B, move `SW1` to an RTC pin (`GPIO3` or `GPIO5`) with a 100 kΩ external pull-up.
 2. **`BQ25302 STAT` and `VBUS` are not connected to GPIOs**: `STAT` drives `D3` only. The firmware [infers charging](firmware.md#battery-level) from USB host presence and how the battery voltage responds to the load. For Rev B, wire `STAT` (with a pull-up to `+3V3`) and a divided `VBUS` signal to spare pins (`IO0`/`IO1`).
 3. **`U4` (`ME6210A33M3G`) load headroom during BLE TX**: Check `TP3` droop in Step 6. If it drops near `3.0 V` at low battery (`3.3–3.5 V`), add a 47 µF bulk capacitor on `+3V3` (Rev A rework) or pick a higher-current LDO (such as `TLV75533P`, `XC6220`, or `TPS7A02` with bulk capacitance) for Rev B.
+4. **`IO6` (`BOOST_EN`) has a pull-up after every reset**: It is also the JTAG pin `MTCK`, which the ESP32-C3 pulls up with about 45 kΩ until the firmware sets the pin. Against `R14` (100 kΩ to GND) that is about 2.3 V, and `U5` (`TPS61023`) turns on at 1.2 V or less. So the 5 V rail is probably on for the first moments of every start. The LEDs should stay dark, because they power up dark. For Rev B, use 3.3 kΩ for `R14`, which gives about 0.23 V, or a pin without a pull-up at reset. The converter is only sure to be off at 0.35 V or less, so 10 kΩ (0.6 V) is not enough.

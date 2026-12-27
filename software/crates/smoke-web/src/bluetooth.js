@@ -238,6 +238,24 @@
       await showsBulb("Fire");
     },
 
+    async "explain a paused schedule and set the time without changing it"() {
+      await changeBulb("sleep schedule 17:00 22:00");
+      click("btn-timer");
+      const warning = element("schedule-paused");
+      check(warning.hidden, "A running schedule should not need the clock");
+      await fetch("/lose-clock", { method: "POST" });
+      await report();
+      await until(() => !warning.hidden, "Explain why the schedule is paused");
+      const schedule = (await bulb()).state.sleep.schedule;
+      click("sync-clock");
+      await until(async () => warning.hidden && (await bulb()).telemetry.clock_synced,
+        "Hide the warning after the clock is set");
+      check(JSON.stringify((await bulb()).state.sleep.schedule) === JSON.stringify(schedule),
+        "Setting the time changed the schedule");
+      element("timer").close();
+      await changeBulb("sleep schedule off");
+    },
+
     async "change the light"() {
       click("btn-power");
       await until(async () => !(await bulb()).state.power, "The bulb should turn off");
@@ -344,9 +362,20 @@
       click("swatch-3");
       click("btn-power");
       drop();
-      await said("Bluetooth disconnected");
+      await said("Bluetooth paused. Reconnect from the bulb list.");
       check(app().via === "Simulator", "The app should let go of the bulb");
-      await connected("Indigo");
+      check(!link, "The app reconnected without a request");
+      click("btn-device");
+      const reconnect = document.querySelector("[data-reconnect]");
+      check(reconnect?.textContent.includes("Mantel"), "The last bulb should be available to reconnect");
+      before.set("choose", () => { throw new Error("Reconnect should skip the chooser"); });
+      reconnect.click();
+      await showsBulb("Indigo");
+      await said("Connected to Mantel");
+      before.delete("choose");
+      click("btn-device");
+      check(!document.querySelector("[data-reconnect]"), "The stale reconnect action should be gone");
+      element("devices").close();
       await until(() => writes === sent + 1, "Only the clock should be sent");
     },
 

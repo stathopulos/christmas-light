@@ -1,7 +1,9 @@
 //! `bulb` — CLI, line-oriented REPL, ANSI terminal visualizer, and local Virtual Bulb Hub
 //! for the Rechargeable RGB Christmas Bulb.
 
+mod owner;
 mod sim_server;
+mod update;
 mod watch;
 
 use std::io::{self, IsTerminal, Write};
@@ -20,6 +22,16 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use crate::watch::WatchOptions;
+
+/// Longer than the 35 seconds between the times a bulb that is off or asleep can be found.
+#[cfg(feature = "ble")]
+const BLE_CONNECT_SECS: u64 = 40;
+/// An awake bulb is found sooner than this.
+#[cfg(feature = "ble")]
+const BLE_HINT_AFTER: Duration = Duration::from_secs(4);
+#[cfg(feature = "ble")]
+const BLE_HINT: &str = "A bulb that is off or asleep can take 35 seconds to show up. \
+                        Press its button to skip the wait.";
 
 /// Selectable transport backend for the `bulb` CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -53,7 +65,8 @@ struct Cli {
     #[arg(long, global = true, default_value = "ws://127.0.0.1:9753/ws")]
     ws_url: String,
 
-    /// Seconds per BLE scan and connection setup (default 5, or 4 for devices).
+    /// Seconds per BLE scan and connection setup (default 40, or 4 for devices). Ends as soon as the
+    /// bulb is found, but one that is off or asleep only shows up for 5 seconds in every 35.
     #[cfg(feature = "ble")]
     #[arg(long, global = true)]
     ble_timeout: Option<u64>,
@@ -110,6 +123,27 @@ enum Commands {
         /// TCP port to listen on.
         #[arg(long, default_value_t = 9753)]
         port: u16,
+    },
+
+    /// Decide who can update a bulb over Bluetooth. Needs the bulb on a USB cable.
+    Owner {
+        #[command(subcommand)]
+        command: owner::OwnerCommand,
+        /// Serial port of the bulb, if more than one board is connected.
+        #[arg(long, global = true)]
+        port: Option<String>,
+    },
+
+    /// Install firmware on a bulb that you own, with `--transport ble` or over USB.
+    Update {
+        #[command(flatten)]
+        args: update::UpdateArgs,
+        /// Send the update over USB, to try it without Bluetooth.
+        #[arg(long)]
+        usb: bool,
+        /// Serial port of the bulb. Implies `--usb`.
+        #[arg(long)]
+        port: Option<String>,
     },
 
     // --- Convenient top-level text command aliases ---
@@ -222,19 +256,26 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             #[cfg(feature = "ble")]
             timeout,
         } => {
+            #[cfg(feature = "ble")]
+            let ble_seconds = timeout.or(cli.ble_timeout).unwrap_or(4);
             let devices = match cli.transport {
                 TransportArg::Sim => {
                     let path = resolve_state_file(cli.state_file.as_deref());
                     list_sim_devices(path.as_deref())?
                 }
                 #[cfg(feature = "ble")]
-                TransportArg::Ble => {
-                    let seconds = timeout.or(cli.ble_timeout).unwrap_or(4);
-                    scan_ble(Duration::from_secs(seconds)).await?
-                }
+                TransportArg::Ble => scan_ble(Duration::from_secs(ble_seconds)).await?,
                 TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
             };
             print_devices(&devices, cli.json)?;
+            #[cfg(feature = "ble")]
+            if matches!(cli.transport, TransportArg::Ble) && devices.is_empty() && !cli.json {
+                if ble_seconds < BLE_CONNECT_SECS {
+                    println!("{BLE_HINT} To wait that long, add --timeout {BLE_CONNECT_SECS}.");
+                } else {
+                    println!("{BLE_HINT}");
+                }
+            }
             return Ok(());
         }
         Commands::Repl => {
@@ -270,6 +311,27 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             let _ = controller.disconnect().await;
             return res;
         }
+        Commands::Owner { command, port } => {
+            print_done(&owner::run(command, port.as_deref())?, cli.json);
+            return Ok(());
+        }
+        Commands::Update { args, usb, port } => {
+            let target = match cli.transport {
+                _ if *usb || port.is_some() => update::Target::Usb(port.clone()),
+                #[cfg(feature = "ble")]
+                TransportArg::Ble => update::Target::Bluetooth {
+                    device: cli.device.clone(),
+                    timeout: Duration::from_secs(cli.ble_timeout.unwrap_or(5)),
+                },
+                _ => {
+                    return Err(BulbError::Command(
+                        "only a real bulb takes updates. Add --transport ble or --usb".into(),
+                    ))
+                }
+            };
+            print_done(&update::run(args, target).await?, cli.json);
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -292,6 +354,14 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
     Ok(())
 }
 
+fn print_done(message: &str, json_mode: bool) {
+    if json_mode {
+        println!("{}", json!({ "ok": true, "message": message }));
+    } else {
+        println!("{message}");
+    }
+}
+
 async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbController, BulbError> {
     let transport: Box<dyn BulbTransport> = match cli.transport {
         TransportArg::Sim => {
@@ -300,8 +370,15 @@ async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbControlle
         }
         #[cfg(feature = "ble")]
         TransportArg::Ble => {
-            let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(5));
-            let t = connect_ble(cli.device.as_deref(), timeout).await?;
+            let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(BLE_CONNECT_SECS));
+            let mut connecting = std::pin::pin!(connect_ble(cli.device.as_deref(), timeout));
+            let t = tokio::select! {
+                res = &mut connecting => res?,
+                () = tokio::time::sleep(BLE_HINT_AFTER), if !cli.json => {
+                    eprintln!("Still looking. {BLE_HINT}");
+                    connecting.await?
+                }
+            };
             Box::new(t)
         }
         TransportArg::Ws => {
@@ -375,6 +452,8 @@ fn command_to_text_line(cmd: &Commands) -> Option<String> {
         Commands::Devices { .. }
         | Commands::Repl
         | Commands::Watch { .. }
+        | Commands::Owner { .. }
+        | Commands::Update { .. }
         | Commands::SimServer { .. } => return None,
     })
 }

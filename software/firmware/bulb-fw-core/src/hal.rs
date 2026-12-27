@@ -3,8 +3,10 @@
 //! Implemented by both the real ESP32-C3-MINI-1-N4 driver layer (`bulb-fw-esp32c3`)
 //! and the simulated Rev A board (`bulb-fw-sim`).
 
+use crate::crash::CrashRecord;
 use crate::gauge::{GaugeCheckpoint, GAUGE_CHECKPOINT_BYTES};
 use crate::storage::crc32;
+use crate::update::UpdateHal;
 
 /// Hardware revision identifier reported in `DeviceTelemetry::hw_rev`.
 pub const HW_REV_A: u8 = 1;
@@ -33,6 +35,8 @@ pub enum ResetReason {
     DeepSleepWakeGpio = 3,
     Watchdog = 4,
     Brownout = 5,
+    /// The firmware restarted itself after a panic or a processor exception.
+    Crash = 6,
     Unknown = 255,
 }
 
@@ -45,6 +49,7 @@ impl ResetReason {
             Self::DeepSleepWakeGpio => "deep_sleep_gpio",
             Self::Watchdog => "watchdog",
             Self::Brownout => "brownout",
+            Self::Crash => "crash",
             Self::Unknown => "unknown",
         }
     }
@@ -53,15 +58,12 @@ impl ResetReason {
 /// Hardware sleep mode selected by the power manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepMode {
-    /// ESP32-C3 light sleep: digital GPIO9 (`SW1`) wake + RTC timer wake.
-    /// Required on Rev A whenever `wake_on_button` is enabled because GPIO9 is not an RTC pad.
-    /// Note: falls back to active-idle standby while USB Serial/JTAG or BLE holds a wake lock.
-    Light {
-        wake_on_button: bool,
-        wake_after_ms: Option<u64>,
-    },
+    /// ESP32-C3 light sleep: digital GPIO9 (`SW1`) wake + RTC timer wake. GPIO9 is not an RTC pad, so
+    /// on Rev A only light sleep notices the button.
+    /// The board refuses it while the radio or the USB console runs. See [`crate::standby`].
+    Light { wake_after_ms: Option<u64> },
     /// ESP32-C3 deep sleep: RTC timer wake only (~45-50 uA). Resets chip on wake.
-    /// Used for low-battery cutoff or when `wake_on_button == false`.
+    /// Used for low-battery cutoff.
     Deep {
         wake_after_ms: Option<u64>,
         low_battery_cutoff: bool,
@@ -73,6 +75,8 @@ pub enum SleepMode {
 pub enum WakeEvent {
     Button,
     Timer,
+    /// Light sleep was refused because a running driver, such as BLE or the USB console, holds a
+    /// wake lock.
     BleOrConsole,
     DeepSleepEntered,
 }
@@ -270,6 +274,11 @@ pub trait BoardHal {
     /// Reset/boot reason recorded at startup.
     fn reset_reason(&self) -> ResetReason;
 
+    /// SHA-256 of the running firmware's ELF file, on boards that have one.
+    fn build_id(&self) -> Option<&[u8; 32]> {
+        None
+    }
+
     /// Measure heap and stack use, on boards that can.
     fn memory_stats(&self) -> Option<MemoryStats> {
         None
@@ -277,6 +286,15 @@ pub trait BoardHal {
 
     /// Feed hardware watchdog timer.
     fn feed_watchdog(&mut self) {}
+
+    /// The clock from before the last reset and the milliseconds since it was saved, or `None` if
+    /// the time is unknown. See [`crate::clock`].
+    fn load_clock(&self) -> Option<(crate::clock::KeptClock, u64)> {
+        None
+    }
+
+    /// Save the clock for after a reset, or forget the saved one with `None`.
+    fn save_clock(&mut self, _clock: Option<crate::clock::KeptClock>) {}
 
     /// Request hardware light or deep sleep.
     fn enter_sleep(&mut self, mode: SleepMode) -> WakeEvent {
@@ -294,8 +312,21 @@ pub trait BoardHal {
     /// Save (or clear with `None`) RTC-retained deep-sleep metadata.
     fn save_sleep_retention(&mut self, _data: Option<SleepRetention>) {}
 
+    /// The last crash since power-on, from memory that survives a reset.
+    fn crash_record(&self) -> Option<CrashRecord> {
+        None
+    }
+
+    /// Forget the record that [`Self::crash_record`] returns.
+    fn clear_crash_record(&mut self) {}
+
     /// Request immediate software chip reset (used by tests / factory reset).
     fn request_reboot(&mut self) {}
+
+    /// Firmware update support, on boards that have two app slots.
+    fn update_hal(&mut self) -> Option<&mut dyn UpdateHal> {
+        None
+    }
 }
 
 #[cfg(test)]

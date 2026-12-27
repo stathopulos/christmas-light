@@ -1,6 +1,6 @@
 //! Browser bindings and input handling for the light controller.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
     index_to_designator, BuiltinPattern, BulbName, Command, CustomPattern, Hsv, LightMode,
@@ -41,9 +41,10 @@ pub struct AppController {
     last_frame: Option<[[Rgbw; LED_COUNT]; 2]>,
     last_frame_ms: f64,
     last_sync_ms: f64,
-    last_status: Option<(u8, bool, bool, u32, bool)>,
+    last_status: Option<(u8, bool, bool, u32, bool, bool)>,
     toast_until_ms: f64,
     last_device_list: String,
+    paused_ble: BTreeMap<String, (String, Function)>,
     last_device: String,
     slider_touch: Option<SliderTouch>,
     // Preserve the knob positions through RGB quantization, even at zero value.
@@ -81,6 +82,7 @@ impl AppController {
             last_status: None,
             toast_until_ms: 0.0,
             last_device_list: String::new(),
+            paused_ble: BTreeMap::new(),
             last_device: String::new(),
             slider_touch: None,
             hsv_edit: None,
@@ -187,6 +189,14 @@ impl AppController {
         el.set_class_name("show");
     }
 
+    fn sync_clock(&mut self) {
+        let (local_minute_of_day, unix_secs) = browser_clock();
+        self.send_command(Command::SyncClock {
+            local_minute_of_day,
+            unix_secs,
+        });
+    }
+
     fn send_command(&mut self, cmd: Command) {
         let now = now_ms(&self.window);
         match self.model.dispatch_command(cmd, now) {
@@ -212,7 +222,7 @@ impl AppController {
         result
     }
 
-    fn status(&self) -> (u8, bool, bool, u32, bool) {
+    fn status(&self) -> (u8, bool, bool, u32, bool, bool) {
         let t = self.model.active_telemetry();
         (
             t.battery_pct,
@@ -220,6 +230,7 @@ impl AppController {
             t.is_sleeping,
             t.sleep_remaining_secs,
             self.model.active_state().power,
+            t.clock_synced,
         )
     }
 
@@ -403,6 +414,8 @@ impl AppController {
                     );
                     let schedule = state.sleep.schedule;
                     self.checked("schedule", schedule.enabled);
+                    self.el("schedule-paused")
+                        .set_hidden(!schedule.enabled || tel.clock_synced);
                     self.el("times").set_hidden(!schedule.enabled);
                     for (id, time) in [
                         ("in-sched-on", schedule.on_minute),
@@ -694,11 +707,17 @@ impl AppController {
             }
             html.push_str("</div>");
         }
+        for (id, (name, _)) in &self.paused_ble {
+            let id = escape_attr(id);
+            let name = escape_html(name);
+            html.push_str(&format!(r#"<div class="device-row"><button data-reconnect="{id}"><span>{name}<small>Reconnect Bluetooth</small></span></button></div>"#));
+        }
         if html != self.last_device_list {
             self.el("device-list").set_inner_html(&html);
             self.last_device_list = html;
         }
         self.el("btn-ble").set_hidden(!self.model.ble_supported);
+        self.el("ble-hint").set_hidden(!self.model.ble_supported);
         self.el("no-ble").set_hidden(self.model.ble_supported);
         self.text(
             "btn-ws",
@@ -755,6 +774,10 @@ impl AppController {
             self.close();
         } else if let Some(id) = button.get_attribute("data-disconnect") {
             bridge::disconnect_ble(&id);
+        } else if let Some(id) = button.get_attribute("data-reconnect") {
+            if let Some((_, reconnect)) = self.paused_ble.get(&id) {
+                let _ = reconnect.call0(&JsValue::NULL);
+            }
         }
         match id.as_str() {
             "btn-device" => self.open("devices"),
@@ -857,15 +880,12 @@ impl AppController {
                 });
                 self.close();
             }
+            "sync-clock" => self.sync_clock(),
             "schedule" => {
                 let mut sleep = state.sleep;
                 sleep.schedule.enabled = !sleep.schedule.enabled;
                 if sleep.schedule.enabled {
-                    let (local_minute_of_day, unix_secs) = browser_clock();
-                    self.send_command(Command::SyncClock {
-                        local_minute_of_day,
-                        unix_secs,
-                    });
+                    self.sync_clock();
                 }
                 self.send_command(Command::SetSleepConfig { sleep });
             }
@@ -1336,6 +1356,7 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         let app_c = Rc::clone(app);
         let cb = Closure::<dyn FnMut(String, String)>::new(move |id: String, name: String| {
             let mut ctrl = app_c.borrow_mut();
+            ctrl.paused_ble.remove(&id);
             ctrl.model.on_ble_connected(&id, &name);
             let (local_min, unix_secs) = browser_clock();
             ctrl.send_command(Command::SyncClock {
@@ -1349,15 +1370,28 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         app.borrow_mut()._closures.push(cb.into_js_value());
     }
 
-    // onBleDisconnected(id)
+    // onBleDisconnected(id, reconnect?)
     {
         let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String)>::new(move |id: String| {
-            let mut ctrl = app_c.borrow_mut();
-            ctrl.model.on_ble_disconnected(&id);
-            ctrl.sync_ui();
-            ctrl.show_toast("Bluetooth disconnected");
-        });
+        let cb =
+            Closure::<dyn FnMut(String, Option<Function>)>::new(
+                move |id: String, reconnect: Option<Function>| {
+                    let mut ctrl = app_c.borrow_mut();
+                    if let Some(reconnect) = reconnect {
+                        if let Some(dev) = ctrl.model.devices.iter().find(|dev| {
+                            dev.transport() == TransportKind::Ble && dev.remote_id == id
+                        }) {
+                            let name = dev.state().name.as_str().to_owned();
+                            ctrl.paused_ble.insert(id.clone(), (name, reconnect));
+                            ctrl.show_toast("Bluetooth paused. Reconnect from the bulb list.");
+                        }
+                    } else {
+                        ctrl.show_toast("Bluetooth disconnected");
+                    }
+                    ctrl.model.on_ble_disconnected(&id);
+                    ctrl.sync_ui();
+                },
+            );
         let _ = Reflect::set(&cbs, &JsValue::from_str("onBleDisconnected"), cb.as_ref());
         app.borrow_mut()._closures.push(cb.into_js_value());
     }

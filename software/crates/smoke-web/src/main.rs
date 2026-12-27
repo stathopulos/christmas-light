@@ -129,7 +129,11 @@ async fn bluetooth(dist: &Path) -> Result {
         let reply = execute_text_on_sim(&mut bulb.lock().unwrap(), &line)?;
         serde_json::to_string(&reply).map_err(|err| err.to_string())
     }
+    async fn lose_clock(State(bulb): Bulb) {
+        bulb.lock().unwrap().clock_synced = false;
+    }
     let routes = Router::new()
+        .route("/lose-clock", post(lose_clock))
         .route("/gatt/command", post(write))
         .route("/gatt/{name}", get(read))
         .route("/console", post(console))
@@ -154,7 +158,8 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     // Offsets from partitions.csv.
     const NVS: usize = 0x9000;
     const APP: usize = 0x10000;
-    const SETTINGS: usize = 0x3f0000;
+    const BUILD_ID: usize = APP + 0xb0;
+    const BOOT_SELECTION: std::ops::Range<usize> = 0x3d0000..0x3d2000;
     const FLASH_SIZE: usize = 4 << 20;
     const OLD: u8 = 0x5a;
 
@@ -193,17 +198,28 @@ async fn install(dist: &Path, qemu: &OsStr) -> Result {
     );
     let result = run_page(dist, &script, Router::new(), Duration::from_secs(180)).await;
     chip.kill().await?;
-    match result?.as_deref() {
-        Some("installed") => {}
-        other => return Err(format!("the installer failed: {}", other.unwrap_or_default()).into()),
-    }
+    let result = result?.unwrap_or_default();
+    let Some(shown) = result.strip_prefix("installed ") else {
+        return Err(format!("the installer failed: {result}").into());
+    };
 
     let image = fs::read(dist.join("firmware.bin"))?;
+    let build: String = image[BUILD_ID..BUILD_ID + 6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if !shown.starts_with(&format!("Build {build}.")) {
+        return Err(format!("the page offers build {build} but shows {shown:?}").into());
+    }
     let written = fs::read(&flash)?;
     if written[..NVS] != image[..NVS] || written[APP..image.len()] != image[APP..] {
         return Err("the flash does not match firmware.bin".into());
     }
-    if [&written[NVS..APP], &written[SETTINGS..]]
+    if written[BOOT_SELECTION].iter().any(|&byte| byte != 0xff) {
+        return Err("the bulb would still start an earlier Bluetooth update".into());
+    }
+    // The settings and the owner come after the boot selection.
+    if [&written[NVS..APP], &written[BOOT_SELECTION.end..]]
         .concat()
         .iter()
         .any(|&byte| byte != OLD)

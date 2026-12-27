@@ -8,6 +8,7 @@
 //! - Real `esp-hal` + `esp-rtos` + `TIMG1` WDT + `esp_hal::flash::Flash` NOR flash persistence
 //! - Live interactive `bulb-fw-core` diagnostic console over emulated `UART0`
 //! - Software reset (`reboot`) and verified NOR flash recovery across reset
+//! - Clock and daily schedule across restarts (`reboot_suite`)
 
 use std::env;
 use std::fs;
@@ -17,9 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use bulb_client::Console;
+use bulb_fw_core::crash::RESTART_NOTICE;
 use serde_json::{json, Value};
 
+use crate::build_id;
 use crate::perf_check;
+use crate::production_boot;
 use crate::report::{TestCaseResult, TestReport};
 
 /// Required SPI flash image size for `qemu-system-riscv32 -M esp32c3` (4 MiB).
@@ -134,7 +139,7 @@ pub fn prepare_4mb_flash_image(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to write temp QEMU flash {}: {e}", dst.display()))
 }
 
-struct TempFileGuard(PathBuf);
+pub struct TempFileGuard(pub PathBuf);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -145,7 +150,7 @@ impl Drop for TempFileGuard {
 pub struct QemuSession {
     child: Child,
     stream: TcpStream,
-    _flash_guard: TempFileGuard,
+    flash: Option<TempFileGuard>,
 }
 
 impl Drop for QemuSession {
@@ -168,8 +173,28 @@ impl QemuSession {
             tag
         ));
         prepare_4mb_flash_image(merged_bin, &temp_flash)?;
-        let flash_guard = TempFileGuard(temp_flash.clone());
+        let flash = TempFileGuard(temp_flash);
+        let mut session = Self::start(qemu_bin, &flash.0, extra_args)?;
+        session.flash = Some(flash);
+        Ok(session)
+    }
 
+    /// Cut the power and turn it on again. Only flash keeps its content.
+    pub fn power_cycle(&mut self, qemu_bin: &Path) -> Result<(), String> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let flash = self
+            .flash
+            .take()
+            .ok_or("this session does not own its flash")?;
+        *self = Self::start(qemu_bin, &flash.0, &[])?;
+        self.flash = Some(flash);
+        Ok(())
+    }
+
+    /// Power on a chip with this 4 MiB flash, which keeps what the chip writes. Dropping the
+    /// session cuts the power.
+    pub fn start(qemu_bin: &Path, flash: &Path, extra_args: &[&str]) -> Result<Self, String> {
         // Reserve an ephemeral loopback port for QEMU's UART0 TCP serial server.
         let port = {
             let listener = TcpListener::bind("127.0.0.1:0")
@@ -180,8 +205,10 @@ impl QemuSession {
                 .port()
         };
 
-        let drive_arg = format!("file={},if=mtd,format=raw", temp_flash.display());
-        let serial_arg = format!("tcp:127.0.0.1:{port},server=on,wait=on");
+        let drive_arg = format!("file={},if=mtd,format=raw", flash.display());
+        // QEMU sends a few bytes at a time. Without `nodelay`, Linux holds them back until it gets
+        // an acknowledgment, which adds 40 ms to every reply.
+        let serial_arg = format!("tcp:127.0.0.1:{port},server=on,wait=on,nodelay=on");
 
         let mut child = Command::new(qemu_bin)
             .args([
@@ -238,11 +265,38 @@ impl QemuSession {
         Ok(Self {
             child,
             stream,
-            _flash_guard: flash_guard,
+            flash: None,
         })
     }
 
+    /// The same serial port as `bulb owner` and `bulb update` use it.
+    pub fn console(&self) -> Result<Console<TcpStream>, String> {
+        self.stream().map(Console::new)
+    }
+
+    pub fn stream(&self) -> Result<TcpStream, String> {
+        self.stream.try_clone().map_err(|e| e.to_string())
+    }
+
+    /// Read until a line contains `needle`. A crash of the firmware is an error.
     pub fn read_until(&mut self, needle: &str, timeout: Duration) -> Result<String, String> {
+        self.read_until_any(&[needle], timeout)
+    }
+
+    pub fn read_until_any(
+        &mut self,
+        needles: &[&str],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.read(needles, Some(RESTART_NOTICE), timeout)
+    }
+
+    fn read(
+        &mut self,
+        needles: &[&str],
+        failure: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
@@ -252,7 +306,10 @@ impl QemuSession {
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     let text = String::from_utf8_lossy(&buf);
-                    if contains_complete_line(&text, needle) {
+                    if needles
+                        .iter()
+                        .any(|line| contains_complete_line(&text, line))
+                    {
                         // Drain any trailing bytes on the same burst briefly.
                         let drain_end = Instant::now() + Duration::from_millis(60);
                         while Instant::now() < drain_end {
@@ -263,13 +320,13 @@ impl QemuSession {
                         }
                         return Ok(String::from_utf8_lossy(&buf).into_owned());
                     }
-                    if contains_complete_line(&text, "panicked at") {
-                        // The message follows the location, and then the firmware stops.
+                    if failure.is_some_and(|line| contains_complete_line(&text, line)) {
+                        // The record follows.
                         while let Ok(n @ 1..) = self.stream.read(&mut chunk) {
                             buf.extend_from_slice(&chunk[..n]);
                         }
                         let text = String::from_utf8_lossy(&buf);
-                        return Err(format!("the firmware panicked: {}", text.trim()));
+                        return Err(format!("the firmware crashed: {}", text.trim()));
                     }
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -277,7 +334,7 @@ impl QemuSession {
             }
         }
         Err(format!(
-            "timed out waiting for {needle:?}; captured {} bytes: {:?}",
+            "timed out waiting for {needles:?}; captured {} bytes: {:?}",
             buf.len(),
             String::from_utf8_lossy(&buf)
         ))
@@ -289,48 +346,55 @@ impl QemuSession {
         expected_needle: &str,
         timeout: Duration,
     ) -> Result<String, String> {
+        self.send(cmd)?;
+        self.read_until(expected_needle, timeout)
+    }
+
+    /// Run a command that crashes the firmware, and read until it is ready again.
+    pub fn crash(&mut self, cmd: &str, timeout: Duration) -> Result<String, String> {
+        self.send(cmd)?;
+        self.wait_after_crash(timeout)
+    }
+
+    /// Read until firmware that starts after a crash is ready.
+    pub fn wait_after_crash(&mut self, timeout: Duration) -> Result<String, String> {
+        self.read(&[BOOT_BANNER], None, timeout)
+    }
+
+    pub fn send(&mut self, cmd: &str) -> Result<(), String> {
         let line = format!("{cmd}\n");
         self.stream
             .write_all(line.as_bytes())
             .map_err(|e| format!("QEMU serial write `{cmd}` failed: {e}"))?;
         self.stream
             .flush()
-            .map_err(|e| format!("QEMU serial flush `{cmd}` failed: {e}"))?;
-        self.read_until(expected_needle, timeout)
+            .map_err(|e| format!("QEMU serial flush `{cmd}` failed: {e}"))
     }
 }
 
-/// Run the full automated ESP32-C3 QEMU emulation test suite.
+/// Run the full automated ESP32-C3 QEMU emulation test suite. `production` is the directory of the
+/// release image, which only the first case needs.
 pub fn run_qemu_tests(
     qemu_bin: &Path,
     qemu_merged_bin: &Path,
-    prod_merged_bin: Option<&Path>,
+    production: Option<&Path>,
 ) -> Result<TestReport, Box<dyn std::error::Error>> {
     let mut cases = Vec::new();
 
-    // QEMU-01: Verify the unmodified production hardware image boots through ROM + ESP-IDF
-    // 2nd-stage bootloader + `bulb_cfg` partition table + ELF app load.
-    if let Some(prod_bin) = prod_merged_bin {
+    // QEMU-01: Boot the unmodified production image until its main loop is running.
+    if let Some(firmware) = production {
         let t0 = Instant::now();
-        let res = (|| -> Result<String, String> {
-            let mut sess = QemuSession::spawn(qemu_bin, prod_bin, "prod", &[])?;
-            let log = sess.read_until(
-                "Loaded app from partition at offset 0x10000",
-                Duration::from_secs(8),
-            )?;
-            validate_bootloader_log(&log)?;
-            Ok("ESP-ROM + ESP-IDF 2nd-stage bootloader + bulb_cfg (0x3f0000) + production app loaded".to_string())
-        })();
+        let res = production_boot::run(qemu_bin, firmware);
         cases.push(TestCaseResult {
             id: "QEMU-01".into(),
-            name: "Production image ROM & partition boot".into(),
+            name: "Production image runs its main loop".into(),
             passed: res.is_ok(),
             duration_ms: t0.elapsed().as_millis() as u64,
             detail: match res {
                 Ok(d) => d,
                 Err(e) => e,
             },
-            metrics: Some(json!({ "image": prod_bin.display().to_string() })),
+            metrics: Some(json!({ "image": firmware.join("merged.bin").display().to_string() })),
         });
     }
 
@@ -386,7 +450,7 @@ pub fn run_qemu_tests(
         ));
     }
 
-    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code
+    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code, and the ID of this image
     let t0 = Instant::now();
     let sc_res = (|| -> Result<(String, Value), String> {
         let info = session.exec_until("info", "Christmas Bulb [ON]", Duration::from_secs(4))?;
@@ -407,9 +471,14 @@ pub fn run_qemu_tests(
         if !ok {
             return Err(format!("selfcheck did not pass: {val}"));
         }
+        let hw_info = session.exec_until("hw info", "PINS ", Duration::from_secs(4))?;
+        let image = fs::read(qemu_merged_bin).map_err(|e| e.to_string())?;
+        let expected = build_id::in_app(image.get(0x10000..).unwrap_or_default())?;
+        build_id::check(val["build_id"].as_str(), Some(&expected))?;
+        build_id::check(build_id::reported(&hw_info), Some(&expected))?;
         Ok((
             format!(
-                "fw={} hw_rev={} boot_count={} reset={} all checks passed",
+                "fw={} hw_rev={} boot_count={} reset={} all checks passed, build_id={expected} (this QEMU image only, not the release)",
                 val["fw"].as_str().unwrap_or("?"),
                 val["hw_rev"],
                 val["boot_count"],
@@ -512,6 +581,12 @@ pub fn run_qemu_tests(
         },
         metrics: reboot_res.ok().map(|(_, v)| v),
     });
+    drop(session);
+
+    cases.extend(crate::reboot_suite::run_reboot_tests(
+        qemu_bin,
+        qemu_merged_bin,
+    ));
 
     Ok(TestReport::from_cases(
         "ESP32-C3 QEMU Emulation Test",

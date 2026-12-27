@@ -22,16 +22,17 @@ expensive run of that case.
 - `frame/*` is one LED frame of each pattern. At 160 MHz there are 2.56 million
   clock cycles between frames, shared with Bluetooth.
 - `minute/lit` and `minute/standby` are one minute of the main loop at its own
-  pace. They also grow when something runs more often.
+  pace. They also grow when something runs more often. Standby skips the time in
+  light sleep.
 - `heap_bytes` is everything the case allocated, even if it was freed again.
 
 The same cases on a Rev A board ran within 3% of these instruction counts. A
 minute took 1.3 cycles per instruction, which is 0.6% of the processor's time
-when lit and 0.3% in standby. QEMU does not model slow flash reads. Code that has
+when lit. QEMU does not model slow flash reads. Code that has
 not run for a while took up to 13 times as many cycles as instructions, so use
 the counts to compare versions and [a board](#on-a-board) for real time. Nothing
 here measures power. The LEDs, the radio and sleep current need
-the [board test](board-test.md#step-7-sleep-current-and-button-checks).
+the [board test](board-test.md#step-7-sleep-and-button).
 
 ### When the check fails
 
@@ -65,8 +66,9 @@ cd firmware
 cargo fw bench
 ```
 
-This builds the current checkout first. It leaves out the image size, which only
-CI can compare because it differs by about 1% between computers.
+This builds the current checkout first. It leaves out the image size, because a
+plain Cargo build differs by about 1% between computers. The Nix build
+[does not](firmware.md#how-builds-stay-identical).
 
 ### On a board
 

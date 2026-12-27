@@ -12,14 +12,20 @@ extern crate alloc;
 
 pub mod adc;
 pub mod ble;
+#[cfg(feature = "ble")]
+pub mod ble_gatt;
 pub mod button;
+pub mod clock;
 pub mod console;
+pub mod crash;
 pub mod gauge;
 pub mod hal;
 pub mod power;
 pub mod runtime;
 pub mod sk6812;
+pub mod standby;
 pub mod storage;
+pub mod update;
 
 pub use adc::{BatteryMonitor, BatteryReading, ADC_SAMPLE_INTERVAL_MS};
 pub use ble::{
@@ -29,6 +35,7 @@ pub use ble::{
 };
 pub use button::{ButtonEvent, ButtonStateMachine};
 pub use console::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};
+pub use crash::{CrashKind, CrashRecord, CRASH_RECORD_BYTES};
 pub use gauge::{FuelGauge, GaugeCheckpoint, GaugeSample, GAUGE_CHECKPOINT_BYTES};
 pub use hal::{
     BoardHal, FlashError, HalError, MemoryStats, NorFlash, ResetReason, SleepMode, SleepRetention,
@@ -40,15 +47,20 @@ pub use power::{
     PowerSequencer, BOOST_SETTLE_MS, BOOST_SHUTDOWN_DWELL_MS,
 };
 pub use runtime::{
-    FirmwareApp, FrameTiming, SelfCheckReport, StepOutcome, TestLedMode, BLE_SLEEP_FLUSH_GRACE_MS,
-    BLE_WAKE_WINDOW_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, LED_FRAME_INTERVAL_MS,
-    STANDBY_POLL_INTERVAL_MS, TELEMETRY_NOTIFY_INTERVAL_MS,
+    FirmwareApp, FrameTiming, SelfCheckReport, StepOutcome, TestLedMode, BLE_WAKE_WINDOW_MS,
+    CONSOLE_SLEEP_FLUSH_GRACE_MS, LED_FRAME_INTERVAL_MS, STANDBY_POLL_INTERVAL_MS,
+    TELEMETRY_NOTIFY_INTERVAL_MS,
 };
 pub use sk6812::{
     decode_and_verify_spi_waveform, encode_black_spi, encode_byte_to_spi, encode_frame_spi,
     DecodedWaveform, WaveformError, SK6812_SPI_BUF_LEN, SK6812_SPI_HZ,
 };
+pub use standby::{
+    corrected_slow_clock_period, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS, RADIO_START_TIMEOUT_MS,
+    WAKE_INTERVAL_MS,
+};
 pub use storage::{
     crc32, PersistedConfig, StorageManager, StorageStats, MIN_STORAGE_BYTES, RECORD_SIZE,
     SAVE_DEBOUNCE_MS, SLOTS_PER_SECTOR,
 };
+pub use update::{UpdateArea, UpdateHal, UpdateLink};
