@@ -14,6 +14,7 @@ protocol BluetoothPeripheral: AnyObject {
     func discoverCharacteristics(_ characteristicUUIDs: [CBUUID]?, for service: CBService)
     func readValue(for characteristic: CBCharacteristic)
     func setNotifyValue(_ enabled: Bool, for characteristic: CBCharacteristic)
+    func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int
     func writeValue(_ data: Data, for characteristic: CBCharacteristic, type: CBCharacteristicWriteType)
 }
 
@@ -24,6 +25,7 @@ protocol BluetoothCentral: AnyObject {
 
     func scanForPeripherals(withServices serviceUUIDs: [CBUUID]?, options: [String: Any]?)
     func stopScan()
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [any BluetoothPeripheral]
     func connect(_ peripheral: any BluetoothPeripheral)
     func cancelPeripheralConnection(_ peripheral: any BluetoothPeripheral)
 }
@@ -36,6 +38,7 @@ protocol BluetoothCentralDelegate: AnyObject {
     func didConnect(_ peripheral: any BluetoothPeripheral)
     func didFailToConnect(_ peripheral: any BluetoothPeripheral, error: Error?)
     func didDisconnect(_ peripheral: any BluetoothPeripheral, error: Error?)
+    func didModifyServices(_ peripheral: any BluetoothPeripheral, invalidatedServices: [CBService])
     func didDiscoverServices(_ peripheral: any BluetoothPeripheral, error: Error?)
     func didDiscoverCharacteristics(_ peripheral: any BluetoothPeripheral, for service: CBService, error: Error?)
     func didUpdateNotificationState(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?)
@@ -63,6 +66,10 @@ final class SystemBluetoothCentral: NSObject, BluetoothCentral {
 
     func stopScan() {
         manager.stopScan()
+    }
+
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [any BluetoothPeripheral] {
+        manager.retrievePeripherals(withIdentifiers: identifiers)
     }
 
     func connect(_ peripheral: any BluetoothPeripheral) {
@@ -110,6 +117,10 @@ extension SystemBluetoothCentral: CBCentralManagerDelegate {
 }
 
 extension SystemBluetoothCentral: CBPeripheralDelegate {
+    func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        forward { $0.didModifyServices(peripheral, invalidatedServices: invalidatedServices) }
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         forward { $0.didDiscoverServices(peripheral, error: error) }
     }

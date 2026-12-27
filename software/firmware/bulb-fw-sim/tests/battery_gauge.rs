@@ -671,3 +671,188 @@ fn a_charge_finishing_during_timer_wake_is_saved() {
     }
     panic!("charger never stopped");
 }
+
+/// None switches off with a deliberately different sleep setting. Some(0) disables BLE wake.
+fn dark(board: &mut VirtualBoard, interval: Option<u16>) {
+    let sleep = bulb_core::SleepConfig {
+        ble_wake_interval_secs: interval.unwrap_or(600),
+        ..Default::default()
+    };
+    board
+        .send_ble_command(&Command::SetSleepConfig { sleep })
+        .unwrap();
+    let cmd = match interval {
+        Some(_) => Command::SleepNow { fade_out_secs: 0 },
+        None => Command::SetPower { on: false },
+    };
+    board.send_ble_command(&cmd).unwrap();
+    board.advance(2000, 100);
+}
+
+fn assert_unknown_runtime(board: &mut VirtualBoard) {
+    let t = board.app.telemetry();
+    assert!(t.is_sleeping);
+    assert!(!t.standby_runtime);
+    assert_eq!(t.estimated_runtime_mins, u16::MAX);
+    let (ok, line) = board.console_cmd("hw batt");
+    assert!(ok && line.contains(" runtime_min=65535 "), "{line}");
+}
+
+#[test]
+fn cutoff_hides_active_runtime_even_after_voltage_rebounds() {
+    let mut board = VirtualBoard::new();
+    board.app.hal_mut().set_battery_ocv_mv(3200);
+    board.advance(30_000, 250);
+    assert!(board.app.battery_reading().low_battery_cutoff);
+    assert_unknown_runtime(&mut board);
+
+    // Above the 3200 mV cutoff but below the 3320 mV recovery threshold.
+    board.app.hal_mut().set_battery_ocv_mv(3310);
+    // Repeated samples let the gauge recover while the cutoff stays latched.
+    for _ in 0..4 {
+        board = board.reboot(ResetReason::DeepSleepWakeTimer);
+        let reading = board.app.battery_reading();
+        assert!((3200..3320).contains(&reading.battery_mv));
+        assert!(reading.low_battery_cutoff);
+        assert_unknown_runtime(&mut board);
+        board.step_now();
+    }
+    assert!(board.app.battery_reading().runtime_mins > 0);
+}
+
+#[test]
+fn sleeping_with_test_leds_hides_active_runtime() {
+    let mut board = VirtualBoard::new();
+    dark(&mut board, Some(300));
+    assert!(board.app.telemetry().standby_runtime);
+    assert!(board.console_cmd("hw led red").0);
+    assert!(board.app.battery_reading().runtime_mins > 0);
+    assert_unknown_runtime(&mut board);
+    assert!(board.console_cmd("hw led resume").0);
+    assert!(board.app.telemetry().standby_runtime);
+}
+
+/// Let the firmware run its own wake windows and skip only the time it actually sleeps.
+fn standby_step(board: &mut VirtualBoard) {
+    let step = board.app.hal().light_sleep_remaining_ms().unwrap_or(100);
+    board.advance(step, step);
+}
+
+fn full_dark_board(interval: Option<u16>, noise_mv: u16) -> VirtualBoard {
+    let mut board = lit_board(3800);
+    board.app.hal_mut().adc_noise_mv = noise_mv;
+    board.app.hal_mut().usb_vbus_present = true;
+    board.advance(5 * 3_600_000, 1000);
+    dark(&mut board, interval);
+    board.advance(700_000, 1000);
+    assert!(board.is_light_sleeping());
+    assert!(!board.app.hal().usb_host_attached);
+    assert!(board.app.fuel_gauge().charge_finished());
+    board
+}
+
+#[test]
+fn sparse_wakes_distinguish_unplugging_from_a_finished_wall_charger() {
+    // On this 170 mohm pack waking costs about 12 mV on battery. One sample
+    // can be noisier than that. Allow two dozen windows to accumulate evidence.
+    for interval in [300, 0] {
+        for attached in [false, true] {
+            let mut board = full_dark_board(Some(interval), 8);
+            board.app.hal_mut().usb_vbus_present = attached;
+            let mut wakes = 0;
+            let start = board.now_ms();
+            while board.now_ms() - start < 24 * 3_600_000 {
+                if board.is_light_sleeping() {
+                    wakes += 1;
+                }
+                standby_step(&mut board);
+                if attached || wakes > 24 {
+                    let t = board.app.telemetry();
+                    assert_eq!(t.charging, attached, "{interval}s, wake {wakes}");
+                    assert_eq!(t.full_in_mins, attached.then_some(0));
+                    assert_eq!(t.charge_ma, attached.then_some(0));
+                }
+            }
+            assert!(wakes > 24);
+        }
+    }
+}
+
+#[test]
+fn unplugging_a_full_dark_bulb_eventually_clears_usb() {
+    for interval in [Some(300), Some(0), None] {
+        let mut board = full_dark_board(interval, 0);
+        let full = board.app.telemetry();
+        assert_eq!((full.battery_pct, full.full_in_mins), (100, Some(0)));
+        assert_eq!(full.estimated_runtime_mins == u16::MAX, interval.is_some());
+        board.app.hal_mut().usb_vbus_present = false;
+        let start = board.now_ms();
+        let slept = board.app.hal().light_sleep_ms;
+        for hour in 1..=if interval.is_some() { 168 } else { 24 } {
+            while board.now_ms() < start + hour * 3_600_000 {
+                standby_step(&mut board);
+            }
+            let t = board.app.telemetry();
+            // Even when USB looks plausible, a finished charge should not show current.
+            assert_eq!(t.charge_ma.unwrap_or(0), 0);
+            // With a quiet ADC this pack should be recognized within the first
+            // few hourly samples. An earlier detection is fine.
+            let latest = match interval {
+                Some(0) => 3,
+                Some(_) => 2,
+                None => 1,
+            };
+            if hour >= latest {
+                assert!(!t.charging, "{interval:?} after {hour} h: {t:?}");
+                assert_eq!((t.charge_ma, t.full_in_mins), (None, None));
+            }
+            let sleep_ms = board.app.hal().light_sleep_ms - slept;
+            let active_ms = board.now_ms() - start - sleep_ms;
+            let used_mah = (active_ms as f64 * 70.0 + sleep_ms as f64 * 0.25) / 3_600_000.0;
+            // Rough reference from rated capacity. Cutoff leaves some of it unused.
+            let expected = 100.0 - 100.0 * used_mah / 5000.0;
+            assert!(
+                (f64::from(t.battery_pct) - expected).abs() < 4.0,
+                "{interval:?} after {hour} h: {t:?}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disconnected_standby_prediction_tracks_time_to_cutoff() {
+    let mut predictions = Vec::new();
+    for interval in [None, Some(10), Some(30), Some(300), Some(600), Some(0)] {
+        let mut board = VirtualBoard::new();
+        // Small enough for even the longest prediction to fit in the packet.
+        board.app.hal_mut().battery_capacity_mah = 500;
+        board
+            .send_ble_command(&Command::SetBatteryCapacity { capacity_mah: 500 })
+            .unwrap();
+        board.advance(30_000, 100);
+        assert!(board.connect_ble());
+        dark(&mut board, interval);
+        let t = board.read_ble_telemetry().unwrap();
+        assert!(t.standby_runtime);
+        assert_eq!(t.is_sleeping, interval.is_some());
+        if interval.is_none() {
+            assert_eq!(t.estimated_ma, bulb_core::CONTROLLER_ACTIVE_MA);
+        }
+        let start = board.now_ms();
+        board.disconnect_ble();
+        while !board.app.battery_reading().low_battery_cutoff {
+            standby_step(&mut board);
+            assert!(board.now_ms() - start < 700 * 3_600_000);
+        }
+        let actual = (board.now_ms() - start) / 60_000;
+        let predicted = u64::from(t.estimated_runtime_mins);
+        assert!(
+            predicted.abs_diff(actual) < actual / 5,
+            "{interval:?}: {predicted} vs {actual} min"
+        );
+        predictions.push(predicted);
+    }
+    // Same 30 s cycle, but off spends five minutes awake before the first sleep.
+    assert!((25..=32).contains(&(predictions[2] - predictions[0])));
+    assert_eq!(predictions[4], predictions[5]);
+}

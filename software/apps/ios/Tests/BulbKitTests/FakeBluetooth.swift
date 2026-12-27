@@ -15,6 +15,8 @@ final class FakeBluetooth: BluetoothCentral {
     private(set) var state = CBManagerState.unknown
     private(set) var bulbs: [FakeBulb] = []
     private(set) var isScanning = false
+    private(set) var scanCount = 0
+    private(set) var retrievedIdentifiers: [UUID] = []
     private(set) var waitingEvents = 0
     var hangUp = HangUp.reported
     var misuse: [String] = []
@@ -72,6 +74,7 @@ final class FakeBluetooth: BluetoothCentral {
     func scanForPeripherals(withServices serviceUUIDs: [CBUUID]?, options: [String: Any]?) {
         guard state == .poweredOn else { return misuse.append("scan without Bluetooth") }
         if serviceUUIDs != [FakeBulb.service] { misuse.append("scan for other devices") }
+        scanCount += 1
         isScanning = true
         bulbs.forEach(discover)
     }
@@ -79,6 +82,22 @@ final class FakeBluetooth: BluetoothCentral {
     func stopScan() {
         if state != .poweredOn { misuse.append("stop scanning without Bluetooth") }
         isScanning = false
+    }
+
+    func retrievePeripherals(withIdentifiers identifiers: [UUID]) -> [any BluetoothPeripheral] {
+        guard state == .poweredOn else {
+            misuse.append("retrieve peripherals without Bluetooth")
+            return []
+        }
+        retrievedIdentifiers.append(contentsOf: identifiers)
+        var found: [any BluetoothPeripheral] = []
+        for id in identifiers {
+            if let bulb = bulbs.first(where: { $0.identifier == id && $0.canRetrieve }) {
+                bulb.isKnown = true
+                found.append(bulb)
+            }
+        }
+        return found
     }
 
     func connect(_ peripheral: any BluetoothPeripheral) {
@@ -99,6 +118,7 @@ final class FakeBluetooth: BluetoothCentral {
 final class FakeBulb: BluetoothPeripheral {
     static let service = CBUUID(string: BulbCoreBridge.serviceUUID)
     static let characteristics = [
+        "update": CBUUID(string: "c1050006-b01b-4c48-9a54-786d61730001"),
         "command": CBUUID(string: BulbCoreBridge.commandUUID),
         "state": CBUUID(string: BulbCoreBridge.stateUUID),
         "telemetry": CBUUID(string: BulbCoreBridge.telemetryUUID),
@@ -127,6 +147,7 @@ final class FakeBulb: BluetoothPeripheral {
     let rssi: Int
     fileprivate(set) weak var radio: FakeBluetooth!
     fileprivate(set) var isKnown = false
+    var canRetrieve = true
     private(set) var state = CBPeripheralState.disconnected
     private(set) var services: [CBService]?
     private var link: Link?
@@ -138,6 +159,12 @@ final class FakeBulb: BluetoothPeripheral {
     /// What this bulb doesn't have, by name.
     var missing: Set<String> = []
     var diagnostics: Data?
+    var updateStatus = Data()
+    var updateWrites: [Data] = []
+    var onUpdateRead: (() -> Data)?
+    var onUpdateWrite: ((Data) -> Error?)?
+    var maxWriteWithResponse = 128
+    var maxWriteWithoutResponse = 128
     /// Whether iOS answers what was still waiting when the connection was lost. It may or may not.
     var answersLostWrites = false
     /// The commands that the bulb accepted.
@@ -173,6 +200,17 @@ final class FakeBulb: BluetoothPeripheral {
     func change(_ line: String) throws {
         _ = try bulb.execTextCommand(line)
         report()
+    }
+
+    /// CoreBluetooth removes the service and may never answer outstanding requests.
+    func invalidateLampService() {
+        guard let service = services?.first, let link else { return }
+        radio.later {
+            guard self.link === link else { return }
+            self.services = []
+            self.keepReporting(over: Link())
+            self.radio.delegate?.didModifyServices(self, invalidatedServices: [service])
+        }
     }
 
     /// The bulb goes out of range or loses power.
@@ -279,6 +317,7 @@ final class FakeBulb: BluetoothPeripheral {
 
     private func value(_ name: String) throws -> Data {
         switch name {
+        case "update": return onUpdateRead?() ?? updateStatus
         case "diagnostics": return diagnostics ?? Data()
         case "state": return try bulb.readStateGatt()
         case "telemetry": return try bulb.readTelemetryGatt()
@@ -381,9 +420,23 @@ final class FakeBulb: BluetoothPeripheral {
         }
     }
 
+    func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int {
+        type == .withResponse ? maxWriteWithResponse : maxWriteWithoutResponse
+    }
+
     func writeValue(_ data: Data, for characteristic: CBCharacteristic, type: CBCharacteristicWriteType) {
-        _ = name(characteristic)
+        let target = name(characteristic)
         if type == .withResponse {
+            if target == "update" {
+                send("write update") { error in
+                    let error = error ?? {
+                        self.updateWrites.append(data)
+                        return self.onUpdateWrite?(data)
+                    }()
+                    self.tell { $0.didWriteValue(self, for: characteristic, error: error) }
+                }
+                return
+            }
             send("write") { error in
                 let error = error ?? self.accept(data)
                 self.tell { $0.didWriteValue(self, for: characteristic, error: error) }

@@ -54,10 +54,16 @@ The bulb serves one client at a time. After ten minutes without a client read or
 | Update | `c1050006-b01b-4c48-9a54-786d61730001` | Read, Write | [Firmware updates](#firmware-updates) |
 | Diagnostics | `c1050007-b01b-4c48-9a54-786d61730001` | Read | [Crash and recovery](#crash-and-recovery) (3 to 133 B) |
 
-Clients should raise the ATT MTU, as phones, computers and browsers do by
-themselves. With the default of 23 bytes, a notification carries only the first 20
-bytes of a value, and the client has to read the rest. Commands over 20 bytes
-can't be sent, because the bulb doesn't support queued writes.
+Clients should raise the ATT MTU, as phones, computers and browsers usually do.
+At the default MTU of 23, a notification carries at most 20 bytes. If State or
+Telemetry is clipped, read the complete value (including Read Blob continuations).
+Use the new snapshot on its own. Its contents can change after the notification.
+These reads restart the bulb's idle timer, so clients that recover notifications
+automatically should release the connection after ten minutes without user input.
+
+A command must fit in one write. Its minimum ATT MTU is the encoded length plus
+three bytes. At MTU 23, commands longer than 20 bytes cannot be sent because the
+bulb doesn't support queued writes. Never split a command across ordinary writes.
 
 ### Telemetry
 
@@ -66,15 +72,23 @@ can't be sent, because the bulb doesn't support queued writes.
 | `0` | `ver: u8` | Protocol version |
 | `1` | `battery_mv: u16` | Battery voltage |
 | `3` | `battery_pct: u8` | Charge left before the low-battery cutoff |
-| `4` | `flags: u8` | Bit 0: on USB power, bit 1: sleeping, bit 2: clock synced |
+| `4` | `flags: u8` | Bit 0: on USB power, bit 1: sleeping, bit 2: clock synced, bit 3: standby runtime |
 | `5` | `estimated_ma: u16` | Draw of the frame shown right now |
-| `7` | `estimated_runtime_mins: u16` | Time left on battery in the current light mode, `0xFFFF` while asleep |
+| `7` | `estimated_runtime_mins: u16` | Minutes on battery in the current light mode or, with bit 3, in disconnected standby |
 | `9` | `uptime_secs: u32` | Time since boot |
 | `13` | `sleep_remaining_secs: u32` | Time until the sleep timer or fade ends |
 | `17` | `local_minute_of_day: u16` | Bulb clock |
 | `19` | `fw_major, fw_minor, fw_patch, hw_rev: u8` | Versions |
 | `23` | `charge_ma: u16` | Estimated current into the battery on USB power, `0` after a confirmed stop, or `0xFFFF` on battery or while uncertain |
 | `25` | `full_in_mins: u16` | Time until the battery is full, `0` once it is, or `0xFFFF` if on battery or not known yet |
+
+With bit 3 set, assume the app and USB disconnect now and the bulb stays dark.
+The estimate includes the initial active period and periodic wake windows.
+Display “45+ days” from 64,800 minutes through the 16-bit limit (`0xFFFF`).
+This avoids rounding down from “~46 days” at saturation. Without bit 3,
+treat `0xFFFF` or a sleeping bulb as unknown. Earlier firmware can report
+continuous active draw when switched off. It never sets bit 3.
+The JSON field `standby_runtime` defaults to false when absent.
 
 Older firmware stops after `hw_rev`, at 23 bytes. Clients must accept both lengths and
 ignore bytes after the fields they know.
