@@ -63,6 +63,10 @@
     bleDevices.delete(entry.id);
     entry.writeQueue.length = 0;
     entry.snapshots.clear();
+    if (entry.reading?.timer != null) {
+      clearTimeout(entry.reading.timer);
+      entry.reading.timer = null;
+    }
     try {
       if (entry.device.gatt.connected) entry.device.gatt.disconnect();
     } catch (_) {}
@@ -260,8 +264,15 @@
   // and coalesce any clipped ones into at most one follow-up per queue drain.
   async function readSnapshot(entry, kind, ch, followUp = true) {
     entry.snapshots.delete(kind);
-    const read = { kind, clipped: false, latest: null };
+    const read = { kind, clipped: false, latest: null, timer: null };
     entry.reading = read;
+    if (entry.ready) {
+      // A stalled recovery holds up every queued write. Web Bluetooth cannot
+      // cancel one read, so let the user reconnect with a fresh queue.
+      read.timer = setTimeout(() => {
+        if (isOpen(entry) && entry.reading === read) entry.onDisconnect();
+      }, 5000);
+    }
     try {
       const value = await ch.readValue();
       if (read.clipped && followUp && value.byteLength > 20 && isOpen(entry)) {
@@ -269,6 +280,7 @@
       }
       return read.latest || value;
     } finally {
+      if (read.timer != null) clearTimeout(read.timer);
       entry.reading = null;
     }
   }
@@ -340,6 +352,8 @@
               rereadOk = true;
               break;
             }
+            // A clipped response cannot undo the optimistic edit in the UI.
+            if (state.byteLength <= 20) continue;
             invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
             failed = false;
             rereadOk = true;

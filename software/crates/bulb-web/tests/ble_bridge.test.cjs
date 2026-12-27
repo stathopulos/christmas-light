@@ -362,7 +362,7 @@ test("copyText uses Clipboard API and falls back to textarea inside an open moda
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function snapshotLink(now = Date.now) {
+async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout }) {
   const ops = [];
   const reports = [];
   const chars = {};
@@ -399,7 +399,7 @@ async function snapshotLink(now = Date.now) {
   };
   const window = {};
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-    window, Date: { now }, navigator: { bluetooth: { async requestDevice() { return device; } } }, queueMicrotask,
+    ...timers, window, Date: { now }, navigator: { bluetooth: { async requestDevice() { return device; } } }, queueMicrotask,
   });
   const bridge = window.BulbBridge;
   bridge.registerCallbacks({
@@ -572,6 +572,56 @@ test("disconnect discards pending reads, late results and old events", async () 
   await settle();
   assert.deepEqual(ops, ["state"]);
   assert.deepEqual(reports, []);
+});
+
+test("a stalled recovery releases the link and drops queued commands", async () => {
+  const timers = new Set();
+  const { bridge, ops, reports, state, device } = await snapshotLink(Date.now, {
+    setTimeout(fn, ms) {
+      assert.equal(ms, 5000);
+      timers.add(fn);
+      return fn;
+    },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const disconnects = [];
+  bridge.registerCallbacks({ onBleDisconnected: (_, resume) => disconnects.push(resume) });
+  let finish;
+  state.readValue = () => new Promise(resolve => { finish = resolve; });
+  state.notify(20);
+  await Promise.resolve();
+  bridge.writeBle("bulb", [1, 2, 99]);
+  assert.equal(timers.size, 1);
+  for (const fire of [...timers]) fire();
+  await settle();
+  assert.equal(timers.size, 0);
+  assert.equal(device.gatt.connected, false);
+  assert.equal(disconnects.length, 1);
+  assert.deepEqual(ops, []);
+  await disconnects[0]();
+  ops.length = reports.length = 0;
+  finish(new DataView(state.bytes.buffer));
+  await settle();
+  assert.deepEqual(ops, []);
+  assert.deepEqual(reports, []);
+  assert.equal(bridge.writeBle("bulb", [1, 2, 60]), true);
+  await settle();
+  assert.deepEqual(ops, ["write"]);
+});
+
+test("a clipped read cannot confirm the state after a failed write", async () => {
+  const { bridge, reports, cmd, state, device } = await snapshotLink();
+  cmd.writeValueWithResponse = async () => { throw new Error("lost write"); };
+  let reads = 0;
+  state.readValue = async () => {
+    reads++;
+    return state.notify(20);
+  };
+  bridge.writeBle("bulb", [1, 2, 80]);
+  await settle();
+  assert.deepEqual(reports, []);
+  assert.equal(reads, 2);
+  assert.equal(device.gatt.connected, false);
 });
 
 test("failed write reconciliation satisfies pending state recovery", async () => {
