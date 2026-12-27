@@ -27,20 +27,18 @@ use crate::watch::WatchOptions;
 const BLE_HINT_AFTER: Duration = Duration::from_secs(4);
 #[cfg(feature = "ble")]
 fn ble_hint(flag: &str, timeout: Duration) -> String {
-    let mut hint = String::from(
-        "When switched off or on the default sleep interval, an idle bulb advertises for 5 seconds every 35 seconds.",
-    );
-    for (seconds, mode) in [
-        (40, "that cycle"),
-        (320, "5-minute sleep"),
-        (620, "10-minute sleep"),
-    ] {
-        if timeout.as_secs() < seconds {
-            hint.push_str(&format!(" Try {flag} {seconds} for {mode}."));
-        }
+    let mut hint = String::new();
+    if timeout.as_secs() < 40 {
+        hint.push_str(&format!("Try {flag} 40 for the default 35-second cycle. "));
+    }
+    if timeout.as_secs() < 320 {
+        hint.push_str(&format!("For 5-minute sleep, use {flag} 320. "));
+    }
+    if timeout.as_secs() < 620 {
+        hint.push_str(&format!("For 10-minute sleep, use {flag} 620. "));
     }
     hint.push_str(
-        " With Bluetooth wake off, a sleeping bulb won't appear. Briefly press SW1 if button wake is enabled, \
+        "With Bluetooth wake off, a sleeping bulb won't appear. Press SW1 briefly if button wake is enabled, \
          or send 'wake' over the USB console when the port appears (up to about 10 minutes).",
     );
     hint
@@ -289,18 +287,17 @@ async fn connect_ble(
     show_hint: bool,
 ) -> Result<BtleplugTransport, BulbError> {
     let mut connecting = std::pin::pin!(bulb_client::connect_ble(device, timeout));
-    tokio::select! {
-        result = &mut connecting => {
-            if show_hint && matches!(result, Err(BulbError::DeviceNotFound(_))) {
-                eprintln!("{}", ble_hint("--ble-timeout", timeout));
-            }
-            result
-        }
+    let result = tokio::select! {
+        result = &mut connecting => result,
         () = tokio::time::sleep(BLE_HINT_AFTER), if show_hint => {
-            eprintln!("Still looking. {}", ble_hint("--ble-timeout", timeout));
+            eprintln!("Still looking. By default, a dark bulb can take 35 seconds to appear.");
             connecting.await
         }
+    };
+    if show_hint && matches!(result, Err(BulbError::DeviceNotFound(_))) {
+        eprintln!("{}", ble_hint("--ble-timeout", timeout));
     }
+    result
 }
 
 async fn run(cli: Cli) -> Result<(), BulbError> {
@@ -706,6 +703,10 @@ fn discovery_advice_uses_the_applicable_flag_and_covers_disabled_wake() {
         for seconds in [40, 320, 620] {
             assert!(hint.contains(&format!("{flag} {seconds}")));
         }
+        let medium = ble_hint(flag, Duration::from_secs(320));
+        assert!(!medium.contains(&format!("{flag} 40")));
+        assert!(!medium.contains(&format!("{flag} 320")));
+        assert!(medium.contains(&format!("{flag} 620")));
         let long = ble_hint(flag, Duration::from_secs(620));
         assert!(!long.contains(flag));
         assert!(long.contains("if button wake is enabled"));
