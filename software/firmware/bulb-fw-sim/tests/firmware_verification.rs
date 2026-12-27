@@ -12,8 +12,8 @@ use bulb_core::{
 };
 use bulb_fw_core::{
     encode_frame_spi, BoardHal, BoostOverride, CrashKind, CrashRecord, FlashError, ResetReason,
-    SleepMode, BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS, SAVE_DEBOUNCE_MS,
-    SK6812_SPI_BUF_LEN,
+    SleepMode, StorageManager, BLE_WAKE_WINDOW_MS, BOOST_SETTLE_MS, CONSOLE_SLEEP_FLUSH_GRACE_MS,
+    SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
 };
 use bulb_fw_sim::{FlashFault, HardwareViolation, VirtualBoard, VirtualNorFlash, VirtualPcbHal};
 
@@ -117,7 +117,7 @@ fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
         Command::SavePreset { slot: 6 },
         Command::RecallPreset { slot: 1 },
         Command::Identify,
-        Command::SetPowerLimit { limit_ma: 400 },
+        Command::SetPowerLimit { limit_ma: 300 },
         Command::SetBatteryCapacity { capacity_mah: 6000 },
         Command::RequestState,
         Command::SleepNow { fade_out_secs: 0 },
@@ -131,7 +131,7 @@ fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
 
     let decoded_state = board.read_ble_state().unwrap();
     assert_eq!(decoded_state.name.as_str(), "Front Porch Giant Bulb");
-    assert_eq!(decoded_state.power_limit_ma, 400);
+    assert_eq!(decoded_state.power_limit_ma, 300);
     assert_eq!(decoded_state.battery_capacity_mah, 6000);
 
     let malformed: &[&[u8]] = &[
@@ -153,6 +153,22 @@ fn ble_gatt_all_opcodes_immediate_frame_freshness_and_fuzzing() {
         malformed.len()
     );
     assert!(board.app.hal().violations.is_empty());
+}
+
+/// Older firmware allowed 720 mA, because it counted up to 2.5 times the real current.
+#[test]
+fn a_saved_current_limit_moves_into_the_current_range() {
+    for (saved, expected) in [(720, 370), (450, 370), (200, 200)] {
+        let mut board = VirtualBoard::new();
+        board.app.flush_storage_now(true).unwrap();
+        let mut storage = StorageManager::new();
+        let flash = board.app.hal_mut().flash();
+        let mut config = storage.load(flash).unwrap().unwrap();
+        config.state.power_limit_ma = saved;
+        storage.save(flash, &config).unwrap();
+        let board = board.reboot(ResetReason::PowerOn);
+        assert_eq!(board.app.state().power_limit_ma, expected);
+    }
 }
 
 #[test]
@@ -706,6 +722,7 @@ fn failed_boot_flash_scan_refuses_writes_and_preserves_existing_config() {
     );
     let (reb_ok, reb_msg) = bad_boot.console_cmd("reboot");
     assert!(!reb_ok && reb_msg.contains("ERR"));
+    assert!(!bad_boot.app.reboot_requested());
     assert!(!bad_boot.app.run_selfcheck(bad_boot.now_ms()).storage_ok);
     assert_eq!(bad_boot.app.hal().flash_ref().write_ops(), writes_before);
     assert_eq!(bad_boot.app.hal().flash_ref().total_erases(), erases_before);
@@ -1051,6 +1068,27 @@ fn third_quick_crash_is_a_temporary_boot_even_after_edits_and_clear() {
 }
 
 #[test]
+fn console_reboot_retries_saved_settings_without_flushing_recovery_edits() {
+    let mut board = VirtualBoard::new();
+    assert!(board.console_cmd("brightness 175").0);
+    assert!(board.console_cmd("hw flash save").0);
+    for _ in 0..3 {
+        board = board.crash(CrashRecord::new(CrashKind::Panic, 1, [0; 32]));
+    }
+    assert!(board.app.diagnostics().recovery);
+    let writes = board.app.hal().flash_ref().write_ops();
+    assert!(board.console_cmd("brightness 12").0);
+    let (ok, reply) = board.console_cmd("reboot");
+    assert!(ok && reply.contains("OK rebooting"), "{reply}");
+    assert!(board.app.reboot_requested());
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
+    board.app.execute_pending_reboot();
+    board = board.reboot(ResetReason::Software);
+    assert!(!board.app.diagnostics().recovery);
+    assert_eq!(board.app.state().brightness, 175);
+}
+
+#[test]
 fn identical_crashes_are_distinct_but_history_never_triggers_recovery() {
     let mut board = VirtualBoard::new();
     let record = CrashRecord::new(CrashKind::Panic, 60000, [0; 32]);
@@ -1132,6 +1170,7 @@ fn deep_sleep_does_not_commit_temporary_settings_or_gauge() {
     let retained = board.app.hal().rtc_retention.unwrap();
     assert!(!retained.clock_synced);
     assert!(retained.battery.is_none());
+    assert_eq!(retained.stop_timer, 0);
     assert_eq!(writes, board.app.hal().flash_ref().write_ops());
     board = board.reboot(ResetReason::DeepSleepWakeTimer);
     assert_eq!(board.app.state().brightness, 175);

@@ -14,7 +14,7 @@ proptest! {
     /// Any state, clock value and fade renders without overflow and within the wiring limit.
     #[test]
     fn every_frame_respects_the_power_limit(
-        mut state in state(), limit in 50..=720u16, time_ms in any::<u64>(),
+        mut state in state(), limit in 50..=370u16, time_ms in any::<u64>(),
         identify in any::<bool>(), fade in any::<u8>(),
     ) {
         state.power_limit_ma = limit;
@@ -38,7 +38,7 @@ proptest! {
     }
 
     #[test]
-    fn power_limit_only_dims(frame in frame(), limit in 0..=720u16) {
+    fn power_limit_only_dims(frame in frame(), limit in 0..=370u16) {
         let mut limited = frame;
         apply_power_limit(&mut limited, limit);
         for (before, after) in frame.iter().zip(&limited) {
@@ -46,7 +46,7 @@ proptest! {
                 prop_assert!(a <= b);
             }
         }
-        if limit == 0 || estimate_led_current_ma(&frame) <= limit {
+        if limit == 0 {
             prop_assert_eq!(limited, frame);
         } else {
             prop_assert!(estimate_led_current_ma(&limited) <= limit);

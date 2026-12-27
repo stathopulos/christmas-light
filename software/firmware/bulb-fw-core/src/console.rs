@@ -126,6 +126,18 @@ impl<const N: usize> core::fmt::Write for FixedResponse<N> {
     }
 }
 
+/// Writes a build ID in hex, or `none`.
+struct BuildId<'a>(Option<&'a [u8; 32]>);
+
+impl core::fmt::Display for BuildId<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(id) => id.iter().try_for_each(|byte| write!(f, "{byte:02x}")),
+            None => f.write_str("none"),
+        }
+    }
+}
+
 /// Execute one console line against `app`, writing the response into `out`.
 /// Returns `true` if the command succeeded, `false` on syntax or runtime error.
 pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
@@ -149,10 +161,9 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
         return handle_diag_cmd(app, parts, now_ms, out);
     }
     if head.eq_ignore_ascii_case("reboot") {
-        return match app.flush_storage_now(true) {
-            Ok(_) => {
+        return match app.schedule_reboot() {
+            Ok(()) => {
                 let _ = writeln!(out, "OK rebooting");
-                app.schedule_reboot();
                 true
             }
             Err(e) => {
@@ -191,7 +202,7 @@ fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
     let _ = writeln!(out, "Firmware Check Commands:");
     let _ = writeln!(
         out,
-        "  hw info                         - Firmware/HW rev, boot count, reset reason, pinout"
+        "  hw info                         - Firmware build, HW rev, boot count, reset reason, pinout"
     );
     let _ = writeln!(
         out,
@@ -267,10 +278,11 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let t = app.telemetry();
         let _ = writeln!(
             out,
-            "OK fw={}.{}.{} hw_rev={} chip=ESP32-C3-MINI-1-N4 boot_count={} reset={} clean_prev={} uptime_s={}",
+            "OK fw={}.{}.{} build_id={} hw_rev={} chip=ESP32-C3-MINI-1-N4 boot_count={} reset={} clean_prev={} uptime_s={}",
             FW_VERSION_MAJOR,
             FW_VERSION_MINOR,
             FW_VERSION_PATCH,
+            BuildId(app.hal().build_id()),
             HW_REV_A,
             app.boot_count(),
             app.reset_reason().as_str(),
@@ -390,11 +402,12 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let gauge = app.fuel_gauge();
         let _ = writeln!(
             out,
-            "OK pct={} runtime_min={} usb_power={} charge_ma={} pack_mohm={} capacity_mah={} rated_mah={}",
+            "OK pct={} runtime_min={} full_min={} usb_power={} charge_ma={} pack_mohm={} capacity_mah={} rated_mah={}",
             reading.battery_pct,
             reading.runtime_mins,
+            gauge.full_in_mins().map_or(-1, i32::from),
             reading.charging_detected,
-            gauge.charge_current_ma(),
+            gauge.reported_charge_ma().map_or(-1, i32::from),
             gauge.resistance_mohm(),
             gauge.learned_capacity_mah(),
             app.state().battery_capacity_mah
@@ -699,11 +712,12 @@ fn handle_diag_cmd<'a, H: BoardHal, W: core::fmt::Write>(
         let report = app.run_selfcheck(now_ms);
         let _ = writeln!(
             out,
-            "DIAG_JSON {{\"kind\":\"selfcheck\",\"pass\":{},\"fw\":\"{}.{}.{}\",\"hw_rev\":{},\"boot_count\":{},\"reset\":\"{}\",\"adc_mv\":{},\"battery_mv\":{},\"adc_plausible\":{},\"led_encoder_ok\":{},\"protocol_ok\":{},\"power_limit_ok\":{},\"storage_ok\":{},\"adv_packet_ok\":{},\"tx_errs\":{},\"adc_errs\":{},\"flash_errs\":{},\"last_crash\":\"{}\"}}",
+            "DIAG_JSON {{\"kind\":\"selfcheck\",\"pass\":{},\"fw\":\"{}.{}.{}\",\"build_id\":\"{}\",\"hw_rev\":{},\"boot_count\":{},\"reset\":\"{}\",\"adc_mv\":{},\"battery_mv\":{},\"adc_plausible\":{},\"led_encoder_ok\":{},\"protocol_ok\":{},\"power_limit_ok\":{},\"storage_ok\":{},\"adv_packet_ok\":{},\"tx_errs\":{},\"adc_errs\":{},\"flash_errs\":{},\"last_crash\":\"{}\"}}",
             report.all_passed(),
             FW_VERSION_MAJOR,
             FW_VERSION_MINOR,
             FW_VERSION_PATCH,
+            BuildId(app.hal().build_id()),
             HW_REV_A,
             app.boot_count(),
             app.reset_reason().as_str(),
@@ -864,5 +878,20 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use alloc::format;
+
+    use super::BuildId;
+
+    #[test]
+    fn build_id_formats_hex_or_none() {
+        assert_eq!(format!("{}", BuildId(None)), "none");
+        let id = [0xab; 32];
+        assert_eq!(format!("{}", BuildId(Some(&id))), "ab".repeat(32));
     }
 }

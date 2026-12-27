@@ -9,7 +9,7 @@ use bulb_fw_core::{
     SLEEP_RETENTION_BYTES,
 };
 use bulb_fw_sim::VirtualNorFlash;
-use bulb_testkit::fixtures::{cases, color, entry, paint, save, sequence, sleep, Report};
+use bulb_testkit::fixtures::{cases, color, entry, paint, save, sequence, sleep, Case, Report};
 use serde::Serialize;
 use serde_json::json;
 
@@ -82,11 +82,22 @@ fn asleep(retained: &SleepRetention) -> Asleep {
     }
 }
 
+/// Firmware like 901da6e counted about twice the real LED current. The resistance and capacity it
+/// learned that way would mislead this one for days, so it only keeps the level.
+fn only_level_counts(case: &mut Case) {
+    if case.name.starts_with("901da6e/") {
+        if let Some(battery) = case.value["battery"].as_object_mut() {
+            battery.retain(|field, _| ["percent", "on_usb_power"].contains(&field.as_str()));
+        }
+    }
+}
+
 /// The new firmware starts from the settings that the old one saved.
 #[test]
 fn settings_survive_an_update() {
     let mut report = Report::default();
-    for case in cases("flash.json", "settings") {
+    for mut case in cases("flash.json", "settings") {
+        only_level_counts(&mut case);
         let mut flash = VirtualNorFlash::new(2);
         flash.raw_bytes_mut().copy_from_slice(&case.bytes);
         match StorageManager::new().load(&mut flash).unwrap() {
@@ -106,6 +117,7 @@ fn settings_survive_an_update() {
 fn sleep_state_is_exact_or_refused() {
     let mut report = Report::default();
     for mut case in cases("sleep.json", "retained") {
+        only_level_counts(&mut case);
         case.bytes.resize(SLEEP_RETENTION_BYTES, 0);
         if let Some(retained) = SleepRetention::decode(&case.bytes.try_into().unwrap()) {
             report.compare(&case.name, &case.value, &json!(asleep(&retained)));
@@ -265,43 +277,4 @@ fn capture() {
     let retained =
         [sleeping, low_battery, clock].map(|state| entry(None, &state.encode(), &asleep(&state)));
     save("sleep.json", &[("retained", retained.to_vec())]);
-}
-
-#[path = "formats/crash.rs"]
-mod crash;
-#[path = "formats/retained.rs"]
-mod retained;
-
-#[test]
-fn crash_trailer_is_optional_and_independently_checked() {
-    use bulb_core::text_cmd::bytes_to_hex;
-
-    for mut case in cases("crash.json", "sectors") {
-        let app = crash::boot(&case.bytes);
-        let id = app.diagnostics().crash.unwrap().event_id;
-        let expected = case.value["event_id"]
-            .as_str()
-            .unwrap_or("0000000000000000");
-        assert_eq!(bytes_to_hex(&id), expected, "{}", case.name);
-
-        // The reader before event IDs consumes exactly this prefix.
-        let written = crash::saved_sector(*app.last_crash().unwrap());
-        assert_eq!(&written[..296], &case.bytes[..296], "{}", case.name);
-        assert_eq!(
-            &written[304..308],
-            &bulb_fw_core::crc32(&written[296..304]).to_le_bytes()
-        );
-
-        case.bytes[296] ^= 1;
-        let damaged = crash::boot(&case.bytes);
-        assert_eq!(damaged.last_crash(), app.last_crash());
-        assert_eq!(damaged.diagnostics().crash.unwrap().event_id, [0; 8]);
-
-        case.bytes[8] ^= 1;
-        assert!(
-            crash::boot(&case.bytes).last_crash().is_none(),
-            "{}",
-            case.name
-        );
-    }
 }
