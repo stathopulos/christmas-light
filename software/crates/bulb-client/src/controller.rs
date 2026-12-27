@@ -6,8 +6,8 @@ use bulb_core::text_cmd::{
 };
 use bulb_core::{
     decode_frame, decode_state, decode_telemetry, encode_command, BuiltinPattern, BulbState,
-    Command, DeviceTelemetry, PatternEngine, PatternParams, Rgbw, SleepConfig, VirtualBulb,
-    LED_COUNT, MAX_PACKET_LEN,
+    Command, DeviceTelemetry, PatternEngine, PatternParams, Rgbw, VirtualBulb, LED_COUNT,
+    MAX_PACKET_LEN,
 };
 use jiff::ZonedDateTime;
 
@@ -15,8 +15,7 @@ use crate::error::BulbError;
 use crate::transport::{BulbDeviceInfo, BulbTransport, TransportKind};
 
 const CLIENT_HELP_EXTRA: &str = "\
-  clock sync                              Sync bulb RTC to host wall clock
-  sleep fade <0-600s> | sleep button <on|off> | sleep blewake <secs|off>";
+  clock sync                              Sync bulb RTC to host wall clock";
 
 /// High-level typed client for controlling any Christmas Bulb over Sim, BLE, or WebSocket.
 pub struct BulbController {
@@ -315,16 +314,15 @@ impl BulbController {
     }
 }
 
-/// Parse a text command line including host-clock and sleep-config client extensions
-/// (`clock sync`, `sleep fade`, `sleep button`, `sleep blewake`).
+/// Extend the shared grammar with host-local clock sync, including inside BLE inspection.
 pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
     let trimmed = input.trim();
     let Some(head) = trimmed.split_whitespace().next() else {
         return parse_text_command(input, current);
     };
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
 
     if head.eq_ignore_ascii_case("clock") {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         if tokens.len() == 1 {
             return Err("usage: clock <HH:MM|sync>".to_string());
         }
@@ -335,23 +333,6 @@ pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<Tex
             return Ok(TextAction::Command(BulbController::local_clock_command()));
         }
         return parse_text_command(input, current);
-    }
-
-    if head.eq_ignore_ascii_case("sleep") {
-        if tokens.len() == 1 {
-            return Err(
-                "usage: sleep <off | now [fade=S] | timer <mins> [fade=S] | fade <0-600s> | schedule <HH:MM> <HH:MM> | schedule off | lowbatt <mV> | button <on|off> | blewake <secs|off>>"
-                    .to_string(),
-            );
-        }
-        match tokens[1].to_ascii_lowercase().as_str() {
-            "fade" => return parse_sleep_fade(&tokens[2..], &current.sleep),
-            "button" | "wakebutton" => return parse_sleep_button(&tokens[2..], &current.sleep),
-            "blewake" | "ble-wake" | "wakeinterval" => {
-                return parse_sleep_ble_wake(&tokens[2..], &current.sleep)
-            }
-            _ => return parse_text_command(input, current),
-        }
     }
 
     if head.eq_ignore_ascii_case("ble") {
@@ -420,54 +401,4 @@ pub fn execute_text_on_sim_ext(sim: &mut VirtualBulb, input: &str) -> Result<Tex
         }
         _ => execute_text_on_sim(sim, input),
     }
-}
-
-fn parse_sleep_fade(args: &[&str], current: &SleepConfig) -> Result<TextAction, String> {
-    if args.len() != 1 {
-        return Err("usage: sleep fade <0-600s>".to_string());
-    }
-    let raw = args[0].strip_suffix(['s', 'S']).unwrap_or(args[0]);
-    let secs: u16 = raw
-        .parse()
-        .map_err(|_| format!("invalid fade duration '{}' (expected 0..=600s)", args[0]))?;
-    if secs > 600 {
-        return Err("fade duration must be 0..=600 seconds".to_string());
-    }
-    let mut cfg = *current;
-    cfg.fade_out_secs = secs;
-    Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
-}
-
-fn parse_sleep_button(args: &[&str], current: &SleepConfig) -> Result<TextAction, String> {
-    if args.len() != 1 {
-        return Err("usage: sleep button <on|off>".to_string());
-    }
-    let enabled = match args[0].to_ascii_lowercase().as_str() {
-        "on" | "1" | "true" | "yes" => true,
-        "off" | "0" | "false" | "no" => false,
-        _ => return Err("usage: sleep button <on|off>".to_string()),
-    };
-    let mut cfg = *current;
-    cfg.wake_on_button = enabled;
-    Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
-}
-
-fn parse_sleep_ble_wake(args: &[&str], current: &SleepConfig) -> Result<TextAction, String> {
-    if args.len() != 1 {
-        return Err("usage: sleep blewake <secs|off>".to_string());
-    }
-    let secs: u16 = if args[0].eq_ignore_ascii_case("off") {
-        0
-    } else {
-        let raw = args[0].strip_suffix(['s', 'S']).unwrap_or(args[0]);
-        raw.parse().map_err(|_| {
-            format!(
-                "invalid BLE wake interval '{}' (use seconds or 'off')",
-                args[0]
-            )
-        })?
-    };
-    let mut cfg = *current;
-    cfg.ble_wake_interval_secs = secs;
-    Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
 }

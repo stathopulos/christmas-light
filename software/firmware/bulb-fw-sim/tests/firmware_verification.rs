@@ -531,6 +531,42 @@ fn deep_sleep_timer_wake_restores_clock_schedule_and_ble_window() {
 }
 
 #[test]
+fn usb_console_sleep_settings_survive_power_loss() {
+    let mut board = VirtualBoard::new();
+    let original = board.app.state().sleep;
+    let (ok, packet) = board.console_cmd(r#"ble "sleep blewake 1""#);
+    assert!(ok && packet.starts_with("gatt ("), "{packet}");
+    assert_eq!(board.app.state().sleep, original);
+
+    for line in ["sleep blewake 1", "sleep button off", "sleep fade 45s"] {
+        let (ok, out) = board.console_cmd(line);
+        assert!(ok, "{line}: {out}");
+    }
+    let expected = SleepConfig {
+        ble_wake_interval_secs: 1,
+        wake_on_button: false,
+        fade_out_secs: 45,
+        ..original
+    };
+    for line in ["sleep blewake 65536", "sleep button", "sleep fade 1 2"] {
+        let (ok, out) = board.console_cmd(line);
+        assert!(!ok && out.starts_with("ERR "), "{line}: {out}");
+        assert_eq!(board.app.state().sleep, expected);
+    }
+    let (ok, out) = board.console_cmd("hw sleep");
+    assert!(
+        ok && out.contains("wake_on_btn=false ble_wake_s=1 "),
+        "{out}"
+    );
+
+    board.advance(SAVE_DEBOUNCE_MS + 100, 20);
+    let mut board = board.reboot(ResetReason::PowerOn);
+    assert_eq!(board.app.state().sleep, expected);
+    assert!(board.console_cmd("sleep blewake 30").0);
+    assert!(board.console_cmd("hw sleep").1.contains("ble_wake_s=30 "));
+}
+
+#[test]
 fn usb_console_commands_and_deferred_reboot() {
     let mut board = VirtualBoard::new();
     board.advance(25, 5);
@@ -540,6 +576,7 @@ fn usb_console_commands_and_deferred_reboot() {
     assert!(info.contains("ESP32-C3-MINI-1-N4"));
     // The last line survives only if all of the help fits the board's buffer.
     let (_, help) = board.console_cmd("help");
+    assert!(help.contains("sleep blewake"));
     assert!(help.contains("Shared bulb_core::text_cmd grammar"));
 
     let (ok, _) = board.console_cmd("hw led raw 4 0 200 0 0");
