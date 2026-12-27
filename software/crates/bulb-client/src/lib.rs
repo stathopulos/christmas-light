@@ -278,7 +278,7 @@ mod tests {
     #[tokio::test]
     async fn controller_client_extensions_and_ble_frame_fallback() {
         use async_trait::async_trait;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         let ctrl = BulbController::from_transport(Box::new(SimTransport::in_memory("Desk")));
@@ -319,6 +319,7 @@ mod tests {
         struct MockBleNoFrame {
             bulb: Mutex<bulb_core::VirtualBulb>,
             disconnected: Arc<AtomicBool>,
+            read_limit: Arc<AtomicUsize>,
         }
 
         #[async_trait]
@@ -340,12 +341,14 @@ mod tests {
             async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
                 let mut buf = [0u8; MAX_PACKET_LEN];
                 let n = self.bulb.lock().unwrap().read_state_gatt(&mut buf)?;
+                let n = n.min(self.read_limit.load(Ordering::SeqCst));
                 Ok(buf[..n].to_vec())
             }
 
             async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
                 let mut buf = [0u8; MAX_PACKET_LEN];
                 let n = self.bulb.lock().unwrap().read_telemetry_gatt(&mut buf)?;
+                let n = n.min(self.read_limit.load(Ordering::SeqCst));
                 Ok(buf[..n].to_vec())
             }
 
@@ -360,9 +363,11 @@ mod tests {
         }
 
         let disconnected = Arc::new(AtomicBool::new(false));
+        let read_limit = Arc::new(AtomicUsize::new(MAX_PACKET_LEN));
         let ble_ctrl = BulbController::from_transport(Box::new(MockBleNoFrame {
             bulb: Mutex::new(bulb_core::VirtualBulb::new("Mock BLE")),
             disconnected: Arc::clone(&disconnected),
+            read_limit: Arc::clone(&read_limit),
         }));
 
         let frame_res = ble_ctrl.exec_text("frame").await.unwrap();
@@ -372,6 +377,23 @@ mod tests {
             .frame
             .iter()
             .any(|px| px.r > 0 || px.g > 0 || px.b > 0 || px.w > 0));
+
+        // Watch polls both characteristics. A clipped read must not silently
+        // reuse the previous frame's state or telemetry.
+        read_limit.store(20, Ordering::SeqCst);
+        for err in [
+            ble_ctrl.read_state().await.unwrap_err(),
+            ble_ctrl.read_telemetry().await.unwrap_err(),
+        ] {
+            assert!(matches!(
+                err,
+                BulbError::Protocol(bulb_core::ProtocolError::UnexpectedEof)
+            ));
+        }
+        ble_ctrl.set_power(false).await.unwrap();
+        read_limit.store(MAX_PACKET_LEN, Ordering::SeqCst);
+        assert!(!ble_ctrl.read_state().await.unwrap().power);
+        ble_ctrl.read_telemetry().await.unwrap();
 
         ble_ctrl.disconnect().await.unwrap();
         assert!(disconnected.load(Ordering::SeqCst));
