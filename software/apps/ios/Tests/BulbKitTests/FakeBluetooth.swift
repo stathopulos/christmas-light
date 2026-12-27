@@ -202,6 +202,17 @@ final class FakeBulb: BluetoothPeripheral {
         report()
     }
 
+    /// CoreBluetooth removes the service and may never answer outstanding requests.
+    func invalidateLampService() {
+        guard let service = services?.first, let link else { return }
+        radio.later {
+            guard self.link === link else { return }
+            self.services = []
+            self.keepReporting(over: Link())
+            self.radio.delegate?.didModifyServices(self, invalidatedServices: [service])
+        }
+    }
+
     /// The bulb goes out of range or loses power.
     func drop() {
         guard let link else { return }

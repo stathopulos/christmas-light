@@ -430,6 +430,10 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     private var connectionPhase: ConnectionPhase = .idle
 
+    private var sentClockSync = false
+    private var lampService: CBService?
+    var onServicesInvalidated: (() -> Void)?
+    var onServicesRestored: ((String) -> Void)?
     private var commandChar: CBCharacteristic?
     private var stateChar: CBCharacteristic?
     private var diagnosticsChar: CBCharacteristic?
@@ -805,14 +809,24 @@ public final class CoreBluetoothTransport: BulbTransport {
         initialReadTask?.cancel()
         initialReadTask = nil
         connectionPhase = .idle
+        sentClockSync = false
         peripheral = nil
-        updateChar = nil
         let reviewDisconnect = onReviewDisconnect
         onReviewDisconnect = nil
         reviewDisconnect?()
         let pending = pendingUpdate
         pendingUpdate = nil
         pending?.answer.resume(throwing: error)
+        clearCharacteristics(error)
+        if let cont = connectContinuation {
+            connectContinuation = nil
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func clearCharacteristics(_ error: Error) {
+        lampService = nil
+        updateChar = nil
         commandChar = nil
         stateChar = nil
         telemetryChar = nil
@@ -830,10 +844,6 @@ public final class CoreBluetoothTransport: BulbTransport {
         recoveringTelemetry = false
         recoveryRetriesRemaining = 0
         for write in unanswered { write.answer?.resume(throwing: error) }
-        if let cont = connectContinuation {
-            connectContinuation = nil
-            cont.resume(throwing: error)
-        }
     }
 
     private func failConnecting(_ error: Error) {
@@ -880,7 +890,8 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private func completeSetupIfReady() {
-        guard isSetupComplete, let cont = connectContinuation else { return }
+        guard connectionPhase == .settingUp, isSetupComplete else { return }
+        let cont = connectContinuation
         connectContinuation = nil
         initialReadTask?.cancel()
         initialReadTask = nil
@@ -888,7 +899,11 @@ public final class CoreBluetoothTransport: BulbTransport {
         if status == .connecting {
             updateStatus(.connected)
         }
-        cont.resume()
+        if let cont {
+            cont.resume()
+        } else if let activeDeviceId {
+            onServicesRestored?(activeDeviceId)
+        }
     }
 }
 
@@ -972,6 +987,24 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         showDisconnected()
     }
 
+    func didModifyServices(_ peripheral: any BluetoothPeripheral, invalidatedServices: [CBService]) {
+        guard isCurrent(peripheral), let lampService,
+              invalidatedServices.contains(where: { $0 === lampService }) else { return }
+        // Only the updater can decide whether a lost reply permits another attempt.
+        if updateID != nil {
+            failConnecting(BulbTransportError.notConnected)
+            return
+        }
+
+        // Keep the original connect continuation and deadline if setup was interrupted.
+        connectionPhase = .discoveringServices
+        clearCharacteristics(BulbTransportError.notConnected)
+        onServicesInvalidated?()
+        if status == .connected { updateStatus(.connecting) }
+        startInitialReadTimeout()
+        peripheral.discoverServices([serviceCBUUID])
+    }
+
     func didDiscoverServices(_ peripheral: any BluetoothPeripheral, error: Error?) {
         guard isCurrent(peripheral), connectionPhase == .discoveringServices else { return }
         if let error {
@@ -982,6 +1015,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             failConnecting(BulbTransportError.characteristicMissing("Primary Service"))
             return
         }
+        lampService = service
         connectionPhase = .discoveringCharacteristics
         peripheral.discoverCharacteristics(
             updateID == nil ? [commandCBUUID, stateCBUUID, telemetryCBUUID, diagnosticsCBUUID, Self.updateUUID] : [Self.updateUUID],
@@ -991,7 +1025,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
     func didDiscoverCharacteristics(_ peripheral: any BluetoothPeripheral, for service: CBService, error: Error?) {
         guard isCurrent(peripheral), connectionPhase == .discoveringCharacteristics,
-              service.uuid == serviceCBUUID else { return }
+              service === lampService else { return }
         if let error {
             failConnecting(error)
             return
@@ -1035,20 +1069,27 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
         // iOS has nothing left to report about an earlier connection.
         hangingUp.remove(peripheral.identifier)
+        startInitialReadTimeout()
+        if !sentClockSync {
+            sentClockSync = true
+            syncLocalClockOnConnect()
+        }
+        diagnosticsChar = find(diagnosticsCBUUID)
+        if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
+    }
+
+    private func startInitialReadTimeout() {
+        guard initialReadTask == nil else { return }
         initialReadGeneration &+= 1
         let generation = initialReadGeneration
-        initialReadTask?.cancel()
         initialReadTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: self?.initialReadTimeout ?? .seconds(5))
             guard !Task.isCancelled, let self, self.initialReadGeneration == generation,
-                  self.connectionPhase == .settingUp,
+                  self.connectionPhase != .ready,
                   self.peripheral?.state == .connected, !self.isSetupComplete
             else { return }
             self.failConnecting(BulbTransportError.notConnected)
         }
-        syncLocalClockOnConnect()
-        diagnosticsChar = find(diagnosticsCBUUID)
-        if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
     }
 
     func didUpdateNotificationState(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {

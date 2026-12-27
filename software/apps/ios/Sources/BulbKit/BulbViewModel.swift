@@ -209,6 +209,18 @@ public final class BulbViewModel: ObservableObject {
             }
             self.bleDiagnostics = value
         }
+        bleTransport.onServicesInvalidated = { [weak self] in
+            guard let self else { return }
+            self.resetBleSession()
+            guard self.activeTransportKind == .ble else { return }
+            self.cancelPendingWrites()
+            self.transportSession &+= 1
+            self.sending = 0
+        }
+        bleTransport.onServicesRestored = { [weak self] id in
+            guard let self, self.activeTransportKind == .ble, self.activeDeviceId == id else { return }
+            self.activateRemote(.ble, id: id)
+        }
         bleTransport.onStatusChanged = { [weak self] status in
             guard let self else { return }
             self.bleStatus = status
