@@ -768,6 +768,40 @@ final class BluetoothTests: XCTestCase {
 
     // MARK: - Bulbs that drop out
 
+    func testBluetoothEditsStopAtSessionBoundaries() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let prior = vm.state
+        let accepted = mantel.accepted.count
+        vm.debounceNanoseconds = 60_000_000_000
+        vm.setBrightness(111)
+        XCTAssertEqual(vm.state.brightness, 111)
+        let resume = mantel.hold("find characteristics")
+        mantel.invalidateLampService()
+        try await until("Rediscovery is waiting") { self.mantel.before.isEmpty }
+        XCTAssertFalse(vm.readyForCommands)
+        XCTAssertEqual(vm.state, prior, "Discard the unsent slider preview during rediscovery")
+        vm.setBrightness(112, debounced: false)
+        XCTAssertEqual(vm.state, prior, "A sheet closing during rediscovery cannot issue a command")
+        resume()
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, accepted)
+
+        vm.setBrightness(113)
+        XCTAssertEqual(vm.state.brightness, 113)
+        mantel.drop()
+        try await until("Disconnected") { vm.canReconnectBluetooth }
+        XCTAssertEqual(vm.state, prior)
+        await vm.sendCommandNow(.setBrightness(brightness: 114))
+        XCTAssertEqual(vm.state, prior)
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, accepted + 1, "Only the clock is sent after reconnect")
+        vm.setBrightness(115, debounced: false)
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.brightness, 115)
+    }
+
     func testBulbThatDropsOutWhileIdleAndComesBack() async throws {
         try await find()
         try await connected(to: mantel)

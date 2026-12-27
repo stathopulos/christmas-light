@@ -13,6 +13,9 @@ cargo xtask ios
 # package, keeping the relative path from FormatTests to the shared fixtures.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$work/apps/ios"
 ln -s "$PWD/crates" "$work/crates"
 for item in Package.swift Sources Tests Frameworks; do

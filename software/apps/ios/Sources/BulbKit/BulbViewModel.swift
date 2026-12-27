@@ -402,8 +402,9 @@ public final class BulbViewModel: ObservableObject {
 
     private func resetBleSession() {
         // A reconnect can select the same device before a queued send gets to run.
-        if activeTransportKind == .ble, bleSessionDeviceId != nil {
+        if activeTransportKind == .ble {
             cancelPendingWrites()
+            showPendingEdits()
             transportSession &+= 1
             sending = 0
         }
@@ -547,6 +548,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
+        guard activeTransportKind != .ble || readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let kind = activeTransportKind
         let id = activeDeviceId
@@ -576,6 +578,7 @@ public final class BulbViewModel: ObservableObject {
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     /// The screen follows the bulb's answer.
     public func sendCommandNow(_ command: BulbCommand) async {
+        guard activeTransportKind != .ble || readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let session = transportSession
         let items = markSent(writes)
