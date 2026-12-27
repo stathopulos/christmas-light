@@ -157,6 +157,9 @@ pub fn shell() -> String {
         bluetooth = icons::BLUETOOTH,
         flash = icons::BULB_FLASH,
         terminal = icons::TERMINAL,
+        alert = icons::ALERT,
+        report = icons::REPORT,
+        copy = icons::COPY,
         brightness = range("bri", "Brightness", 0, 255, 1),
         temperature = range("kelvin", "Temperature", 1800, 6500, 50),
         picker_modes = PICKERS

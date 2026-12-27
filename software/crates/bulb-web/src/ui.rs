@@ -3,16 +3,17 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
-    index_to_designator, BuiltinPattern, BulbName, Command, CustomPattern, Hsv, LightMode,
-    PaintMotion, Rgbw, TransitionMode, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID,
-    CHAR_TELEMETRY_UUID, LED_COUNT, MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
+    diagnostics::CHAR_DIAGNOSTICS_UUID, index_to_designator, BuiltinPattern, BulbName, Command,
+    CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, TransitionMode, CHAR_COMMAND_UUID,
+    CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT, MAX_CUSTOM_STOPS,
+    PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
 use js_sys::{Date, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    Document, Element, Event, HtmlCanvasElement, HtmlDialogElement, HtmlElement, HtmlInputElement,
-    KeyboardEvent, PointerEvent, Window,
+    Document, Element, Event, HtmlCanvasElement, HtmlDetailsElement, HtmlDialogElement,
+    HtmlElement, HtmlInputElement, KeyboardEvent, PointerEvent, Window,
 };
 
 use bulb_core::text_cmd::battery_time;
@@ -52,6 +53,7 @@ pub struct AppController {
     // Preserve the knob positions through RGB quantization, even at zero value.
     hsv_edit: Option<(ColorTarget, Rgbw, Hsv)>,
     playhead: Option<usize>,
+    copied_report: Option<(String, String)>,
     _closures: Vec<JsValue>,
 }
 
@@ -89,6 +91,7 @@ impl AppController {
             slider_touch: None,
             hsv_edit: None,
             playhead: None,
+            copied_report: None,
             _closures: Vec::new(),
         }));
         wire_events(&app)?;
@@ -107,6 +110,10 @@ impl AppController {
     }
 
     fn input(&self, id: &str) -> HtmlInputElement {
+        self.el(id).unchecked_into()
+    }
+
+    fn details(&self, id: &str) -> HtmlDetailsElement {
         self.el(id).unchecked_into()
     }
 
@@ -160,6 +167,8 @@ impl AppController {
         self.close();
         let dialog: HtmlDialogElement = self.el(id).unchecked_into();
         if id == "settings" {
+            self.details("diag-report-details").set_open(false);
+            self.copied_report = None;
             self.input("in-rename")
                 .set_value(self.model.active_state().name.as_str());
         }
@@ -171,6 +180,80 @@ impl AppController {
         }
         let _ = dialog.show_modal();
         self.sync_ui();
+    }
+
+    fn open_diagnostics(&mut self) {
+        self.open("settings");
+        if self
+            .model
+            .active_diagnostics()
+            .and_then(|d| d.record.as_ref())
+            .is_some()
+        {
+            self.details("diag-report-details").set_open(true);
+            self.acknowledge_visible_report();
+            self.sync_ui();
+        }
+    }
+
+    fn acknowledge_visible_report(&mut self) {
+        if let Some((remote_id, token)) = self.model.acknowledge_active_crash() {
+            save_seen_crash(&self.window, &remote_id, &token);
+        }
+    }
+
+    fn sync_diagnostics(&mut self, settings_open: bool) {
+        let report_details = self.details("diag-report-details");
+        let has_record = self
+            .model
+            .active_diagnostics()
+            .and_then(|d| d.record.as_ref())
+            .is_some();
+        if settings_open && has_record && report_details.open() && self.model.has_new_crash() {
+            self.acknowledge_visible_report();
+        }
+
+        let diag = self.model.active_diagnostics();
+        let recovery = diag.is_some_and(|d| d.recovery);
+        let record = diag.and_then(|d| d.record.as_deref());
+        let token = diag.and_then(|d| d.token.as_deref());
+        let new_crash = self.model.has_new_crash();
+
+        let banner = self.el("diag-banner");
+        banner.set_hidden(!(recovery || new_crash));
+        let _ = banner
+            .class_list()
+            .toggle_with_force("has-recovery", recovery);
+        self.el("diag-banner-recovery").set_hidden(!recovery);
+        self.el("diag-banner-crash").set_hidden(!new_crash);
+
+        let Some(report) = record else {
+            report_details.set_open(false);
+            self.text("diag-report", "");
+            if settings_open {
+                self.el("diag-section").set_hidden(!recovery);
+                self.el("diag-recovery").set_hidden(!recovery);
+                report_details.set_hidden(true);
+            }
+            return;
+        };
+
+        if settings_open {
+            self.el("diag-section").set_hidden(false);
+            self.el("diag-recovery").set_hidden(!recovery);
+            report_details.set_hidden(false);
+            self.text("diag-report", report);
+            self.el("diag-new-badge").set_hidden(!new_crash);
+            let copied = token.is_some_and(|t| {
+                self.copied_report.as_ref().is_some_and(|(dev, tok)| {
+                    dev == &self.model.active_device().remote_id && tok == t
+                })
+            });
+            self.text(
+                "copy-report-label",
+                if copied { "Copied" } else { "Copy report" },
+            );
+        }
     }
 
     fn close(&self) {
@@ -245,6 +328,9 @@ impl AppController {
             self.last_device.clone_from(&self.model.active_id);
             self.slider_touch = None;
             self.hsv_edit = None;
+            self.copied_report = None;
+            self.details("diag-report-details").set_open(false);
+            self.text("diag-report", "");
             self.model.console_lines.clear();
             self.model.console_dirty = true;
             self.model.cmd_history.clear();
@@ -358,7 +444,9 @@ impl AppController {
         self.el("playback")
             .set_hidden(self.model.active_tab != ActiveTab::Custom);
         self.sync_picker();
-        if let Some(dialog) = self.dialog() {
+        let open_dialog = self.dialog();
+        self.sync_diagnostics(open_dialog.as_ref().is_some_and(|d| d.id() == "settings"));
+        if let Some(dialog) = open_dialog {
             match dialog.id().as_str() {
                 "devices" => self.sync_devices(),
                 "settings" => {
@@ -785,15 +873,29 @@ impl AppController {
         match id.as_str() {
             "btn-device" => self.open("devices"),
             "btn-settings" => self.open("settings"),
+            "diag-banner" => self.open_diagnostics(),
             "btn-presets" => self.open("presets"),
             "btn-timer" => self.open("timer"),
             "btn-console" => self.open("console"),
+            "btn-copy-report" => {
+                let dev = self.model.active_device();
+                if dev.transport() == TransportKind::Ble {
+                    if let Some(diag) = dev.diagnostics() {
+                        if let (Some(report), Some(token)) =
+                            (diag.record.as_deref(), diag.token.as_deref())
+                        {
+                            bridge::copy_text(report, &dev.remote_id, token);
+                        }
+                    }
+                }
+            }
             "btn-ble" => bridge::connect_ble(
                 SERVICE_UUID,
                 CHAR_COMMAND_UUID,
                 CHAR_STATE_UUID,
                 CHAR_TELEMETRY_UUID,
                 CHAR_FRAME_UUID,
+                CHAR_DIAGNOSTICS_UUID,
             ),
             "btn-ws" => {
                 if matches!(
@@ -1347,6 +1449,15 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
         ctrl.input("console-input").set_value(&text);
     })?;
 
+    on_event(app, &doc, "diag-report-details", "toggle", |ctrl, _| {
+        if ctrl.details("diag-report-details").open()
+            && ctrl.dialog().is_some_and(|d| d.id() == "settings")
+        {
+            ctrl.acknowledge_visible_report();
+            ctrl.sync_ui();
+        }
+    })?;
+
     Ok(())
 }
 
@@ -1360,6 +1471,9 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
         let cb = Closure::<dyn FnMut(String, String)>::new(move |id: String, name: String| {
             let mut ctrl = app_c.borrow_mut();
             ctrl.paused_ble.remove(&id);
+            if let Some(seen) = load_seen_crash(&ctrl.window, &id) {
+                ctrl.model.seed_seen_crash(&id, seen);
+            }
             ctrl.model.on_ble_connected(&id, &name);
             let (local_min, unix_secs) = browser_clock();
             ctrl.send_command(Command::SyncClock {
@@ -1411,6 +1525,14 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
                     ctrl.model
                         .on_gatt_notify(TransportKind::Ble, &id, &kind, &bytes, now)
                 {
+                    if kind == "diagnostics"
+                        && ctrl
+                            .model
+                            .ble_diagnostics(&id)
+                            .is_some_and(|d| d.record.is_none())
+                    {
+                        clear_seen_crash(&ctrl.window, &id);
+                    }
                     if kind != "frame" {
                         ctrl.sync_ui();
                     }
@@ -1429,6 +1551,32 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
             ctrl.show_toast(&msg);
         });
         let _ = Reflect::set(&cbs, &JsValue::from_str("onBleError"), cb.as_ref());
+        app.borrow_mut()._closures.push(cb.into_js_value());
+    }
+
+    // onCopyResult(deviceId, token, ok)
+    {
+        let app_c = Rc::clone(app);
+        let cb = Closure::<dyn FnMut(String, String, bool)>::new(
+            move |device_id: String, token: String, ok: bool| {
+                let mut ctrl = app_c.borrow_mut();
+                if ok {
+                    let dev = ctrl.model.active_device();
+                    if dev.transport() == TransportKind::Ble
+                        && dev.remote_id == device_id
+                        && dev.diagnostics().and_then(|d| d.token.as_deref())
+                            == Some(token.as_str())
+                    {
+                        ctrl.copied_report = Some((device_id, token));
+                        ctrl.sync_ui();
+                    }
+                    ctrl.show_toast("Crash report copied");
+                } else {
+                    ctrl.show_toast("Select the report text to copy");
+                }
+            },
+        );
+        let _ = Reflect::set(&cbs, &JsValue::from_str("onCopyResult"), cb.as_ref());
         app.borrow_mut()._closures.push(cb.into_js_value());
     }
 
@@ -1605,6 +1753,27 @@ fn browser_clock() -> (u16, u64) {
     let local_min = (d.get_hours() * 60 + d.get_minutes()) as u16 % 1440;
     let unix_secs = (d.get_time() / 1000.0).max(0.0) as u64;
     (local_min, unix_secs)
+}
+
+fn crash_storage_key(remote_id: &str) -> String {
+    format!("lastViewedCrash.{remote_id}")
+}
+
+fn load_seen_crash(window: &Window, remote_id: &str) -> Option<String> {
+    let storage = window.local_storage().ok()??;
+    storage.get_item(&crash_storage_key(remote_id)).ok()?
+}
+
+fn save_seen_crash(window: &Window, remote_id: &str, token: &str) {
+    if let Ok(Some(storage)) = window.local_storage() {
+        let _ = storage.set_item(&crash_storage_key(remote_id), token);
+    }
+}
+
+fn clear_seen_crash(window: &Window, remote_id: &str) {
+    if let Ok(Some(storage)) = window.local_storage() {
+        let _ = storage.remove_item(&crash_storage_key(remote_id));
+    }
 }
 
 fn escape_html(s: &str) -> String {
