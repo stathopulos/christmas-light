@@ -41,6 +41,9 @@ public enum BulbConnectionStatus: Equatable, Sendable {
 
 public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
     case commandTooLarge(size: Int, limit: Int)
+    case setupTimedOut
+    case commandTimedOut
+    case commandDiscarded
     case notConnected
     case deviceNotFound(String)
     case bluetoothUnavailable(String)
@@ -52,6 +55,12 @@ public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
         switch self {
         case let .commandTooLarge(size, limit):
             return "This command needs \(size) bytes. This Bluetooth connection allows only \(limit) bytes per command."
+        case .setupTimedOut:
+            return "Timed out reading the bulb. Reconnect to try again."
+        case .commandTimedOut:
+            return "Bluetooth timed out. The last command may have reached the bulb. Reconnect to check its state."
+        case .commandDiscarded:
+            return "Command not sent because an earlier command timed out. Reconnect to check the bulb."
         case .notConnected:
             return "No bulb connected"
         case let .deviceNotFound(id):
@@ -301,8 +310,9 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     /// Tests put a fake bulb here. It must be set before scanning.
     var makeCentral: (any BluetoothCentralDelegate) -> any BluetoothCentral = SystemBluetoothCentral.init
-    /// Bounded wait for initial and recovery snapshots.
+    /// Bounded wait for discovery and initial snapshots, or a recovery read.
     var initialReadTimeout: Duration = .seconds(5)
+    var commandTimeout: Duration = .seconds(5)
     var now: () -> ContinuousClock.Instant = { .now }
     private var lastActivity = ContinuousClock.now
     private var central: (any BluetoothCentral)?
@@ -466,6 +476,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     /// Commands that the bulb hasn't answered, oldest first. iOS has the first one.
     private var writes: [Write] = []
+    private var commandTask: Task<Void, Never>?
     /// Whether one was lost, so that the app has to read the bulb's state after the last one.
     private var readAgain = false
     /// Whether a state-changing write was acknowledged and its post-write state notification has
@@ -509,7 +520,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
     public var onStateUpdate: ((BulbState) -> Void)?
     public var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
-    /// The bulb is still connected, but a command didn't arrive. Its real state follows.
+    /// A command failed. A timeout ends the session because delivery is uncertain.
     public var onWriteFailed: ((Error) -> Void)?
     var onWriteDropped: ((UInt64) -> Void)?
     var onWriteSucceeded: ((UInt64?) -> Void)?
@@ -713,6 +724,15 @@ public final class CoreBluetoothTransport: BulbTransport {
     private func sendNext() {
         guard let peripheral, let commandChar else { return }
         if let next = writes.first {
+            // Only the queue head is on the wire. A missing acknowledgement (even for
+            // clock sync) blocks every later control. Never advance or retry on timeout.
+            commandTask = Task { [weak self, commandTimeout] in
+                do { try await Task.sleep(for: commandTimeout) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                let error = BulbTransportError.commandTimedOut
+                if self.connectContinuation == nil { self.onWriteFailed?(error) }
+                self.failConnecting(error)
+            }
             peripheral.writeValue(next.bytes, for: commandChar, type: .withResponse)
         } else if readAgain {
             readAgain = false
@@ -894,13 +914,21 @@ public final class CoreBluetoothTransport: BulbTransport {
         subscribedTelemetry = false
         hasReceivedState = false
         hasReceivedTelemetry = false
+        commandTask?.cancel()
+        commandTask = nil
         let unanswered = writes
         writes = []
         readAgain = false
         awaitingPostWriteState = false
         cancelRecovery()
         recoveryRetriesRemaining = 0
-        for write in unanswered { write.answer?.resume(throwing: error) }
+        for (index, write) in unanswered.enumerated() {
+            if index > 0, error as? BulbTransportError == .commandTimedOut {
+                write.answer?.resume(throwing: BulbTransportError.commandDiscarded)
+            } else {
+                write.answer?.resume(throwing: error)
+            }
+        }
     }
 
     private func failConnecting(_ error: Error) {
@@ -1010,6 +1038,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         guard connectionPhase == .connecting else { return }
         hangingUp.remove(peripheral.identifier)
         connectionPhase = .discoveringServices
+        // Waiting for a sleeping bulb is user-cancelable. Firmware owns its own deadline.
+        if updateID == nil { startSetupTimeout() }
         onLinkEstablished?()
         peripheral.discoverServices([serviceCBUUID])
     }
@@ -1060,7 +1090,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         clearCharacteristics(BulbTransportError.notConnected)
         onServicesInvalidated?()
         if status == .connected { updateStatus(.connecting) }
-        startInitialReadTimeout()
+        startSetupTimeout()
         peripheral.discoverServices([serviceCBUUID])
     }
 
@@ -1128,7 +1158,6 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
         // iOS has nothing left to report about an earlier connection.
         hangingUp.remove(peripheral.identifier)
-        startInitialReadTimeout()
         if !sentClockSync {
             sentClockSync = true
             syncLocalClockOnConnect()
@@ -1137,7 +1166,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
     }
 
-    private func startInitialReadTimeout() {
+    private func startSetupTimeout() {
         guard initialReadTask == nil else { return }
         initialReadGeneration &+= 1
         let generation = initialReadGeneration
@@ -1145,9 +1174,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             try? await Task.sleep(for: self?.initialReadTimeout ?? .seconds(5))
             guard !Task.isCancelled, let self, self.initialReadGeneration == generation,
                   self.connectionPhase != .ready,
-                  self.peripheral?.state == .connected, !self.isSetupComplete
+                  !self.isSetupComplete
             else { return }
-            self.failConnecting(BulbTransportError.notConnected)
+            self.failConnecting(BulbTransportError.setupTimedOut)
         }
     }
 
@@ -1276,6 +1305,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             return
         }
         guard characteristic === commandChar, !writes.isEmpty else { return }
+        commandTask?.cancel()
+        commandTask = nil
         let write = writes.removeFirst()
         if let error {
             // Only refresh a live session. A failed setup clock sync has no predicted edit.

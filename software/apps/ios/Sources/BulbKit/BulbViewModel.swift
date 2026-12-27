@@ -274,6 +274,14 @@ public final class BulbViewModel: ObservableObject {
                 break
             }
         }
+        bleTransport.onWriteFailed = { [weak self] error in
+            guard let self, error as? BulbTransportError == .commandTimedOut,
+                  self.activeTransportKind == .ble, self.activeDeviceId == self.bleTransport.activeDeviceId else { return }
+            // Discard both queued predictions and debounced drafts, even while scanning.
+            self.sent = self.confirmedBle
+            self.resetBleSession()
+            self.lastError = error.localizedDescription
+        }
         bleTransport.onWriteRejected = { [weak self] tag, error, reportError in
             guard let self else { return }
             if let tag {
