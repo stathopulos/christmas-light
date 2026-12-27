@@ -366,7 +366,7 @@ final class FirmwareUpdateTests: XCTestCase {
         try await until("Review ready") { update.awaitingApproval }
         XCTAssertEqual(update.review?.current, "1.0.0")
         XCTAssertEqual(update.review?.version, "1.2.3")
-        XCTAssertEqual(update.review?.isDowngrade, false)
+        XCTAssertEqual(update.review?.downgrade, false)
         XCTAssertEqual(responder.beginCount, 0, "Must not sign or send Begin before approval")
 
         update.approve()
@@ -955,18 +955,36 @@ final class FirmwareUpdateTests: XCTestCase {
 
     // MARK: - Strict Numeric Version Comparison & Downgrade Flow
 
-    func testNumericVersionDowngradeComparison() async throws {
-        XCTAssertEqual(FirmwareUpdate.parseNumericVersion("0.2.0")?.0, 0)
-        XCTAssertEqual(FirmwareUpdate.parseNumericVersion("0.2.0")?.1, 2)
-        XCTAssertEqual(FirmwareUpdate.parseNumericVersion("0.2.0")?.2, 0)
-        XCTAssertEqual(FirmwareUpdate.parseNumericVersion("1.2.0-rc.1")?.2, 0)
-        XCTAssertEqual(FirmwareUpdate.parseNumericVersion("1.3.4+build.9")?.2, 4)
-        XCTAssertNil(FirmwareUpdate.parseNumericVersion("v0.9.0"))
-        XCTAssertNil(FirmwareUpdate.parseNumericVersion("0.2"))
-        XCTAssertNil(FirmwareUpdate.parseNumericVersion("1.2.3.4"))
-        XCTAssertNil(FirmwareUpdate.parseNumericVersion("1.256.0"))
-        XCTAssertNil(FirmwareUpdate.parseNumericVersion("+1.2.3"))
+    func testIncompleteVersionComparisonCannotReachApproval() throws {
+        for json in [
+            #"{"kind":"review","current":"1.2.0","version":"1.2.0-rc.1"}"#,
+            #"{"kind":"review","current":"1.2.0","downgrade":false}"#,
+            #"{"kind":"review","version":"1.2.0","downgrade":true}"#
+        ] {
+            XCTAssertThrowsError(try FirmwareAction.decode(Data(json.utf8)))
+        }
+        XCTAssertEqual(try FirmwareAction.decode(Data(#"{"kind":"read"}"#.utf8)).kind, "read")
+    }
 
+    func testReleaseCandidateNeedsDowngradeApproval() async throws {
+        let responder = try FakeUpdateResponder()
+        responder.fwVersion = (1, 2, 0)
+        responder.attach(to: mantel)
+        try await connectMantel()
+        let image = try makeImageFile(version: "1.2.0-rc.1")
+        let key = try makeKeyFile()
+        let update = FirmwareUpdate(configuration: fastConfig())
+        var password = "fixture"
+        update.start(vm.bleTransport, id: mantel.identifier.uuidString, image: image, key: key, password: &password)
+        try await until("Release candidate review ready") { update.awaitingApproval }
+        XCTAssertEqual(update.review?.downgrade, true)
+        update.cancel()
+        try await until("Review cancelled") { !update.running }
+        XCTAssertEqual(responder.beginCount, 0)
+        try await isFree(mantel)
+    }
+
+    func testNumericVersionDowngradeComparison() async throws {
         // End-to-end downgrade detection: 1.10.0 -> 1.2.0 must flag downgrade and still require approval & confirmation.
         let responder = try FakeUpdateResponder()
         responder.fwVersion = (1, 10, 0)
@@ -983,7 +1001,7 @@ final class FirmwareUpdateTests: XCTestCase {
 
         XCTAssertEqual(update.review?.current, "1.10.0")
         XCTAssertEqual(update.review?.version, "1.2.0")
-        XCTAssertEqual(update.review?.isDowngrade, true)
+        XCTAssertEqual(update.review?.downgrade, true)
         XCTAssertEqual(responder.beginCount, 0, "Must never force downgrade without approval")
 
         update.approve()

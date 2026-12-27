@@ -23,14 +23,14 @@ struct FirmwareAction: Decodable {
     let total, sent, milliseconds: Int?
     let downgrade, uncertain: Bool?
 
-    var isDowngrade: Bool {
-        if let downgrade { return downgrade }
-        guard let current, let version,
-              let cur = FirmwareUpdate.parseNumericVersion(current),
-              let next = FirmwareUpdate.parseNumericVersion(version) else {
-            return false
+    // Only the shared sender can decide whether the selected image is older.
+    static func decode(_ data: Data) throws -> FirmwareAction {
+        let action = try JSONDecoder().decode(Self.self, from: data)
+        if action.kind == "review",
+           action.current == nil || action.version == nil || action.downgrade == nil {
+            throw FirmwareFailure("The firmware sender did not provide a complete version comparison.")
         }
-        return next < cur
+        return action
     }
 }
 
@@ -265,7 +265,7 @@ final class FirmwareSession: @unchecked Sendable {
             bulb_update_step(handle, success, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
         }) else { throw FirmwareFailure("Firmware sender stopped.") }
         defer { bulb_string_free(result) }
-        return try JSONDecoder().decode(FirmwareAction.self, from: Data(String(cString: result).utf8))
+        return try FirmwareAction.decode(Data(String(cString: result).utf8))
     }
 }
 
@@ -306,26 +306,6 @@ final class FirmwareUpdate: ObservableObject {
 
     init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
-    }
-
-    /// Strictly parse `x.y.z` (ignoring optional `-prerelease`/`+build` suffix), matching `bulb-cli`.
-    nonisolated static func parseNumericVersion(_ version: String) -> (UInt8, UInt8, UInt8)? {
-        let core = version.split(maxSplits: 1, omittingEmptySubsequences: false) {
-            $0 == "-" || $0 == "+"
-        }.first ?? ""
-        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
-        var nums: [UInt8] = []
-        nums.reserveCapacity(3)
-        for part in parts {
-            guard !part.isEmpty,
-                  part.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
-                  let value = UInt8(part) else {
-                return nil
-            }
-            nums.append(value)
-        }
-        return (nums[0], nums[1], nums[2])
     }
 
     func start(_ transport: CoreBluetoothTransport, id: String, image: URL, key: URL, password: inout String) {
@@ -675,7 +655,7 @@ struct FirmwareView: View {
                         LabeledContent("Current", value: current)
                         LabeledContent("New", value: version)
                         if update.awaitingApproval {
-                            if info.isDowngrade {
+                            if info.downgrade == true {
                                 Text("This firmware is older than the version on the bulb.")
                                     .foregroundStyle(.orange)
                                 Button("Downgrade to \(version)", role: .destructive) { update.approve() }
