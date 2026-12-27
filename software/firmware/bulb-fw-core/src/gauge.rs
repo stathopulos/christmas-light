@@ -17,7 +17,7 @@
 //! battery" and one for "on USB power", scores both by how well they predict the voltage, and
 //! reports the likelier one.
 
-use crate::adc::{ACTIVE_A, LIGHT_SLEEP_A};
+use crate::adc::{ACTIVE_A, ADC_SAMPLE_INTERVAL_MS, LIGHT_SLEEP_A};
 use crate::runtime::BLE_WAKE_WINDOW_MS;
 use bulb_core::{CHARGE_TERMINATION_MA, CHARGE_VOLTAGE_MV};
 
@@ -85,6 +85,7 @@ const TERMINATION_A: f32 = CHARGE_TERMINATION_MA as f32 / 1000.0;
 /// it, charging has finished.
 const FINISHED_A: f32 = TERMINATION_A / 2.0;
 const FINISHED_S: f32 = 60.0;
+const SAMPLE_S: f32 = ADC_SAMPLE_INTERVAL_MS as f32 / 1000.0;
 /// For this long after that, the voltage still settles and takes the estimate of the charge along.
 const SETTLED_S: f32 = 3600.0;
 /// A larger change than this is no settling. The bulb must have run on battery for a while.
@@ -534,6 +535,12 @@ impl FuelGauge {
             *self = Self::new(0);
             self.capacity_ah = capacity_ah;
         }
+        // An inconclusive current pauses an unconfirmed stop. The next low reading
+        // counts for one normal sample, since we cannot date the fall during sleep.
+        let paused = sample.elapsed_s > SAMPLE_S
+            && self.stopped_s.is_some()
+            && !self.charge_finished()
+            && self.estimates[USB].charge_current() >= FINISHED_A;
         let host_left = self.usb_host && !sample.usb_host;
         self.follow_usb_host(sample.usb_host);
         if !self.started {
@@ -631,7 +638,7 @@ impl FuelGauge {
         {
             self.usb_target_v = None;
         }
-        self.note_finished_charge(sample.elapsed_s);
+        self.note_finished_charge(if paused { SAMPLE_S } else { sample.elapsed_s });
         self.refresh_percent(empty_mv);
     }
 
@@ -955,6 +962,26 @@ mod tests {
         gauge.estimates[USB].start_charging();
         gauge.note_finished_charge(1.0);
         assert!(!gauge.charge_finished());
+    }
+
+    #[test]
+    fn a_low_reading_after_an_inconclusive_current_resumes_the_timer() {
+        let mut gauge = FuelGauge::new(5000);
+        gauge.started = true;
+        gauge.leader = USB;
+        gauge.stopped_s = Some(29.0);
+        let estimate = &mut gauge.estimates[USB];
+        estimate.x[SOC] = 0.9;
+        estimate.change_charging();
+        estimate.x[CHG] = 0.75 * TERMINATION_A * estimate.x[RES];
+        let mut wake = sample(open_circuit(0.9).0, true);
+        wake.elapsed_s = 600.0;
+        gauge.update(&wake, 3200);
+        assert!(gauge.estimates[USB].charge_current() < FINISHED_A);
+        assert_eq!(gauge.stopped_s, Some(30.0));
+        wake.elapsed_s = 30.0;
+        gauge.update(&wake, 3200);
+        assert!(gauge.charge_finished());
     }
 
     #[test]
