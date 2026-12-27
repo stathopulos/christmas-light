@@ -1,7 +1,7 @@
 //! A single suspended sender. Only the completion of its outstanding action can
 //! make progress, so no executor or callback into Swift is needed.
 use super::ffi_guard_ptr;
-use bulb_core::update::{UpdateError, BEGIN_LEN, CONFIRM_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN};
+use bulb_core::update::{UpdateError, UpdatePhase, BEGIN_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN};
 use bulb_update::{
     confirm,
     owner::{OwnerFile, OwnerSigner},
@@ -96,6 +96,12 @@ async fn run(
     if !status.claimed {
         return Err(Error::Update(UpdateError::Unclaimed));
     }
+    if status.phase != UpdatePhase::Idle {
+        return Err(Error::Update(UpdateError::Busy));
+    }
+    if status.slot > 1 {
+        return Err(Error::Command("Unsupported firmware slot. Use USB.".into()));
+    }
     let step = usize::from(status.max_data).min(
         link.write_limit()
             .min(MAX_UPDATE_LEN)
@@ -142,17 +148,8 @@ async fn run(
                 link.port.lock().unwrap().limit = new_limit;
             }
         }
-        if link.write_limit() < CONFIRM_LEN {
-            transport_failures += 1;
-            let err = Error::Transport(
-                "this connection's packets are too small to confirm the update".into(),
-            );
-            if transport_failures >= MAX_CONFIRM_TRANSPORT_FAILURES {
-                return Err(err);
-            }
-            last_error = Some(err.to_string());
-            continue;
-        }
+        // Read status even on a small link. Only a live trial requires
+        // another write, and the sender checks the limit before signing.
         let link_ref = &link;
         let result = confirm(
             &link,
@@ -471,6 +468,7 @@ mod tests {
             assert_eq!(session.step(false, &[])["kind"], "reconnect");
             assert_eq!(session.step(true, &[])["kind"], "read");
             status.phase = UpdatePhase::Trial;
+            status.slot ^= 1;
             if !matching {
                 status.image_id[0] ^= 1;
             }
@@ -552,17 +550,77 @@ mod tests {
     }
 
     #[test]
+    fn rejects_in_progress_updates_and_unknown_slots_before_review() {
+        let bytes = image();
+        let owner = key(true);
+        for (phase, slot) in [
+            (UpdatePhase::Trial, 1),
+            (UpdatePhase::Restarting, 0),
+            (UpdatePhase::Receiving, 1),
+            (UpdatePhase::Idle, 2),
+        ] {
+            let status = UpdateStatus {
+                phase,
+                slot,
+                ..idle_status(&bytes)
+            };
+            let mut session = BulbUpdate::new(&bytes, &owner, b"fixture", 128);
+            assert_eq!(session.step(true, &[])["kind"], "read");
+            let result = session.step(true, &status.encode());
+            assert_eq!(result["kind"], "failed", "{phase:?} in slot {slot}");
+            assert_eq!(result["uncertain"], false);
+        }
+    }
+
+    #[test]
+    fn small_writes_do_not_hide_a_definitive_rollback_or_a_kept_image() {
+        let bytes = image();
+        let status = idle_status(&bytes);
+        let owner = key(true);
+        for outcome in [UpdateOutcome::RolledBack, UpdateOutcome::Kept] {
+            let mut session = BulbUpdate::new(&bytes, &owner, b"fixture", 182);
+            drive_to_reconnect(&mut session, &status);
+            assert_eq!(session.step(true, &20u32.to_le_bytes())["kind"], "read");
+            let reply = UpdateStatus {
+                slot: if outcome == UpdateOutcome::Kept {
+                    1 - status.slot
+                } else {
+                    status.slot
+                },
+                outcome,
+                ..status
+            };
+            let result = session.step(true, &reply.encode());
+            if outcome == UpdateOutcome::Kept {
+                assert_eq!(result["kind"], "confirmed");
+            } else {
+                assert_eq!(result["kind"], "failed");
+                assert_eq!(result["uncertain"], false);
+                assert!(result["message"].as_str().unwrap().contains("previous one"));
+            }
+        }
+    }
+
+    #[test]
     fn post_reconnect_small_mtu_surfaces_error_or_recovers_on_retry() {
         let bytes = image();
         let status = idle_status(&bytes);
 
+        let trial = UpdateStatus {
+            phase: UpdatePhase::Trial,
+            slot: 1 - status.slot,
+            ..status
+        };
+
         // Persistent small MTU after reboot fails cleanly after one retry.
         let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 182);
         drive_to_reconnect(&mut session, &status);
-        let first = session.step(true, &20u32.to_le_bytes());
+        assert_eq!(session.step(true, &20u32.to_le_bytes())["kind"], "read");
+        let first = session.step(true, &trial.encode());
         assert_eq!(first["kind"], "reconnect");
         assert!(first["message"].as_str().unwrap().contains("too small"));
-        let second = session.step(true, &20u32.to_le_bytes());
+        assert_eq!(session.step(true, &20u32.to_le_bytes())["kind"], "read");
+        let second = session.step(true, &trial.encode());
         assert_eq!(second["kind"], "failed");
         assert_eq!(second["uncertain"], true);
         assert!(second["message"].as_str().unwrap().contains("too small"));
@@ -570,12 +628,11 @@ mod tests {
         // Transient small MTU on first reconnect recovers when second reconnect negotiates larger MTU.
         let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 182);
         drive_to_reconnect(&mut session, &status);
-        let retry = session.step(true, &20u32.to_le_bytes());
+        assert_eq!(session.step(true, &20u32.to_le_bytes())["kind"], "read");
+        let retry = session.step(true, &trial.encode());
         assert_eq!(retry["kind"], "reconnect");
         let read = session.step(true, &182u32.to_le_bytes());
         assert_eq!(read["kind"], "read");
-        let mut trial = status;
-        trial.phase = UpdatePhase::Trial;
         assert_eq!(after_trial_read(&mut session, &trial)["kind"], "write");
         assert_eq!(session.step(true, &[])["kind"], "read");
         assert_eq!(session.step(true, &trial.encode())["kind"], "write");
@@ -604,6 +661,7 @@ mod tests {
         assert_eq!(session.step(true, &[])["kind"], "read");
         let mut trial = status;
         trial.phase = UpdatePhase::Trial;
+        trial.slot ^= 1;
         assert_eq!(after_trial_read(&mut session, &trial)["kind"], "write"); // Challenge
         assert_eq!(session.step(true, &[])["kind"], "read");
         assert_eq!(session.step(true, &trial.encode())["kind"], "write"); // Confirm
@@ -758,6 +816,7 @@ mod tests {
             assert_eq!(step_c(session, true, &128u32.to_le_bytes())["kind"], "read");
             let mut trial = status;
             trial.phase = UpdatePhase::Trial;
+            trial.slot ^= 1;
             let mut action = step_c(session, true, &trial.encode());
             if action["kind"] == "delay" {
                 action = step_c(session, true, &[]);

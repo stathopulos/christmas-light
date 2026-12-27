@@ -785,6 +785,12 @@ final class FirmwareUpdateTests: XCTestCase {
         do {
             let responder = try FakeUpdateResponder()
             responder.postRebootRolledBack = true
+            // Status is readable even when this connection cannot write a Confirm.
+            let originalLimit = mantel.maxWriteWithoutResponse
+            defer { mantel.maxWriteWithoutResponse = originalLimit }
+            responder.onInstallAccepted = { [weak mantel] in
+                mantel?.maxWriteWithoutResponse = 20
+            }
             responder.attach(to: mantel)
             try await connectMantel()
 
