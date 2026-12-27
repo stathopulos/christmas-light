@@ -83,7 +83,7 @@ pub async fn read_status(transport: &dyn UpdateTransport) -> Result<UpdateStatus
         .map_err(unwrap_error)
 }
 
-/// Send the image, then reconnect to the same bulb and call [`confirm`].
+/// Send the image, then reconnect to the same bulb and call [`confirm_in_slot`].
 pub async fn send(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,
@@ -100,16 +100,41 @@ pub async fn send(
     .map_err(unwrap_error)
 }
 
-/// Confirm this image on the reconnected bulb within the trial window.
+/// Confirm without a previous slot. Prefer [`confirm_in_slot`] to detect stale success.
 pub async fn confirm(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,
     mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
 ) -> Result<(), BulbError> {
-    let native = Native(transport);
-    let wait = bulb_update::confirm(&native, &image.0, tokio::time::sleep, |bytes| {
-        sign(bytes).map_err(wrap)
-    });
+    within_trial(bulb_update::confirm(
+        &Native(transport),
+        &image.0,
+        tokio::time::sleep,
+        |bytes| sign(bytes).map_err(wrap),
+    ))
+    .await
+}
+
+/// Confirm only in the slot opposite the one running before the update.
+pub async fn confirm_in_slot(
+    transport: &dyn UpdateTransport,
+    image: &FirmwareImage,
+    expected_slot: u8,
+    mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
+) -> Result<(), BulbError> {
+    within_trial(bulb_update::confirm_in_slot(
+        &Native(transport),
+        &image.0,
+        expected_slot,
+        tokio::time::sleep,
+        |bytes| sign(bytes).map_err(wrap),
+    ))
+    .await
+}
+
+async fn within_trial(
+    wait: impl std::future::Future<Output = Result<(), Failure>>,
+) -> Result<(), BulbError> {
     tokio::time::timeout(CONFIRM_TIMEOUT, wait)
         .await
         .map_err(|_| {

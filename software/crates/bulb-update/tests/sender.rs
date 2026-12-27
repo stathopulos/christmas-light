@@ -1,7 +1,7 @@
 use std::{cell::RefCell, collections::VecDeque, future::ready, time::Duration};
 
 use bulb_core::update::*;
-use bulb_update::{confirm, send, Error, FirmwareImage, UpdateTransport};
+use bulb_update::{confirm, confirm_in_slot, send, Error, FirmwareImage, UpdateTransport};
 use futures::executor::block_on;
 use sha2::{Digest, Sha256};
 
@@ -193,6 +193,134 @@ fn rechecks_identity_and_ownership_after_challenge() {
         ))
         .is_err());
         assert_eq!(link.writes.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn only_the_new_slot_can_sign_or_report_kept() {
+    let image = image();
+    for expected in [0, 1] {
+        let running = UpdateStatus {
+            slot: expected,
+            ..trial(&image)
+        };
+        let restarting = UpdateStatus {
+            phase: UpdatePhase::Restarting,
+            slot: 1 - expected,
+            ..running
+        };
+        let link = Link::new([restarting, running, running], [Ok(()), Ok(())]);
+        block_on(confirm_in_slot(
+            &link,
+            &image,
+            expected,
+            |_| ready(()),
+            |_| Ok([0; SIGNATURE_LEN]),
+        ))
+        .unwrap();
+        assert_eq!(link.writes.borrow().len(), 2);
+
+        let kept = UpdateStatus {
+            phase: UpdatePhase::Idle,
+            outcome: UpdateOutcome::Kept,
+            ..running
+        };
+        for slot in [expected, 1 - expected, 2] {
+            let reply = UpdateStatus { slot, ..kept };
+            for status in [reply, UpdateStatus { slot, ..running }] {
+                if status.phase == UpdatePhase::Trial && slot == expected {
+                    continue;
+                }
+                for after_challenge in [false, true] {
+                    let link = if after_challenge {
+                        Link::new([running, status], [Ok(())])
+                    } else {
+                        Link::new([status], [])
+                    };
+                    let result = block_on(confirm_in_slot(
+                        &link,
+                        &image,
+                        expected,
+                        |_| ready(()),
+                        |_| panic!("unexpected signature"),
+                    ));
+                    assert_eq!(result.is_ok(), slot == expected);
+                    assert_eq!(link.writes.borrow().len(), usize::from(after_challenge));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_confirm_reply_requires_kept_in_the_new_slot() {
+    let image = image();
+    let running = trial(&image);
+    let kept = UpdateStatus {
+        phase: UpdatePhase::Idle,
+        outcome: UpdateOutcome::Kept,
+        ..running
+    };
+    let confirm = |reply| {
+        let link = Link::new(
+            [running, running, reply],
+            [Ok(()), Err(Error::Adapter("lost confirm reply"))],
+        );
+        let result = block_on(confirm_in_slot(
+            &link,
+            &image,
+            running.slot,
+            |_| ready(()),
+            |_| Ok([0; SIGNATURE_LEN]),
+        ));
+        assert_eq!(link.writes.borrow().len(), 2);
+        result
+    };
+    confirm(kept).unwrap();
+    for slot in [0, 2] {
+        assert!(matches!(
+            confirm(UpdateStatus { slot, ..kept }),
+            Err(Error::Command(_))
+        ));
+    }
+    let rollback = UpdateStatus {
+        slot: 0,
+        outcome: UpdateOutcome::RolledBack,
+        ..kept
+    };
+    assert!(
+        matches!(confirm(rollback), Err(Error::Command(reason)) if reason.contains("went back"))
+    );
+    assert!(matches!(
+        confirm(running),
+        Err(Error::Adapter("lost confirm reply"))
+    ));
+}
+
+#[test]
+fn invalid_expected_slot_is_never_signed_and_rollback_keeps_its_diagnostic() {
+    let image = image();
+    let invalid = UpdateStatus {
+        slot: 2,
+        ..trial(&image)
+    };
+    let rollback = UpdateStatus {
+        phase: UpdatePhase::Idle,
+        outcome: UpdateOutcome::RolledBack,
+        slot: 0,
+        ..invalid
+    };
+    for (status, expected, message) in [(invalid, 2, "slot"), (rollback, 1, "went back")] {
+        let link = Link::new([status], []);
+        let err = block_on(confirm_in_slot(
+            &link,
+            &image,
+            expected,
+            |_| ready(()),
+            |_| panic!("unexpected signature"),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Error::Command(reason) if reason.contains(message)));
     }
 }
 

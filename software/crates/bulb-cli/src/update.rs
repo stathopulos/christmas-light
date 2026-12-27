@@ -5,8 +5,9 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bulb_client::update::{confirm, read_status, send};
+use bulb_client::update::{confirm_in_slot, read_status, send};
 use bulb_client::{BulbError, FirmwareImage, UpdateTransport};
+use bulb_core::update::UpdatePhase;
 use clap::Args;
 
 use crate::owner::{self, KeyArg, Signer};
@@ -82,7 +83,7 @@ pub async fn run(args: &UpdateArgs, mut target: Target) -> Result<String, BulbEr
     let link = target.connect().await?;
     let sent = send_image(link.transport(), &image, &signer, args.allow_older).await;
     link.close().await;
-    sent?;
+    let expected_slot = sent?;
 
     eprintln!("Restarting the bulb to check the new firmware. This takes about 15 seconds.");
     let deadline = Instant::now() + RECONNECT_TIMEOUT;
@@ -90,8 +91,10 @@ pub async fn run(args: &UpdateArgs, mut target: Target) -> Result<String, BulbEr
         tokio::time::sleep(RESTART).await;
         let result = match target.connect().await {
             Ok(link) => {
-                let result =
-                    confirm(link.transport(), &image, |bytes| Ok(signer.sign(bytes))).await;
+                let result = confirm_in_slot(link.transport(), &image, expected_slot, |bytes| {
+                    Ok(signer.sign(bytes))
+                })
+                .await;
                 link.close().await;
                 result
             }
@@ -117,8 +120,10 @@ async fn send_image(
     image: &FirmwareImage,
     signer: &Signer,
     allow_older: bool,
-) -> Result<(), BulbError> {
-    let current = read_status(transport).await?.fw_version;
+) -> Result<u8, BulbError> {
+    let status = read_status(transport).await?;
+    let expected_slot = next_slot(status.phase, status.slot)?;
+    let current = status.fw_version;
     if !allow_older && parse_version(image.version()).is_some_and(|new| new < current) {
         let [major, minor, patch] = current;
         return Err(BulbError::Command(format!(
@@ -142,7 +147,22 @@ async fn send_image(
     if interactive {
         eprintln!();
     }
-    result
+    result.map(|()| expected_slot)
+}
+
+fn next_slot(phase: UpdatePhase, slot: u8) -> Result<u8, BulbError> {
+    if phase != UpdatePhase::Idle {
+        return Err(BulbError::Command(
+            "a firmware update is already in progress".into(),
+        ));
+    }
+    match slot {
+        0 => Ok(1),
+        1 => Ok(0),
+        _ => Err(BulbError::Command(
+            "the bulb reported an invalid firmware slot".into(),
+        )),
+    }
 }
 
 fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
@@ -166,6 +186,20 @@ fn parse_version(version: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_idle_bulbs_with_two_known_slots_can_start() {
+        assert_eq!(next_slot(UpdatePhase::Idle, 0).unwrap(), 1);
+        assert_eq!(next_slot(UpdatePhase::Idle, 1).unwrap(), 0);
+        assert!(next_slot(UpdatePhase::Idle, 2).is_err());
+        for phase in [
+            UpdatePhase::Receiving,
+            UpdatePhase::Restarting,
+            UpdatePhase::Trial,
+        ] {
+            assert!(next_slot(phase, 0).is_err());
+        }
+    }
 
     #[test]
     fn parses_release_and_prerelease_versions() {
