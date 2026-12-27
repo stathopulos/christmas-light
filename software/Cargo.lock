@@ -329,6 +329,7 @@ dependencies = [
  "bulb-client",
  "bulb-core",
  "bulb-testkit",
+ "bulb-update",
  "clap",
  "criterion",
  "ed25519-dalek",
@@ -354,12 +355,12 @@ dependencies = [
  "btleplug",
  "bulb-core",
  "bulb-testkit",
+ "bulb-update",
  "futures",
  "jiff",
  "proptest",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -396,6 +397,18 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "bulb-update"
+version = "0.1.0"
+dependencies = [
+ "bulb-core",
+ "ed25519-dalek",
+ "futures",
+ "sha2",
+ "ssh-key",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
