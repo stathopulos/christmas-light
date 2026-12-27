@@ -306,6 +306,62 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// Bulbs that the app let go of, until iOS reports that the connection is over.
     private var hangingUp: Set<UUID> = []
 
+    static let updateUUID = CBUUID(string: "c1050006-b01b-4c48-9a54-786d61730001")
+    private var updateChar: CBCharacteristic?
+    private var updateID: String?
+    var onReviewDisconnect: (() -> Void)?
+
+    // With response can permit long writes. Also cap packets at a single ATT payload.
+    private func updateLimit(_ peripheral: any BluetoothPeripheral) -> Int {
+        min(peripheral.maximumWriteValueLength(for: .withResponse),
+            peripheral.maximumWriteValueLength(for: .withoutResponse))
+    }
+
+    private var pendingUpdate: (writing: Bool, answer: CheckedContinuation<Data, Error>)?
+
+    func reserveUpdate(_ id: String) throws -> Int {
+        guard updateID == nil, activeDeviceId == id, isConnected, let peripheral else {
+            throw BulbTransportError.notConnected
+        }
+        guard updateChar != nil else { throw BulbTransportError.characteristicMissing("Update") }
+        guard writes.isEmpty, !hasPendingWrites, !recoveringTelemetry else {
+            throw FirmwareFailure("Wait for bulb controls to finish syncing and try again.")
+        }
+        stopScanning()
+        updateID = id
+        return updateLimit(peripheral)
+    }
+
+    func releaseUpdate(keepControls: Bool = false) {
+        guard updateID != nil else { return }
+        onReviewDisconnect = nil
+        if !keepControls || pendingUpdate != nil || !isConnected { disconnect() }
+        updateID = nil
+    }
+
+    func reconnectUpdate() async throws {
+        guard let updateID else { throw CancellationError() }
+        try await openConnection(deviceId: updateID)
+    }
+
+    func updateRequest(_ bytes: Data?) async throws -> Data {
+        guard let peripheral, let updateChar, updateID == activeDeviceId,
+              updateID != nil, pendingUpdate == nil, peripheral.state == .connected else {
+            throw BulbTransportError.notConnected
+        }
+        if let bytes, bytes.count > updateLimit(peripheral) {
+            throw FirmwareFailure("Bluetooth packet size too small.")
+        }
+        return try await withCheckedThrowingContinuation { answer in
+            pendingUpdate = (bytes != nil, answer)
+            if let bytes {
+                peripheral.writeValue(bytes, for: updateChar, type: .withResponse)
+            } else {
+                peripheral.readValue(for: updateChar)
+            }
+        }
+    }
+
     private var commandChar: CBCharacteristic?
     private var stateChar: CBCharacteristic?
     private var diagnosticsChar: CBCharacteristic?
@@ -441,6 +497,11 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     public func connect(deviceId: String) async throws {
+        guard updateID == nil else { throw FirmwareFailure("Update in progress") }
+        try await openConnection(deviceId: deviceId)
+    }
+
+    private func openConnection(deviceId: String) async throws {
         let central = ensureCentral()
         guard central.state == .poweredOn else {
             let reason = describeCentralState(central.state)
@@ -486,7 +547,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     func enqueueCommand(_ bytes: Data, tag: UInt64?, expectsState: Bool) throws {
-        guard isConnected else {
+        guard updateID == nil, isConnected else {
             throw BulbTransportError.notConnected
         }
         send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState))
@@ -537,7 +598,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     public func readState() async throws -> BulbState {
-        if let peripheral, let stateChar {
+        if updateID == nil, let peripheral, let stateChar {
             peripheral.readValue(for: stateChar)
             if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
         }
@@ -545,7 +606,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     public func readTelemetry() async throws -> DeviceTelemetry {
-        if let peripheral, let telemetryChar {
+        if updateID == nil, let peripheral, let telemetryChar {
             peripheral.readValue(for: telemetryChar)
         }
         return latestTelemetry
@@ -569,7 +630,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
         let hex = BulbCoreBridge.dataToHex(gattBytes)
         do {
-            guard isConnected else { throw BulbTransportError.notConnected }
+            guard updateID == nil, isConnected else { throw BulbTransportError.notConnected }
             try await withCheckedThrowingContinuation {
                 send(Write(bytes: gattBytes, tag: nil, isUserWrite: true, expectsState: true, answer: $0))
             }
@@ -624,6 +685,11 @@ public final class CoreBluetoothTransport: BulbTransport {
         initialReadTask?.cancel()
         initialReadTask = nil
         peripheral = nil
+        updateChar = nil
+        onReviewDisconnect?()
+        onReviewDisconnect = nil
+        pendingUpdate?.answer.resume(throwing: error)
+        pendingUpdate = nil
         commandChar = nil
         stateChar = nil
         telemetryChar = nil
@@ -762,7 +828,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             return
         }
         peripheral.discoverCharacteristics(
-            [commandCBUUID, stateCBUUID, telemetryCBUUID, diagnosticsCBUUID],
+            updateID == nil ? [commandCBUUID, stateCBUUID, telemetryCBUUID, diagnosticsCBUUID, Self.updateUUID] : [Self.updateUUID],
             for: service
         )
     }
@@ -775,6 +841,14 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         }
         func find(_ uuid: CBUUID) -> CBCharacteristic? {
             service.characteristics?.first { $0.uuid == uuid }
+        }
+        updateChar = find(Self.updateUUID)
+        if updateID != nil {
+            // The trial only needs Update. No clock writes, subscriptions or recovery reads.
+            guard updateChar != nil else { return failConnecting(BulbTransportError.characteristicMissing("Update")) }
+            connectContinuation?.resume()
+            connectContinuation = nil
+            return
         }
         guard let command = find(commandCBUUID) else {
             return failConnecting(BulbTransportError.characteristicMissing("Command"))
@@ -839,6 +913,16 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
 
     func didUpdateValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
         guard isCurrent(peripheral) else { return }
+        if characteristic === updateChar, pendingUpdate?.writing == false {
+            let answer = pendingUpdate?.answer
+            pendingUpdate = nil
+            if let value = characteristic.value, error == nil {
+                answer?.resume(returning: value)
+            } else {
+                answer?.resume(throwing: error ?? BulbTransportError.notConnected)
+            }
+            return
+        }
         // Optional reads are independent of setup and command acknowledgements.
         if characteristic.uuid == diagnosticsCBUUID {
             guard characteristic === diagnosticsChar else { return }
@@ -901,7 +985,15 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
     }
 
     func didWriteValue(_ peripheral: any BluetoothPeripheral, for characteristic: CBCharacteristic, error: Error?) {
-        guard isCurrent(peripheral), !writes.isEmpty else { return }
+        guard isCurrent(peripheral) else { return }
+        if characteristic === updateChar, pendingUpdate?.writing == true {
+            let answer = pendingUpdate?.answer
+            pendingUpdate = nil
+            if let error { answer?.resume(throwing: error) }
+            else { answer?.resume(returning: Data()) }
+            return
+        }
+        guard characteristic === commandChar, !writes.isEmpty else { return }
         let write = writes.removeFirst()
         if let error {
             // The app already shows the change.

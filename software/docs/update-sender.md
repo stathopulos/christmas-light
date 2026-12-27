@@ -13,6 +13,19 @@ Omit `owner` for an external signer. The default sender has no dependency on a r
 Bluetooth stack or SSH. The firmware uses only the [wire format](protocol.md#firmware-updates)
 from `bulb-core`.
 
+## Installing from iPhone
+
+Connect to the claimed bulb over Bluetooth and tap **Update firmware**. In Files,
+choose the trusted release’s `app.bin` and the encrypted OpenSSH private key from
+the CLI claim. Enter its passphrase and tap **Check firmware**. Check the bulb ID
+and both versions before approving installation or a downgrade.
+
+Leave the app open and the bulb powered through restart and confirmation. Cancel
+or backgrounding stops the session. Once installation has begun, cancellation
+cannot undo a confirmation that already reached the bulb. If the result is
+uncertain, allow five minutes for rollback and reconnect to check the version.
+After the update, dismiss the sheet and tap **Reconnect Bluetooth** for controls.
+
 ## Before writing
 
 1. Read the user's local `app.bin` as bytes and call `FirmwareImage::parse(bytes)`.

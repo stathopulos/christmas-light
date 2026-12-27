@@ -14,6 +14,7 @@ protocol BluetoothPeripheral: AnyObject {
     func discoverCharacteristics(_ characteristicUUIDs: [CBUUID]?, for service: CBService)
     func readValue(for characteristic: CBCharacteristic)
     func setNotifyValue(_ enabled: Bool, for characteristic: CBCharacteristic)
+    func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int
     func writeValue(_ data: Data, for characteristic: CBCharacteristic, type: CBCharacteristicWriteType)
 }
 

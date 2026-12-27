@@ -8,10 +8,13 @@ license.workspace = true
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+bulb-update = { workspace = true, features = ["owner"] }
 bulb-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+sha2 = "0.11"
+ssh-key.workspace = true
 bulb-testkit = { workspace = true }
 proptest = { workspace = true }

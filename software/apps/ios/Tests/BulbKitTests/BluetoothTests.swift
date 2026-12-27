@@ -35,6 +35,71 @@ final class BluetoothTests: XCTestCase {
         watching = nil
     }
 
+    func testInvalidFirmwareClearsPasswordAndAllowsRetryWithoutWriting() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let update = FirmwareUpdate()
+        var password = "fixture"
+        let file = URL(fileURLWithPath: #filePath)
+        update.start(vm.bleTransport, id: vm.activeDeviceId, image: file, key: file, password: &password)
+        XCTAssertTrue(password.isEmpty)
+        try await until("Sender should reject invalid app.bin") { !update.running }
+        XCTAssertTrue(update.status.contains("app.bin"), update.status)
+        XCTAssertFalse(update.status.contains("fixture"))
+        XCTAssertTrue(mantel.updateWrites.isEmpty)
+        try await shows(mantel)
+    }
+
+    func testUpdateReservesRadioAndRediscoversSameBulb() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let id = mantel.identifier.uuidString
+        XCTAssertEqual(try link.reserveUpdate(id), 128)
+        XCTAssertThrowsError(try link.enqueueCommand(Data(), tag: nil, expectsState: false))
+        mantel.fail("write update")
+        do {
+            _ = try await link.updateRequest(Data([1]))
+            XCTFail("An ATT refusal must reach the sender")
+        } catch { XCTAssertTrue(error is CBATTError) }
+        _ = try await link.updateRequest(Data([2]))
+        XCTAssertEqual(mantel.updateWrites, [Data([2])])
+        link.disconnect()
+        try await settled()
+        mantel.updateStatus = Data([3])
+        try await link.reconnectUpdate()
+        XCTAssertEqual(link.activeDeviceId, id)
+        let status = try await link.updateRequest(nil)
+        XCTAssertEqual(status, mantel.updateStatus)
+        XCTAssertTrue(porch.updateWrites.isEmpty)
+        link.releaseUpdate()
+        try await isFree(mantel)
+    }
+
+    func testUpdateCancellationAndPendingControls() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let id = mantel.identifier.uuidString
+        let release = mantel.hold("write")
+        vm.setBrightness(77)
+        try await isBusy(mantel)
+        XCTAssertThrowsError(try link.reserveUpdate(id))
+        release()
+        try await shows(mantel)
+        _ = try link.reserveUpdate(id)
+        let finish = mantel.hold("read update")
+        let pending = Task { try await link.updateRequest(nil) }
+        try await until("Update read started") { self.mantel.before.isEmpty }
+        link.releaseUpdate()
+        do {
+            _ = try await pending.value
+            XCTFail("Cancelled read succeeded")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        finish()
+        try await isFree(mantel)
+    }
+
     // MARK: - Helpers
 
     private func useRadio(as state: CBManagerState = .poweredOn) {

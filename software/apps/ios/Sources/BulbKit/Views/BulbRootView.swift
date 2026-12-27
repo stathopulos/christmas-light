@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct BulbRootView: View {
     @StateObject private var viewModel: BulbViewModel
+    @State private var firmware = false
     @State private var sheet: Sheet?
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -74,6 +75,9 @@ public struct BulbRootView: View {
         }
         .background(BulbTheme.surface.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $firmware) {
+            FirmwareView(transport: viewModel.bleTransport, deviceID: viewModel.activeDeviceId)
+        }
         .sheet(item: $sheet) { selection in
             BulbSheet(viewModel: viewModel, selection: selection)
                 .presentationDragIndicator(.visible)
@@ -230,6 +234,9 @@ public struct BulbRootView: View {
     private var shortcuts: some View {
         VStack(spacing: 8) {
             Divider()
+            if viewModel.activeTransportKind == .ble {
+                Button("Update firmware") { firmware = true }
+            }
             let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 12))
             layout {
                 shortcut("Presets", icon: "star", sheet: .presets)

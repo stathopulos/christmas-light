@@ -99,6 +99,7 @@ final class FakeBluetooth: BluetoothCentral {
 final class FakeBulb: BluetoothPeripheral {
     static let service = CBUUID(string: BulbCoreBridge.serviceUUID)
     static let characteristics = [
+        "update": CBUUID(string: "c1050006-b01b-4c48-9a54-786d61730001"),
         "command": CBUUID(string: BulbCoreBridge.commandUUID),
         "state": CBUUID(string: BulbCoreBridge.stateUUID),
         "telemetry": CBUUID(string: BulbCoreBridge.telemetryUUID),
@@ -138,6 +139,8 @@ final class FakeBulb: BluetoothPeripheral {
     /// What this bulb doesn't have, by name.
     var missing: Set<String> = []
     var diagnostics: Data?
+    var updateStatus = Data()
+    var updateWrites: [Data] = []
     /// Whether iOS answers what was still waiting when the connection was lost. It may or may not.
     var answersLostWrites = false
     /// The commands that the bulb accepted.
@@ -279,6 +282,7 @@ final class FakeBulb: BluetoothPeripheral {
 
     private func value(_ name: String) throws -> Data {
         switch name {
+        case "update": return updateStatus
         case "diagnostics": return diagnostics ?? Data()
         case "state": return try bulb.readStateGatt()
         case "telemetry": return try bulb.readTelemetryGatt()
@@ -381,9 +385,18 @@ final class FakeBulb: BluetoothPeripheral {
         }
     }
 
+    func maximumWriteValueLength(for type: CBCharacteristicWriteType) -> Int { 128 }
+
     func writeValue(_ data: Data, for characteristic: CBCharacteristic, type: CBCharacteristicWriteType) {
-        _ = name(characteristic)
+        let target = name(characteristic)
         if type == .withResponse {
+            if target == "update" {
+                send("write update") { error in
+                    if error == nil { self.updateWrites.append(data) }
+                    self.tell { $0.didWriteValue(self, for: characteristic, error: error) }
+                }
+                return
+            }
             send("write") { error in
                 let error = error ?? self.accept(data)
                 self.tell { $0.didWriteValue(self, for: characteristic, error: error) }

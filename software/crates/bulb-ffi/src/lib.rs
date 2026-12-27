@@ -99,6 +99,8 @@ macro_rules! json_to_c_ptr {
     };
 }
 
+mod update;
+
 #[inline]
 fn ffi_guard_i32<F: FnOnce() -> i32>(f: F) -> i32 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(BULB_ERR_PANIC)
