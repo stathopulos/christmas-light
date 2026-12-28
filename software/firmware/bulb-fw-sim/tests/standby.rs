@@ -126,6 +126,29 @@ fn injected_commands_start_their_timers_after_a_long_sleep() {
 }
 
 #[test]
+fn noise_and_blank_lines_do_not_interrupt_light_sleep() {
+    let mut board = idle(ASLEEP, |sleep| sleep.ble_wake_interval_secs = 0);
+    board.advance(5 * MINUTE_MS, 100);
+    let before = board.app.light_sleep_stats();
+    let remaining = board.app.hal().light_sleep_remaining_ms();
+    let errors = board.app.ble_stats().command_errors;
+    assert!(board.is_light_sleeping());
+
+    assert!(board.write_gatt_raw(&[0xff]).is_err());
+    assert_eq!(board.app.ble_stats().command_errors, errors + 1);
+    assert_eq!(board.app.hal().light_sleep_remaining_ms(), remaining);
+    assert_eq!(board.console_cmd("  \t\r\n"), (true, String::new()));
+    assert_eq!(board.app.hal().light_sleep_remaining_ms(), remaining);
+    assert_eq!(board.app.light_sleep_stats(), before);
+    assert_dark(&board, ASLEEP);
+
+    board.send_ble_command(&Command::Wake).unwrap();
+    board.advance(40, 4);
+    assert!(is_lit(&board));
+    assert_eq!(board.app.light_sleep_stats().0, before.0 + 1);
+}
+
+#[test]
 fn an_idle_bulb_spends_its_time_in_light_sleep_and_writes_nothing() {
     for how in [ASLEEP, OFF] {
         let mut board = idle(how, |_| {});
