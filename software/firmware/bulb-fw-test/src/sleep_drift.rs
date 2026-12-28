@@ -213,28 +213,37 @@ fn heap_used(line: &str) -> Result<u32, String> {
 // usage on consecutive polls with advertising active across both reads.
 fn stable_heap(
     mut command: impl FnMut(&str) -> Result<String, String>,
-    pause: Duration,
+    timeout: Duration,
 ) -> Result<u32, String> {
+    let deadline = Instant::now() + timeout;
+    let mut poll = |cmd: &str| {
+        const TIMEOUT: &str =
+            "no stable heap_used with BLE advertising; check ble_wake_s and radio availability";
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT.to_owned());
+        }
+        let line = command(cmd)?;
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT.to_owned());
+        }
+        Ok(line)
+    };
     let mut previous = None;
-    for attempt in 0..21 {
-        if attempt != 0 {
-            sleep(pause);
-        }
-        if !advertising(&command("hw ble")?)? {
-            previous = None;
-            continue;
-        }
-        let used = heap_used(&command("hw perf")?)?;
-        if previous == Some(used) {
-            if advertising(&command("hw ble")?)? {
-                return Ok(used);
-            }
+    loop {
+        if !advertising(&poll("hw ble")?)? {
             previous = None;
         } else {
-            previous = Some(used);
+            let used = heap_used(&poll("hw perf")?)?;
+            if previous != Some(used) {
+                previous = Some(used);
+            } else if advertising(&poll("hw ble")?)? {
+                return Ok(used);
+            } else {
+                previous = None;
+            }
         }
+        sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
     }
-    Err("no stable heap_used with BLE advertising; check ble_wake_s and radio availability".into())
 }
 
 fn check_growth(before: u32, after: u32) -> Result<(), String> {
@@ -253,7 +262,7 @@ pub fn run(path: &str, seconds: u64, check_heap: bool) -> Result<(), String> {
 fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Result<(), String> {
     let mut port = open(path, baud)?;
     let heap =
-        |port: &mut dyn SerialPort| stable_heap(|cmd| reply(port, cmd), Duration::from_millis(100));
+        |port: &mut dyn SerialPort| stable_heap(|cmd| reply(port, cmd), Duration::from_secs(4));
     let before = check_heap.then(|| heap(&mut *port)).transpose()?;
     let a = sample(&mut *port)?;
     if let Some(used) = before {
@@ -277,7 +286,6 @@ fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Resul
             Err(e) => return Err(e),
         }
     };
-    let after = before.map(|_| heap(&mut *port));
     let b = sample(&mut *port)?;
     if check_heap {
         println!("After sleep: boot_count={}", b.state.boot_count);
@@ -298,8 +306,8 @@ fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Resul
         ppm(min),
         ppm(host) * 0.0864
     );
-    if let (Some(before), Some(after)) = (before, after) {
-        check_growth(before, after?)?;
+    if let Some(before) = before {
+        check_growth(before, heap(&mut *port)?)?;
     }
     Ok(())
 }
@@ -364,7 +372,7 @@ mod tests {
                 )),
                 _ => panic!("unexpected command {cmd}"),
             },
-            Duration::ZERO,
+            Duration::from_secs(4),
         );
         assert_eq!(result, Ok(40));
         assert!(stable_heap(
@@ -372,7 +380,7 @@ mod tests {
                 assert_eq!(cmd, "hw ble");
                 Ok(offline.to_owned())
             },
-            Duration::ZERO
+            Duration::from_millis(10)
         )
         .is_err());
         for bad in [
@@ -520,8 +528,21 @@ mod tests {
     #[test]
     #[ignore = "waits for the real 10 s USB ignore interval and reconnect grace"]
     fn standby_over_pty() {
-        use std::io::Write;
+        run_standby_pty(false);
+    }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "waits for the real 10 s USB ignore interval and reconnect grace"]
+    fn standby_with_heap_over_pty() {
+        run_standby_pty(true);
+    }
+
+    #[cfg(unix)]
+    fn with_pty(
+        check_heap: bool,
+        serve: impl FnOnce(&mut BufReader<serialport::TTYPort>, &str, u32),
+    ) -> Result<(), String> {
         let (mut master, slave) = serialport::TTYPort::pair().unwrap();
         master.set_timeout(Duration::from_secs(16)).unwrap();
         let path = slave.name().unwrap();
@@ -531,8 +552,62 @@ mod tests {
         } else {
             115_200
         };
-        let client = std::thread::spawn(move || run_with_baud(&path, 10, baud, false).unwrap());
+        let client_path = path.clone();
+        let client = std::thread::spawn(move || run_with_baud(&client_path, 10, baud, check_heap));
         let mut console = BufReader::new(master);
+        serve(&mut console, &path, baud);
+        client.join().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heap_preconditions_over_pty() {
+        use std::io::Write;
+
+        for (connected, expected) in [
+            (true, "BLE connected"),
+            (false, "requires firmware reporting heap_used"),
+        ] {
+            let error = with_pty(true, |console, _, _| {
+                let mut board = bulb_fw_sim::VirtualBoard::new();
+                board.app.set_ble_connection_state(connected, !connected);
+                let mut respond = |cmd: &str| {
+                    let mut line = String::new();
+                    console.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), cmd);
+                    console
+                        .get_mut()
+                        .write_all(board.console_cmd(cmd).1.as_bytes())
+                        .unwrap();
+                };
+                respond("hw ble");
+                if !connected {
+                    // The simulator has no heap stats.
+                    respond("hw perf");
+                }
+            })
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_standby_pty(check_heap: bool) {
+        with_pty(check_heap, |console, path, baud| {
+            serve_standby(console, path, baud, check_heap);
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn serve_standby(
+        console: &mut BufReader<serialport::TTYPort>,
+        path: &str,
+        baud: u32,
+        check_heap: bool,
+    ) {
+        use std::io::Write;
+
         let mut board = bulb_fw_sim::VirtualBoard::new();
         board.app.hal_mut().usb_vbus_present = true;
         board.app.hal_mut().usb_host_attached = true;
@@ -543,6 +618,9 @@ mod tests {
         let tick = bulb_fw_core::STANDBY_POLL_INTERVAL_MS;
         let mut last_tick = Instant::now();
         let mut scheduled = false;
+        // Simulate radio startup taking longer than the old 20 poll limit.
+        const STARTUP_POLLS: usize = 28;
+        let mut offline = STARTUP_POLLS;
         let mut serve = |expected: &str, cached: bool| {
             let mut line = String::new();
             console.read_line(&mut line).unwrap();
@@ -560,7 +638,24 @@ mod tests {
             }
             scheduled = expected == "hw sleep light 10";
             assert!(!board.is_light_sleeping());
-            let (ok, response) = board.console_cmd(expected);
+            let (ok, response) = match expected {
+                "hw ble" if offline > 0 => {
+                    offline -= 1;
+                    (
+                        true,
+                        "OK name=\"lamp\" connected=false adv=false\n".to_owned(),
+                    )
+                }
+                "hw ble" => (
+                    true,
+                    "OK name=\"lamp\" connected=false adv=true\n".to_owned(),
+                ),
+                "hw perf" => (
+                    true,
+                    "OK frames=0 heap_used=35724 heap_peak=40000 heap_size=64000\n".to_owned(),
+                ),
+                _ => board.console_cmd(expected),
+            };
             assert!(ok, "{response}");
             if expected == "hw sleep" {
                 console.get_mut().write_all(b"\r\n").unwrap();
@@ -569,10 +664,19 @@ mod tests {
             if scheduled {
                 sleep(Duration::from_secs(1));
                 // An exclusive open succeeds only after the client has closed.
-                drop(open(&slave.name().unwrap(), baud).unwrap());
+                drop(open(path, baud).unwrap());
             }
             response
         };
+        let heap_commands = ["hw ble", "hw perf", "hw ble", "hw perf", "hw ble"];
+        if check_heap {
+            for _ in 0..STARTUP_POLLS {
+                serve("hw ble", false);
+            }
+            for cmd in heap_commands {
+                serve(cmd, false);
+            }
+        }
         for endpoint in 0..2 {
             if endpoint == 1 {
                 serve("hw sleep light 10", false);
@@ -584,6 +688,10 @@ mod tests {
             assert_eq!(clock(true), initial);
             while clock(false) == initial {}
         }
-        client.join().unwrap();
+        if check_heap {
+            for cmd in heap_commands {
+                serve(cmd, false);
+            }
+        }
     }
 }

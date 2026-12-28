@@ -207,7 +207,7 @@ For either USB run in Step 7, use this command from `software/` in place of the 
 nix run .#fw-test -- sleep-drift --port /dev/cu.usbmodem1101 --seconds 10800 --check-heap
 ```
 
-For the one-hour run, confirm `ble_wake_s=1` first and substitute `--seconds 3600`. Restore the interval afterward as in Step 7. Optional `--check-heap` prints both boot counts and compares consecutive matching `heap_used` readings while BLE advertises with no connection. Growth, unavailable advertising, unstable readings or missing heap stats fail the check. Each `hw perf` read resets frame timing counters. Omit the flag for drift alone.
+For the one-hour run, confirm `ble_wake_s=1` first and substitute `--seconds 3600`. Restore the interval afterward as in Step 7. Optional `--check-heap` prints both boot counts and compares consecutive matching `heap_used` readings while BLE advertises with no connection. Each endpoint allows four seconds for advertising and stable readings, with 100 ms between polls. The runner prints drift before checking the post-sleep heap. Growth, unavailable advertising, unstable readings or missing heap stats fail the check. Each `hw perf` read resets frame timing counters. Omit the flag for drift alone.
 
 The runner checks `hw sleep` and `diag state`, sends `hw sleep light` once with the requested duration and closes the port. It leaves settings and clock alone. After the requested interval plus two seconds it allows up to a minute for the same port to return. The default is 10,800 seconds. Use 10 to 43,200 seconds, with short runs only to check the procedure.
 
