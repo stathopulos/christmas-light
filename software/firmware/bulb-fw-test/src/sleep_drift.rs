@@ -313,14 +313,15 @@ fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Resul
         || open(path, baud),
         |port| sample(&mut **port),
     )?;
-    if check_heap {
-        println!("After sleep: boot_count={}", b.state.boot_count);
-    }
+    println!(
+        "After sleep: boot_count={} light_sleeps={} asleep_s={}",
+        b.state.boot_count, b.sleeps, b.asleep_s
+    );
     let (ms, min, max) = estimate(&a, &b)?;
     let host = (min + max) / 2.;
     let ppm = |elapsed| (ms / elapsed - 1.) * 1e6;
     println!(
-        "light_sleeps={}, ~{} s asleep, bulb {ms} ms, host {min:.2}..{max:.2} ms",
+        "During run: light_sleeps={}, ~{} s asleep, bulb {ms} ms, host {min:.2}..{max:.2} ms",
         b.sleeps - a.sleeps,
         b.asleep_s - a.asleep_s
     );
