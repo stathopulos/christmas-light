@@ -57,6 +57,34 @@ const ESP32C3: u16 = 5;
 /// Attempts at the same data before giving up.
 const RETRIES: u32 = 3;
 
+/// A validated image version and the three bytes the bulb can report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FirmwareVersion {
+    pub numbers: [u8; 3],
+    prerelease: bool,
+}
+
+impl FirmwareVersion {
+    /// Accept local SemVer builds as well as release versions.
+    pub fn parse(text: &str) -> Option<Self> {
+        let version = semver::Version::parse(text).ok()?;
+        Some(Self {
+            numbers: [
+                version.major.try_into().ok()?,
+                version.minor.try_into().ok()?,
+                version.patch.try_into().ok()?,
+            ],
+            prerelease: !version.pre.is_empty(),
+        })
+    }
+
+    /// The bulb cannot report a suffix. Treat it as running the release so
+    /// installing its release candidate also requires downgrade approval.
+    pub fn is_downgrade_from(self, installed: [u8; 3]) -> bool {
+        self.numbers < installed || (self.numbers == installed && self.prerelease)
+    }
+}
+
 /// An `app.bin` with a matching chip, project and trailing SHA-256 digest.
 /// The digest detects corruption and does not authenticate the publisher.
 #[derive(Debug, Clone)]

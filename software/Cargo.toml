@@ -8,6 +8,7 @@ members = [
     "crates/bulb-update",
     "crates/bulb-cli",
     "crates/bulb-web",
+    "crates/bulb-web-update",
     "crates/smoke-web",
     "crates/bulb-ffi",
 ]
