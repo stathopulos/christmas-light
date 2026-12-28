@@ -168,6 +168,11 @@ impl AppController {
     fn open(&mut self, id: &str) {
         self.close();
         self.pending_wake_off = None;
+        // A native dialog dismissal can leave the alert in the closed sheet.
+        // Hide it before show_modal() chooses focus and announces the sheet.
+        if id == "timer" {
+            self.el("wake-confirm").set_hidden(true);
+        }
         let dialog: HtmlDialogElement = self.el(id).unchecked_into();
         if id == "settings" {
             self.details("diag-report-details").set_open(false);
@@ -547,8 +552,15 @@ impl AppController {
     fn sync_wake_options(&mut self, sleep: SleepConfig) {
         // A different client may have changed one of the wake methods while the
         // question was open. Never confirm a change against an obsolete setting.
-        if self.pending_wake_off != Some((sleep.wake_on_button, sleep.ble_wake_interval_secs)) {
-            self.pending_wake_off = None;
+        if let Some(original) = self.pending_wake_off {
+            if original != (sleep.wake_on_button, sleep.ble_wake_interval_secs) {
+                self.pending_wake_off = None;
+                if self.document.active_element().is_some_and(|el| {
+                    matches!(el.id().as_str(), "cancel-wake-off" | "confirm-wake-off")
+                }) {
+                    self.focus_wake_control(original.0);
+                }
+            }
         }
         self.el("wake-confirm")
             .set_hidden(self.pending_wake_off.is_none());
@@ -589,6 +601,16 @@ impl AppController {
         self.send_command(Command::SetSleepConfig { sleep });
     }
 
+    fn focus_wake_control(&self, button: bool) {
+        let _ = self
+            .el(if button {
+                "button-wake"
+            } else {
+                "bluetooth-wake"
+            })
+            .focus();
+    }
+
     fn finish_wake_change(&mut self, approve: bool) {
         let Some(original) = self.pending_wake_off.take() else {
             return;
@@ -599,13 +621,7 @@ impl AppController {
         {
             return;
         }
-        let _ = self
-            .el(if sleep.wake_on_button {
-                "button-wake"
-            } else {
-                "bluetooth-wake"
-            })
-            .focus();
+        self.focus_wake_control(sleep.wake_on_button);
         if approve {
             // Keep concurrent edits to the timer, schedule, fade and battery settings.
             sleep.wake_on_button = false;

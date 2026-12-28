@@ -312,9 +312,15 @@
         choose(0);
         await changeBulb("sleep blewake 60");
         await until(() => menu.value === "60" && question.hidden, "Drop stale confirmation after a wake change");
+        check(document.activeElement === menu, "Invalidating a pending warning returns focus to the selector");
         click("confirm-wake-off");
         await expect(false, 60);
         choose(0);
+        await changeBulb("sleep timer 15 fade=7");
+        await until(() => !element("timer-restart").hidden, "Receive a concurrent timer change");
+        check(!question.hidden, "An unrelated timer change must leave the wake choice open");
+        original.timer_mins = 15;
+        original.fade_out_secs = 7;
         click("confirm-wake-off");
         await expect(false, 0);
         check(element("wake-hint").textContent.includes("USB"), "Explain how to wake the bulb");
@@ -332,6 +338,7 @@
           "Show the firmware limit for long custom intervals");
         choose(30);
         await expect(true, 30);
+        await changeBulb("sleep off");
       } finally {
         element("timer").close();
       }
