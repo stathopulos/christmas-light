@@ -470,6 +470,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// not yet arrived.
     private var awaitingPostWriteState = false
     private var recoveryTimeouts: [CBUUID: Task<Void, Never>] = [:]
+    private var clippedDuringRecovery: Set<CBUUID> = []
     private var recoveringState: Bool { recoveryTimeouts[stateCBUUID] != nil }
     private var recoveringTelemetry: Bool { recoveryTimeouts[telemetryCBUUID] != nil }
     private var recoveryRetriesRemaining = 0
@@ -721,6 +722,18 @@ public final class CoreBluetoothTransport: BulbTransport {
     private func cancelRecovery() {
         for timeout in recoveryTimeouts.values { timeout.cancel() }
         recoveryTimeouts.removeAll()
+        clippedDuringRecovery.removeAll()
+    }
+
+    /// A long read captures the value at offset zero. A later notification can arrive before
+    /// the rest of that value. Coalesce those clips, keeping the same deadline until caught up.
+    private func snapshotIsCurrent(_ peripheral: any BluetoothPeripheral, _ characteristic: CBCharacteristic) -> Bool {
+        if clippedDuringRecovery.remove(characteristic.uuid) != nil {
+            peripheral.readValue(for: characteristic)
+            return false
+        }
+        recoveryTimeouts.removeValue(forKey: characteristic.uuid)?.cancel()
+        return true
     }
 
     private func recover(_ peripheral: any BluetoothPeripheral, _ characteristic: CBCharacteristic) {
@@ -1192,9 +1205,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         switch characteristic.uuid {
         case stateCBUUID:
             if let state = try? BulbCoreBridge.decodeState(data) {
+                guard snapshotIsCurrent(peripheral, characteristic) else { return }
                 latestState = state
                 hasReceivedState = true
-                recoveryTimeouts.removeValue(forKey: characteristic.uuid)?.cancel()
                 if writes.isEmpty && !readAgain {
                     awaitingPostWriteState = false
                 }
@@ -1206,9 +1219,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             }
         case telemetryCBUUID:
             if let telemetry = try? BulbCoreBridge.decodeTelemetry(data) {
+                guard snapshotIsCurrent(peripheral, characteristic) else { return }
                 latestTelemetry = telemetry
                 hasReceivedTelemetry = true
-                recoveryTimeouts.removeValue(forKey: characteristic.uuid)?.cancel()
                 if wasSetupComplete {
                     onTelemetryUpdate?(telemetry)
                 }
@@ -1227,7 +1240,12 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 disconnect()
                 return
             }
-            recover(peripheral, characteristic)
+            if isRecovering {
+                // Even a read's own reply can be clipped. Wait for a full value or the deadline.
+                clippedDuringRecovery.insert(characteristic.uuid)
+            } else {
+                recover(peripheral, characteristic)
+            }
         } else if isRecovering {
             handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
         }

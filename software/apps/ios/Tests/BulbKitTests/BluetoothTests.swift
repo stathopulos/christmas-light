@@ -161,6 +161,32 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.telemetry.batteryMv, 3700)
     }
 
+    func testDisconnectBeforeActivationKeepsDisplayedBulb() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let displayed = vm.state
+        let telemetry = vm.telemetry
+        let link = vm.bleTransport
+        link.disconnect()
+        try await isFree(mantel)
+        let previous = link.onStatusChanged
+        defer { link.onStatusChanged = previous }
+        var released = false
+        link.onStatusChanged = { [weak link] status in
+            previous?(status)
+            // Setup has finished, but connectRemote has not resumed on the main actor.
+            if status == .connected {
+                released = true
+                link?.disconnect()
+            }
+        }
+        vm.reconnectBluetooth()
+        try await until("Link was lost before activation") { released && vm.canReconnectBluetooth }
+        try await isFree(mantel)
+        XCTAssertEqual(vm.state, displayed)
+        XCTAssertEqual(vm.telemetry, telemetry)
+    }
+
     func testDisconnectBeforeImmediateDispatchKeepsDisplayedBulb() async throws {
         try await find()
         try await connected(to: mantel)
@@ -235,8 +261,30 @@ final class BluetoothTests: XCTestCase {
         release()
         try await settled()
         XCTAssertEqual(link.cachedState()?.brightness, 101)
-        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["state", "telemetry"])
+        // The final write's clipped echoes overtake the first pair of reads. Only one
+        // follow-up per characteristic is needed, regardless of the queued drag steps.
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["state", "telemetry", "state", "telemetry"])
         XCTAssertFalse(link.hasPendingWrites)
+    }
+
+    func testSmallMTURefreshesAfterClipsOvertakeLongReads() async throws {
+        try await connectSmallMTU()
+        let state = mantel.hold("deliver state")
+        let telemetry = mantel.hold("deliver telemetry")
+        let start = mantel.reads.count
+        try mantel.change("brightness 81")
+        try await until("Both snapshots captured") { mantel.before.isEmpty }
+        try mantel.change("brightness 90")
+        try mantel.change("sim battery 3900")
+        try await settled()
+        XCTAssertEqual(mantel.reads.count - start, 2)
+        state()
+        telemetry()
+        try await settled()
+        XCTAssertEqual(vm.state.brightness, 90)
+        XCTAssertEqual(vm.telemetry.batteryMv, 3900)
+        XCTAssertEqual(mantel.reads.dropFirst(start).sorted(), ["state", "state", "telemetry", "telemetry"])
+        XCTAssertFalse(vm.bleTransport.hasPendingWrites)
     }
 
     func testSmallMTURefusesOversizedCommand() async throws {

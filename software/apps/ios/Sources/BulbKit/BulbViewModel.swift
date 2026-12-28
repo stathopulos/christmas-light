@@ -987,6 +987,10 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func activateRemote(_ kind: BulbDeviceKind, id: String) {
+        // A link can end between setup resuming its continuation and this task running.
+        // Keep the selected bulb's last snapshot and the error when a reconnect falls through.
+        let lostLink = kind == .ble && (!bleTransport.isConnected || bleTransport.activeDeviceId != id)
+        if lostLink && activeTransportKind == .ble && activeDeviceId == id { return }
         cancelPendingWrites()
         if activeTransportKind != kind || activeDeviceId != id {
             transportSession &+= 1
@@ -998,7 +1002,14 @@ public final class BulbViewModel: ObservableObject {
         // The protocol doesn't expose a remote slot directory. Never show another
         // bulb's preset previews, name or telemetry while waiting for its first read.
         if kind == .ble {
-            if bleSessionDeviceId == id && bleTransport.isConnected {
+            if lostLink {
+                // A newly selected bulb did finish setup. Leave it selected for Reconnect
+                // without claiming a live session or displaying the previous device's data.
+                resetBleSession()
+                sent = BulbSnapshot()
+                sent.state.name = bleDevices.first { $0.id == id }?.name ?? "Bluetooth bulb"
+                awaitsUnknownPreset = false
+            } else if bleSessionDeviceId == id {
                 (sent, awaitsUnknownPreset) = rebuiltBleSnapshot()
                 if bleTransport.hasPendingWrites { awaitsUnknownPreset = true }
             } else {
@@ -1020,7 +1031,7 @@ public final class BulbViewModel: ObservableObject {
         unconfirmed = [state]
         lastPrediction = .distantPast
         openActiveMode()
-        lastError = nil
+        if !lostLink { lastError = nil }
     }
 
     // The last choice wins, even when an earlier radio or socket request finishes late.
