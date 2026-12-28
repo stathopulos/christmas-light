@@ -815,6 +815,7 @@ fn button_wake_distinguishes_a_removed_charger_from_a_finished_charge() {
             sleep_with_bright_color(&mut board, interval);
             board.advance(130_000, 100);
             assert!(board.is_light_sleeping());
+            assert!(board.app.telemetry().charging);
             board.app.hal_mut().usb_vbus_present = attached;
             board.advance(210 * 60_000, 100);
             check_bright_wake(&mut board, interval, attached);
@@ -831,6 +832,7 @@ fn button_wake_distinguishes_unplugging_during_taper_from_natural_termination() 
             sleep_with_bright_color(&mut board, interval);
             board.advance(50 * 60_000, 100);
             assert!(board.is_light_sleeping());
+            assert!(board.app.telemetry().charging);
             // Both packs are still at regulation voltage before the cut.
             assert_eq!(
                 board.app.hal().battery_terminal_mv(),
