@@ -677,3 +677,37 @@ fn initial_boot_silent_radio_restarts_even_before_first_advertisement() {
         b.app.hal().reboot_count > 0
     });
 }
+
+#[test]
+fn scheduled_sleep_clears_a_wake_frame_before_boost_starts() {
+    let mut board = dark(ASLEEP, |sleep| {
+        sleep.fade_out_secs = 0;
+        sleep.schedule = DailySchedule {
+            enabled: true,
+            on_minute: 60,
+            off_minute: 1,
+        };
+    });
+    board.advance(10, 10);
+    assert!(board.connect_ble());
+    board
+        .send_ble_command(&Command::SyncClock {
+            local_minute_of_day: 0,
+            unix_secs: 59,
+        })
+        .unwrap();
+    board.advance(999, 10);
+    board.send_ble_command(&Command::Wake).unwrap();
+    assert_ne!(
+        board.read_ble_frame().unwrap(),
+        board.app.hal().physical_leds()
+    );
+
+    // The schedule cancels the wake on the very next step, before the rail turns on.
+    board.advance(40, 4);
+    assert_dark(&board, ASLEEP);
+    assert_eq!(
+        board.read_ble_frame().unwrap(),
+        board.app.hal().physical_leds()
+    );
+}

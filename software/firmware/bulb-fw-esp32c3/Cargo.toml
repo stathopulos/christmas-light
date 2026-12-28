@@ -1,6 +1,6 @@
 [package]
 name = "bulb-fw-esp32c3"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 description = "Bare-metal ESP32-C3-MINI-1-N4 firmware for the Rechargeable RGB Christmas Bulb (Rev A)"

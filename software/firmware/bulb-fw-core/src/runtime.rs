@@ -1074,6 +1074,12 @@ impl<H: BoardHal> FirmwareApp<H> {
         // 4. Advance TPS61023 5 V boost power sequencer (low-battery cutoff overrides all manual overrides)
         let need_leds = self.needs_led_rail();
         match self.power.step(need_leds, batt.low_battery_cutoff, now_ms) {
+            PowerAction::None if self.force_frame_tx && !need_leds && self.power.is_rail_off() => {
+                // A wake command publishes its frame immediately. If it expires before
+                // boost starts, no blackout or rail transition will clear that preview.
+                self.refresh_gatt_frame_from(&[Rgbw::BLACK; LED_COUNT]);
+                self.force_frame_tx = false;
+            }
             PowerAction::None => {}
             PowerAction::EnableBoost => {
                 self.hal.set_led_data_idle_low();
