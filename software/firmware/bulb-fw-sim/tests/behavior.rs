@@ -771,6 +771,46 @@ fn the_console_accepts_corrections_while_typing() {
 }
 
 #[test]
+fn cutoff_clears_a_color_requested_while_boost_was_forced_off() {
+    let mut board = VirtualBoard::new();
+    assert!(board.console_cmd("hw boost off").0);
+    board.advance(100, 4);
+    assert!(board.connect_ble());
+    send(&mut board, &[blue()]);
+    let black = [Rgbw::BLACK; LED_COUNT];
+    let preview = board.read_ble_frame().unwrap();
+    assert_ne!(preview, black);
+    assert_eq!(board.app.hal().physical_leds(), black);
+
+    board.app.hal_mut().set_battery_ocv_mv(3_100);
+    board.advance(15_000, 100);
+    assert!(board.app.battery_reading().low_battery_cutoff);
+    assert!(board.console_cmd("hw boost auto").0);
+    board.step_now();
+    assert_eq!(board.app.hal().physical_leds(), black);
+    assert_eq!(board.read_ble_frame().unwrap(), black);
+
+    // USB clears the cutoff. Stay asleep with the client connected until it asks for light.
+    board.app.hal_mut().usb_host_attached = true;
+    board.advance(100, 4);
+    let seq = board.app.gatt_snapshot().frame_seq;
+    board
+        .app
+        .acknowledge_gatt_notifications(None, None, Some((seq, true)));
+    let writes = board.app.frames_transmitted();
+    board.advance(60_000, 20);
+    assert!(board.app.ble_stats().connected);
+    assert_eq!(board.app.gatt_snapshot().frame_seq, seq);
+    assert!(!board.app.gatt_snapshot().frame_dirty);
+    assert_eq!(board.app.frames_transmitted(), writes);
+
+    send(&mut board, &[Command::Wake, blue()]);
+    board.advance(100, 4);
+    assert_eq!(board.app.hal().physical_leds(), preview);
+    assert_eq!(board.read_ble_frame().unwrap(), preview);
+}
+
+#[test]
 fn console_overrides_end_when_asked_to() {
     let mut board = VirtualBoard::new();
     for (line, on) in [("off", false), ("auto", true), ("off", false), ("on", true)] {

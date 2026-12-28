@@ -1,1 +1,3 @@
 cc 94bce8cb3edd054fd176589b2c52cb475cb1fec06180a56396be5705b52e92f3 # A wake after 5 minutes of sleep should start a fresh timer.
+cc 99e7f4435548bbe48d22773e317b6c1051ab9d556823c67d324a4d9fb6dc4908 # RecallPreset must also start a fresh timer after a long idle.
+cc 899dd915d6b454f26ea1d0e4d0887b98d55ea5fc64ad9f53fb9505a8094accda # Restoring auto after a low battery blackout must leave the frame dark.
