@@ -404,8 +404,8 @@ async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout 
     },
     async getPrimaryService() { return this; },
     async getCharacteristic(kind) {
-      // V1 solid state with empty name, or current telemetry.
-      const bytes = new Uint8Array(27);
+      // V1 solid state with empty name, current telemetry, or clean diagnostics.
+      const bytes = new Uint8Array(kind === "diag" ? 3 : 27);
       bytes[0] = 1;
       if (kind === "state") bytes[21] = 255;
       return chars[kind] = Object.assign(new EventTarget(), {
@@ -433,7 +433,7 @@ async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout 
   bridge.registerCallbacks({
     onBleNotify: (_, kind, bytes) => reports.push([kind, bytes.length, bytes[2]]),
   });
-  await bridge.connectBle("service", "cmd", "state", "telemetry", "frame");
+  await bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
   await settle();
   ops.length = reports.length = 0;
   return { bridge, ops, reports, device, ...chars };
@@ -600,6 +600,50 @@ test("disconnect discards pending reads, late results and old events", async () 
   await settle();
   assert.deepEqual(ops, ["state"]);
   assert.deepEqual(reports, []);
+});
+
+test("same-bulb reconnect ignores late reads and notifications from the previous service", async () => {
+  const { bridge, device, reports, ops, cmd, state, telemetry, frame, diag } = await snapshotLink();
+  let reconnect, finishRead;
+  bridge.registerCallbacks({ onBleDisconnected: (_, resume) => { reconnect = resume; } });
+  telemetry.readValue = () => new Promise(resolve => { finishRead = resolve; });
+  telemetry.notify(20);
+  await settle();
+  assert.equal(typeof finishRead, "function");
+  device.gatt.disconnect();
+  await settle();
+
+  // The same device now exposes older firmware with 23-byte telemetry and no diagnostics.
+  const found = [];
+  let current;
+  device.gatt.getPrimaryService = async () => ({
+    async getCharacteristic(kind) {
+      found.push(kind);
+      if (kind === "diag") throw new Error("No diagnostics");
+      const ch = await device.gatt.getCharacteristic(kind);
+      if (kind === "telemetry") {
+        current = ch;
+        ch.readValue = async () => ch.notify(23);
+      }
+      return ch;
+    },
+  });
+  cmd.writeValueWithResponse = async () => ops.push("old write");
+  diag.readValue = async () => ops.push("old diagnostics");
+  await reconnect();
+  assert.deepEqual(found.sort(), ["cmd", "diag", "frame", "state", "telemetry"]);
+  assert.deepEqual(reports, [["state", 27, 0], ["telemetry", 23, 0]]);
+
+  finishRead(new DataView(telemetry.bytes.buffer));
+  telemetry.notify();
+  state.notify(20);
+  frame.notify();
+  current.bytes[2] = 42;
+  current.notify(23);
+  assert.equal(bridge.writeBle(device.id, [1, 2, 3]), true);
+  await settle();
+  assert.deepEqual(ops, ["state", "write"]);
+  assert.deepEqual(reports.slice(2), [["telemetry", 23, 42]]);
 });
 
 test("a stalled recovery releases the link and drops queued commands", async () => {
