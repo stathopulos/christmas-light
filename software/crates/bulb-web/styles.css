@@ -95,6 +95,7 @@ header { position: relative; z-index: 1; flex-wrap: wrap; }
   flex-direction: column;
   gap: 12px;
 }
+#diag-clean { margin: 0; }
 .diag-recovery {
   background: #ffb86c14;
   border: 1px solid #ffb86c4d;

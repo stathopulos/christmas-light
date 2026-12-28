@@ -235,21 +235,19 @@ impl AppController {
         self.el("diag-banner-recovery").set_hidden(!recovery);
         self.el("diag-banner-crash").set_hidden(!new_crash);
 
+        let clean = diag.is_some() && !recovery && record.is_none();
+        self.el("diag-section").set_hidden(diag.is_none());
+        self.el("diag-clean").set_hidden(!clean);
+        self.el("diag-recovery").set_hidden(!recovery);
+        report_details.set_hidden(record.is_none());
+
         let Some(report) = record else {
             report_details.set_open(false);
             self.text("diag-report", "");
-            if settings_open {
-                self.el("diag-section").set_hidden(!recovery);
-                self.el("diag-recovery").set_hidden(!recovery);
-                report_details.set_hidden(true);
-            }
             return;
         };
 
         if settings_open {
-            self.el("diag-section").set_hidden(false);
-            self.el("diag-recovery").set_hidden(!recovery);
-            report_details.set_hidden(false);
             self.text("diag-report", report);
             self.el("diag-new-badge").set_hidden(!new_crash);
             let copied = token.is_some_and(|t| {

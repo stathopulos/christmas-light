@@ -347,7 +347,7 @@ apps/ios/test-simulator.sh SIMULATOR_UDID
 The script rebuilds the XCFramework, runs the Swift package tests with the
 iOS Simulator Rust library and removes its temporary DerivedData on exit.
 It uses the fake radio. Check Bluetooth permissions, discovery and transfers
-with a real iPhone and bulb.
+with a real iPhone and bulb using the [physical iPhone checklist](iphone-check.md).
 
 For an opt-in UI smoke test, run these commands from `software` with an
 English-language iPhone simulator. Replace `SIMULATOR_UDID` as above.

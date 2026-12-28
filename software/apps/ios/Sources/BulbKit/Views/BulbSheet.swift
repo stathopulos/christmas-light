@@ -216,7 +216,7 @@ private struct SettingsView: View {
 
     var body: some View {
         let telemetry = viewModel.telemetry
-        if viewModel.diagnostics?.record != nil || viewModel.diagnostics?.recovery == true {
+        if viewModel.diagnostics != nil {
             NavigationLink {
                 ScrollView {
                     DiagnosticsView(viewModel: viewModel).padding(24)
@@ -328,7 +328,7 @@ private struct DiagnosticsView: View {
                         Label(copiedToken == token ? "Copied" : "Copy report", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(ControlButtonStyle())
-                } else {
+                } else if !info.recovery {
                     Text("No crash report stored.")
                 }
             } else {

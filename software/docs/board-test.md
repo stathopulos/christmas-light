@@ -173,7 +173,8 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    read-only RequestState command padded to the same length. If that write fails,
    reconnect with a larger ATT MTU or select a shorter pattern.
 3. While an app is connected and a pattern runs, send `hw perf` twice, a few seconds apart. Check that `frame_max_us` stays below 16000, or about 20000 if a setting was just saved, and that `heap_peak` leaves room in `heap_size`. The [benchmarks](benchmarks.md#on-a-board) cannot include the radio.
-4. Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
+4. Use the [physical iPhone checklist](iphone-check.md) for the phone checks.
+   Test basic control from `bulb-cli`, `bulb-web`, and iOS (`bulb --transport ble devices`, `bulb --transport ble pattern fire`).
 
 ## Step 7: Sleep and Button
 
@@ -374,6 +375,13 @@ these `build_id` prefixes at each stage. Other builds also report 0.1.0.
    a healthy board with no crash record, or decode the [record](protocol.md#crash-and-recovery).
    Record a missing UUID or failed read before any workaround. An indication during the
    disconnected restart isn't required.
+
+For a separate check using the controller, close the inspector and open **Bulb
+settings** after reconnecting. On iPhone, choose **Bulb diagnostics**. On the
+web, look in the settings panel itself. A successful read shows **No crash report
+stored.**, a crash record or a recovery warning. If the read fails or the
+characteristic is absent, there is no clean result. Check the build ID and record
+the result before retrying.
 
 ## Rev A Notes for Rev B
 

@@ -376,6 +376,36 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.bleTransport.cachedState()?.brightness, 85)
     }
 
+    func testCleanDiagnosticsAppearOnlyAfterTheNewFeatureIsRead() async throws {
+        try await find()
+        try await connected(to: mantel)
+        XCTAssertNil(vm.diagnostics)
+        XCTAssertTrue(vm.bleTransport.supportsFirmwareUpdate)
+        let id = vm.activeDeviceId
+        vm.disconnectBLEDevice()
+        try await isFree(mantel)
+
+        // The same peripheral now advertises a table containing Diagnostics.
+        mantel.diagnostics = Data([1, 0, 0])
+        try await connected(to: mantel)
+        XCTAssertEqual(vm.activeDeviceId, id)
+        XCTAssertEqual(vm.diagnostics, BulbDiagnostics(recovery: false, token: nil, record: nil))
+        XCTAssertFalse(vm.hasNewCrash)
+        let old = try XCTUnwrap(mantel.services?.first?.characteristics?.first {
+            $0.uuid == CBUUID(string: BulbCoreBridge.diagnosticsUUID)
+        } as? CBMutableCharacteristic)
+
+        // A clean value for an invalidated table cannot establish support now.
+        mantel.diagnostics = nil
+        mantel.invalidateLampService()
+        try await shows(mantel)
+        old.value = Data([1, 0, 0])
+        radio.delegate?.didUpdateValue(mantel, for: old, error: nil)
+        XCTAssertNil(vm.diagnostics)
+        XCTAssertFalse(vm.hasNewCrash)
+        XCTAssertTrue(vm.readyForCommands)
+    }
+
     func testServiceChangeDropsCommandsAndRefreshesFeaturesOnSameBulb() async throws {
         mantel.missing = ["update"]
         mantel.diagnostics = Data([1, 1, 0])
