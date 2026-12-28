@@ -250,7 +250,7 @@ enum Commands {
 
     /// Run automated BLE GATT tests (real BLE or `--ws-url` against virtual firmware).
     Ble {
-        /// Optional device name or ID filter. Partial matches are allowed.
+        /// Match an exact device ID or all or part of a device name.
         #[arg(long)]
         device: Option<String>,
         /// Only test a fresh connection to this exact Bluetooth peripheral ID.

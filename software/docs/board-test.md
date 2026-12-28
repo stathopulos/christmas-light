@@ -139,7 +139,7 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --md-report test-reports/ble-revA.md
    ```
    To target one bulb, add `--ble-device ID` using the full ID from `bulb --transport ble devices`.
-   The older `--device` filter also matches names and partial IDs. Keep other bulbs off when
+   The older `--device` filter matches exact IDs and exact or partial names. Keep other bulbs off when
    testing without an exact ID. Bluetooth does not report the build ID, so BLE reports have
    none. The USB report from Step 5 does.
 
