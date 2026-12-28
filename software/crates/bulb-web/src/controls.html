@@ -218,6 +218,13 @@
     </label>
     <p id="wake-hint" role="status"></p>
     <p id="timer-restart" hidden>Changing sleep settings restarts the timer.</p>
+    <div id="wake-confirm" hidden>
+      <p id="wake-question" role="alert">Turn off both wake options? Once asleep, the bulb will need a schedule or USB to wake.</p>
+      <div class="row">
+        <button id="cancel-wake-off" class="soft" aria-describedby="wake-question">Cancel</button>
+        <button id="confirm-wake-off" class="soft" aria-describedby="wake-question">Turn both off</button>
+      </div>
+    </div>
   </div>
 </dialog>
 

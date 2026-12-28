@@ -294,10 +294,7 @@
       };
       check(menu.value === "custom" && menu.selectedOptions[0].textContent.includes("65"),
         "Keep the interval set by a different client");
-      const prompt = window.confirm;
-      const questions = [];
-      let approve = false;
-      window.confirm = message => { questions.push(message); return approve; };
+      const question = element("wake-confirm");
       try {
         click("button-wake");
         await expect(false, 65);
@@ -305,19 +302,29 @@
         await expect(false, 300);
         const sent = writes;
         choose(0);
-        check(menu.value === "300" && questions.length === 1 && questions[0].includes("USB"),
-          "Cancelling must put the interval back");
+        check(menu.value === "300" && !question.hidden && question.textContent.includes("USB"),
+          "Keep the previous interval until the user confirms");
+        check(document.activeElement === element("cancel-wake-off"), "Cancel should receive focus");
+        click("cancel-wake-off");
+        check(question.hidden && document.activeElement === menu, "Cancel returns to the wake selector");
         await expect(false, 300);
         check(writes === sent, "Cancelling must not restart the timer");
-        approve = true;
         choose(0);
+        await changeBulb("sleep blewake 60");
+        await until(() => menu.value === "60" && question.hidden, "Drop stale confirmation after a wake change");
+        click("confirm-wake-off");
+        await expect(false, 60);
+        choose(0);
+        click("confirm-wake-off");
         await expect(false, 0);
         check(element("wake-hint").textContent.includes("USB"), "Explain how to wake the bulb");
         click("button-wake");
         await expect(true, 0);
-        approve = false;
         click("button-wake");
-        check(enabled() && questions.length === 3, "Also confirm the last button wake");
+        check(enabled() && !question.hidden, "Also confirm the last button wake");
+        element("timer").close();
+        click("btn-timer");
+        check(question.hidden && enabled(), "Closing Timer cancels the pending change");
         choose(30);
         await expect(true, 30);
         await changeBulb("sleep blewake 65535");
@@ -326,7 +333,6 @@
         choose(30);
         await expect(true, 30);
       } finally {
-        window.confirm = prompt;
         element("timer").close();
       }
       await changeBulb("sleep schedule off");

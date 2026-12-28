@@ -49,6 +49,7 @@ pub struct AppController {
     last_device_list: String,
     paused_ble: BTreeMap<String, (String, Function)>,
     last_device: String,
+    pending_wake_off: Option<(bool, u16)>,
     slider_touch: Option<SliderTouch>,
     // Preserve the knob positions through RGB quantization, even at zero value.
     hsv_edit: Option<(ColorTarget, Rgbw, Hsv)>,
@@ -88,6 +89,7 @@ impl AppController {
             last_device_list: String::new(),
             paused_ble: BTreeMap::new(),
             last_device: String::new(),
+            pending_wake_off: None,
             slider_touch: None,
             hsv_edit: None,
             playhead: None,
@@ -165,6 +167,7 @@ impl AppController {
 
     fn open(&mut self, id: &str) {
         self.close();
+        self.pending_wake_off = None;
         let dialog: HtmlDialogElement = self.el(id).unchecked_into();
         if id == "settings" {
             self.details("diag-report-details").set_open(false);
@@ -326,6 +329,7 @@ impl AppController {
         // An open settings form or preset save belongs only to the bulb that opened it.
         if self.last_device != self.model.active_id {
             self.last_device.clone_from(&self.model.active_id);
+            self.pending_wake_off = None;
             self.slider_touch = None;
             self.hsv_edit = None;
             self.copied_report = None;
@@ -540,7 +544,14 @@ impl AppController {
         }
     }
 
-    fn sync_wake_options(&self, sleep: SleepConfig) {
+    fn sync_wake_options(&mut self, sleep: SleepConfig) {
+        // A different client may have changed one of the wake methods while the
+        // question was open. Never confirm a change against an obsolete setting.
+        if self.pending_wake_off != Some((sleep.wake_on_button, sleep.ble_wake_interval_secs)) {
+            self.pending_wake_off = None;
+        }
+        self.el("wake-confirm")
+            .set_hidden(self.pending_wake_off.is_none());
         self.checked("button-wake", sleep.wake_on_button);
         let seconds = sleep.ble_wake_interval_secs;
         let select: HtmlSelectElement = self.el("bluetooth-wake").unchecked_into();
@@ -564,17 +575,43 @@ impl AppController {
     }
 
     fn set_wake_options(&mut self, sleep: SleepConfig) {
-        if sleep == self.model.active_state().sleep {
+        let current = self.model.active_state().sleep;
+        self.pending_wake_off = None;
+        if sleep == current {
             return;
         }
-        if !sleep.wake_on_button && sleep.ble_wake_interval_secs == 0
-            && !self.window.confirm_with_message(
-                "Turn off both wake options? Once asleep, the bulb will need a schedule or USB to wake."
-            ).unwrap_or(false)
-        {
+        if !sleep.wake_on_button && sleep.ble_wake_interval_secs == 0 {
+            self.pending_wake_off = Some((current.wake_on_button, current.ble_wake_interval_secs));
+            self.sync_wake_options(current);
+            let _ = self.el("cancel-wake-off").focus();
             return;
         }
         self.send_command(Command::SetSleepConfig { sleep });
+    }
+
+    fn finish_wake_change(&mut self, approve: bool) {
+        let Some(original) = self.pending_wake_off.take() else {
+            return;
+        };
+        let mut sleep = self.model.active_state().sleep;
+        if !self.dialog().is_some_and(|d| d.id() == "timer")
+            || original != (sleep.wake_on_button, sleep.ble_wake_interval_secs)
+        {
+            return;
+        }
+        let _ = self
+            .el(if sleep.wake_on_button {
+                "button-wake"
+            } else {
+                "bluetooth-wake"
+            })
+            .focus();
+        if approve {
+            // Keep concurrent edits to the timer, schedule, fade and battery settings.
+            sleep.wake_on_button = false;
+            sleep.ble_wake_interval_secs = 0;
+            self.send_command(Command::SetSleepConfig { sleep });
+        }
     }
 
     fn sync_picker(&mut self) {
@@ -1036,6 +1073,8 @@ impl AppController {
                 });
                 self.close();
             }
+            "cancel-wake-off" => self.finish_wake_change(false),
+            "confirm-wake-off" => self.finish_wake_change(true),
             "button-wake" => self.set_wake_options(SleepConfig {
                 wake_on_button: !state.sleep.wake_on_button,
                 ..state.sleep
