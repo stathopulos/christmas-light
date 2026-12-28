@@ -752,6 +752,36 @@ fn full_dark_board(interval: Option<u16>, noise_mv: u16) -> VirtualBoard {
 }
 
 #[test]
+fn a_low_resistance_pack_finishes_charging_during_sparse_wakes() {
+    for interval in [300, 600, 0] {
+        let mut board = VirtualBoard::new();
+        board.app.hal_mut().battery_internal_mohm = 80;
+        board.app.hal_mut().set_battery_ocv_mv(3800);
+        let mut board = board.reboot(ResetReason::PowerOn);
+        board.advance(300_000, 100);
+        board.app.hal_mut().adc_noise_mv = 8;
+        board.app.hal_mut().usb_vbus_present = true;
+        board.advance(600_000, 1000);
+        assert!(board.app.telemetry().charging);
+        assert!(!board.app.fuel_gauge().charge_finished());
+
+        // Stay on a wall charger through taper, termination and a long idle period.
+        dark(&mut board, Some(interval));
+        let start = board.now_ms();
+        let slept = board.app.hal().light_sleep_ms;
+        while board.now_ms() - start < 12 * 3_600_000 {
+            standby_step(&mut board);
+            let t = board.app.telemetry();
+            assert!(t.charging, "{interval}s");
+            if board.now_ms() - start >= 5 * 3_600_000 {
+                assert_eq!((t.charge_ma, t.full_in_mins), (Some(0), Some(0)));
+            }
+        }
+        assert!(board.app.hal().light_sleep_ms - slept > 11 * 3_600_000);
+    }
+}
+
+#[test]
 fn sparse_wakes_distinguish_unplugging_from_a_finished_wall_charger() {
     // On this 170 mohm pack waking costs about 12 mV on battery. One sample
     // can be noisier than that. Allow two dozen windows to accumulate evidence.
@@ -816,6 +846,38 @@ fn unplugging_a_full_dark_bulb_eventually_clears_usb() {
                 "{interval:?} after {hour} h: {t:?}, expected {expected}"
             );
         }
+    }
+}
+
+#[test]
+fn reconnecting_at_100_percent_needs_a_new_charge_stop() {
+    for interval in [300, 0] {
+        let mut board = full_dark_board(Some(interval), 0);
+        board.app.hal_mut().usb_vbus_present = false;
+        let start = board.now_ms();
+        while board.app.fuel_gauge().on_usb_power() {
+            assert!(board.now_ms() - start < 4 * 3_600_000);
+            standby_step(&mut board);
+        }
+        assert_eq!(board.app.telemetry().battery_pct, 100);
+
+        // A computer confirms the supply, but the old stop belongs to the previous charge.
+        board.app.hal_mut().usb_vbus_present = true;
+        board.app.hal_mut().usb_host_attached = true;
+        let start = board.now_ms();
+        while !board.app.fuel_gauge().on_usb_power() {
+            assert!(board.now_ms() - start < 610_000);
+            standby_step(&mut board);
+        }
+        let t = board.app.telemetry();
+        assert_eq!(t.battery_pct, 100);
+        assert!(!board.app.fuel_gauge().charge_finished());
+        assert_eq!((t.charge_ma, t.full_in_mins), (None, None));
+
+        board.advance(3_600_000, 1000);
+        assert!(board.app.fuel_gauge().charge_finished());
+        let t = board.app.telemetry();
+        assert_eq!((t.charge_ma, t.full_in_mins), (Some(0), Some(0)));
     }
 }
 
