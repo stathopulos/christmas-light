@@ -1176,6 +1176,10 @@ impl<H: BoardHal> FirmwareApp<H> {
                 );
                 self.standby
                     .step(now_ms, in_use, defer_wake, linger_ms, interval_ms)
+                    // Stop the drivers on schedule, but keep polling until step 7 can save
+                    // a late edit or gauge checkpoint. A failed save enters backoff immediately,
+                    // so a flash fault cannot hold the chip awake. Trial firmware cannot save.
+                    .filter(|_| self.update.on_trial() || !self.storage.has_unsaved(now_ms))
                     .map(|ms| SleepMode::Light {
                         wake_after_ms: Some(sched_ms.map_or(ms, |schedule| schedule.min(ms))),
                     })

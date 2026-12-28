@@ -3,10 +3,10 @@
 
 use bulb_core::{BulbName, Command, DailySchedule, SleepConfig};
 use bulb_fw_core::{
-    ResetReason, SleepMode, BLE_WAKE_WINDOW_MS, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS,
-    RADIO_START_TIMEOUT_MS, WAKE_INTERVAL_MS,
+    BoardHal, ResetReason, SleepMode, BLE_WAKE_WINDOW_MS, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS,
+    RADIO_START_TIMEOUT_MS, SAVE_DEBOUNCE_MS, WAKE_INTERVAL_MS,
 };
-use bulb_fw_sim::VirtualBoard;
+use bulb_fw_sim::{FlashFault, VirtualBoard};
 
 const MINUTE_MS: u64 = 60_000;
 const CYCLE_MS: u64 = WAKE_INTERVAL_MS + BLE_WAKE_WINDOW_MS;
@@ -198,6 +198,45 @@ fn a_quick_rename_survives_power_loss_during_the_first_sleep() {
     board.send_ble_command(&Command::SetName { name }).unwrap();
     board.disconnect_ble();
     advance_until(&mut board, CYCLE_MS, VirtualBoard::is_light_sleeping);
+    assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
+}
+
+#[test]
+fn a_late_edit_waits_for_debounce_with_drivers_off_and_sleeps_even_if_flash_fails() {
+    let mut board = idle(ASLEEP, |_| {});
+    advance_until(&mut board, CYCLE_MS, |b| b.app.drivers_wanted());
+    board.advance(BLE_WAKE_WINDOW_MS - 500, 20);
+    assert!(board.connect_ble());
+    let name = BulbName::from_str_trunc("Hall");
+    board.send_ble_command(&Command::SetName { name }).unwrap();
+    board.disconnect_ble();
+
+    let writes = board.app.hal().flash_ref().write_ops();
+    board.advance(500, 20);
+    assert!(!board.app.drivers_wanted());
+    board.advance(SAVE_DEBOUNCE_MS - 500 - 20, 20);
+    assert!(!board.is_light_sleeping());
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
+
+    board
+        .app
+        .hal_mut()
+        .flash()
+        .inject_fault(FlashFault::BitFlipAfterWrite {
+            byte_offset: 40,
+            bit_mask: 1,
+        });
+    board.advance(20, 20);
+    assert!(board.is_light_sleeping());
+    assert!(board.app.storage_stats().dirty);
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+
+    // The transient fault is gone. Retry on the next normal wake, without an extra wake.
+    board.advance(SAVE_DEBOUNCE_MS, 20);
+    assert!(board.is_light_sleeping());
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+    advance_until(&mut board, WAKE_INTERVAL_MS, |b| b.app.drivers_wanted());
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 2);
     assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
 }
 
