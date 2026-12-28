@@ -11,6 +11,7 @@
 		AA0000010000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000030000000000000005 /* Assets.xcassets */; };
 		AA0000010000000000000003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA0000030000000000000006 /* PrivacyInfo.xcprivacy */; };
 		AA0000020000000000000001 /* BulbKit in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000C0000000000000001 /* BulbKit */; };
+		AA0000010000000000000004 /* VirtualBulbTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000030000000000000007 /* VirtualBulbTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -20,6 +21,8 @@
 		AA0000030000000000000004 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		AA0000030000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA0000030000000000000006 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		AA0000030000000000000007 /* VirtualBulbTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/VirtualBulbTests.swift; sourceTree = "<group>"; };
+		AA0000030000000000000008 /* ChristmasBulbUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ChristmasBulbUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -39,6 +42,7 @@
 			children = (
 				AA0000030000000000000004 /* Debug.xcconfig */,
 				AA0000050000000000000002 /* App */,
+				AA0000030000000000000007 /* VirtualBulbTests.swift */,
 				AA0000050000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -58,6 +62,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000030000000000000003 /* ChristmasBulb.app */,
+				AA0000030000000000000008 /* ChristmasBulbUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -85,6 +90,21 @@
 			productReference = AA0000030000000000000003 /* ChristmasBulb.app */;
 			productType = "com.apple.product-type.application";
 		};
+		AA0000060000000000000002 /* ChristmasBulbUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000090000000000000003;
+			buildPhases = (
+				AA0000070000000000000002 /* Sources */,
+			);
+			buildRules = ();
+			dependencies = (
+				AA00000E0000000000000001 /* PBXTargetDependency */,
+			);
+			name = ChristmasBulbUITests;
+			productName = ChristmasBulbUITests;
+			productReference = AA0000030000000000000008 /* ChristmasBulbUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -97,6 +117,9 @@
 				TargetAttributes = {
 					AA0000060000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
+					};
+					AA0000060000000000000002 = {
+						TestTargetID = AA0000060000000000000001;
 					};
 				};
 			};
@@ -117,6 +140,7 @@
 			projectRoot = "";
 			targets = (
 				AA0000060000000000000001 /* ChristmasBulb */,
+				AA0000060000000000000002 /* ChristmasBulbUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -142,7 +166,33 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA0000070000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000010000000000000004 /* VirtualBulbTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXContainerItemProxy section */
+		AA00000F0000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA00000A0000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0000060000000000000001;
+			remoteInfo = ChristmasBulb;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		AA00000E0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0000060000000000000001 /* ChristmasBulb */;
+			targetProxy = AA00000F0000000000000001;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		AA00000D0000000000000001 /* Debug */ = {
@@ -240,6 +290,30 @@
 			};
 			name = Release;
 		};
+		AA00000D0000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.christmasbulb.app.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = ChristmasBulb;
+			};
+			name = Debug;
+		};
+		AA00000D0000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.christmasbulb.app.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = ChristmasBulb;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -257,6 +331,15 @@
 			buildConfigurations = (
 				AA00000D0000000000000003 /* Debug */,
 				AA00000D0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AA0000090000000000000003 /* Build configuration list for PBXNativeTarget "ChristmasBulbUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA00000D0000000000000005 /* Debug */,
+				AA00000D0000000000000006 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
