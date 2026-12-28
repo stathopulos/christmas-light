@@ -570,8 +570,27 @@
       };
       check(orderOk(), `Unexpected connect GATT order: ${JSON.stringify(opLog)}`);
       check(element("diag-banner").hidden, "Clean diagnostics should hide banner");
+      click("btn-settings");
+      const clean = element("diag-clean");
+      check(element("settings").open && clean.checkVisibility() && clean.textContent === "No crash report stored.",
+        "Settings should confirm the clean diagnostics read");
+      check(element("diag-recovery").hidden && element("diag-report-details").hidden,
+        "Clean diagnostics should show neither recovery nor a report");
+      element("settings").close();
+
+      click("btn-device");
+      document.querySelector("[data-device='local-1']").click();
+      click("btn-settings");
+      check(element("diag-section").hidden && clean.hidden, "Simulator inherited clean Bluetooth diagnostics");
+      element("settings").close();
+      click("btn-device");
+      document.querySelector("[data-device='ble:bulb-1']").click();
+      click("btn-settings");
+      check(clean.checkVisibility(), "Returning to the bulb should restore its clean result");
+      element("settings").close();
       disconnect();
       await said("Bluetooth disconnected");
+      check(element("diag-section").hidden && clean.hidden, "Disconnect leaked clean diagnostics");
 
       // Recovery active without crash record ([1, 1, 0]) shows persistent temporary settings warning.
       await setDiagnostics(Uint8Array.of(1, 1, 0));
@@ -580,6 +599,7 @@
         "Recovery warning should be visible on main screen");
       check(element("diag-banner-crash").hidden, "No crash notice without a record");
       click("diag-banner");
+      check(clean.hidden, "Recovery must not show a clean result");
       check(element("settings").open && !element("diag-recovery").hidden && element("diag-report-details").hidden,
         "Recovery settings should show warning without crash report");
       element("settings").close();
@@ -603,6 +623,7 @@
       click("btn-settings");
       check(!element("diag-report-details").hidden && !element("diag-report-details").open,
         "Crash report should start collapsed when opening Settings directly");
+      check(clean.hidden, "A stored report must not show a clean result");
       check(!element("diag-new-badge").hidden, "Unviewed report should show New badge");
       check(localStorage.getItem("lastViewedCrash.bulb-1") === null,
         "Opening Settings without expanding report must not acknowledge crash");
@@ -687,6 +708,9 @@
       await setDiagnostics(fixtureCrash.slice(0, -1));
       await connected("Indigo");
       check(element("diag-banner").hidden, "Truncated diagnostics must not show a warning");
+      click("btn-settings");
+      check(element("diag-section").hidden && clean.hidden, "Truncated diagnostics must not show a clean result");
+      element("settings").close();
       check(localStorage.getItem("lastViewedCrash.bulb-1") === "0102030405060708",
         "Malformed diagnostics must retain acknowledged token");
       disconnect();
