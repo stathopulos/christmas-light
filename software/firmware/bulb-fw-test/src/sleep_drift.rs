@@ -255,6 +255,33 @@ fn check_growth(before: u32, after: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn reconnect<T>(
+    path: &str,
+    timeout: Duration,
+    mut reopen: impl FnMut() -> Result<T, String>,
+    read: impl FnOnce(&mut T) -> Result<Sample, String>,
+) -> Result<(T, Sample), String> {
+    let deadline = Instant::now() + timeout;
+    let mut port = loop {
+        match reopen() {
+            Ok(port) => break port,
+            Err(_) if Instant::now() < deadline => sleep(Duration::from_secs(1)),
+            Err(e) => {
+                return Err(format!(
+                    "could not reopen USB after sleep within {} s (last error: {e}). \
+                    Keep the bulb powered and check the port path and USB hub",
+                    timeout.as_secs()
+                ));
+            }
+        }
+    };
+    // Once open, never retry a failed sample or discard evidence of a disturbance.
+    let sample = read(&mut port).map_err(|e| {
+        format!("reopened {path} after sleep but readback failed: {e}. Keep the bulb powered for inspection")
+    })?;
+    Ok((port, sample))
+}
+
 pub fn run(path: &str, seconds: u64, check_heap: bool) -> Result<(), String> {
     run_with_baud(path, seconds, 115_200, check_heap)
 }
@@ -265,11 +292,12 @@ fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Resul
         |port: &mut dyn SerialPort| stable_heap(|cmd| reply(port, cmd), Duration::from_secs(4));
     let before = check_heap.then(|| heap(&mut *port)).transpose()?;
     let a = sample(&mut *port)?;
+    println!(
+        "Before sleep: boot_count={} light_sleeps={} asleep_s={}",
+        a.state.boot_count, a.sleeps, a.asleep_s
+    );
     if let Some(used) = before {
-        println!(
-            "Before sleep: boot_count={} heap_used={used} bytes",
-            a.state.boot_count
-        );
+        println!("Before sleep: heap_used={used} bytes");
     }
     let ack = reply(&mut *port, &format!("hw sleep light {seconds}"))?;
     if ack != format!("OK sleep_scheduled=light ignore_usb_s={seconds}") {
@@ -278,15 +306,13 @@ fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Resul
     drop(port);
     println!("Waiting {seconds} s for light sleep, then reopening {path}...");
     sleep(Duration::from_secs(seconds + 2));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut port = loop {
-        match open(path, baud) {
-            Ok(port) => break port,
-            Err(_) if Instant::now() < deadline => sleep(Duration::from_secs(1)),
-            Err(e) => return Err(e),
-        }
-    };
-    let b = sample(&mut *port)?;
+    println!("Reopening {path} after sleep (up to 60 s)...");
+    let (mut port, b) = reconnect(
+        path,
+        Duration::from_secs(60),
+        || open(path, baud),
+        |port| sample(&mut **port),
+    )?;
     if check_heap {
         println!("After sleep: boot_count={}", b.state.boot_count);
     }
@@ -315,6 +341,41 @@ fn run_with_baud(path: &str, seconds: u64, baud: u32, check_heap: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_usb_never_attempts_readback() {
+        let err = reconnect(
+            "tty",
+            Duration::ZERO,
+            || Err::<(), _>("tty: no such device".into()),
+            |_| panic!("no open port"),
+        )
+        .unwrap_err();
+        assert!(err.contains("could not reopen USB after sleep"), "{err}");
+        assert!(err.contains("tty: no such device"), "{err}");
+        assert!(err.contains("Keep the bulb powered"), "{err}");
+    }
+
+    #[test]
+    fn damaged_readback_is_fatal_after_first_open() {
+        let mut opens = 0;
+        let err = reconnect(
+            "tty",
+            Duration::from_secs(60),
+            || {
+                opens += 1;
+                assert_eq!(opens, 1);
+                Ok(())
+            },
+            |_| Err(State::parse("DIAG_JSON {").unwrap_err()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("reopened tty after sleep but readback failed"),
+            "{err}"
+        );
+        assert!(err.contains("invalid diag state"), "{err}");
+    }
 
     #[test]
     fn console_format_and_preconditions() {
