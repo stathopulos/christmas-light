@@ -2,8 +2,8 @@
 //! cold reboot simulation, BLE GATT loopback, and USB Serial/JTAG console execution.
 
 use bulb_core::{
-    decode_frame, decode_state, decode_telemetry, encode_command, BulbState, Command,
-    DeviceTelemetry, ProtocolError, Rgbw, LED_COUNT, MAX_PACKET_LEN,
+    decode_command, decode_frame, decode_state, decode_telemetry, encode_command, BulbState,
+    Command, DeviceTelemetry, ProtocolError, Rgbw, LED_COUNT, MAX_PACKET_LEN,
 };
 use bulb_fw_core::{
     execute_console_line, CrashRecord, FirmwareApp, FixedResponse, ResetReason, StepOutcome,
@@ -211,7 +211,11 @@ impl VirtualBoard {
 
     /// Send raw bytes directly to `CHAR_COMMAND_UUID`.
     pub fn write_gatt_raw(&mut self, bytes: &[u8]) -> Result<Command, ProtocolError> {
-        self.wake_for_input();
+        // A malformed packet only increments the firmware's error counter. Check it
+        // before interrupting a simulated sleep, keeping the awake path single-pass.
+        if self.app.hal().light_sleep_remaining_ms().is_none() || decode_command(bytes).is_ok() {
+            self.wake_for_input();
+        }
         self.app.handle_gatt_command(bytes, self.now_ms)
     }
 
@@ -232,7 +236,9 @@ impl VirtualBoard {
 
     /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
     pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
-        self.wake_for_input();
+        if !line.trim().is_empty() {
+            self.wake_for_input();
+        }
         let mut out = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
         let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
         (ok, out.as_str().to_string())
