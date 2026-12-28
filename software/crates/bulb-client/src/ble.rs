@@ -216,13 +216,12 @@ fn deadline_after(timeout: Duration) -> Result<Instant, BulbError> {
 
 async fn before_deadline<T>(
     deadline: Option<Instant>,
-    phase: &str,
+    expired: impl FnOnce() -> BulbError,
     work: impl std::future::Future<Output = Result<T, BulbError>>,
 ) -> Result<T, BulbError> {
     let Some(end) = deadline else {
         return work.await;
     };
-    let expired = || BulbError::Ble(format!("BLE {phase} timed out"));
     // timeout_at can poll a ready future once even after its deadline.
     if Instant::now() >= end {
         return Err(expired());
@@ -230,6 +229,13 @@ async fn before_deadline<T>(
     tokio::time::timeout_at(end, work)
         .await
         .map_err(|_| expired())?
+}
+
+async fn connection_setup<T>(
+    deadline: Instant,
+    work: impl std::future::Future<Output = Result<T, BulbError>>,
+) -> Result<T, BulbError> {
+    before_deadline(Some(deadline), || BulbError::BleSetupTimeout, work).await
 }
 
 fn open_new_link(connected: bool, strict_deadline: Option<Instant>) -> Result<bool, BulbError> {
@@ -240,7 +246,7 @@ fn open_new_link(connected: bool, strict_deadline: Option<Instant>) -> Result<bo
             ));
         }
         if Instant::now() >= end {
-            return Err(BulbError::Ble("BLE connection setup timed out".into()));
+            return Err(BulbError::BleSetupTimeout);
         }
     }
     Ok(!connected)
@@ -261,20 +267,28 @@ async fn connect_selected(
         Selector::ExactId(_) => Some(deadline_after(timeout)?),
         _ => None,
     };
-    let adapter =
-        before_deadline(strict_deadline, "adapter initialization", default_adapter()).await?;
+    let adapter = before_deadline(
+        strict_deadline,
+        || BulbError::Ble("BLE adapter initialization timed out".into()),
+        default_adapter(),
+    )
+    .await?;
     let mut deadline = match strict_deadline {
         Some(end) => end,
         None => deadline_after(timeout)?,
     };
-    let scan = before_deadline(strict_deadline, "scan start", async {
-        adapter
-            .start_scan(ScanFilter {
-                services: vec![service_uuid],
-            })
-            .await
-            .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))
-    })
+    let scan = before_deadline(
+        strict_deadline,
+        || BulbError::Ble("BLE scan start timed out".into()),
+        async {
+            adapter
+                .start_scan(ScanFilter {
+                    services: vec![service_uuid],
+                })
+                .await
+                .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))
+        },
+    )
     .await;
     if let Err(error) = scan {
         if strict_deadline.is_some_and(|end| Instant::now() >= end) {
@@ -338,7 +352,7 @@ async fn connect_selected(
         Some(end) => end,
         None => deadline_after(timeout)?,
     };
-    let setup = before_deadline(Some(setup_deadline), "connection setup", async {
+    let setup = connection_setup(setup_deadline, async {
         let connected = peripheral
             .is_connected()
             .await
@@ -634,6 +648,7 @@ impl BulbTransport for BtleplugTransport {
 mod tests {
     use super::Selector::{ExactId, IdOrName, Strongest};
     use super::{rank_ble_candidate, GattOperation, GattReplies, BLE_REPLY_TIMEOUT};
+    use crate::BulbError;
     use std::future::pending;
 
     #[tokio::test(start_paused = true)]
@@ -726,19 +741,32 @@ mod tests {
         assert!(long.contains("shorter command"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn setup_deadline_is_distinct_from_a_backend_error() {
+        let deadline = super::deadline_after(std::time::Duration::from_secs(5)).unwrap();
+        let failed = super::connection_setup(deadline, async {
+            Err::<(), _>(BulbError::Ble(
+                "BLE connect failed: permission denied".into(),
+            ))
+        })
+        .await;
+        assert!(
+            matches!(failed, Err(BulbError::Ble(message)) if message == "BLE connect failed: permission denied")
+        );
+        let stalled = super::connection_setup::<()>(deadline, pending()).await;
+        assert!(matches!(stalled, Err(BulbError::BleSetupTimeout)));
+    }
+
     #[tokio::test]
     async fn expired_scan_cannot_start_another_connection_budget() {
         let expired = tokio::time::Instant::now();
         let error: Result<(), _> =
-            super::before_deadline(Some(expired), "connection setup", async {
-                panic!("connection must not start")
-            })
-            .await;
-        assert!(error
-            .unwrap_err()
-            .to_string()
-            .contains("connection setup timed out"));
-        assert!(super::open_new_link(false, Some(expired)).is_err());
+            super::connection_setup(expired, async { panic!("connection must not start") }).await;
+        assert!(matches!(error, Err(BulbError::BleSetupTimeout)));
+        assert!(matches!(
+            super::open_new_link(false, Some(expired)),
+            Err(BulbError::BleSetupTimeout)
+        ));
     }
 
     #[tokio::test]
