@@ -76,6 +76,10 @@ Every app sets the time when it connects. The daily schedule needs it.
 
 Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the time and the count of the RTC timer in RTC memory, which does not wear out. After a restart, the timer shows how long ago that was. If its oscillator were off by 5%, a `reboot` would move the clock by up to 0.15 seconds and a hang by up to 0.65. `diag state` has the time as `clock_ms`, in milliseconds since midnight.
 
+In light sleep the bulb times the interval with its internal RC oscillator. Its rate changes as the chip warms after waking. Starting with 0.1.4 the bulb compares the oscillator with the crystal on the first control tick at least 40 ms after wake, usually about 47 ms. It applies that measurement to the next sleep. The first sleep after boot still uses the startup calibration.
+
+On one Rev A board, with the default 30 s interval, the clock gained 276 ms in a 10-minute [USB drift check](board-test.md#optional-usb-standby-clock-check) across 18 sleeps. The same board gained 663 ms on 0.1.3. With 300 s intervals the gains were 1.66 s and 2.30 s over about 632 s. These short runs include the awake windows and USB reconnect. Drift varies with temperature, wake interval and the previous sleep. Reconnect an app to set the time before relying on the schedule.
+
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.
 - [The server](../firmware/bulb-fw-core/src/ble_gatt.rs) works with any HCI controller, so the [Bluetooth tests](#bluetooth-tests) run the same code as the bulb.
