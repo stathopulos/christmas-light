@@ -42,4 +42,48 @@ final class VirtualBulbTests: XCTestCase {
         button("Turn on").tap()
         _ = button("Turn off")
     }
+
+    @MainActor
+    func testLastWakeMethodConfirmation() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["Porch Left"].waitForExistence(timeout: 8))
+        app.buttons["Timer"].tap()
+
+        let timer = app.buttons["15m"]
+        let buttonWake = app.switches["Button wake"]
+        let bluetooth = app.buttons["Bluetooth wake"]
+        let alert = app.alerts["Turn off the last wake method?"]
+
+        func checkSettings(button: Bool, interval: String) {
+            XCTAssertEqual(buttonWake.value as? String, button ? "1" : "0")
+            XCTAssertEqual(bluetooth.value as? String, interval)
+            XCTAssertTrue(timer.isSelected)
+        }
+
+        timer.tap()
+        XCTAssertTrue(timer.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        checkSettings(button: true, interval: "30 sec (default)")
+        bluetooth.tap()
+        app.collectionViews.buttons["Off"].tap()
+        checkSettings(button: true, interval: "Off")
+
+        buttonWake.switches.element.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["Cancel"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        checkSettings(button: true, interval: "Off")
+
+        buttonWake.switches.element.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["Turn Off"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        app.buttons["Close"].tap()
+        app.buttons["Timer"].tap()
+        checkSettings(button: false, interval: "Off")
+
+        buttonWake.switches.element.tap()
+        checkSettings(button: true, interval: "Off")
+    }
 }

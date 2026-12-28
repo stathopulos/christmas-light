@@ -362,8 +362,11 @@ xcodebuild test -project apps/ios/ChristmasBulb.xcodeproj \
 
 XCUITest launches the app, sets different sleep timers on Porch Left and
 Tree Top, revisits both bulbs to check their selections, then cycles power
-on Tree Top. Each launch creates two fresh local Rust virtual bulbs. No
-Bluetooth device or simulator hub is required.
+on Tree Top. A second test disables Bluetooth wake on Porch Left, cancels
+and then confirms turning off Button wake, reopens Timer to verify both
+are off, and restores Button wake without changing the selected timer.
+Each launch creates two fresh local Rust virtual bulbs. No Bluetooth
+device or simulator hub is required.
 
 ### Download builds
 
