@@ -7,6 +7,11 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Device {
     bulb: VirtualBulb,
+    borrowed: bool,
+    wrong_id: bool,
+    block_frame: bool,
+    block_restore: bool,
+    blocked: bool,
     writes: Vec<Command>,
     fail_read_after_limit: bool,
     lose_identify_ack: bool,
@@ -38,9 +43,22 @@ fn failure() -> BulbError {
 
 #[async_trait]
 impl BulbTransport for Link {
+    fn owns_ble_connection(&self) -> bool {
+        !self.0.lock().unwrap().borrowed
+    }
+
+    async fn gatt_blocked(&self) -> bool {
+        self.0.lock().unwrap().blocked
+    }
+
     fn info(&self) -> BulbDeviceInfo {
         BulbDeviceInfo {
-            id: "1".into(),
+            id: if self.0.lock().unwrap().wrong_id {
+                "2"
+            } else {
+                "1"
+            }
+            .into(),
             name: "test".into(),
             rssi: None,
             kind: TransportKind::Ble,
@@ -49,6 +67,9 @@ impl BulbTransport for Link {
 
     async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError> {
         let mut dev = self.0.lock().unwrap();
+        if dev.blocked {
+            return Err(failure());
+        }
         let cmd = decode_command(payload)?;
         dev.writes.push(cmd);
         if let Some(start) = dev.identify_at {
@@ -59,6 +80,10 @@ impl BulbTransport for Link {
         }
         if dev.ignore != Some(cmd) {
             dev.bulb.apply_command(cmd);
+        }
+        if dev.block_restore && matches!(cmd, Command::SetPower { .. }) {
+            dev.blocked = true;
+            return Err(failure());
         }
         if cmd == Command::Identify {
             dev.identify_at = Some(tokio::time::Instant::now());
@@ -71,7 +96,7 @@ impl BulbTransport for Link {
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
         let mut dev = self.0.lock().unwrap();
-        if dev.verification_fails() {
+        if dev.blocked || dev.verification_fails() {
             return Err(failure());
         }
         if dev.fail_read_after_limit
@@ -87,7 +112,7 @@ impl BulbTransport for Link {
 
     async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
         let dev = self.0.lock().unwrap();
-        if dev.no_telemetry || dev.verification_fails() {
+        if dev.blocked || dev.no_telemetry || dev.verification_fails() {
             return Err(failure());
         }
         let mut buf = [0; MAX_PACKET_LEN];
@@ -97,7 +122,12 @@ impl BulbTransport for Link {
 
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
         let mut buf = [0; MAX_PACKET_LEN];
-        let n = self.0.lock().unwrap().bulb.read_frame_gatt(&mut buf)?;
+        let mut dev = self.0.lock().unwrap();
+        if dev.block_frame {
+            dev.blocked = true;
+            return Err(failure());
+        }
+        let n = dev.bulb.read_frame_gatt(&mut buf)?;
         Ok(buf[..n].to_vec())
     }
 
@@ -115,7 +145,10 @@ impl BulbTransport for Link {
 async fn run(device: Device) -> (Result<TestReport, String>, Device) {
     let shared = Arc::new(Mutex::new(device));
     let ctrl = BulbController::from_transport(Box::new(Link(shared.clone())));
-    let result = run_connected(ctrl, "mock".into()).await;
+    let result = run_connected(ctrl, "mock".into(), async |_| {
+        panic!("unexpected reconnect")
+    })
+    .await;
     let device = Arc::into_inner(shared).unwrap().into_inner().unwrap();
     assert_eq!(device.disconnects, 1);
     (result, device)
@@ -280,5 +313,106 @@ async fn cleanup_requires_both_readbacks_even_after_failed_mode_write() {
     assert!(!report.passed);
     for reason in ["restore mode", "verify state", "verify sleep"] {
         assert!(report.cases[4].detail.contains(reason));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_shared_initial_link_before_preflight() {
+    let shared = Arc::new(Mutex::new(Device {
+        borrowed: true,
+        ..Device::default()
+    }));
+    let ctrl = BulbController::from_transport(Box::new(Link(shared.clone())));
+    let error = run_connected(ctrl, "mock".into(), async |_| {
+        panic!("unexpected reconnect")
+    })
+    .await
+    .unwrap_err();
+    assert!(error.contains("shared"));
+    let dev = shared.lock().unwrap();
+    assert!(dev.writes.is_empty());
+    assert_eq!(dev.disconnects, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_timeout_never_triggers_reconnect() {
+    let (report, dev) = run(Device {
+        block_restore: true,
+        ..Device::default()
+    })
+    .await;
+    assert!(dev.blocked);
+    assert!(report.unwrap().cases[4].detail.contains("restore power:"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Recovery {
+    Success,
+    WrongId,
+    Shared,
+    Unavailable,
+    ReleaseFailure,
+    DisconnectFailure,
+    ReadbackFailure,
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_exercise_only_restores_through_a_fresh_owned_matching_link() {
+    use Recovery::*;
+    for (scenario, detail, disconnects) in [
+        (Success, "verified on a fresh BLE link", 2),
+        (WrongId, "expected BLE ID", 2),
+        (Shared, "shared connection", 1),
+        (Unavailable, "unavailable", 1),
+        (ReleaseFailure, "blocked session disconnect failed", 1),
+        (DisconnectFailure, "disconnect failed", 2),
+        (ReadbackFailure, "verify state", 2),
+    ] {
+        let mut dev = Device {
+            block_frame: true,
+            disconnect_error: scenario == ReleaseFailure,
+            ..Device::default()
+        };
+        dev.bulb
+            .apply_command(Command::SleepNow { fade_out_secs: 0 });
+        let before = dev.bulb.state;
+        let shared = Arc::new(Mutex::new(dev));
+        let ctrl = BulbController::from_transport(Box::new(Link(shared.clone())));
+        let report = run_connected(ctrl, "mock".into(), async |id| {
+            assert_eq!(id, "1");
+            assert_eq!(Arc::strong_count(&shared), 1, "old controller still live");
+            let mut dev = shared.lock().unwrap();
+            assert_eq!(dev.disconnects, 1);
+            assert!(dev.blocked);
+            assert_ne!(scenario, ReleaseFailure);
+            if scenario == Unavailable {
+                return Err("unavailable".into());
+            }
+            dev.blocked = false;
+            dev.wrong_id = scenario == WrongId;
+            dev.borrowed = scenario == Shared;
+            dev.disconnect_error = scenario == DisconnectFailure;
+            dev.fail_verification = scenario == ReadbackFailure;
+            Ok(BulbController::from_transport(Box::new(Link(
+                shared.clone(),
+            ))))
+        })
+        .await
+        .unwrap();
+        assert!(!report.passed);
+        assert!(!report.cases[2].passed);
+        let cleanup = &report.cases[4];
+        assert_eq!(cleanup.passed, scenario == Success, "{scenario:?}");
+        assert!(cleanup.detail.contains(detail), "{scenario:?}: {cleanup:?}");
+        let dev = shared.lock().unwrap();
+        assert_eq!(dev.disconnects, disconnects);
+        // SyncClock, brightness, solid and Fire precede the blocked frame read.
+        if matches!(scenario, Success | DisconnectFailure | ReadbackFailure) {
+            assert_eq!(dev.bulb.state, before);
+            assert!(dev.bulb.is_sleeping);
+            assert_eq!(dev.writes.len(), 4 + 5);
+        } else {
+            assert_eq!(dev.writes.len(), 4);
+        }
     }
 }

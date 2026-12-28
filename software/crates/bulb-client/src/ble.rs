@@ -569,6 +569,14 @@ fn command_write_error(len: usize, e: btleplug::Error) -> BulbError {
 
 #[async_trait]
 impl BulbTransport for BtleplugTransport {
+    fn owns_ble_connection(&self) -> bool {
+        self.owns_connection
+    }
+
+    async fn gatt_blocked(&self) -> bool {
+        *self.replies.blocked.lock().await
+    }
+
     fn info(&self) -> BulbDeviceInfo {
         self.info
             .lock()

@@ -149,6 +149,20 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    before disconnecting. Clock sync stays in effect. If the link drops or you stop the
    process, check the settings manually. A failed cleanup can leave test settings saved.
 
+   The live test refuses an already connected bulb. If a GATT request times out
+   or is cancelled in flight during the checks, the suite disconnects and drops
+   the blocked session. It tries once to reconnect by the original peripheral ID
+   for cleanup only. The failed check still fails. A timeout during restoration
+   does not trigger a retry.
+
+   To check recovery on a bench build, record the original settings, then delay
+   the Frame read response beyond 30 seconds while Fire runs. Allow the next
+   connection to proceed normally. Check that `GATT-03` fails, `GATT-05` reports
+   verification on a fresh link and the recorded settings match a separate read.
+   Repeat with the bulb unavailable for reconnection. Expect `GATT-05` to fail
+   and check the bulb manually when it returns. With a preconnected bulb visible
+   to the host, confirm the suite exits before clock sync and leaves the link open.
+
    Before changing settings, the suite rejects unknown patterns, limits outside the
    supported range, and running sleep timers or fades whose remaining time cannot be
    set. For a custom mode that needs more than 20 bytes to restore, it first tries a
