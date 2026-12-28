@@ -214,6 +214,9 @@ enum Commands {
         /// Time to ignore USB, in seconds (10 seconds to 12 hours).
         #[arg(long, default_value_t = 10800, value_parser = clap::value_parser!(u64).range(10..=43200))]
         seconds: u64,
+        /// Fail if heap_used grows while comparing two BLE advertising windows.
+        #[arg(long)]
+        check_heap: bool,
     },
 
     /// Run live USB Serial/JTAG tests against a physical Rev A board.
@@ -456,8 +459,12 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             println!("{}", sleep_discovery::run(&device, timeout).await?);
             Ok(true)
         }
-        Commands::SleepDrift { port, seconds } => {
-            sleep_drift::run(&port, seconds)?;
+        Commands::SleepDrift {
+            port,
+            seconds,
+            check_heap,
+        } => {
+            sleep_drift::run(&port, seconds, check_heap)?;
             Ok(true)
         }
         Commands::Ports => {
