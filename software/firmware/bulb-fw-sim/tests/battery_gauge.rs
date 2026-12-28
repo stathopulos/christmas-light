@@ -773,6 +773,37 @@ fn charging_low_resistance_pack() -> VirtualBoard {
     board
 }
 
+fn sleep_with_bright_color(board: &mut VirtualBoard, interval: u16) {
+    // Waking just the controller drops less voltage than the ADC noise on
+    // this pack. Resume a bright solid color so the LEDs give a clear load step.
+    board
+        .send_ble_command(&Command::SetBrightness { brightness: 255 })
+        .unwrap();
+    board
+        .send_ble_command(&Command::SetSolidColor {
+            color: Rgbw::new(255, 255, 255, 255),
+        })
+        .unwrap();
+    dark(board, Some(interval));
+}
+
+fn check_bright_wake(board: &mut VirtualBoard, interval: u16, attached: bool) {
+    assert!(board.is_light_sleeping());
+    assert!(board.app.telemetry().standby_runtime);
+
+    board.app.hal_mut().button_pressed = true;
+    board.advance(150, 20);
+    board.app.hal_mut().button_pressed = false;
+    board.advance(60_000, 100);
+    assert!(board.connect_ble());
+    let t = board.read_ble_telemetry().unwrap();
+    assert!(board.app.boost_enabled());
+    assert!(!t.is_sleeping && !t.standby_runtime);
+    assert_eq!(t.charging, attached, "{interval}s: {t:?}");
+    assert_eq!(t.charge_ma, attached.then_some(0));
+    assert_eq!(t.full_in_mins, attached.then_some(0));
+}
+
 #[test]
 fn button_wake_distinguishes_a_removed_charger_from_a_finished_charge() {
     for interval in [300, 0] {
@@ -781,35 +812,35 @@ fn button_wake_distinguishes_a_removed_charger_from_a_finished_charge() {
             board.advance(5 * 3_600_000, 1000);
             assert!(board.app.fuel_gauge().charge_finished());
 
-            // Waking just the controller drops less voltage than the ADC noise on
-            // this pack. Resume a bright solid color so the LEDs give a clear load step.
-            board
-                .send_ble_command(&Command::SetBrightness { brightness: 255 })
-                .unwrap();
-            board
-                .send_ble_command(&Command::SetSolidColor {
-                    color: Rgbw::new(255, 255, 255, 255),
-                })
-                .unwrap();
-            dark(&mut board, Some(interval));
+            sleep_with_bright_color(&mut board, interval);
             board.advance(130_000, 100);
             assert!(board.is_light_sleeping());
             board.app.hal_mut().usb_vbus_present = attached;
             board.advance(210 * 60_000, 100);
-            assert!(board.is_light_sleeping());
-            assert!(board.app.telemetry().standby_runtime);
+            check_bright_wake(&mut board, interval, attached);
+        }
+    }
+}
 
-            board.app.hal_mut().button_pressed = true;
-            board.advance(150, 20);
-            board.app.hal_mut().button_pressed = false;
-            board.advance(60_000, 100);
-            assert!(board.connect_ble());
-            let t = board.read_ble_telemetry().unwrap();
-            assert!(board.app.boost_enabled());
-            assert!(!t.is_sleeping && !t.standby_runtime);
-            assert_eq!(t.charging, attached, "{interval}s: {t:?}");
-            assert_eq!(t.charge_ma, attached.then_some(0));
-            assert_eq!(t.full_in_mins, attached.then_some(0));
+#[test]
+fn button_wake_distinguishes_unplugging_during_taper_from_natural_termination() {
+    for interval in [300, 0] {
+        for attached in [false, true] {
+            let mut board = charging_low_resistance_pack();
+            board.advance(10 * 60_000, 1000);
+            sleep_with_bright_color(&mut board, interval);
+            board.advance(50 * 60_000, 100);
+            assert!(board.is_light_sleeping());
+            // Both packs are still at regulation voltage before the cut.
+            assert_eq!(
+                board.app.hal().battery_terminal_mv(),
+                bulb_core::CHARGE_VOLTAGE_MV
+            );
+            assert!(!board.app.fuel_gauge().charge_finished());
+            board.app.hal_mut().usb_vbus_present = attached;
+            board.advance(4 * 3_600_000, 100);
+            // The dark samples alone may be ambiguous. Check only after the load step.
+            check_bright_wake(&mut board, interval, attached);
         }
     }
 }
