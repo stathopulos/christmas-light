@@ -187,6 +187,35 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.telemetry, telemetry)
     }
 
+    func testClockTimeoutBeforeReactivationKeepsDisplayedStateAndError() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let prior = vm.state
+        let priorTelemetry = vm.telemetry
+        let link = vm.bleTransport
+        link.disconnect()
+        try await isFree(mantel)
+        let previous = link.onStatusChanged
+        defer { link.onStatusChanged = previous }
+        var timedOut = false
+        link.onStatusChanged = { [weak link] status in
+            previous?(status)
+            if status == .connected {
+                // Deliver the timeout at the setup/activation boundary without a timing race.
+                timedOut = true
+                link?.onWriteFailed?(BulbTransportError.commandTimedOut)
+                link?.disconnect()
+            }
+        }
+        vm.reconnectBluetooth()
+        try await until("Connected session timed out before activation") { timedOut && vm.canReconnectBluetooth }
+        try await isFree(mantel)
+        XCTAssertEqual(vm.state, prior)
+        XCTAssertEqual(vm.telemetry, priorTelemetry)
+        XCTAssertEqual(vm.lastError, BulbTransportError.commandTimedOut.localizedDescription)
+        said(BulbTransportError.commandTimedOut.localizedDescription)
+    }
+
     func testDisconnectBeforeImmediateDispatchKeepsDisplayedBulb() async throws {
         try await find()
         try await connected(to: mantel)
@@ -389,6 +418,27 @@ final class BluetoothTests: XCTestCase {
         vm.setBrightness(62)
         try await shows(mantel)
         XCTAssertEqual(mantel.accepted.count, accepted.count + 1)
+    }
+
+    func testLateAcknowledgementCannotCompleteWriteAfterRediscovery() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let late = mantel.hold("acknowledge write")
+        try link.enqueueCommand(Data([1, 2, 75]), tag: nil, expectsState: false)
+        try await until("Old command applied") { mantel.before.isEmpty }
+        mantel.invalidateLampService()
+        try await shows(mantel)
+
+        let finish = mantel.hold("write")
+        try link.enqueueCommand(Data([1, 2, 76]), tag: nil, expectsState: false)
+        try await until("New command in flight") { mantel.before.isEmpty }
+        late()
+        try await until("Old acknowledgement delivered") { radio.waitingEvents == 0 }
+        XCTAssertTrue(link.hasPendingWrites)
+        finish()
+        try await shows(mantel)
+        XCTAssertFalse(link.hasPendingWrites)
     }
 
     func testServiceChangeDuringSetupKeepsOriginalConnect() async throws {
@@ -850,6 +900,108 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.state.brightness, 115)
     }
 
+    func testDiscoveryTimeoutStartsOnlyAfterLinkAndAllowsRetry() async throws {
+        try await find()
+        vm.bleTransport.initialReadTimeout = .milliseconds(100)
+        for step in ["find service", "find characteristics"] {
+            let wake = mantel.hold("connect")
+            let finish = mantel.hold(step)
+            pick(mantel)
+            try await until("Waiting for wake") { mantel.before["connect"] == nil }
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertTrue(vm.bleTransport.waitingForPeripheral)
+            said()
+            wake()
+            try await until("Discovery started") { mantel.before.isEmpty }
+            try await until("Setup timed out") { !errors.isEmpty }
+            said(BulbTransportError.setupTimedOut.localizedDescription)
+            try await isFree(mantel)
+            finish()
+        }
+        try await connected(to: mantel)
+    }
+
+    func testLostAcknowledgementDiscardsPreviewsAndQueueAndIgnoresLateReply() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let prior = vm.state
+        let count = mantel.accepted.count
+        link.commandTimeout = .milliseconds(150)
+        let late = mantel.hold("acknowledge write")
+        var first: TextResult?
+        Task { first = await vm.runTextCommand("sleep fade 45s") }
+        try await until("Bulb applied command") { mantel.before.isEmpty }
+        XCTAssertNotEqual(vm.state, prior)
+        await vm.sendCommandNow(.setBrightness(brightness: 111))
+        vm.debounceNanoseconds = 60_000_000_000
+        vm.setBrightness(112)
+        XCTAssertEqual(vm.state.brightness, 112)
+        let queued = await vm.runTextCommand("color warm")
+        XCTAssertFalse(queued.ok)
+        XCTAssertEqual(queued.message, BulbTransportError.commandDiscarded.localizedDescription)
+        try await until("Both console calls finished") { first != nil && vm.canReconnectBluetooth }
+        XCTAssertEqual(first?.ok, false)
+        XCTAssertTrue(first?.message.contains("may have reached the bulb") == true)
+        said(BulbTransportError.commandTimedOut.localizedDescription)
+        XCTAssertEqual(vm.state, prior)
+        XCTAssertFalse(link.hasPendingWrites)
+        try await isFree(mantel)
+        XCTAssertEqual(mantel.accepted.count, count + 1)
+
+        link.commandTimeout = .seconds(5)
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, count + 2, "Only the clock should be sent on reconnect")
+        XCTAssertNotEqual(vm.state, prior)
+        let finish = mantel.hold("write")
+        // No state echo is required here, so an old reply would immediately clear the queue.
+        try link.enqueueCommand(Data([1, 2, prior.brightness]), tag: nil, expectsState: false)
+        try await until("New write in flight") { mantel.before.isEmpty }
+        late()
+        try await until("Old acknowledgement delivered") { radio.waitingEvents == 0 }
+        XCTAssertTrue(link.hasPendingWrites)
+        finish()
+        try await shows(mantel)
+        XCTAssertFalse(link.hasPendingWrites)
+        XCTAssertEqual(mantel.accepted.count, count + 3)
+    }
+
+    func testSecondControlGetsItsOwnDeadlineAndKeepsFirstConfirmedEdit() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let finish = mantel.hold("write")
+        await vm.sendCommandNow(.setBrightness(brightness: 101))
+        try await until("First control in flight") { mantel.before.isEmpty }
+        link.commandTimeout = .milliseconds(100)
+        let lost = mantel.hold("write")
+        await vm.sendCommandNow(.setBrightness(brightness: 102))
+        finish()
+        try await until("Second control timed out") { vm.canReconnectBluetooth }
+        said(BulbTransportError.commandTimedOut.localizedDescription)
+        XCTAssertEqual(vm.state.brightness, 101)
+        XCTAssertFalse(link.hasPendingWrites)
+        try await isFree(mantel)
+        lost()
+    }
+
+    func testClockSyncTimeoutReleasesQueuedControls() async throws {
+        try await find()
+        vm.bleTransport.commandTimeout = .milliseconds(150)
+        let finish = mantel.hold("write")
+        pick(mantel)
+        try await until("Clock pending after setup") { mantel.before.isEmpty && vm.readyForCommands }
+        let prior = vm.state
+        await vm.sendCommandNow(.setBrightness(brightness: 111))
+        try await until("Clock timeout") { vm.canReconnectBluetooth }
+        said(BulbTransportError.commandTimedOut.localizedDescription)
+        XCTAssertEqual(vm.state, prior)
+        try await isFree(mantel)
+        finish()
+        XCTAssertTrue(mantel.accepted.isEmpty)
+    }
+
     func testCancelWhileWaitingForSleepingBulbAndRetry() async throws {
         try await find()
         try await connected(to: mantel)
@@ -1042,6 +1194,35 @@ final class BluetoothTests: XCTestCase {
             vm.disconnectBLEDevice()
             try await isFree(porch)
         }
+    }
+
+    func testQueuedDisconnectCannotEndRetryOnSameBulb() async throws {
+        try await find()
+        let link = vm.bleTransport
+        let id = mantel.identifier.uuidString
+        try await link.connect(deviceId: id)
+        mantel.drop()
+        // The radio is disconnected, but didDisconnect is still queued on the main thread.
+        try await link.connect(deviceId: id)
+        XCTAssertTrue(link.isConnected)
+    }
+
+    func testQueuedConnectFailureCannotEndRetryOnSameBulb() async throws {
+        try await find()
+        let link = vm.bleTransport
+        let id = mantel.identifier.uuidString
+        var fail: ((Error?) -> Void)?
+        mantel.before["connect"] = { fail = $0 }
+        let first = Task { try await link.connect(deviceId: id) }
+        try await until("First attempt started") { fail != nil }
+        fail?(FakeBulb.lost)
+        link.disconnect()
+        try await link.connect(deviceId: id)
+        XCTAssertTrue(link.isConnected)
+        do {
+            try await first.value
+            XCTFail("First connection should have been cancelled")
+        } catch is CancellationError {}
     }
 
     func testPickTheSameBulbAgainWhileConnecting() async throws {

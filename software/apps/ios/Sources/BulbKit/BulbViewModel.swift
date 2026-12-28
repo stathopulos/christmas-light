@@ -274,6 +274,19 @@ public final class BulbViewModel: ObservableObject {
                 break
             }
         }
+        bleTransport.onWriteFailed = { [weak self] error in
+            guard let self, error as? BulbTransportError == .commandTimedOut,
+                  let id = self.bleTransport.activeDeviceId else { return }
+            let displayed = self.activeTransportKind == .ble && self.activeDeviceId == id
+            guard displayed || self.connectingKind == .ble else { return }
+            // Clock sync can time out between setup and activation. Only roll back a
+            // session whose confirmed snapshot we actually have.
+            if displayed && self.bleSessionDeviceId == id {
+                self.sent = self.confirmedBle
+            }
+            self.resetBleSession()
+            self.lastError = error.localizedDescription
+        }
         bleTransport.onWriteRejected = { [weak self] tag, error, reportError in
             guard let self else { return }
             if let tag {

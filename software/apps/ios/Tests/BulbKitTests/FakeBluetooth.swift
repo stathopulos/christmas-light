@@ -449,7 +449,10 @@ final class FakeBulb: BluetoothPeripheral {
             }
             send("write") { error in
                 let error = error ?? self.accept(data)
-                self.tell { $0.didWriteValue(self, for: characteristic, error: error) }
+                // The bulb can apply a command even if iOS never delivers its acknowledgement.
+                self.pass("acknowledge write") { failure in
+                    self.tell { $0.didWriteValue(self, for: characteristic, error: failure ?? error) }
+                }
                 if error == nil { self.report() }
             }
         } else {
