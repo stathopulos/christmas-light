@@ -190,20 +190,35 @@ fn apps_find_an_idle_bulb_and_keep_it_awake() {
 /// disappear during the first light sleep, before the next chance to save.
 #[test]
 fn a_quick_rename_survives_power_loss_during_the_first_sleep() {
-    let mut board = idle(ASLEEP, |_| {});
-    advance_until(&mut board, CYCLE_MS, |b| b.app.ble_stats().advertising);
-    board.advance(500, 20);
-    assert!(board.connect_ble());
-    let name = BulbName::from_str_trunc("Attic");
-    board.send_ble_command(&Command::SetName { name }).unwrap();
-    board.disconnect_ble();
-    advance_until(&mut board, CYCLE_MS, VirtualBoard::is_light_sleeping);
-    assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
+    for how in [ASLEEP, OFF] {
+        let mut board = idle(how, |_| {});
+        advance_until(&mut board, CYCLE_MS, |b| b.app.drivers_wanted());
+        let next_window = board.now_ms() + CYCLE_MS;
+        let writes = board.app.hal().flash_ref().write_ops();
+        board.advance(BLE_WAKE_WINDOW_MS - 500, 20);
+        assert!(board.connect_ble());
+        let name = BulbName::from_str_trunc("Attic");
+        board.send_ble_command(&Command::SetName { name }).unwrap();
+        board.disconnect_ble();
+
+        advance_until(
+            &mut board,
+            SAVE_DEBOUNCE_MS,
+            VirtualBoard::is_light_sleeping,
+        );
+        assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+        // The debounce consumes part of the sleep interval without moving the next window.
+        assert_eq!(
+            board.app.hal().light_sleep_remaining_ms(),
+            Some(next_window - board.now_ms())
+        );
+        assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
+    }
 }
 
 #[test]
 fn a_late_edit_waits_for_debounce_with_drivers_off_and_sleeps_even_if_flash_fails() {
-    let mut board = idle(ASLEEP, |_| {});
+    let mut board = idle(ASLEEP, |sleep| sleep.ble_wake_interval_secs = 2);
     advance_until(&mut board, CYCLE_MS, |b| b.app.drivers_wanted());
     board.advance(BLE_WAKE_WINDOW_MS - 500, 20);
     assert!(board.connect_ble());
@@ -231,11 +246,13 @@ fn a_late_edit_waits_for_debounce_with_drivers_off_and_sleeps_even_if_flash_fail
     assert!(board.app.storage_stats().dirty);
     assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
 
-    // The transient fault is gone. Retry on the next normal wake, without an extra wake.
-    board.advance(SAVE_DEBOUNCE_MS, 20);
-    assert!(board.is_light_sleeping());
+    // The normal two-second interval started when the drivers stopped. The next
+    // window opens during backoff, so even a recovered flash must wait to retry.
+    board.advance(500, 20);
+    assert!(board.app.drivers_wanted());
+    board.advance(SAVE_DEBOUNCE_MS - 500 - 20, 20);
     assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
-    advance_until(&mut board, WAKE_INTERVAL_MS, |b| b.app.drivers_wanted());
+    board.advance(20, 20);
     assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 2);
     assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
 }
@@ -442,17 +459,20 @@ fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     // Afterwards the computer keeps the bulb awake again.
     assert_eq!(asleep_percent(&mut board, 10 * MINUTE_MS), 0);
 
-    // Even a short `hw sleep light 5` enters light sleep right after the USB flush grace.
+    // Even a short USB test can finish saving before the computer wakes it again.
     let mut short_board = VirtualBoard::new();
     plug_in(&mut short_board, true);
     short_board.advance(1_000, 16);
     let (ok, _) = short_board.console_cmd("hw sleep light 5");
     assert!(ok);
-    short_board.advance(2_000, 20);
+    short_board.advance(SAVE_DEBOUNCE_MS, 20);
     assert!(
         short_board.is_light_sleeping() || short_board.app.light_sleep_stats().0 > 0,
         "hw sleep light 5 never entered light sleep"
     );
+    assert!(!short_board.app.storage_stats().dirty);
+    short_board.advance(5_000 - SAVE_DEBOUNCE_MS, 20);
+    assert!(short_board.app.drivers_wanted());
 }
 
 #[test]

@@ -666,7 +666,16 @@ fn a_charge_finishing_during_timer_wake_is_saved() {
             });
             board = board.reboot(ResetReason::DeepSleepWakeTimer);
             assert!(board.app.fuel_gauge().charge_finished());
-            board.advance(SAVE_DEBOUNCE_MS + 1500, 100);
+            // The first periodic ADC sample notices the completed charge.
+            board.advance(1_000, 20);
+            assert!(board.app.storage_stats().dirty);
+            board.advance(SAVE_DEBOUNCE_MS - 20, 20);
+            assert_eq!(board.app.storage_stats().commits_this_boot, 0);
+            assert!(!board.is_light_sleeping());
+            board.advance(20, 20);
+            assert_eq!(board.app.storage_stats().commits_this_boot, 1);
+            board.advance(BLE_WAKE_WINDOW_MS, 20);
+            assert!(board.is_light_sleeping());
             assert_eq!(board.app.storage_stats().commits_this_boot, 1);
             return;
         }
