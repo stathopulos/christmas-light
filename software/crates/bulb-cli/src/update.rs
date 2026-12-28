@@ -181,11 +181,15 @@ fn next_slot(phase: UpdatePhase, slot: u8) -> Result<u8, BulbError> {
     }
 }
 
+fn firmware_version(text: &str) -> Result<FirmwareVersion, BulbError> {
+    FirmwareVersion::parse(text)
+        .ok_or_else(|| BulbError::Command("invalid firmware version in app.bin".into()))
+}
+
 fn check_version(current: [u8; 3], target: &str, allow_older: bool) -> Result<String, BulbError> {
     let [major, minor, patch] = current;
     let previous = format!("{major}.{minor}.{patch}");
-    let new = FirmwareVersion::parse(target)
-        .ok_or_else(|| BulbError::Command("invalid firmware version in app.bin".into()))?;
+    let new = firmware_version(target)?;
     if !allow_older && new.is_downgrade_from(current) {
         return Err(BulbError::Command(format!(
             "the bulb has version {previous}, which is newer than {target}. Add \
@@ -203,7 +207,10 @@ fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
     };
     let bytes = fs::read(&file)
         .map_err(|err| BulbError::Command(format!("can't read {}: {err}", file.display())))?;
-    FirmwareImage::parse(bytes)
+    let image = FirmwareImage::parse(bytes)?;
+    // Reject a malformed descriptor before opening the key or contacting the bulb.
+    firmware_version(image.version())?;
+    Ok(image)
 }
 
 #[cfg(test)]

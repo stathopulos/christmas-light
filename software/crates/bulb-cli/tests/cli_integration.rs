@@ -71,13 +71,19 @@ fn updates_need_a_real_bulb_a_firmware_image_and_a_key() {
     let mut image = vec![0; 256];
     image[0] = 0xE9;
     image[12] = 5;
-    image[48..53].copy_from_slice(b"9.9.9");
     image[80..95].copy_from_slice(b"bulb-fw-esp32c3");
-    let hash = sha2::Sha256::digest(&image);
-    image.extend(hash);
-    std::fs::write(firmware, image).unwrap();
     let args = ["update", firmware, "--usb", "--key", key];
-    fails_with(&args, "Claim the bulb");
+    for (version, error) in [
+        ("v0.9.0", "invalid firmware version"),
+        ("1.2.3-", "invalid firmware version"),
+        ("9.9.9", "Claim the bulb"),
+    ] {
+        image[48..80].fill(0);
+        image[48..48 + version.len()].copy_from_slice(version.as_bytes());
+        let hash = sha2::Sha256::digest(&image);
+        std::fs::write(firmware, [&image[..], &hash[..]].concat()).unwrap();
+        fails_with(&args, error);
+    }
 }
 
 fn free_local_port() -> u16 {

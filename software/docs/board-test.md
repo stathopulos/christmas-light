@@ -275,7 +275,7 @@ it knows only on the earlier table. Start with a blank board or one already runn
 the earlier build. A reinstall of the newer build cannot demonstrate discovery.
 
 From `software/` in a clone containing both commits, with [Nix enabled](builds.md#quick-start),
-build both releases without switching branches or touching hardware.
+build both releases without switching branches or touching hardware. On Linux, replace each `shasum -a 256 -c` below with `sha256sum --check` if needed.
 
 ```sh
 repo="git+file://$(git rev-parse --show-toplevel)"
