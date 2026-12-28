@@ -520,11 +520,7 @@ impl BulbTransport for BtleplugTransport {
     }
 
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
-        let ch = self.frame_char.as_ref().ok_or_else(|| {
-            BulbError::Ble(format!(
-                "device does not expose frame characteristic {CHAR_FRAME_UUID}"
-            ))
-        })?;
+        let ch = self.frame_char.as_ref().ok_or(BulbError::MissingFrame)?;
         self.replies
             .wait(GattOperation::Read("GATT frame"), self.peripheral.read(ch))
             .await
