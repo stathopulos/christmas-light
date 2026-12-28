@@ -39,14 +39,19 @@ a running timer. Leave the schedule alone.
 
 - [ ] Use the [pinned Diagnostics upgrade](board-test.md#pinned-diagnostics-upgrade)
   only with a suitable test bulb already on the earlier build and an iPhone that
-  has never seen its newer table. Check app control and disconnect before the
-  upgrade. In the same iPhone BLE inspector, verify Update present and Diagnostics
-  absent on 0.1.0, then disconnect. After the computer installs and confirms
-  0.1.1, reconnect to the same identifier without clearing caches, forgetting
-  the device or cycling Bluetooth. Read the new Diagnostics characteristic
-  (`c1050007…`, normally `01 00 00` with no crash). Disconnect the inspector
-  and recheck app control. A same-table reinstall or working brightness alone
-  leaves rediscovery **untested**.
+  has never seen its newer table. Use the build IDs in that guide to tell the
+  releases apart. Check app control on the older build and disconnect. In a
+  Bluetooth inspector on the iPhone, verify Update present and Diagnostics
+  absent. Disconnect the inspector before the computer sends the update.
+- [ ] Once the computer confirms the new build, reconnect in the app without
+  clearing caches, forgetting the device or cycling Bluetooth. Open **Bulb
+  settings** → **Bulb diagnostics**. Look for **No crash report stored.** or
+  a real report or recovery warning. Each requires a successful Diagnostics
+  read. If the link is missing, record that result before trying a workaround.
+  Working brightness alone cannot verify rediscovery.
+- [ ] Disconnect the app. Use the same inspector and identifier to read the new
+  Diagnostics characteristic (`c1050007…`, normally `01 00 00` with no crash).
+  Record a failed read separately from a missing characteristic.
 
 Report one line per check. Keep identifiers local and omit keys and passphrases.
 

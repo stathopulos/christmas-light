@@ -376,6 +376,13 @@ these `build_id` prefixes at each stage. Other builds also report 0.1.0.
    Record a missing UUID or failed read before any workaround. An indication during the
    disconnected restart isn't required.
 
+For a separate check using the controller, close the inspector and open **Bulb
+settings** after reconnecting. On iPhone, choose **Bulb diagnostics**. On the
+web, look in the settings panel itself. A successful read shows **No crash report
+stored.**, a crash record or a recovery warning. If the read fails or the
+characteristic is absent, there is no clean result. Check the build ID and record
+the result before retrying.
+
 ## Rev A Notes for Rev B
 
 These items came up while checking the Rev A KiCad netlist. The firmware works around them for now.
