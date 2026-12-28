@@ -433,6 +433,29 @@ fn a_wake_lock_that_is_never_released_leaves_the_bulb_reachable() {
 }
 
 #[test]
+fn hw_sleep_light_gives_the_first_radio_restart_a_full_window_during_a_save() {
+    let mut board = VirtualBoard::new();
+    plug_in(&mut board, true);
+    board.advance(1_000, 16);
+    assert!(board.console_cmd("sleep blewake 1").0);
+    assert!(board.console_cmd("hw sleep light 30").0);
+    advance_until(&mut board, 500, |b| !b.app.drivers_wanted());
+    assert!(board.app.storage_stats().dirty);
+    assert!(!board.is_light_sleeping());
+
+    // The first radio restart arrives before the two-second save debounce.
+    // The short grace period for flushing the USB reply must not apply again.
+    advance_until(&mut board, 1_100, |b| b.app.drivers_wanted());
+    assert!(board.app.storage_stats().dirty);
+    for _ in 0..(BLE_WAKE_WINDOW_MS - 40) / 20 {
+        board.advance(20, 20);
+        assert!(board.app.drivers_wanted(), "first wake window ended early");
+    }
+    assert!(!board.app.storage_stats().dirty);
+    advance_until(&mut board, 200, VirtualBoard::is_light_sleeping);
+}
+
+#[test]
 fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     let mut board = VirtualBoard::new();
     plug_in(&mut board, true);
