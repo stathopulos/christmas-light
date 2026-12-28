@@ -138,7 +138,10 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --json-report test-reports/ble-revA.json \
      --md-report test-reports/ble-revA.md
    ```
-   Keep other bulbs off here too. Bluetooth does not report the build ID, so BLE reports have none. The USB report from Step 5 does.
+   To target one bulb, add `--ble-device ID` using the full ID from `bulb --transport ble devices`.
+   The older `--device` filter also matches names and partial IDs. Keep other bulbs off when
+   testing without an exact ID. Bluetooth does not report the build ID, so BLE reports have
+   none. The USB report from Step 5 does.
 
    The suite syncs the clock, changes the lights and flashes Identify for about two seconds.
    It never sets the current limit above the original setting. At the minimum (50 mA)
@@ -152,8 +155,9 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    The live test refuses an already connected bulb. If a GATT request times out
    or is cancelled in flight during the checks, the suite disconnects and drops
    the blocked session. It tries once to reconnect by the original peripheral ID
-   for cleanup only. The failed check still fails. A timeout during restoration
-   does not trigger a retry.
+   for cleanup only. Allow 40 seconds for this attempt or the value of `--timeout`
+   if longer. The failed check still fails. A timeout during restoration does
+   not trigger a retry.
 
    To check recovery on a bench build, record the original settings, then delay
    the Frame read response beyond 30 seconds while Fire runs. Allow the next

@@ -29,26 +29,29 @@ pub async fn run_ble_tests(
         return run_connected(
             BulbController::from_transport(Box::new(t)),
             label,
-            reconnect,
+            async |_| Err("cannot reconnect a WebSocket test over Bluetooth".into()),
         )
         .await;
     }
-    run_live(connect_ble(device, Duration::from_secs(timeout_secs)).await).await
+    let timeout = Duration::from_secs(timeout_secs);
+    run_live(connect_ble(device, timeout).await, timeout).await
 }
 
 pub async fn run_ble_tests_by_id(id: &str, timeout_secs: u64) -> Result<TestReport, String> {
-    run_live(connect_ble_by_id(id, Duration::from_secs(timeout_secs)).await).await
+    let timeout = Duration::from_secs(timeout_secs);
+    run_live(connect_ble_by_id(id, timeout).await, timeout).await
 }
 
 async fn run_live(
     connection: Result<BtleplugTransport, bulb_client::BulbError>,
+    timeout: Duration,
 ) -> Result<TestReport, String> {
     let t = connection.map_err(|e| format!("BLE connect failed: {e}"))?;
     let label = format!("ble:{} ({})", t.info().name, t.info().id);
     run_connected(
         BulbController::from_transport(Box::new(t)),
         label,
-        reconnect,
+        async |id| reconnect(id, timeout).await,
     )
     .await
 }
@@ -115,11 +118,10 @@ async fn preflight(ctrl: &BulbController) -> Result<Snapshot, String> {
     })
 }
 
-// Allow a full default advertising cycle if the bulb has gone dark.
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(40);
-
-async fn reconnect(id: &str) -> Result<BulbController, String> {
-    let link = connect_ble_by_id(id, CLEANUP_TIMEOUT)
+async fn reconnect(id: &str, timeout: Duration) -> Result<BulbController, String> {
+    // Allow at least a full default advertising cycle. A longer --timeout may
+    // be needed to reach the same bulb after it returns to sleep.
+    let link = connect_ble_by_id(id, timeout.max(Duration::from_secs(40)))
         .await
         .map_err(|e| e.to_string())?;
     Ok(BulbController::from_transport(Box::new(link)))

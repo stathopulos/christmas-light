@@ -77,6 +77,23 @@ fn flash_ble_device_requires_ble_and_a_nonempty_id() {
     );
 }
 
+#[test]
+fn exact_ble_id_cannot_be_mixed_with_a_filter_or_simulator() {
+    let parse = |extra: &[&str]| {
+        Cli::try_parse_from(
+            ["fw", "ble", "--ble-device", " ab-12 "]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(
+        matches!(parse(&[]).unwrap().command, Commands::Ble { ble_device: Some(id), .. } if id == "ab-12")
+    );
+    assert!(parse(&["--device", "Lamp"]).is_err());
+    assert!(parse(&["--ws-url", "ws://localhost"]).is_err());
+    assert!(Cli::try_parse_from(["fw", "ble", "--ble-device", " "]).is_err());
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Audit and boot a production bundle, run the simulator and exercise the UART image.
@@ -233,9 +250,12 @@ enum Commands {
 
     /// Run automated BLE GATT tests (real BLE or `--ws-url` against virtual firmware).
     Ble {
-        /// Optional BLE device name or ID filter.
+        /// Optional device name or ID filter. Partial matches are allowed.
         #[arg(long)]
         device: Option<String>,
+        /// Only test a fresh connection to this exact Bluetooth peripheral ID.
+        #[arg(long, conflicts_with_all = ["device", "ws_url"], value_name = "ID", value_parser = parse_ble_id)]
+        ble_device: Option<String>,
         /// Optional WebSocket bridge URL (dry-run against `bulb-fw-test sim-server` without BLE hardware).
         #[arg(long)]
         ws_url: Option<String>,
@@ -403,13 +423,17 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::Ble {
             device,
+            ble_device,
             ws_url,
             timeout,
             json_report,
             md_report,
         } => {
-            let report =
-                ble_suite::run_ble_tests(device.as_deref(), ws_url.as_deref(), timeout).await?;
+            let report = if let Some(id) = ble_device {
+                ble_suite::run_ble_tests_by_id(&id, timeout).await?
+            } else {
+                ble_suite::run_ble_tests(device.as_deref(), ws_url.as_deref(), timeout).await?
+            };
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)
