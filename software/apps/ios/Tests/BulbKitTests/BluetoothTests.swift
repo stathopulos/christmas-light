@@ -187,6 +187,35 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.telemetry, telemetry)
     }
 
+    func testClockTimeoutBeforeReactivationKeepsDisplayedStateAndError() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let prior = vm.state
+        let priorTelemetry = vm.telemetry
+        let link = vm.bleTransport
+        link.disconnect()
+        try await isFree(mantel)
+        let previous = link.onStatusChanged
+        defer { link.onStatusChanged = previous }
+        var timedOut = false
+        link.onStatusChanged = { [weak link] status in
+            previous?(status)
+            if status == .connected {
+                // Deliver the timeout at the setup/activation boundary without a timing race.
+                timedOut = true
+                link?.onWriteFailed?(BulbTransportError.commandTimedOut)
+                link?.disconnect()
+            }
+        }
+        vm.reconnectBluetooth()
+        try await until("Connected session timed out before activation") { timedOut && vm.canReconnectBluetooth }
+        try await isFree(mantel)
+        XCTAssertEqual(vm.state, prior)
+        XCTAssertEqual(vm.telemetry, priorTelemetry)
+        XCTAssertEqual(vm.lastError, BulbTransportError.commandTimedOut.localizedDescription)
+        said(BulbTransportError.commandTimedOut.localizedDescription)
+    }
+
     func testDisconnectBeforeImmediateDispatchKeepsDisplayedBulb() async throws {
         try await find()
         try await connected(to: mantel)

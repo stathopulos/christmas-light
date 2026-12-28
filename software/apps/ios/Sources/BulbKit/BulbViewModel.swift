@@ -276,9 +276,14 @@ public final class BulbViewModel: ObservableObject {
         }
         bleTransport.onWriteFailed = { [weak self] error in
             guard let self, error as? BulbTransportError == .commandTimedOut,
-                  self.activeTransportKind == .ble, self.activeDeviceId == self.bleTransport.activeDeviceId else { return }
-            // Discard both queued predictions and debounced drafts, even while scanning.
-            self.sent = self.confirmedBle
+                  let id = self.bleTransport.activeDeviceId else { return }
+            let displayed = self.activeTransportKind == .ble && self.activeDeviceId == id
+            guard displayed || self.connectingKind == .ble else { return }
+            // Clock sync can time out between setup and activation. Only roll back a
+            // session whose confirmed snapshot we actually have.
+            if displayed && self.bleSessionDeviceId == id {
+                self.sent = self.confirmedBle
+            }
             self.resetBleSession()
             self.lastError = error.localizedDescription
         }
