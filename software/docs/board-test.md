@@ -173,7 +173,7 @@ nix run .#fw-test -- sleep-drift --port /dev/cu.usbmodem1101 --seconds 10800
 
 The runner checks `hw sleep` and `diag state`, sends `hw sleep light 10800` once and closes the port. It leaves settings and clock alone. After the requested interval plus two seconds it allows up to a minute for the same port to return. The default is 10,800 seconds. Use 10 to 43,200 seconds, with short runs only to check the procedure.
 
-Positive ppm means the bulb gained time against the host's monotonic clock. The estimate includes awake windows and reconnect time. Each pair of clock replies brackets a firmware tick. The ppm range accounts for both serial exchanges and millisecond rounding. If it spans zero, the direction is uncertain. Seconds per day extrapolates this run and depends on host clock accuracy and the sleep pattern.
+Positive ppm means the bulb gained time against the host's monotonic clock. The estimate includes awake windows and reconnect time. At each endpoint the runner polls the cached clock with a 1 ms pause between replies and new requests, allowing up to a second to observe a change. The tick can fall anywhere from the start of the last unchanged request through receipt of the changed reply. The ppm range includes both windows, including any host or USB delays, plus millisecond rounding. If it spans zero, the direction is uncertain. Seconds per day extrapolates this run and depends on host clock accuracy and the sleep pattern.
 
 One midnight crossing is OK. The runner rejects missing light sleep, changes in boot or BLE command counts, and clock advances inconsistent with uptime. Small clock corrections can escape the whole-second uptime check. Discard the run if the host slept or anything reset or synced the bulb.
 
