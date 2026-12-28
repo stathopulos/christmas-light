@@ -293,7 +293,7 @@ fn a_connected_app_cannot_keep_a_depleted_bulb_awake() {
     ));
 }
 
-/// Advertising costs far more than standby, so a sleeping bulb does it for 5 s per interval.
+/// Advertising costs far more than standby, so a sleeping bulb advertises only during wake windows.
 #[test]
 fn a_sleeping_bulb_is_discoverable_briefly_and_regularly() {
     let mut board = VirtualBoard::new();
@@ -310,11 +310,11 @@ fn a_sleeping_bulb_is_discoverable_briefly_and_regularly() {
     );
     board.advance(1_000, 20);
     let mut on_air_ms = 0;
-    for _ in 0..13_000 {
+    let cycle_ms = u64::from(sleep.ble_wake_interval_secs) * 1_000 + BLE_WAKE_WINDOW_MS;
+    for _ in 0..20 * cycle_ms / 100 {
         board.advance(100, 20);
         on_air_ms += 100 * u64::from(board.app.should_ble_advertise());
     }
-    // 1,300 s hold 20 intervals of 60 s plus a 5 s window each.
     let windows = on_air_ms / BLE_WAKE_WINDOW_MS;
     assert!((19..=21).contains(&windows), "{on_air_ms} ms on air");
 }

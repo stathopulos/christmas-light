@@ -121,7 +121,7 @@ version = "0.1.0"
 
 [[package]]
 name = "bulb-fw-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bt-hci 0.11.0",
  "bt-hci-transport",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "bulb-fw-esp32c3"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bulb-core",
  "bulb-fw-core",

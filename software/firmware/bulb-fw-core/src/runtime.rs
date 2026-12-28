@@ -168,8 +168,8 @@ pub struct FirmwareApp<H: BoardHal> {
     deep_sleep_test: Option<(SleepMode, u64)>,
     /// Until then, `hw sleep light` lets the bulb sleep although a computer is attached.
     ignore_usb_until_ms: u64,
-    /// True from `hw sleep light` until its first light sleep so the initial wait is only the USB
-    /// flush grace instead of a full 5 s wake window.
+    /// Shorten the first wait after `hw sleep light` until the USB reply has gone out.
+    /// Subsequent advertising windows always get their full duration.
     light_sleep_test_pending: bool,
     standby: Standby,
     /// The radio has worked since boot. The emulator has none.
@@ -1174,8 +1174,18 @@ impl<H: BoardHal> FirmwareApp<H> {
                     self.bulb.local_minute_of_day,
                     self.clock_sub_minute_ms,
                 );
-                self.standby
-                    .step(now_ms, in_use, defer_wake, linger_ms, interval_ms)
+                let sleep_ms =
+                    self.standby
+                        .step(now_ms, in_use, defer_wake, linger_ms, interval_ms);
+                if !self.standby.is_awake() {
+                    // Drivers stopped. A short interval can restart them before the save
+                    // debounce expires, even if the chip has not entered light sleep yet.
+                    self.light_sleep_test_pending = false;
+                }
+                // Keep polling until step 7 saves a late edit or gauge checkpoint. A failed
+                // save enters backoff and permits sleep. Trial firmware cannot save.
+                sleep_ms
+                    .filter(|_| self.update.on_trial() || !self.storage.has_unsaved(now_ms))
                     .map(|ms| SleepMode::Light {
                         wake_after_ms: Some(sched_ms.map_or(ms, |schedule| schedule.min(ms))),
                     })
@@ -1237,9 +1247,6 @@ impl<H: BoardHal> FirmwareApp<H> {
             outcome.sleep_entered = Some(mode);
             outcome.wake_event = Some(wake);
             self.light_slept = matches!(wake, WakeEvent::Button | WakeEvent::Timer);
-            if self.light_slept {
-                self.light_sleep_test_pending = false;
-            }
         }
 
         outcome.adv_name_changed = self.gatt.adv_name_dirty;
