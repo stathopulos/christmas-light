@@ -294,10 +294,28 @@ async fn connect_ble(
             connecting.await
         }
     };
-    if show_hint && matches!(result, Err(BulbError::DeviceNotFound(_))) {
-        eprintln!("{}", ble_hint("--ble-timeout", timeout));
+    if let Some(hint) = connection_hint(result.as_ref().err(), timeout, show_hint) {
+        eprintln!("{hint}");
     }
     result
+}
+
+#[cfg(feature = "ble")]
+fn connection_hint(
+    error: Option<&BulbError>,
+    timeout: Duration,
+    show_hint: bool,
+) -> Option<String> {
+    if show_hint
+        && matches!(
+            error,
+            Some(BulbError::DeviceNotFound(_) | BulbError::BleSetupTimeout)
+        )
+    {
+        Some(ble_hint("--ble-timeout", timeout))
+    } else {
+        None
+    }
 }
 
 async fn run(cli: Cli) -> Result<(), BulbError> {
@@ -712,4 +730,34 @@ fn discovery_advice_uses_the_applicable_flag_and_covers_disabled_wake() {
         assert!(long.contains("if button wake is enabled"));
         assert!(hint.contains("USB console"));
     }
+}
+
+#[cfg(feature = "ble")]
+#[test]
+fn wake_advice_is_limited_to_initial_ble_discovery_and_setup_timeouts() {
+    let timeout = Duration::from_secs(5);
+    for error in [
+        BulbError::DeviceNotFound("Porch".into()),
+        BulbError::BleSetupTimeout,
+    ] {
+        let hint = connection_hint(Some(&error), timeout, true).unwrap();
+        assert!(hint.contains("--ble-timeout 40"));
+        assert!(hint.contains("SW1"));
+        // JSON output and post-update reconnects suppress both hints.
+        assert!(connection_hint(Some(&error), timeout, false).is_none());
+    }
+    assert_eq!(
+        BulbError::BleSetupTimeout.to_string(),
+        "BLE error: BLE connection setup timed out"
+    );
+    for error in [
+        BulbError::Ble("BLE connect failed: permission denied".into()),
+        BulbError::Ble("GATT service discovery failed: BLE connection setup timed out".into()),
+        BulbError::Ble("GATT command write timed out".into()),
+        BulbError::Ble("GATT update write timed out".into()),
+        BulbError::WebSocket("timed out connecting".into()),
+    ] {
+        assert!(connection_hint(Some(&error), timeout, true).is_none());
+    }
+    assert!(connection_hint(None, timeout, true).is_none());
 }
