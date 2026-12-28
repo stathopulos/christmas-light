@@ -20,7 +20,7 @@ pub mod update;
 pub mod ws;
 
 #[cfg(feature = "ble")]
-pub use ble::{connect_ble, scan_ble, BtleplugTransport};
+pub use ble::{connect_ble, connect_ble_by_id, scan_ble, BtleplugTransport};
 pub use console::Console;
 pub use controller::BulbController;
 pub use error::BulbError;

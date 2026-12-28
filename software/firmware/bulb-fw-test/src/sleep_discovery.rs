@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use bulb_client::{connect_ble, BulbTransport};
+use bulb_client::{connect_ble_by_id, BulbTransport};
 use bulb_core::{decode_state, decode_telemetry, TELEMETRY_LEN};
 use tokio::time::{timeout_at, Instant};
 
@@ -13,15 +13,17 @@ pub async fn run(device: &str, seconds: u32) -> Result<String, String> {
     }
     let limit = Duration::from_secs(seconds.into());
     let start = Instant::now();
-    // Let connect_ble stop its scan and clean up failed setup, even if setup runs late.
-    let transport = connect_ble(Some(device), limit).await.map_err(|e| {
-        let elapsed = start.elapsed();
-        if elapsed >= limit {
-            format!("missed {limit:?} deadline connecting to {device} after {elapsed:?}: {e}")
-        } else {
-            format!("BLE connection to {device} failed after {elapsed:?}: {e}")
-        }
-    })?;
+    // Spend only the remaining budget on adapter startup, discovery and setup.
+    let transport = connect_ble_by_id(device, limit.saturating_sub(start.elapsed()))
+        .await
+        .map_err(|e| {
+            let elapsed = start.elapsed();
+            if elapsed >= limit {
+                format!("missed {limit:?} deadline connecting to {device} after {elapsed:?}: {e}")
+            } else {
+                format!("BLE connection to {device} failed after {elapsed:?}: {e}")
+            }
+        })?;
     probe(&transport, device, start, limit).await
 }
 

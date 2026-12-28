@@ -178,7 +178,7 @@ While the bulb is awake, copy its exact ID from `bulb --transport ble devices` a
 
 Expect dark LEDs and `total_ms` at most 40,000 by default. Check `state=off` or `state=asleep` against the test you ran. The reported `ble_wake_s` setting applies only while asleep. Allow the configured interval (up to 600 seconds) plus 10 seconds. If Bluetooth wake is disabled, skip the asleep case.
 
-`connect_ms` includes scanning and GATT setup. Total time adds both full reads and excludes disconnect. Setup and cleanup can delay exit past the deadline. The probe sends no commands or clock sync. A connection can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. Cached peripheral details cannot establish when an advertisement arrived or verify standby current.
+`connect_ms` includes adapter startup, scanning and GATT setup. They share one deadline with both full reads. The probe requires the full peripheral ID and refuses an existing connection. `total_ms` excludes disconnect. Stopping the scan and releasing the connection can delay exit briefly past the deadline. The probe sends no commands or clock sync. A connection can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. Cached peripheral details cannot establish when an advertisement arrived or verify standby current.
 
 ### Optional USB standby clock check
 
