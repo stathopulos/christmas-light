@@ -420,6 +420,27 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(mantel.accepted.count, accepted.count + 1)
     }
 
+    func testLateAcknowledgementCannotCompleteWriteAfterRediscovery() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let link = vm.bleTransport
+        let late = mantel.hold("acknowledge write")
+        try link.enqueueCommand(Data([1, 2, 75]), tag: nil, expectsState: false)
+        try await until("Old command applied") { mantel.before.isEmpty }
+        mantel.invalidateLampService()
+        try await shows(mantel)
+
+        let finish = mantel.hold("write")
+        try link.enqueueCommand(Data([1, 2, 76]), tag: nil, expectsState: false)
+        try await until("New command in flight") { mantel.before.isEmpty }
+        late()
+        try await until("Old acknowledgement delivered") { radio.waitingEvents == 0 }
+        XCTAssertTrue(link.hasPendingWrites)
+        finish()
+        try await shows(mantel)
+        XCTAssertFalse(link.hasPendingWrites)
+    }
+
     func testServiceChangeDuringSetupKeepsOriginalConnect() async throws {
         try await find()
         let finish = mantel.hold("read state")
@@ -1173,6 +1194,35 @@ final class BluetoothTests: XCTestCase {
             vm.disconnectBLEDevice()
             try await isFree(porch)
         }
+    }
+
+    func testQueuedDisconnectCannotEndRetryOnSameBulb() async throws {
+        try await find()
+        let link = vm.bleTransport
+        let id = mantel.identifier.uuidString
+        try await link.connect(deviceId: id)
+        mantel.drop()
+        // The radio is disconnected, but didDisconnect is still queued on the main thread.
+        try await link.connect(deviceId: id)
+        XCTAssertTrue(link.isConnected)
+    }
+
+    func testQueuedConnectFailureCannotEndRetryOnSameBulb() async throws {
+        try await find()
+        let link = vm.bleTransport
+        let id = mantel.identifier.uuidString
+        var fail: ((Error?) -> Void)?
+        mantel.before["connect"] = { fail = $0 }
+        let first = Task { try await link.connect(deviceId: id) }
+        try await until("First attempt started") { fail != nil }
+        fail?(FakeBulb.lost)
+        link.disconnect()
+        try await link.connect(deviceId: id)
+        XCTAssertTrue(link.isConnected)
+        do {
+            try await first.value
+            XCTFail("First connection should have been cancelled")
+        } catch is CancellationError {}
     }
 
     func testPickTheSameBulbAgainWhileConnecting() async throws {

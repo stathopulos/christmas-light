@@ -1044,6 +1044,12 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         peripheral.discoverServices([serviceCBUUID])
     }
 
+    // The radio can already be disconnected when we cancel, so hangUp has nothing to
+    // cancel. Its queued failure or disconnect can arrive after we start another attempt.
+    private var retryInProgress: Bool {
+        connectionPhase == .connecting && (peripheral?.state == .connecting || peripheral?.state == .connected)
+    }
+
     func didFailToConnect(_ peripheral: any BluetoothPeripheral, error: Error?) {
         let wasHangingUp = hangingUp.remove(peripheral.identifier) != nil
         guard peripheral.identifier == self.peripheral?.identifier else { return }
@@ -1056,6 +1062,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             }
             return
         }
+        guard !retryInProgress else { return }
         connectionEnded(error ?? BulbTransportError.notConnected)
         showDisconnected()
     }
@@ -1072,6 +1079,7 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             }
             return
         }
+        guard !retryInProgress else { return }
         connectionEnded(error ?? BulbTransportError.notConnected)
         showDisconnected()
     }
