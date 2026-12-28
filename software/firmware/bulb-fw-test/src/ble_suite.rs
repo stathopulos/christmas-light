@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use bulb_client::{connect_ble, BulbController, BulbTransport, WsSimTransport};
+use bulb_client::{
+    connect_ble, connect_ble_by_id, BtleplugTransport, BulbController, BulbTransport,
+    WsSimTransport,
+};
 use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::{
     encode_command, BuiltinPattern, BulbState, Command, LightMode, Rgbw, MAX_PACKET_LEN,
@@ -17,21 +20,26 @@ pub async fn run_ble_tests(
     ws_url: Option<&str>,
     timeout_secs: u64,
 ) -> Result<TestReport, String> {
-    let (transport, target_label): (Box<dyn BulbTransport>, String) = if let Some(url) = ws_url {
+    if let Some(url) = ws_url {
         let t = WsSimTransport::connect(url, device)
             .await
             .map_err(|e| format!("WS connect failed: {e}"))?;
         let label = format!("ws:{url} ({})", t.info().name);
-        (Box::new(t), label)
-    } else {
-        let t = connect_ble(device, Duration::from_secs(timeout_secs))
-            .await
-            .map_err(|e| format!("BLE connect failed: {e}"))?;
-        let label = format!("ble:{} ({})", t.info().name, t.info().id);
-        (Box::new(t), label)
-    };
+        return run_connected(BulbController::from_transport(Box::new(t)), label).await;
+    }
+    run_live(connect_ble(device, Duration::from_secs(timeout_secs)).await).await
+}
 
-    run_connected(BulbController::from_transport(transport), target_label).await
+pub async fn run_ble_tests_by_id(id: &str, timeout_secs: u64) -> Result<TestReport, String> {
+    run_live(connect_ble_by_id(id, Duration::from_secs(timeout_secs)).await).await
+}
+
+async fn run_live(
+    connection: Result<BtleplugTransport, bulb_client::BulbError>,
+) -> Result<TestReport, String> {
+    let t = connection.map_err(|e| format!("BLE connect failed: {e}"))?;
+    let label = format!("ble:{} ({})", t.info().name, t.info().id);
+    run_connected(BulbController::from_transport(Box::new(t)), label).await
 }
 
 struct Snapshot {

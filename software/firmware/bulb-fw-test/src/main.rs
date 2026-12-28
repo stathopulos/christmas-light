@@ -45,6 +45,38 @@ fn require_explicit_images_for_verification_and_flashing() {
     assert!(Cli::try_parse_from(["fw", "flash-and-test", "release", "--skip-flash"]).is_ok());
 }
 
+fn parse_ble_id(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("provide a nonempty BLE device ID".into());
+    }
+    Ok(value.to_owned())
+}
+
+#[test]
+fn flash_ble_device_requires_ble_and_a_nonempty_id() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["fw", "flash-and-test", "release"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(parse(&["--ble-device", "AB-12"]).is_err());
+    assert!(parse(&["--ble", "--ble-device", "  "]).is_err());
+    assert!(matches!(
+        parse(&["--ble"]).unwrap().command,
+        Commands::FlashAndTest {
+            ble: true,
+            ble_device: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(parse(&["--ble", "--ble-device", " AB-12  "]).unwrap().command, Commands::FlashAndTest { ble: true, ble_device: Some(id), .. } if id == "AB-12")
+    );
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Audit and boot a production bundle, run the simulator and exercise the UART image.
@@ -96,9 +128,12 @@ enum Commands {
         /// Enable guided interactive prompts for DMM, LED visual, and SW1 checks.
         #[arg(long)]
         interactive: bool,
-        /// Also run the live BLE GATT test suite after USB test.
+        /// Run BLE checks after USB. Without --ble-device, keep other bulbs off (strongest signal wins).
         #[arg(long)]
         ble: bool,
+        /// Exact ID from `bulb --transport ble devices` (requires --ble). USB identity is independent.
+        #[arg(long, requires = "ble", value_name = "ID", value_parser = parse_ble_id)]
+        ble_device: Option<String>,
     },
 
     /// Run the 12-case automated test suite against the simulated Rev A board.
@@ -280,6 +315,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             skip_flash,
             interactive,
             ble,
+            ble_device,
         } => {
             flash_and_test::run_flash_and_test(&flash_and_test::FlashAndTestOptions {
                 firmware,
@@ -288,6 +324,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 port,
                 interactive,
                 run_ble: ble,
+                ble_device,
             })
             .await
         }

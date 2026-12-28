@@ -24,6 +24,7 @@ pub struct FlashAndTestOptions {
     pub port: Option<String>,
     pub interactive: bool,
     pub run_ble: bool,
+    pub ble_device: Option<String>,
 }
 
 /// Build the argument vector for `espflash flash`. Erasing `otadata` starts the app that this
@@ -164,11 +165,16 @@ pub async fn run_flash_and_test(
     }
 
     if opts.run_ble {
-        println!(
-            "==> Running live BLE GATT tests on the bulb with the strongest signal. Keep others off..."
-        );
-        // No build ID in this report. Bluetooth does not tell, and another bulb may have answered.
-        let ble_report = ble_suite::run_ble_tests(None, None, 40).await?;
+        // Bluetooth cannot verify the USB board or its build ID.
+        let ble_report = if let Some(id) = opts.ble_device.as_deref() {
+            println!("==> Running live BLE GATT tests on device ID {id}...");
+            ble_suite::run_ble_tests_by_id(id, 40).await?
+        } else {
+            println!(
+                "==> Running live BLE GATT tests on the bulb with the strongest signal. Keep others off..."
+            );
+            ble_suite::run_ble_tests(None, None, 40).await?
+        };
         ble_report.print_table();
         ble_report.write_outputs(
             Some(&opts.report_dir.join(format!("ble-test-{stamp}.json"))),

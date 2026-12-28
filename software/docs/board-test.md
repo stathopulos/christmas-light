@@ -119,10 +119,12 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
    - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps. On a partially charged pack, allow several minutes for the current and time to full to appear. Both can become unknown again near termination.
    - After a full charge, check that the level is 100% and that the cell measures about `4.1 V`. `VSET` is open, so `4.2 V` is not expected.
-5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks. They stop if the board runs a different build than `result`. Keep other bulbs off, because the BLE checks use the one with the strongest signal:
+5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks. They stop if the board runs a different build than `result`. If several bulbs are nearby, copy the intended bulb’s full ID from `bulb --transport ble devices` on this computer and replace `ID` below:
    ```bash
-   nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble
+   nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble --ble-device ID
    ```
+   `--ble-device` requires `--ble`. If the full ID is missing from the scan, the BLE checks fail without changing any bulb over Bluetooth. Names and partial IDs do not match. With `--ble` alone, keep other bulbs off because the strongest signal wins. The ID does not prove the BLE bulb is the USB board. Only the USB report includes the build ID.
+
    `flash-and-test` starts Bluetooth checks only after USB passes. The USB runner sends `hw boost auto` after the rail check and `hw led resume` after each LED test, even if a command failed. If it cannot confirm a reset after two attempts, it stops. Reconnect the same board and send the command named in the report before continuing.
 
    For USB only, run `nix run .#fw-test -- usb --firmware result --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
