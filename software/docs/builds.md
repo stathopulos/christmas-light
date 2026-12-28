@@ -349,6 +349,22 @@ iOS Simulator Rust library and removes its temporary DerivedData on exit.
 It uses the fake radio. Check Bluetooth permissions, discovery and transfers
 with a real iPhone and bulb.
 
+For an opt-in UI smoke test, run these commands from `software` with an
+English-language iPhone simulator. Replace `SIMULATOR_UDID` as above.
+
+```sh
+cargo xtask ios
+xcodebuild test -project apps/ios/ChristmasBulb.xcodeproj \
+    -scheme ChristmasBulbUITests \
+    -destination 'platform=iOS Simulator,id=SIMULATOR_UDID' \
+    -parallel-testing-enabled NO
+```
+
+XCUITest launches the app, sets different sleep timers on Porch Left and
+Tree Top, revisits both bulbs to check their selections, then cycles power
+on Tree Top. Each launch creates two fresh local Rust virtual bulbs. No
+Bluetooth device or simulator hub is required.
+
 ### Download builds
 
 Open the successful [CI](https://github.com/stathopulos/christmas-light/actions/workflows/ci.yml),
