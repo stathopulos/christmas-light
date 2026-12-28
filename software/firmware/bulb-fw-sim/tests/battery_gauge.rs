@@ -762,16 +762,62 @@ fn full_dark_board(interval: Option<u16>, noise_mv: u16) -> VirtualBoard {
     board
 }
 
+fn charging_low_resistance_pack() -> VirtualBoard {
+    let mut board = VirtualBoard::new();
+    board.app.hal_mut().battery_internal_mohm = 80;
+    board.app.hal_mut().set_battery_ocv_mv(3800);
+    let mut board = board.reboot(ResetReason::PowerOn);
+    board.advance(300_000, 100);
+    board.app.hal_mut().adc_noise_mv = 8;
+    board.app.hal_mut().usb_vbus_present = true;
+    board
+}
+
+#[test]
+fn button_wake_distinguishes_a_removed_charger_from_a_finished_charge() {
+    for interval in [300, 0] {
+        for attached in [false, true] {
+            let mut board = charging_low_resistance_pack();
+            board.advance(5 * 3_600_000, 1000);
+            assert!(board.app.fuel_gauge().charge_finished());
+
+            // Waking just the controller drops less voltage than the ADC noise on
+            // this pack. Resume a bright solid color so the LEDs give a clear load step.
+            board
+                .send_ble_command(&Command::SetBrightness { brightness: 255 })
+                .unwrap();
+            board
+                .send_ble_command(&Command::SetSolidColor {
+                    color: Rgbw::new(255, 255, 255, 255),
+                })
+                .unwrap();
+            dark(&mut board, Some(interval));
+            board.advance(130_000, 100);
+            assert!(board.is_light_sleeping());
+            board.app.hal_mut().usb_vbus_present = attached;
+            board.advance(210 * 60_000, 100);
+            assert!(board.is_light_sleeping());
+            assert!(board.app.telemetry().standby_runtime);
+
+            board.app.hal_mut().button_pressed = true;
+            board.advance(150, 20);
+            board.app.hal_mut().button_pressed = false;
+            board.advance(60_000, 100);
+            assert!(board.connect_ble());
+            let t = board.read_ble_telemetry().unwrap();
+            assert!(board.app.boost_enabled());
+            assert!(!t.is_sleeping && !t.standby_runtime);
+            assert_eq!(t.charging, attached, "{interval}s: {t:?}");
+            assert_eq!(t.charge_ma, attached.then_some(0));
+            assert_eq!(t.full_in_mins, attached.then_some(0));
+        }
+    }
+}
+
 #[test]
 fn a_low_resistance_pack_finishes_charging_during_sparse_wakes() {
     for interval in [300, 600, 0] {
-        let mut board = VirtualBoard::new();
-        board.app.hal_mut().battery_internal_mohm = 80;
-        board.app.hal_mut().set_battery_ocv_mv(3800);
-        let mut board = board.reboot(ResetReason::PowerOn);
-        board.advance(300_000, 100);
-        board.app.hal_mut().adc_noise_mv = 8;
-        board.app.hal_mut().usb_vbus_present = true;
+        let mut board = charging_low_resistance_pack();
         board.advance(600_000, 1000);
         assert!(board.app.telemetry().charging);
         assert!(!board.app.fuel_gauge().charge_finished());
