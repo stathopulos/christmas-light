@@ -316,14 +316,15 @@ mod tests {
         assert!(!ctrl.read_state().await.unwrap().sleep.wake_on_button);
 
         // Mock BLE transport without CHAR_FRAME_UUID verifies `frame` fallback and `disconnect()`.
-        struct MockBleNoFrame {
+        struct MockBle {
+            frame_error: Arc<Mutex<Option<BulbError>>>,
             bulb: Mutex<bulb_core::VirtualBulb>,
             disconnected: Arc<AtomicBool>,
             read_limit: Arc<AtomicUsize>,
         }
 
         #[async_trait]
-        impl BulbTransport for MockBleNoFrame {
+        impl BulbTransport for MockBle {
             fn info(&self) -> BulbDeviceInfo {
                 BulbDeviceInfo {
                     id: "ble-mock-1".to_string(),
@@ -353,7 +354,10 @@ mod tests {
             }
 
             async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
-                Err(BulbError::Ble("frame characteristic omitted".into()))
+                match self.frame_error.lock().unwrap().take() {
+                    Some(error) => Err(error),
+                    None => Ok(vec![0; 20]), // A truncated response on a narrow link.
+                }
             }
 
             async fn disconnect(&self) -> Result<(), BulbError> {
@@ -364,7 +368,9 @@ mod tests {
 
         let disconnected = Arc::new(AtomicBool::new(false));
         let read_limit = Arc::new(AtomicUsize::new(MAX_PACKET_LEN));
-        let ble_ctrl = BulbController::from_transport(Box::new(MockBleNoFrame {
+        let frame_error = Arc::new(Mutex::new(Some(BulbError::MissingFrame)));
+        let ble_ctrl = BulbController::from_transport(Box::new(MockBle {
+            frame_error: Arc::clone(&frame_error),
             bulb: Mutex::new(bulb_core::VirtualBulb::new("Mock BLE")),
             disconnected: Arc::clone(&disconnected),
             read_limit: Arc::clone(&read_limit),
@@ -377,6 +383,17 @@ mod tests {
             .frame
             .iter()
             .any(|px| px.r > 0 || px.g > 0 || px.b > 0 || px.w > 0));
+
+        // A known missing characteristic is different from a lost or incomplete reply.
+        *frame_error.lock().unwrap() = Some(BulbError::Ble("frame read timed out".into()));
+        assert!(matches!(
+            ble_ctrl.exec_text("frame").await,
+            Err(BulbError::Ble(message)) if message == "frame read timed out"
+        ));
+        assert!(matches!(
+            ble_ctrl.exec_text("frame").await,
+            Err(BulbError::Protocol(_))
+        ));
 
         // Watch polls both characteristics. A clipped read must not silently
         // reuse the previous frame's state or telemetry.
