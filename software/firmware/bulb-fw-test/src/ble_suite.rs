@@ -1,8 +1,12 @@
 //! Live BLE GATT (or WebSocket dry-run) protocol test suite using `bulb-client`.
 
+use std::ops::AsyncFnOnce;
 use std::time::{Duration, Instant};
 
-use bulb_client::{connect_ble, BulbController, BulbTransport, WsSimTransport};
+use bulb_client::{
+    connect_ble, connect_ble_by_id, BtleplugTransport, BulbController, BulbTransport,
+    TransportKind, WsSimTransport,
+};
 use bulb_core::hardware::{MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA};
 use bulb_core::{
     encode_command, BuiltinPattern, BulbState, Command, LightMode, Rgbw, MAX_PACKET_LEN,
@@ -17,21 +21,39 @@ pub async fn run_ble_tests(
     ws_url: Option<&str>,
     timeout_secs: u64,
 ) -> Result<TestReport, String> {
-    let (transport, target_label): (Box<dyn BulbTransport>, String) = if let Some(url) = ws_url {
+    if let Some(url) = ws_url {
         let t = WsSimTransport::connect(url, device)
             .await
             .map_err(|e| format!("WS connect failed: {e}"))?;
         let label = format!("ws:{url} ({})", t.info().name);
-        (Box::new(t), label)
-    } else {
-        let t = connect_ble(device, Duration::from_secs(timeout_secs))
-            .await
-            .map_err(|e| format!("BLE connect failed: {e}"))?;
-        let label = format!("ble:{} ({})", t.info().name, t.info().id);
-        (Box::new(t), label)
-    };
+        return run_connected(
+            BulbController::from_transport(Box::new(t)),
+            label,
+            async |_| Err("cannot reconnect a WebSocket test over Bluetooth".into()),
+        )
+        .await;
+    }
+    let timeout = Duration::from_secs(timeout_secs);
+    run_live(connect_ble(device, timeout).await, timeout).await
+}
 
-    run_connected(BulbController::from_transport(transport), target_label).await
+pub async fn run_ble_tests_by_id(id: &str, timeout_secs: u64) -> Result<TestReport, String> {
+    let timeout = Duration::from_secs(timeout_secs);
+    run_live(connect_ble_by_id(id, timeout).await, timeout).await
+}
+
+async fn run_live(
+    connection: Result<BtleplugTransport, bulb_client::BulbError>,
+    timeout: Duration,
+) -> Result<TestReport, String> {
+    let t = connection.map_err(|e| format!("BLE connect failed: {e}"))?;
+    let label = format!("ble:{} ({})", t.info().name, t.info().id);
+    run_connected(
+        BulbController::from_transport(Box::new(t)),
+        label,
+        async |id| reconnect(id, timeout).await,
+    )
+    .await
 }
 
 struct Snapshot {
@@ -96,7 +118,64 @@ async fn preflight(ctrl: &BulbController) -> Result<Snapshot, String> {
     })
 }
 
-async fn run_connected(ctrl: BulbController, target_label: String) -> Result<TestReport, String> {
+async fn reconnect(id: &str, timeout: Duration) -> Result<BulbController, String> {
+    // Allow at least a full default advertising cycle. A longer --timeout may
+    // be needed to reach the same bulb after it returns to sleep.
+    let link = connect_ble_by_id(id, timeout.max(Duration::from_secs(40)))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(BulbController::from_transport(Box::new(link)))
+}
+
+async fn replace_blocked(
+    ctrl: BulbController,
+    id: &str,
+    connect: impl AsyncFnOnce(&str) -> Result<BulbController, String>,
+) -> Result<BulbController, String> {
+    let released = ctrl.disconnect().await;
+    drop(ctrl);
+    released.map_err(|e| format!("blocked session disconnect failed: {e}"))?;
+
+    let fresh = connect(id)
+        .await
+        .map_err(|e| format!("cleanup reconnect to {id} failed: {e}"))?;
+    if !fresh.transport().owns_ble_connection() {
+        return Err(format!(
+            "cleanup reconnect to {id} returned a shared connection"
+        ));
+    }
+    let actual = fresh.info();
+    if actual.kind != TransportKind::Ble || actual.id != id {
+        let mut error = format!(
+            "cleanup reconnect expected BLE ID {id}, got {} {}",
+            actual.kind, actual.id
+        );
+        if let Err(e) = fresh.disconnect().await {
+            error.push_str(&format!("; disconnect failed: {e}"));
+        }
+        return Err(error);
+    }
+    Ok(fresh)
+}
+
+async fn cleanup(ctrl: BulbController, original: Snapshot) -> Vec<String> {
+    let mut errors = restore(&ctrl, original).await;
+    if let Err(e) = ctrl.disconnect().await {
+        errors.push(format!("disconnect failed: {e}"));
+    }
+    errors
+}
+
+async fn run_connected(
+    ctrl: BulbController,
+    target_label: String,
+    connect: impl AsyncFnOnce(&str) -> Result<BulbController, String>,
+) -> Result<TestReport, String> {
+    let info = ctrl.info();
+    let live = info.kind == TransportKind::Ble;
+    if live && !ctrl.transport().owns_ble_connection() {
+        return Err("BLE test requires a fresh connection; refusing shared connection".into());
+    }
     let original = match preflight(&ctrl).await {
         Ok(snapshot) => snapshot,
         Err(mut error) => {
@@ -109,16 +188,25 @@ async fn run_connected(ctrl: BulbController, target_label: String) -> Result<Tes
 
     let mut cases = exercise(&ctrl, original.state.power_limit_ma).await;
     let start = Instant::now();
-    let mut errors = restore(&ctrl, original).await;
-    if let Err(e) = ctrl.disconnect().await {
-        errors.push(format!("disconnect failed: {e}"));
-    }
+    // Decide once, before any restore writes. A timed-out write may have applied.
+    let blocked = live && ctrl.transport().gatt_blocked().await;
+    let session = if blocked {
+        replace_blocked(ctrl, &info.id, connect).await
+    } else {
+        Ok(ctrl)
+    };
+    let errors = match session {
+        Ok(ctrl) => cleanup(ctrl, original).await,
+        Err(e) => vec![format!("{e}; restoration skipped")],
+    };
     cases.push(TestCaseResult {
         id: "GATT-05".into(),
         name: "Restore, verify and disconnect".into(),
         passed: errors.is_empty(),
         duration_ms: start.elapsed().as_millis() as u64,
-        detail: if errors.is_empty() {
+        detail: if errors.is_empty() && blocked {
+            "original settings and sleep state verified on a fresh BLE link".into()
+        } else if errors.is_empty() {
             "original settings and sleep state verified".into()
         } else {
             errors.join("; ")

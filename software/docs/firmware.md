@@ -470,6 +470,12 @@ nix run .#fw-test -- ports
 nix run .#fw-test -- flash-and-test result --interactive --ble
 ```
 
+With `--ble` alone, keep other bulbs off because the strongest signal wins.
+To select a specific bulb, append `--ble-device ID` to the command above, using
+the full ID from `bulb --transport ble devices`. If no ID matches, the BLE checks
+fail without trying a name or another bulb. USB and BLE targets are independent.
+Only USB verifies the build ID.
+
 The tool uses the selected ELF, bootloader and partition table. It stops at the first test if
 the board does not report the build ID of that ELF, and saves the ID in its
 USB reports. `--skip-flash` tests the installed firmware instead, and still saves

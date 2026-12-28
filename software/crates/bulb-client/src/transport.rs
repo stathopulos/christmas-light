@@ -41,6 +41,16 @@ pub trait BulbTransport: Send + Sync {
     /// Current device identity and transport kind.
     fn info(&self) -> BulbDeviceInfo;
 
+    /// Whether this transport opened the BLE connection itself.
+    fn owns_ble_connection(&self) -> bool {
+        false
+    }
+
+    /// Whether an incomplete GATT request has left this session unusable.
+    async fn gatt_blocked(&self) -> bool {
+        false
+    }
+
     /// Write raw binary GATT command bytes to `CHAR_COMMAND_UUID`.
     async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError>;
 

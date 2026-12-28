@@ -45,6 +45,55 @@ fn require_explicit_images_for_verification_and_flashing() {
     assert!(Cli::try_parse_from(["fw", "flash-and-test", "release", "--skip-flash"]).is_ok());
 }
 
+fn parse_ble_id(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("provide a nonempty BLE device ID".into());
+    }
+    Ok(value.to_owned())
+}
+
+#[test]
+fn flash_ble_device_requires_ble_and_a_nonempty_id() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["fw", "flash-and-test", "release"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(parse(&["--ble-device", "AB-12"]).is_err());
+    assert!(parse(&["--ble", "--ble-device", "  "]).is_err());
+    assert!(matches!(
+        parse(&["--ble"]).unwrap().command,
+        Commands::FlashAndTest {
+            ble: true,
+            ble_device: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(parse(&["--ble", "--ble-device", " AB-12  "]).unwrap().command, Commands::FlashAndTest { ble: true, ble_device: Some(id), .. } if id == "AB-12")
+    );
+}
+
+#[test]
+fn exact_ble_id_cannot_be_mixed_with_a_filter_or_simulator() {
+    let parse = |extra: &[&str]| {
+        Cli::try_parse_from(
+            ["fw", "ble", "--ble-device", " ab-12 "]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(
+        matches!(parse(&[]).unwrap().command, Commands::Ble { ble_device: Some(id), .. } if id == "ab-12")
+    );
+    assert!(parse(&["--device", "Lamp"]).is_err());
+    assert!(parse(&["--ws-url", "ws://localhost"]).is_err());
+    assert!(Cli::try_parse_from(["fw", "ble", "--ble-device", " "]).is_err());
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Audit and boot a production bundle, run the simulator and exercise the UART image.
@@ -96,9 +145,12 @@ enum Commands {
         /// Enable guided interactive prompts for DMM, LED visual, and SW1 checks.
         #[arg(long)]
         interactive: bool,
-        /// Also run the live BLE GATT test suite after USB test.
+        /// Run BLE checks after USB. Without --ble-device, keep other bulbs off (strongest signal wins).
         #[arg(long)]
         ble: bool,
+        /// Exact ID from `bulb --transport ble devices` (requires --ble). USB identity is independent.
+        #[arg(long, requires = "ble", value_name = "ID", value_parser = parse_ble_id)]
+        ble_device: Option<String>,
     },
 
     /// Run the 12-case automated test suite against the simulated Rev A board.
@@ -198,9 +250,12 @@ enum Commands {
 
     /// Run automated BLE GATT tests (real BLE or `--ws-url` against virtual firmware).
     Ble {
-        /// Optional BLE device name or ID filter.
+        /// Match an exact device ID or all or part of a device name.
         #[arg(long)]
         device: Option<String>,
+        /// Only test a fresh connection to this exact Bluetooth peripheral ID.
+        #[arg(long, conflicts_with_all = ["device", "ws_url"], value_name = "ID", value_parser = parse_ble_id)]
+        ble_device: Option<String>,
         /// Optional WebSocket bridge URL (dry-run against `bulb-fw-test sim-server` without BLE hardware).
         #[arg(long)]
         ws_url: Option<String>,
@@ -280,6 +335,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             skip_flash,
             interactive,
             ble,
+            ble_device,
         } => {
             flash_and_test::run_flash_and_test(&flash_and_test::FlashAndTestOptions {
                 firmware,
@@ -288,6 +344,7 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 port,
                 interactive,
                 run_ble: ble,
+                ble_device,
             })
             .await
         }
@@ -366,13 +423,17 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::Ble {
             device,
+            ble_device,
             ws_url,
             timeout,
             json_report,
             md_report,
         } => {
-            let report =
-                ble_suite::run_ble_tests(device.as_deref(), ws_url.as_deref(), timeout).await?;
+            let report = if let Some(id) = ble_device {
+                ble_suite::run_ble_tests_by_id(&id, timeout).await?
+            } else {
+                ble_suite::run_ble_tests(device.as_deref(), ws_url.as_deref(), timeout).await?
+            };
             report.print_table();
             report.write_outputs(json_report.as_deref(), md_report.as_deref())?;
             Ok(report.passed)

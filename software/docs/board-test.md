@@ -119,10 +119,12 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    - Check that green LED `D3` turns on, charge current flows (up to `~2 A` with `R4 = 20 kΩ`), and `+3V3` does not brown out.
    - Check the fuel gauge over Bluetooth with `nix run .#cli -- --transport ble status`, because the console needs a computer on USB. Set a pattern on the bulb, note the level, then plug in a wall charger. A `+` after the voltage means charging. It should appear within a few seconds, and go away soon after you unplug it. The level should move by no more than a few points, although the voltage jumps. On a partially charged pack, allow several minutes for the current and time to full to appear. Both can become unknown again near termination.
    - After a full charge, check that the level is 100% and that the cell measures about `4.1 V`. `VSET` is open, so `4.2 V` is not expected.
-5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks. They stop if the board runs a different build than `result`. Keep other bulbs off, because the BLE checks use the one with the strongest signal:
+5. With the LED board and battery (or bench supply) connected, run the guided USB and BLE checks. They stop if the board runs a different build than `result`. If several bulbs are nearby, copy the intended bulb’s full ID from `bulb --transport ble devices` on this computer and replace `ID` below:
    ```bash
-   nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble
+   nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble --ble-device ID
    ```
+   `--ble-device` requires `--ble`. If the full ID is missing from the scan, the BLE checks fail without changing any bulb over Bluetooth. Names and partial IDs do not match. With `--ble` alone, keep other bulbs off because the strongest signal wins. The ID does not prove the BLE bulb is the USB board. Only the USB report includes the build ID.
+
    `flash-and-test` starts Bluetooth checks only after USB passes. The USB runner sends `hw boost auto` after the rail check and `hw led resume` after each LED test, even if a command failed. If it cannot confirm a reset after two attempts, it stops. Reconnect the same board and send the command named in the report before continuing.
 
    For USB only, run `nix run .#fw-test -- usb --firmware result --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
@@ -136,7 +138,10 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
      --json-report test-reports/ble-revA.json \
      --md-report test-reports/ble-revA.md
    ```
-   Keep other bulbs off here too. Bluetooth does not report the build ID, so BLE reports have none. The USB report from Step 5 does.
+   To target one bulb, add `--ble-device ID` using the full ID from `bulb --transport ble devices`.
+   The older `--device` filter matches exact IDs and exact or partial names. Keep other bulbs off when
+   testing without an exact ID. Bluetooth does not report the build ID, so BLE reports have
+   none. The USB report from Step 5 does.
 
    The suite syncs the clock, changes the lights and flashes Identify for about two seconds.
    It never sets the current limit above the original setting. At the minimum (50 mA)
@@ -146,6 +151,21 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    brightness, current limit, power and sleep status. It reads back State and Telemetry
    before disconnecting. Clock sync stays in effect. If the link drops or you stop the
    process, check the settings manually. A failed cleanup can leave test settings saved.
+
+   The live test refuses an already connected bulb. If a GATT request times out
+   or is cancelled in flight during the checks, the suite disconnects and drops
+   the blocked session. It tries once to reconnect by the original peripheral ID
+   for cleanup only. Allow 40 seconds for this attempt or the value of `--timeout`
+   if longer. The failed check still fails. A timeout during restoration does
+   not trigger a retry.
+
+   To check recovery on a bench build, record the original settings, then delay
+   the Frame read response beyond 30 seconds while Fire runs. Allow the next
+   connection to proceed normally. Check that `GATT-03` fails, `GATT-05` reports
+   verification on a fresh link and the recorded settings match a separate read.
+   Repeat with the bulb unavailable for reconnection. Expect `GATT-05` to fail
+   and check the bulb manually when it returns. With a preconnected bulb visible
+   to the host, confirm the suite exits before clock sync and leaves the link open.
 
    Before changing settings, the suite rejects unknown patterns, limits outside the
    supported range, and running sleep timers or fades whose remaining time cannot be
