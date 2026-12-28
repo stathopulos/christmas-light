@@ -35,6 +35,318 @@ final class BluetoothTests: XCTestCase {
         watching = nil
     }
 
+    private func connectSmallMTU() async throws {
+        mantel.periodicTelemetry = false
+        mantel.maxWriteWithoutResponse = 20 // ATT MTU 23, even though CoreBluetooth offers longer writes.
+        mantel.notificationLimit = 20
+        try await find()
+        pick(mantel)
+        try await until("Initial reads complete") { vm.bleTransport.isConnected }
+        try await settled()
+    }
+
+    func testIdleClippedTelemetryReleasesBulbAndAllowsReconnect() async throws {
+        let link = vm.bleTransport
+        var time = ContinuousClock.now
+        link.now = { time }
+        try await connectSmallMTU()
+        let count = mantel.reads.count
+        for seconds in [300, 299] {
+            time += .seconds(seconds)
+            mantel.reportTelemetry()
+            try await settled()
+        }
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["telemetry", "telemetry"])
+
+        time += .seconds(1)
+        mantel.reportTelemetry()
+        try await isFree(mantel)
+        XCTAssertEqual(mantel.reads.count, count + 2)
+        XCTAssertTrue(vm.canReconnectBluetooth)
+        said()
+
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        let afterReconnect = mantel.reads.count
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertEqual(Array(mantel.reads.dropFirst(afterReconnect)), ["telemetry"])
+    }
+
+    func testIdleClippedTelemetryCountsCommandsAndExplicitReads() async throws {
+        let link = vm.bleTransport
+        var time = ContinuousClock.now
+        link.now = { time }
+        try await connectSmallMTU()
+        func checkStillActive() async throws {
+            try await settled()
+            time += .seconds(599)
+            mantel.reportTelemetry()
+            try await settled()
+            XCTAssertTrue(link.isConnected)
+        }
+
+        time += .seconds(599)
+        try await link.writeGattCommand(Data([1, 2, 77]))
+        try await checkStillActive()
+        _ = try await link.readState()
+        try await checkStillActive()
+        _ = try await link.readTelemetry()
+        try await checkStillActive()
+
+        time += .seconds(1)
+        mantel.reportTelemetry()
+        try await isFree(mantel)
+    }
+
+    func testIdleTelemetryLeavesFullReportsAndUpdateReservationAlone() async throws {
+        let link = vm.bleTransport
+        var time = ContinuousClock.now
+        link.now = { time }
+        mantel.periodicTelemetry = false
+        try await find()
+        try await connected(to: mantel)
+        time += .seconds(600)
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertTrue(link.isConnected)
+
+        mantel.maxWriteWithoutResponse = 20
+        mantel.notificationLimit = 20
+        _ = try link.reserveUpdate(mantel.identifier.uuidString)
+        defer { link.releaseUpdate() }
+        let count = mantel.reads.count
+        time += .seconds(600)
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertEqual(mantel.reads.count, count)
+        XCTAssertTrue(link.isConnected)
+    }
+
+    func testClippedEchoesDuringClockSyncWaitForInitialRead() async throws {
+        try await checkSetupEchoes(clockError: nil)
+    }
+
+    func testFailedClockSyncWaitsForInitialRead() async throws {
+        try await checkSetupEchoes(clockError: CBATTError(.unlikelyError))
+    }
+
+    private func checkSetupEchoes(clockError: Error?) async throws {
+        mantel.periodicTelemetry = false
+        mantel.maxWriteWithoutResponse = 20
+        mantel.notificationLimit = 20
+        let deliver = mantel.hold("deliver telemetry")
+        var acknowledge: ((Error?) -> Void)?
+        mantel.before["write"] = { acknowledge = $0 }
+        try await find()
+        pick(mantel)
+        try await until("Clock sync started") { acknowledge != nil }
+        let reads = mantel.reads
+        if clockError == nil {
+            // State has arrived, telemetry hasn't. A clipped state echo used to queue recovery.
+            try mantel.change("brightness 40")
+            try await until("Echo delivered") { radio.waitingEvents == 0 }
+            XCTAssertFalse(vm.bleTransport.hasPendingWrites)
+        }
+        acknowledge?(clockError)
+        mantel.reportTelemetry()
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertEqual(mantel.reads, reads)
+        XCTAssertEqual(vm.bleStatus, .connecting)
+        deliver()
+        try await settled()
+        XCTAssertTrue(vm.readyForCommands)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        XCTAssertEqual(vm.telemetry.batteryMv, 3700)
+    }
+
+    func testDisconnectBeforeActivationKeepsDisplayedBulb() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let displayed = vm.state
+        let telemetry = vm.telemetry
+        let link = vm.bleTransport
+        link.disconnect()
+        try await isFree(mantel)
+        let previous = link.onStatusChanged
+        defer { link.onStatusChanged = previous }
+        var released = false
+        link.onStatusChanged = { [weak link] status in
+            previous?(status)
+            // Setup has finished, but connectRemote has not resumed on the main actor.
+            if status == .connected {
+                released = true
+                link?.disconnect()
+            }
+        }
+        vm.reconnectBluetooth()
+        try await until("Link was lost before activation") { released && vm.canReconnectBluetooth }
+        try await isFree(mantel)
+        XCTAssertEqual(vm.state, displayed)
+        XCTAssertEqual(vm.telemetry, telemetry)
+    }
+
+    func testDisconnectBeforeImmediateDispatchKeepsDisplayedBulb() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let accepted = mantel.accepted
+        vm.identify()
+        let displayed = vm.state
+        let telemetry = vm.telemetry
+        vm.bleTransport.disconnect()
+        try await isFree(mantel)
+        XCTAssertTrue(vm.canReconnectBluetooth)
+        XCTAssertEqual(vm.state, displayed)
+        XCTAssertEqual(vm.telemetry, telemetry)
+        XCTAssertEqual(mantel.accepted, accepted)
+    }
+
+    func testOversizedWriteDuringUnknownRecallKeepsPresetUnknown() async throws {
+        try mantel.change("preset save 1")
+        try mantel.change("brightness 85")
+        try await connectSmallMTU()
+        let release = mantel.hold("write")
+        await vm.sendCommandNow(.recallPreset(slot: 0))
+        await vm.sendCommandNow(.setName(name: "123456789012345678"))
+        said(BulbTransportError.commandTooLarge(size: 21, limit: 20).localizedDescription)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        vm.savePreset(1)
+        XCTAssertFalse(vm.presets[1].occupied)
+        release()
+        try await settled()
+        XCTAssertEqual(vm.state.brightness, 40)
+        XCTAssertFalse(vm.presets[1].occupied)
+    }
+
+    func testClippedSetupEchoesDoNotConsumeReadRetries() async throws {
+        mantel.periodicTelemetry = false
+        mantel.maxWriteWithoutResponse = 20
+        mantel.notificationLimit = 20
+        var release: (() -> Void)?
+        mantel.before["read telemetry"] = { [mantel] proceed in
+            release = mantel!.hold("read telemetry")
+            proceed(CBATTError(.unlikelyError))
+        }
+        mantel.fail("write")
+        try await find()
+        pick(mantel)
+        try await until("Retry started") { release != nil && mantel.before.isEmpty }
+        let reads = mantel.reads
+        mantel.reportTelemetry()
+        mantel.reportTelemetry()
+        try await until("Clipped echoes delivered") { radio.waitingEvents == 0 }
+        XCTAssertEqual(mantel.reads, reads)
+        XCTAssertEqual(vm.bleStatus, .connecting)
+        release?()
+        try await shows(mantel)
+    }
+
+    func testSmallMTUSnapshotsAndQueuedWrites() async throws {
+        try await connectSmallMTU()
+        let link = vm.bleTransport
+        try mantel.change("brightness 81")
+        try mantel.change("sim battery 3900")
+        try await settled()
+        XCTAssertEqual(link.cachedState()?.brightness, 81)
+        XCTAssertEqual(link.cachedTelemetry()?.batteryMv, 3900)
+
+        let count = mantel.reads.count
+        let release = mantel.hold("write")
+        try await link.writeGattCommand(Data([1, 2, 100]))
+        try await link.writeGattCommand(Data([1, 2, 101]))
+        try mantel.change("brightness 33")
+        try await isBusy(mantel)
+        XCTAssertEqual(link.cachedState()?.brightness, 81)
+        release()
+        try await settled()
+        XCTAssertEqual(link.cachedState()?.brightness, 101)
+        // The final write's clipped echoes overtake the first pair of reads. Only one
+        // follow-up per characteristic is needed, regardless of the queued drag steps.
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["state", "telemetry", "state", "telemetry"])
+        XCTAssertFalse(link.hasPendingWrites)
+    }
+
+    func testSmallMTURefreshesAfterClipsOvertakeLongReads() async throws {
+        try await connectSmallMTU()
+        let state = mantel.hold("deliver state")
+        let telemetry = mantel.hold("deliver telemetry")
+        let start = mantel.reads.count
+        try mantel.change("brightness 81")
+        try await until("Both snapshots captured") { mantel.before.isEmpty }
+        try mantel.change("brightness 90")
+        try mantel.change("sim battery 3900")
+        try await settled()
+        XCTAssertEqual(mantel.reads.count - start, 2)
+        state()
+        telemetry()
+        try await settled()
+        XCTAssertEqual(vm.state.brightness, 90)
+        XCTAssertEqual(vm.telemetry.batteryMv, 3900)
+        XCTAssertEqual(mantel.reads.dropFirst(start).sorted(), ["state", "state", "telemetry", "telemetry"])
+        XCTAssertFalse(vm.bleTransport.hasPendingWrites)
+    }
+
+    func testSmallMTURefusesOversizedCommand() async throws {
+        try await connectSmallMTU()
+        let link = vm.bleTransport
+        let accepted = mantel.accepted
+        XCTAssertThrowsError(try link.enqueueCommand(Data(count: 21), tag: nil, expectsState: true)) {
+            XCTAssertTrue($0.localizedDescription.contains("20"))
+        }
+        XCTAssertFalse(link.hasPendingWrites)
+        try await settled()
+        let name = "123456789012345678"
+        let result = await link.execTextCommand("name " + name, currentState: vm.state)
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(result.message.contains("20"))
+        await vm.sendCommandNow(.setName(name: name))
+        said(result.message)
+        XCTAssertEqual(vm.state.name, "Mantel")
+        XCTAssertEqual(mantel.accepted, accepted)
+
+        let fitting = String(name.dropLast())
+        await vm.sendCommandNow(.setName(name: fitting))
+        try await settled()
+        XCTAssertEqual(mantel.accepted.last?.count, 20)
+        XCTAssertEqual(link.cachedState()?.name, fitting)
+    }
+
+    func testSmallMTUClippedReadIsBounded() async throws {
+        try await connectSmallMTU()
+        let link = vm.bleTransport
+        link.initialReadTimeout = .milliseconds(100)
+        mantel.readLimit = 20
+        let count = mantel.reads.count
+        try await link.writeGattCommand(Data([1, 2, 77]))
+        try await settled()
+        try mantel.change("brightness 85")
+        try await until("Clipped reads time out") { !link.isConnected }
+        XCTAssertEqual(Array(mantel.reads.dropFirst(count)), ["state", "telemetry"])
+        XCTAssertFalse(link.hasPendingWrites)
+    }
+
+    func testSmallMTUInvalidatedReadCannotRefreshNewService() async throws {
+        try await connectSmallMTU()
+        let old = try XCTUnwrap(mantel.services?.first?.characteristics?.first {
+            $0.uuid == CBUUID(string: BulbCoreBridge.stateUUID)
+        } as? CBMutableCharacteristic)
+        let stale = try mantel.bulb.readStateGatt()
+        let release = mantel.hold("read state")
+        try mantel.change("brightness 85")
+        try await until("Waiting for readback") { mantel.before.isEmpty }
+        mantel.invalidateLampService()
+        try await shows(mantel)
+        release()
+        let count = mantel.reads.count
+        for data in [stale, stale.prefix(20)] {
+            old.value = data
+            radio.delegate?.didUpdateValue(mantel, for: old, error: nil)
+        }
+        XCTAssertEqual(mantel.reads.count, count)
+        XCTAssertEqual(vm.bleTransport.cachedState()?.brightness, 85)
+    }
+
     func testServiceChangeDropsCommandsAndRefreshesFeaturesOnSameBulb() async throws {
         mantel.missing = ["update"]
         mantel.diagnostics = Data([1, 1, 0])
@@ -143,7 +455,9 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
         let update = FirmwareUpdate()
         var password = "fixture"
-        let file = URL(fileURLWithPath: #filePath)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("invalid firmware".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
         update.start(vm.bleTransport, id: vm.activeDeviceId, image: file, key: file, password: &password)
         XCTAssertTrue(password.isEmpty)
         try await until("Sender should reject invalid app.bin") { !update.running }
@@ -501,6 +815,40 @@ final class BluetoothTests: XCTestCase {
     }
 
     // MARK: - Bulbs that drop out
+
+    func testBluetoothEditsStopAtSessionBoundaries() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let prior = vm.state
+        let accepted = mantel.accepted.count
+        vm.debounceNanoseconds = 60_000_000_000
+        vm.setBrightness(111)
+        XCTAssertEqual(vm.state.brightness, 111)
+        let resume = mantel.hold("find characteristics")
+        mantel.invalidateLampService()
+        try await until("Rediscovery is waiting") { self.mantel.before.isEmpty }
+        XCTAssertFalse(vm.readyForCommands)
+        XCTAssertEqual(vm.state, prior, "Discard the unsent slider preview during rediscovery")
+        vm.setBrightness(112, debounced: false)
+        XCTAssertEqual(vm.state, prior, "A sheet closing during rediscovery cannot issue a command")
+        resume()
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, accepted)
+
+        vm.setBrightness(113)
+        XCTAssertEqual(vm.state.brightness, 113)
+        mantel.drop()
+        try await until("Disconnected") { vm.canReconnectBluetooth }
+        XCTAssertEqual(vm.state, prior)
+        await vm.sendCommandNow(.setBrightness(brightness: 114))
+        XCTAssertEqual(vm.state, prior)
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        XCTAssertEqual(mantel.accepted.count, accepted + 1, "Only the clock is sent after reconnect")
+        vm.setBrightness(115, debounced: false)
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.brightness, 115)
+    }
 
     func testBulbThatDropsOutWhileIdleAndComesBack() async throws {
         try await find()

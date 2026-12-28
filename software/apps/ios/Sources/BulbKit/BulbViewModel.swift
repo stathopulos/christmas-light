@@ -210,12 +210,7 @@ public final class BulbViewModel: ObservableObject {
             self.bleDiagnostics = value
         }
         bleTransport.onServicesInvalidated = { [weak self] in
-            guard let self else { return }
-            self.resetBleSession()
-            guard self.activeTransportKind == .ble else { return }
-            self.cancelPendingWrites()
-            self.transportSession &+= 1
-            self.sending = 0
+            self?.resetBleSession()
         }
         bleTransport.onServicesRestored = { [weak self] id in
             guard let self, self.activeTransportKind == .ble, self.activeDeviceId == id else { return }
@@ -289,7 +284,7 @@ public final class BulbViewModel: ObservableObject {
             guard self.activeTransportKind == .ble, self.activeDeviceId == currentId else { return }
             // Roll back only unconfirmed effects while preserving previously confirmed fades,
             // identify timing, and presets.
-            self.sent = self.rebuiltBleSnapshot()
+            self.sent = self.rebuiltBleSnapshot().snapshot
             self.awaitsUnknownPreset = true
             self.showPendingEdits()
             if reportError {
@@ -406,13 +401,20 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func resetBleSession() {
+        // A reconnect can select the same device before a queued send gets to run.
+        if activeTransportKind == .ble {
+            cancelPendingWrites()
+            showPendingEdits()
+            transportSession &+= 1
+            sending = 0
+        }
         bleSessionDeviceId = nil
         confirmedBle = BulbSnapshot()
         bleAwaitsUnknownPreset = false
         bleWriteCommands.removeAll()
     }
 
-    private func rebuiltBleSnapshot() -> BulbSnapshot {
+    private func rebuiltBleSnapshot() -> (snapshot: BulbSnapshot, awaitsUnknownPreset: Bool) {
         var snapshot = confirmedBle
         var unknown = bleAwaitsUnknownPreset
         for tag in bleWriteCommands.keys.sorted() {
@@ -428,7 +430,7 @@ public final class BulbViewModel: ObservableObject {
                 break
             }
         }
-        return snapshot
+        return (snapshot, unknown)
     }
 
     /// Device changes and preset recalls select the relevant editor. Repeated state
@@ -546,6 +548,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
+        guard activeTransportKind != .ble || readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let kind = activeTransportKind
         let id = activeDeviceId
@@ -575,6 +578,7 @@ public final class BulbViewModel: ObservableObject {
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     /// The screen follows the bulb's answer.
     public func sendCommandNow(_ command: BulbCommand) async {
+        guard activeTransportKind != .ble || readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let session = transportSession
         let items = markSent(writes)
@@ -641,6 +645,12 @@ public final class BulbViewModel: ObservableObject {
                 if let tag = item.tag {
                     bleWriteCommands.removeValue(forKey: tag)
                 }
+            }
+            if enqueuedCount < items.count, kind == .ble, transportSession == session,
+               activeTransportKind == kind, activeDeviceId == id, readyForCommands {
+                // A locally rejected command never gets a peripheral acknowledgement.
+                (sent, awaitsUnknownPreset) = rebuiltBleSnapshot()
+                showPendingEdits()
             }
         }
         do {
@@ -977,6 +987,10 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func activateRemote(_ kind: BulbDeviceKind, id: String) {
+        // A link can end between setup resuming its continuation and this task running.
+        // Keep the selected bulb's last snapshot and the error when a reconnect falls through.
+        let lostLink = kind == .ble && (!bleTransport.isConnected || bleTransport.activeDeviceId != id)
+        if lostLink && activeTransportKind == .ble && activeDeviceId == id { return }
         cancelPendingWrites()
         if activeTransportKind != kind || activeDeviceId != id {
             transportSession &+= 1
@@ -988,9 +1002,16 @@ public final class BulbViewModel: ObservableObject {
         // The protocol doesn't expose a remote slot directory. Never show another
         // bulb's preset previews, name or telemetry while waiting for its first read.
         if kind == .ble {
-            if bleSessionDeviceId == id && bleTransport.isConnected {
-                sent = rebuiltBleSnapshot()
-                awaitsUnknownPreset = bleAwaitsUnknownPreset || bleTransport.hasPendingWrites
+            if lostLink {
+                // A newly selected bulb did finish setup. Leave it selected for Reconnect
+                // without claiming a live session or displaying the previous device's data.
+                resetBleSession()
+                sent = BulbSnapshot()
+                sent.state.name = bleDevices.first { $0.id == id }?.name ?? "Bluetooth bulb"
+                awaitsUnknownPreset = false
+            } else if bleSessionDeviceId == id {
+                (sent, awaitsUnknownPreset) = rebuiltBleSnapshot()
+                if bleTransport.hasPendingWrites { awaitsUnknownPreset = true }
             } else {
                 resetBleSession()
                 bleSessionDeviceId = id
@@ -1010,7 +1031,7 @@ public final class BulbViewModel: ObservableObject {
         unconfirmed = [state]
         lastPrediction = .distantPast
         openActiveMode()
-        lastError = nil
+        if !lostLink { lastError = nil }
     }
 
     // The last choice wins, even when an earlier radio or socket request finishes late.

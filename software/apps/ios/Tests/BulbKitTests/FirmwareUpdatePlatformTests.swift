@@ -166,12 +166,13 @@ private final class PlatformUpdateResponder {
 
 private final class HookRecorder: @unchecked Sendable {
     private let lock = NSLock()
-    var events: [String] = []
+    private var recordedEvents: [String] = []
+    var events: [String] { lock.withLock { recordedEvents } }
     var coordinatedOffMainThread = false
 
     func record(_ event: String) {
         lock.lock()
-        events.append(event)
+        recordedEvents.append(event)
         lock.unlock()
     }
 
@@ -447,10 +448,12 @@ final class FirmwareUpdatePlatformTests: XCTestCase {
             stopAccessing: { _ in
                 recorder.record("stop")
             },
-            coordinateRead: { _, _, accessor in
-                recorder.record("coordinate")
-                recorder.setOffMain(!Thread.isMainThread)
-                accessor(coordinatedURL)
+            coordinateRead: { _, box, accessor in
+                try await FirmwareFileHooks().coordinateRead(coordinatedURL, box) { url in
+                    recorder.record("coordinate")
+                    recorder.setOffMain(!Thread.isMainThread)
+                    return try accessor(url)
+                }
             }
         )
 
@@ -458,6 +461,18 @@ final class FirmwareUpdatePlatformTests: XCTestCase {
         XCTAssertEqual(loaded, expected)
         XCTAssertTrue(recorder.coordinatedOffMainThread, "Coordinated file read must run off the main thread")
         XCTAssertEqual(recorder.events, ["start", "coordinate", "stop"])
+
+        // An accessor already granted by Foundation runs outside the cancelled Swift task.
+        let lateHooks = FirmwareFileHooks(coordinateRead: { _, box, accessor in
+            box.cancel()
+            return try accessor(coordinatedURL)
+        })
+        do {
+            _ = try await FirmwareFileAccess.read(requestedURL, limit: 128, hooks: lateHooks)
+            XCTFail("A cancelled coordinator must stop an in-flight read")
+        } catch is CancellationError {
+            // Expected even though the calling task itself was never cancelled.
+        }
 
         // Error path must still release security-scoped access.
         let errorRecorder = HookRecorder()
@@ -483,30 +498,33 @@ final class FirmwareUpdatePlatformTests: XCTestCase {
         XCTAssertEqual(errorRecorder.events, ["start", "coordinate", "stop"])
 
         // Cancellation while coordinating cancels cleanly.
-        let startedFlag = HookRecorder()
-        let release = DispatchSemaphore(value: 0)
+        let cancelRecorder = HookRecorder()
         let cancelHooks = FirmwareFileHooks(
             startAccessing: { _ in true },
-            stopAccessing: { _ in },
+            stopAccessing: { _ in cancelRecorder.record("stop") },
             coordinateRead: { _, _, _ in
-                startedFlag.record("started")
-                _ = release.wait(timeout: .now() + 2)
-                throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+                cancelRecorder.record("started")
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                    cancelRecorder.record("timed out")
+                } catch is CancellationError {
+                    cancelRecorder.record("worker cancelled")
+                }
+                return Data()
             }
         )
         let readTask = Task {
             try await FirmwareFileAccess.read(requestedURL, limit: 128, hooks: cancelHooks)
         }
         try await until("Coordination started") {
-            startedFlag.events.contains("started")
+            cancelRecorder.events.contains("started")
         }
         readTask.cancel()
-        release.signal()
         do {
             _ = try await readTask.value
             XCTFail("Expected CancellationError")
         } catch is CancellationError {
-            // Expected
+            XCTAssertEqual(cancelRecorder.events, ["started", "worker cancelled", "stop"])
         }
     }
 
