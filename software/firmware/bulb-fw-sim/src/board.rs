@@ -187,19 +187,31 @@ impl VirtualBoard {
         Self::boot_with_hal(hal, now + ms)
     }
 
+    /// Test inputs can interrupt light sleep even though real drivers are off. Charge
+    /// the elapsed time to the old state before a command can start a new timer.
+    fn wake_for_input(&mut self) {
+        if self.app.hal().light_sleep_remaining_ms().is_some() {
+            // Hold a driver's wake lock for this step so it cannot start a second
+            // sleep before processing the input. step_now restores the driver policy.
+            self.app.hal_mut().set_drivers(true);
+            self.step_now();
+        } else {
+            self.app.hal_mut().end_light_sleep();
+        }
+    }
+
     /// Send a typed [`Command`] through the real binary BLE GATT encoder -> decoder path. It ends a
     /// light sleep, although a real bulb hears nothing then. [`Self::connect_ble`] checks that.
     pub fn send_ble_command(&mut self, cmd: &Command) -> Result<Vec<u8>, ProtocolError> {
-        self.app.hal_mut().end_light_sleep();
         let mut buf = [0u8; MAX_PACKET_LEN];
         let n = encode_command(cmd, &mut buf)?;
-        self.app.handle_gatt_command(&buf[..n], self.now_ms)?;
+        self.write_gatt_raw(&buf[..n])?;
         Ok(buf[..n].to_vec())
     }
 
     /// Send raw bytes directly to `CHAR_COMMAND_UUID`.
     pub fn write_gatt_raw(&mut self, bytes: &[u8]) -> Result<Command, ProtocolError> {
-        self.app.hal_mut().end_light_sleep();
+        self.wake_for_input();
         self.app.handle_gatt_command(bytes, self.now_ms)
     }
 
@@ -220,7 +232,7 @@ impl VirtualBoard {
 
     /// Execute a USB Serial/JTAG console command line and return `(ok, response_text)`.
     pub fn console_cmd(&mut self, line: &str) -> (bool, String) {
-        self.app.hal_mut().end_light_sleep();
+        self.wake_for_input();
         let mut out = FixedResponse::<CONSOLE_RESPONSE_BYTES>::new();
         let ok = execute_console_line(&mut self.app, line, self.now_ms, &mut out);
         (ok, out.as_str().to_string())

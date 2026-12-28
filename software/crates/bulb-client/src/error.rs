@@ -21,6 +21,10 @@ pub enum BulbError {
     #[error("BLE error: {0}")]
     Ble(String),
 
+    /// A peripheral matched, but the link and services were not ready by the deadline.
+    #[error("BLE error: BLE connection setup timed out")]
+    BleSetupTimeout,
+
     #[error(
         "BLE error: device does not expose frame characteristic {}",
         bulb_core::CHAR_FRAME_UUID
