@@ -295,13 +295,14 @@ async fn restore(ctrl: &BulbController, original: Snapshot) -> Vec<String> {
                 brightness: state.brightness,
             },
         ),
+        // Turn a dark bulb back off before lifting the temporary Identify limit.
+        ("power", Command::SetPower { on: state.power }),
         (
             "power limit",
             Command::SetPowerLimit {
                 limit_ma: state.power_limit_ma,
             },
         ),
-        ("power", Command::SetPower { on: state.power }),
     ] {
         if let Err(e) = ctrl.send_command(&command).await {
             errors.push(format!("restore {field}: {e}"));

@@ -20,6 +20,16 @@ struct Device {
     identify_at: Option<tokio::time::Instant>,
 }
 
+impl Device {
+    fn verification_fails(&self) -> bool {
+        self.fail_verification
+            && self
+                .writes
+                .iter()
+                .any(|c| matches!(c, Command::SetPower { .. }))
+    }
+}
+
 struct Link(Arc<Mutex<Device>>);
 
 fn failure() -> BulbError {
@@ -61,7 +71,7 @@ impl BulbTransport for Link {
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
         let mut dev = self.0.lock().unwrap();
-        if dev.fail_verification && matches!(dev.writes.last(), Some(Command::SetPower { .. })) {
+        if dev.verification_fails() {
             return Err(failure());
         }
         if dev.fail_read_after_limit
@@ -77,10 +87,7 @@ impl BulbTransport for Link {
 
     async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError> {
         let dev = self.0.lock().unwrap();
-        if dev.no_telemetry
-            || (dev.fail_verification
-                && matches!(dev.writes.last(), Some(Command::SetPower { .. })))
-        {
+        if dev.no_telemetry || dev.verification_fails() {
             return Err(failure());
         }
         let mut buf = [0; MAX_PACKET_LEN];
@@ -141,6 +148,21 @@ async fn restores_long_custom_sleeping_and_off_preset_without_raising_cap() {
         assert!(dev.writes.contains(&Command::Identify));
         assert!(dev.writes.iter().all(|c| !matches!(c, Command::SetPowerLimit { limit_ma } if *limit_ma > before.power_limit_ma)));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn turns_off_before_restoring_a_higher_limit() {
+    let mut dev = Device::default();
+    dev.bulb.state.power_limit_ma = MAX_POWER_LIMIT_MA;
+    dev.bulb.apply_command(Command::SetPower { on: false });
+    let (report, dev) = run(dev).await;
+    assert!(report.unwrap().passed);
+    assert!(dev.writes.ends_with(&[
+        Command::SetPower { on: false },
+        Command::SetPowerLimit {
+            limit_ma: MAX_POWER_LIMIT_MA,
+        },
+    ]));
 }
 
 #[tokio::test(start_paused = true)]
