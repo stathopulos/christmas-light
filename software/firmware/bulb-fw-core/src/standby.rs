@@ -73,15 +73,18 @@ impl Standby {
 
 /// Correct the calibrated period of the slow clock that times light sleep, from an interval that the
 /// crystal also measured. `esp-hal` measures it only at boot. On a Rev A board, that put the clock off
-/// by 1% of the time asleep, or 12 minutes a day, and this by 0.1%.
+/// by about 1% of the time asleep. Sample again soon after each wake, while the
+/// oscillator is still close to its sleeping temperature.
 ///
 /// Returns `None` if the interval is too short, or the result too far off to be drift.
 pub fn corrected_slow_clock_period(period: u32, crystal_us: u64, slow_us: u64) -> Option<u32> {
-    const MIN_INTERVAL_US: u64 = 50_000;
+    // The board samples at or after 40 ms. Leave room for a slow RTC while
+    // rejecting intervals so short that one tick can dominate the correction.
+    const MIN_INTERVAL_US: u64 = 35_000;
     if crystal_us < MIN_INTERVAL_US || slow_us < MIN_INTERVAL_US {
         return None;
     }
-    // Keep every microsecond of a normal 100 ms sample. Only scale long
+    // Keep every microsecond of a normal sample. Only scale long
     // intervals to fit both readings in 32 bits, so the product and rounding
     // fit in u64 even for the largest period.
     let shift = crystal_us.max(slow_us).ilog2().saturating_sub(31);
@@ -102,7 +105,12 @@ mod tests {
         // on every wake, even with a 500 ppm error in the stored period.
         const TICK_US: u64 = 8;
         const PERIOD: u32 = 8 << 19;
-        for (sample_us, mut period) in [(100_040, PERIOD + 2097), (100_088, PERIOD - 2097)] {
+        for (sample_us, mut period) in [
+            (40_000, PERIOD + 2097),
+            (47_304, PERIOD - 2097),
+            (100_040, PERIOD + 2097),
+            (100_088, PERIOD - 2097),
+        ] {
             let mut ticks = 0;
             let mut elapsed_us = 0;
             let mut reported_us = 0;
@@ -144,6 +152,8 @@ mod tests {
         );
         for (crystal_us, slow_us) in [
             (1_000, 1_000),
+            (34_999, 35_000),
+            (35_000, 34_999),
             (5_000_000, 0),
             (5_000_000, 2_500_000),
             (u64::MAX, 50_000),
