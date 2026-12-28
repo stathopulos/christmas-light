@@ -216,6 +216,8 @@ public final class BulbViewModel: ObservableObject {
             guard let self, self.activeTransportKind == .ble, self.activeDeviceId == id else { return }
             self.activateRemote(.ble, id: id)
         }
+        // The status stays .connecting through discovery and the initial reads.
+        bleTransport.onLinkEstablished = { [weak self] in self?.objectWillChange.send() }
         bleTransport.onStatusChanged = { [weak self] status in
             guard let self else { return }
             self.bleStatus = status
@@ -613,10 +615,7 @@ public final class BulbViewModel: ObservableObject {
             }
             let tag: UInt64?
             if activeTransportKind == .ble {
-                nextBleWriteTag &+= 1
-                let assigned = nextBleWriteTag
-                bleWriteCommands[assigned] = (command, atMs, wasUnknown)
-                tag = assigned
+                tag = trackBleWrite(command, atMs: atMs, wasUnknown: wasUnknown)
             } else {
                 tag = nil
             }
@@ -627,6 +626,12 @@ public final class BulbViewModel: ObservableObject {
             }
         }
         return items
+    }
+
+    private func trackBleWrite(_ command: BulbCommand, atMs: UInt64, wasUnknown: Bool) -> UInt64 {
+        nextBleWriteTag &+= 1
+        bleWriteCommands[nextBleWriteTag] = (command, atMs, wasUnknown)
+        return nextBleWriteTag
     }
 
     private func dispatchGatt(_ items: [TaggedWrite], kind: BulbDeviceKind, id: String, session: UInt64) async {
@@ -853,6 +858,47 @@ public final class BulbViewModel: ObservableObject {
     }
 
     // MARK: Sleep, Schedule, Presets & Device Settings
+
+    enum WakeEdit {
+        case button(Bool)
+        case bluetooth(UInt16)
+
+        func applying(to sleep: SleepConfig) -> SleepConfig {
+            var next = sleep
+            switch self {
+            case .button(let enabled): next.wakeOnButton = enabled
+            case .bluetooth(let seconds): next.bleWakeIntervalSecs = seconds
+            }
+            return next
+        }
+    }
+
+    struct WakeConfirmation: Identifiable {
+        let id = UUID()
+        fileprivate let session: UInt64
+        fileprivate let connection: UInt64
+        fileprivate let edit: WakeEdit
+    }
+
+    func requestWakeEdit(_ edit: WakeEdit) -> WakeConfirmation? {
+        guard readyForCommands else { return nil }
+        let next = edit.applying(to: state.sleep)
+        guard next != state.sleep else { return nil }
+        if !next.wakeOnButton && next.bleWakeIntervalSecs == 0 {
+            return WakeConfirmation(session: transportSession, connection: connectionGeneration, edit: edit)
+        }
+        sendCommand(.setSleepConfig(sleep: next))
+        return nil
+    }
+
+    func confirmWakeEdit(_ confirmation: WakeConfirmation) {
+        // Reconnecting to a hub can reuse the same device ID and transport.
+        guard readyForCommands, confirmation.session == transportSession,
+              confirmation.connection == connectionGeneration else { return }
+        let next = confirmation.edit.applying(to: state.sleep)
+        guard next != state.sleep else { return }
+        sendCommand(.setSleepConfig(sleep: next))
+    }
 
     public func setSleepTimer(minutes: UInt16) {
         var cfg = state.sleep
@@ -1126,10 +1172,34 @@ public final class BulbViewModel: ObservableObject {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let kind = activeTransportKind
         let id = activeDeviceId
-        let gattBefore = kind != .simulator
+        let gattBefore = kind != .simulator || pendingWrites["sleep_cfg"] != nil
             ? BulbCoreBridge.parseTextCommandToGatt(trimmed, state: state)
             : nil
-        let result = await activeTransport.execTextCommand(trimmed, currentState: state)
+        var result: TextResult
+        let editsSleep = gattBefore?.starts(with: [0x01, 0x06]) == true
+        // SetSleepConfig replaces every field. Merge the slider draft before another
+        // edit can overtake it, even if Bluetooth hasn't echoed the last write yet.
+        if kind == .ble, readyForCommands, editsSleep, let packet = gattBefore,
+           let next = try? BulbCoreBridge.apply(packet: packet, to: sent, nowMs: nowMs) {
+            pendingWrites.removeValue(forKey: "sleep_cfg")?.task.cancel()
+            let changed = next.state != sent.state
+            let tag = trackBleWrite(.setSleepConfig(sleep: next.state.sleep), atMs: nowMs, wasUnknown: awaitsUnknownPreset)
+            sent = next
+            showPendingEdits()
+            result = await bleTransport.sendConsolePacket(packet, tag: tag, expectsState: changed)
+            if result.ok { result.state.sleep = next.state.sleep }
+        } else {
+            // Simulators parse the line against their own state.
+            if kind != .ble, editsSleep, let draft = pendingWrites["sleep_cfg"] {
+                let session = transportSession
+                await sendCommandNow(draft.command)
+                guard session == transportSession else {
+                    return TextResult(ok: false, message: "Device changed", gattHex: nil,
+                                      state: state, telemetry: telemetry, frame: [])
+                }
+            }
+            result = await activeTransport.execTextCommand(trimmed, currentState: state)
+        }
         let savedSlot: Int? = if result.ok, kind != .simulator, let bytes = gattBefore,
                                  bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
             Int(bytes[2])

@@ -274,6 +274,77 @@
       await changeBulb("sleep schedule off");
     },
 
+    async "choose how a sleeping bulb wakes without overwriting other settings"() {
+      await changeBulb("sleep schedule 17:00 22:00");
+      await changeBulb("sleep blewake 65");
+      const original = (await bulb()).state.sleep;
+      click("btn-timer");
+      const menu = element("bluetooth-wake");
+      const enabled = () => element("button-wake").getAttribute("aria-checked") === "true";
+      const choose = seconds => {
+        menu.value = String(seconds);
+        menu.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const expect = async (button, seconds) => {
+        const expected = { ...original, wake_on_button: button, ble_wake_interval_secs: seconds };
+        await until(async () => !link.busy && !link.reporting &&
+          JSON.stringify((await bulb()).state.sleep) === JSON.stringify(expected),
+          `Preserve the full configuration with button ${button} and interval ${seconds}`);
+        check(enabled() === button, "Button wake switch and bulb disagree");
+      };
+      check(menu.value === "custom" && menu.selectedOptions[0].textContent.includes("65"),
+        "Keep the interval set by a different client");
+      const question = element("wake-confirm");
+      try {
+        click("button-wake");
+        await expect(false, 65);
+        choose(300);
+        await expect(false, 300);
+        const sent = writes;
+        choose(0);
+        check(menu.value === "300" && !question.hidden && question.textContent.includes("USB"),
+          "Keep the previous interval until the user confirms");
+        check(document.activeElement === element("cancel-wake-off"), "Cancel should receive focus");
+        click("cancel-wake-off");
+        check(question.hidden && document.activeElement === menu, "Cancel returns to the wake selector");
+        await expect(false, 300);
+        check(writes === sent, "Cancelling must not restart the timer");
+        choose(0);
+        await changeBulb("sleep blewake 60");
+        await until(() => menu.value === "60" && question.hidden, "Drop stale confirmation after a wake change");
+        check(document.activeElement === menu, "Invalidating a pending warning returns focus to the selector");
+        click("confirm-wake-off");
+        await expect(false, 60);
+        choose(0);
+        await changeBulb("sleep timer 15 fade=7");
+        await until(() => !element("timer-restart").hidden, "Receive a concurrent timer change");
+        check(!question.hidden, "An unrelated timer change must leave the wake choice open");
+        original.timer_mins = 15;
+        original.fade_out_secs = 7;
+        click("confirm-wake-off");
+        await expect(false, 0);
+        check(element("wake-hint").textContent.includes("USB"), "Explain how to wake the bulb");
+        click("button-wake");
+        await expect(true, 0);
+        click("button-wake");
+        check(enabled() && !question.hidden, "Also confirm the last button wake");
+        element("timer").close();
+        click("btn-timer");
+        check(question.hidden && enabled(), "Closing Timer cancels the pending change");
+        choose(30);
+        await expect(true, 30);
+        await changeBulb("sleep blewake 65535");
+        await until(() => menu.value === "custom" && element("wake-hint").textContent.includes("10 minutes"),
+          "Show the firmware limit for long custom intervals");
+        choose(30);
+        await expect(true, 30);
+        await changeBulb("sleep off");
+      } finally {
+        element("timer").close();
+      }
+      await changeBulb("sleep schedule off");
+    },
+
     async "change the light"() {
       click("btn-power");
       await until(async () => !(await bulb()).state.power, "The bulb should turn off");

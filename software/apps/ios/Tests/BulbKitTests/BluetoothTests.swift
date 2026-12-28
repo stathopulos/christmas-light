@@ -850,6 +850,40 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.state.brightness, 115)
     }
 
+    func testCancelWhileWaitingForSleepingBulbAndRetry() async throws {
+        try await find()
+        try await connected(to: mantel)
+        mantel.drop()
+        try await until("Ready to reconnect") { vm.canReconnectBluetooth }
+        let scans = radio.scanCount
+        let lateConnection = mantel.hold("connect")
+        vm.reconnectBluetooth()
+        try await until("Waiting for a wake window") { mantel.before.isEmpty }
+        XCTAssertEqual(vm.transportLabel, "Waiting for bulb…")
+        XCTAssertFalse(vm.readyForCommands)
+        XCTAssertFalse(vm.canReconnectBluetooth)
+
+        vm.cancelConnection(for: .ble)
+        XCTAssertTrue(vm.canReconnectBluetooth)
+        XCTAssertEqual(vm.transportLabel, "Disconnected")
+        lateConnection()
+        try await showsNothing(of: mantel)
+
+        let wake = mantel.hold("connect")
+        let read = mantel.hold("read state")
+        vm.reconnectBluetooth()
+        try await until("Retry pending") { mantel.before["connect"] == nil }
+        XCTAssertEqual(vm.transportLabel, "Waiting for bulb…")
+        wake()
+        try await until("Reading after wake") { mantel.before.isEmpty }
+        XCTAssertEqual(vm.transportLabel, "Reading bulb…")
+        XCTAssertFalse(vm.readyForCommands)
+        read()
+        try await shows(mantel)
+        XCTAssertEqual(radio.scanCount, scans)
+        said()
+    }
+
     func testBulbThatDropsOutWhileIdleAndComesBack() async throws {
         try await find()
         try await connected(to: mantel)
@@ -1322,6 +1356,97 @@ final class BluetoothTests: XCTestCase {
         result = try await type("off")
         XCTAssertFalse(result.ok)
         try await showsNothing(of: mantel)
+    }
+
+    func testWakeEditsOnSmallMTU() async throws {
+        mantel.maxWriteWithResponse = 20
+        try mantel.change("sleep blewake 65s")
+        try await connectSmallMTU()
+        let count = mantel.accepted.count
+        vm.debounceNanoseconds = 10_000_000_000
+        vm.setFadeOutSecs(45)
+        var expected = vm.state.sleep
+        expected.wakeOnButton = false
+        XCTAssertNil(vm.requestWakeEdit(.button(false)))
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(mantel.accepted.count, count + 1)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(mantel.accepted.last).count, 20)
+
+        // Cancelling the alert discards the request without changing the switch or bulb.
+        XCTAssertNotNil(vm.requestWakeEdit(.bluetooth(0)))
+        try await settled()
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(mantel.accepted.count, count + 1)
+
+        let request = try XCTUnwrap(vm.requestWakeEdit(.bluetooth(0)))
+        vm.setFadeOutSecs(55)
+        vm.confirmWakeEdit(request)
+        expected.fadeOutSecs = 55
+        expected.bleWakeIntervalSecs = 0
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(mantel.accepted.count, count + 2)
+
+        mantel.fail("write")
+        XCTAssertNil(vm.requestWakeEdit(.bluetooth(30)))
+        try await until("Failed edit reported") { !errors.isEmpty }
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        XCTAssertEqual(errors.count, 1)
+        errors = []
+    }
+
+    func testWakeConfirmationExpiresOnReconnect() async throws {
+        try mantel.change("sleep blewake off")
+        try await connectSmallMTU()
+        let request = try XCTUnwrap(vm.requestWakeEdit(.button(false)))
+        mantel.drop()
+        try await until("Disconnected") { vm.canReconnectBluetooth }
+        vm.reconnectBluetooth()
+        try await shows(mantel)
+        let count = mantel.accepted.count
+        vm.confirmWakeEdit(request)
+        try await settled()
+        XCTAssertEqual(mantel.accepted.count, count)
+        XCTAssertTrue(vm.state.sleep.wakeOnButton)
+    }
+
+    func testSleepConsoleEditsPreservePendingFadeAndUnreportedSettings() async throws {
+        try await find()
+        try await connected(to: mantel)
+        vm.debounceNanoseconds = 10_000_000_000
+        vm.setFadeOutSecs(45)
+        var expected = vm.state.sleep
+        expected.wakeOnButton = false
+        let release = mantel.hold("notify state")
+        let first = try await type("sleep button off")
+        XCTAssertTrue(first.ok)
+        XCTAssertEqual(first.state.sleep, expected)
+        XCTAssertEqual(vm.state.sleep, expected)
+        let written = mantel.hold("write")
+        async let queued = type("sleep blewake 65s")
+        try await isBusy(mantel)
+        release()
+        try await isBusy(mantel)
+        written()
+        let second = try await queued
+        expected.bleWakeIntervalSecs = 65
+        XCTAssertTrue(second.ok)
+        XCTAssertEqual(try mantel.bulb.state().sleep, expected)
+        let third = try await type("sleep fade 17s")
+        expected.fadeOutSecs = 17
+        XCTAssertTrue(third.ok)
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        mantel.fail("write")
+        let failed = try await type("sleep button on")
+        XCTAssertFalse(failed.ok)
+        try await shows(mantel)
+        XCTAssertEqual(vm.state.sleep, expected)
+        let invalid = try await type("sleep button on off")
+        XCTAssertFalse(invalid.ok)
+        XCTAssertEqual(try mantel.bulb.state().sleep, expected)
     }
 
     func testTextConsoleRightBeforeASlider() async throws {

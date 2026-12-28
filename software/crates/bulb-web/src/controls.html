@@ -135,7 +135,7 @@
   <div class="sheet-head"><h2 id="devices-title">Bulbs</h2>{close}</div>
   <div id="device-list"></div>
   <button class="full" id="btn-ble">{bluetooth}Connect Bluetooth bulb</button>
-  <p id="ble-hint">A bulb that is off or asleep can take 35 seconds to show up. Press its button to skip the wait. After 10 idle minutes, tap the bulb here to reconnect.</p>
+  <p id="ble-hint">Disconnect other apps first. A sleeping bulb can take 35 seconds to appear by default, or up to 10 minutes with longer intervals. If Bluetooth wake is off, use the button (if enabled) or the USB console. After 10 idle minutes, tap the bulb here to reconnect.</p>
   <p id="no-ble">Bluetooth isn’t available in this browser. You can still try a simulated bulb.</p>
   <p><a href="./update/" style="color:inherit">Update bulb firmware</a></p>
   <details>
@@ -206,6 +206,24 @@
     <div id="times">
       <label class="row">Turn on<input id="in-sched-on" type="time" required></label>
       <label class="row">Turn off<input id="in-sched-off" type="time" required></label>
+    </div>
+  </div>
+  <div class="section">
+    <button id="button-wake" class="row" role="switch" aria-describedby="wake-hint">Button wake<span class="toggle"></span></button>
+    <label class="row">Bluetooth wake
+      <select id="bluetooth-wake" aria-describedby="wake-hint">
+        {wake_intervals}
+        <option id="custom-wake" value="custom" disabled hidden></option>
+      </select>
+    </label>
+    <p id="wake-hint" role="status"></p>
+    <p id="timer-restart" hidden>Changing sleep settings restarts the timer.</p>
+    <div id="wake-confirm" hidden>
+      <p id="wake-question" role="alert">Turn off both wake options? Once asleep, the bulb will need a schedule or USB to wake.</p>
+      <div class="row">
+        <button id="cancel-wake-off" class="soft" aria-describedby="wake-question">Cancel</button>
+        <button id="confirm-wake-off" class="soft" aria-describedby="wake-question">Turn both off</button>
+      </div>
     </div>
   </div>
 </dialog>

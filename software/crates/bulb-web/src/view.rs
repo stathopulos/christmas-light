@@ -53,6 +53,14 @@ pub const TIMERS: [(u16, &str); 6] = [
     (120, "2h"),
     (240, "4h"),
 ];
+pub const WAKE_INTERVALS: [(u16, &str); 6] = [
+    (5, "5 seconds"),
+    (30, "30 s (default)"),
+    (60, "1 minute"),
+    (300, "5 minutes"),
+    (600, "10 minutes"),
+    (0, "Off"),
+];
 pub const TRANSITIONS: [(TransitionMode, &str); 4] = [
     (TransitionMode::Snap, "Snap"),
     (TransitionMode::Fade, "Fade"),
@@ -139,6 +147,10 @@ pub fn shell() -> String {
         .iter()
         .map(|(mins, label)| format!(r#"<button id="timer-{mins}">{label}</button>"#))
         .collect();
+    let wake_intervals: String = WAKE_INTERVALS
+        .iter()
+        .map(|(seconds, label)| format!(r#"<option value="{seconds}">{label}</option>"#))
+        .collect();
     let slots: String = (0..PRESET_COUNT).map(|i| format!(r#"<button id="slot-{i}"><span class="swatch" id="slot-dot-{i}"></span>{}</button>"#,i+1)).collect();
     let close = format!(
         r#"<button class="circle" data-close aria-label="Close">{}</button>"#,
@@ -189,6 +201,7 @@ pub fn shell() -> String {
         transitions = transitions,
         motions = motions,
         timers = timers,
+        wake_intervals = wake_intervals,
         slots = slots,
         close = close,
     )

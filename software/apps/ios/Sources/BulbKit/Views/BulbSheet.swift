@@ -54,7 +54,7 @@ struct BulbSheet: View {
         case .bulbs: return 420
         case .diagnostics: return 460
         case .settings: return 580
-        case .timer: return viewModel.state.sleep.schedule.enabled ? 484 : 384
+        case .timer: return viewModel.state.sleep.schedule.enabled ? 664 : 564
         case .presets: return 350
         }
     }
@@ -70,10 +70,19 @@ struct BulbSheet: View {
     }
 }
 
+struct BluetoothWakeHint: View {
+    var body: some View {
+        Text("Disconnect other apps first. A sleeping bulb can take 35 seconds to appear by default, or up to 10 minutes with longer intervals. If Bluetooth wake is off, use the button (if enabled) or the USB console.")
+            .font(.subheadline)
+            .foregroundStyle(BulbTheme.muted)
+    }
+}
+
 private struct BulbPicker: View {
     @ObservedObject var viewModel: BulbViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var hubExpanded = false
+    @State private var startedConnection: BulbDeviceKind?
 
     var body: some View {
         VStack(spacing: 8) {
@@ -85,11 +94,15 @@ private struct BulbPicker: View {
             }
             if viewModel.wsStatus == .connected {
                 ForEach(viewModel.wsDevices) { device in
-                    row(device, detail: "Simulator hub") { viewModel.selectWSDevice(device.id) }
+                    row(device, detail: "Simulator hub") {
+                        startedConnection = .wsHub
+                        viewModel.selectWSDevice(device.id)
+                    }
                 }
             }
             ForEach(viewModel.bleDevices) { device in
                 row(device, detail: device.rssi.map { "Bluetooth · \($0) dBm" } ?? "Bluetooth") {
+                    startedConnection = .ble
                     viewModel.connectBLEDevice(device.id)
                 }
             }
@@ -115,12 +128,12 @@ private struct BulbPicker: View {
         }
         .buttonStyle(ControlButtonStyle())
         .onDisappear {
-            viewModel.cancelConnection()
+            // Looking at other bulbs must not cancel a reconnect started on the main screen.
+            if let startedConnection { viewModel.cancelConnection(for: startedConnection) }
             if viewModel.isScanningBLE { viewModel.stopBLEScan() }
         }
-        if viewModel.isScanningBLE {
-            Text("A bulb that is off or asleep can take 35 seconds to show up. Press its button to skip the wait.")
-                .font(.subheadline).foregroundStyle(BulbTheme.muted)
+        if viewModel.isScanningBLE || viewModel.bleTransport.waitingForPeripheral {
+            BluetoothWakeHint()
         }
 
         Divider()
@@ -140,7 +153,9 @@ private struct BulbPicker: View {
                     switch viewModel.wsStatus {
                     case .connected: viewModel.disconnectWSHub()
                     case .connecting: viewModel.cancelConnection(for: .wsHub)
-                    default: viewModel.connectWSHub()
+                    default:
+                        startedConnection = .wsHub
+                        viewModel.connectWSHub()
                     }
                 } label: {
                     Text(hubAction).frame(maxWidth: .infinity)

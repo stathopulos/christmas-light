@@ -224,7 +224,12 @@ public struct BulbRootView: View {
             .frame(maxWidth: .infinity)
         } else {
             VStack(spacing: 12) {
-                if viewModel.canReconnectBluetooth {
+                if viewModel.activeTransportKind == .ble && viewModel.bleStatus == .connecting {
+                    Button("Cancel Bluetooth connection") { viewModel.cancelConnection(for: .ble) }
+                        .buttonStyle(ControlButtonStyle())
+                        .frame(maxWidth: .infinity)
+                    if viewModel.bleTransport.waitingForPeripheral { BluetoothWakeHint() }
+                } else if viewModel.canReconnectBluetooth {
                     Button("Reconnect Bluetooth") { viewModel.reconnectBluetooth() }
                         .buttonStyle(ControlButtonStyle())
                         .frame(maxWidth: .infinity)
@@ -293,6 +298,7 @@ extension BulbViewModel {
         case .simulator: return "Simulator"
         case .ble:
             if bleTransport.isConnected { return readyForCommands ? "Bluetooth" : "Reading bulb…" }
+            if bleTransport.waitingForPeripheral { return "Waiting for bulb…" }
             if bleTransport.status == .connecting { return "Reading bulb…" }
             return "Disconnected"
         case .wsHub:

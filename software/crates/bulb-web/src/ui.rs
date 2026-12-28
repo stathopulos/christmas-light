@@ -4,16 +4,16 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
     diagnostics::CHAR_DIAGNOSTICS_UUID, index_to_designator, BuiltinPattern, BulbName, Command,
-    CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, TransitionMode, CHAR_COMMAND_UUID,
-    CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT, MAX_CUSTOM_STOPS,
-    PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
+    CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, SleepConfig, TransitionMode,
+    CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT,
+    MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
 use js_sys::{Date, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     Document, Element, Event, HtmlCanvasElement, HtmlDetailsElement, HtmlDialogElement,
-    HtmlElement, HtmlInputElement, KeyboardEvent, PointerEvent, Window,
+    HtmlElement, HtmlInputElement, HtmlSelectElement, KeyboardEvent, PointerEvent, Window,
 };
 
 use bulb_core::text_cmd::battery_time;
@@ -49,6 +49,7 @@ pub struct AppController {
     last_device_list: String,
     paused_ble: BTreeMap<String, (String, Function)>,
     last_device: String,
+    pending_wake_off: Option<(bool, u16)>,
     slider_touch: Option<SliderTouch>,
     // Preserve the knob positions through RGB quantization, even at zero value.
     hsv_edit: Option<(ColorTarget, Rgbw, Hsv)>,
@@ -88,6 +89,7 @@ impl AppController {
             last_device_list: String::new(),
             paused_ble: BTreeMap::new(),
             last_device: String::new(),
+            pending_wake_off: None,
             slider_touch: None,
             hsv_edit: None,
             playhead: None,
@@ -165,6 +167,12 @@ impl AppController {
 
     fn open(&mut self, id: &str) {
         self.close();
+        self.pending_wake_off = None;
+        // A native dialog dismissal can leave the alert in the closed sheet.
+        // Hide it before show_modal() chooses focus and announces the sheet.
+        if id == "timer" {
+            self.el("wake-confirm").set_hidden(true);
+        }
         let dialog: HtmlDialogElement = self.el(id).unchecked_into();
         if id == "settings" {
             self.details("diag-report-details").set_open(false);
@@ -326,6 +334,7 @@ impl AppController {
         // An open settings form or preset save belongs only to the bulb that opened it.
         if self.last_device != self.model.active_id {
             self.last_device.clone_from(&self.model.active_id);
+            self.pending_wake_off = None;
             self.slider_touch = None;
             self.hsv_edit = None;
             self.copied_report = None;
@@ -471,7 +480,20 @@ impl AppController {
                     self.checked("sim-charge", tel.charging);
                 }
                 "console" => {
-                    self.text("console-bulb", state.name.as_str());
+                    let sleep = state.sleep;
+                    let interval = match sleep.ble_wake_interval_secs {
+                        0 => "off".to_string(),
+                        secs => format!("{secs}s"),
+                    };
+                    self.text(
+                        "console-bulb",
+                        &format!(
+                            "{} · Fade {}s · Button wake {} · BLE wake {interval}",
+                            state.name,
+                            sleep.fade_out_secs,
+                            if sleep.wake_on_button { "on" } else { "off" },
+                        ),
+                    );
                     if self.model.console_dirty {
                         let log = self.el("console-log");
                         log.set_text_content(Some(&self.model.console_lines.join("\n")));
@@ -503,6 +525,7 @@ impl AppController {
                             "Sleep now"
                         },
                     );
+                    self.sync_wake_options(state.sleep);
                     let schedule = state.sleep.schedule;
                     self.checked("schedule", schedule.enabled);
                     self.el("schedule-paused")
@@ -523,6 +546,87 @@ impl AppController {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn sync_wake_options(&mut self, sleep: SleepConfig) {
+        // A different client may have changed one of the wake methods while the
+        // question was open. Never confirm a change against an obsolete setting.
+        if let Some(original) = self.pending_wake_off {
+            if original != (sleep.wake_on_button, sleep.ble_wake_interval_secs) {
+                self.pending_wake_off = None;
+                if self.document.active_element().is_some_and(|el| {
+                    matches!(el.id().as_str(), "cancel-wake-off" | "confirm-wake-off")
+                }) {
+                    self.focus_wake_control(original.0);
+                }
+            }
+        }
+        self.el("wake-confirm")
+            .set_hidden(self.pending_wake_off.is_none());
+        self.checked("button-wake", sleep.wake_on_button);
+        let seconds = sleep.ble_wake_interval_secs;
+        let select: HtmlSelectElement = self.el("bluetooth-wake").unchecked_into();
+        // Preserve an interval set by another client. Opening the sheet should never
+        // round it to one of the suggested values or restart a running timer.
+        let custom = !view::WAKE_INTERVALS.iter().any(|&(s, _)| s == seconds);
+        self.el("custom-wake").set_hidden(!custom);
+        if custom {
+            self.text("custom-wake", &format!("{seconds} seconds"));
+            select.set_value("custom");
+        } else {
+            select.set_value(&seconds.to_string());
+        }
+        self.text("wake-hint", match seconds {
+            0 if sleep.wake_on_button => "A sleeping bulb is hidden from apps. Press its button to wake it.",
+            0 => "Both wake options are off. A sleeping bulb needs a schedule or USB to wake.",
+            601.. => "The bulb limits the wait between Bluetooth windows to 10 minutes.",
+            _ => "During sleep, the bulb is visible for 5 seconds at a time. Longer waits save battery.",
+        });
+        self.el("timer-restart").set_hidden(sleep.timer_mins == 0);
+    }
+
+    fn set_wake_options(&mut self, sleep: SleepConfig) {
+        let current = self.model.active_state().sleep;
+        self.pending_wake_off = None;
+        if sleep == current {
+            return;
+        }
+        if !sleep.wake_on_button && sleep.ble_wake_interval_secs == 0 {
+            self.pending_wake_off = Some((current.wake_on_button, current.ble_wake_interval_secs));
+            self.sync_wake_options(current);
+            let _ = self.el("cancel-wake-off").focus();
+            return;
+        }
+        self.send_command(Command::SetSleepConfig { sleep });
+    }
+
+    fn focus_wake_control(&self, button: bool) {
+        let _ = self
+            .el(if button {
+                "button-wake"
+            } else {
+                "bluetooth-wake"
+            })
+            .focus();
+    }
+
+    fn finish_wake_change(&mut self, approve: bool) {
+        let Some(original) = self.pending_wake_off.take() else {
+            return;
+        };
+        let mut sleep = self.model.active_state().sleep;
+        if !self.dialog().is_some_and(|d| d.id() == "timer")
+            || original != (sleep.wake_on_button, sleep.ble_wake_interval_secs)
+        {
+            return;
+        }
+        self.focus_wake_control(sleep.wake_on_button);
+        if approve {
+            // Keep concurrent edits to the timer, schedule, fade and battery settings.
+            sleep.wake_on_button = false;
+            sleep.ble_wake_interval_secs = 0;
+            self.send_command(Command::SetSleepConfig { sleep });
         }
     }
 
@@ -985,6 +1089,12 @@ impl AppController {
                 });
                 self.close();
             }
+            "cancel-wake-off" => self.finish_wake_change(false),
+            "confirm-wake-off" => self.finish_wake_change(true),
+            "button-wake" => self.set_wake_options(SleepConfig {
+                wake_on_button: !state.sleep.wake_on_button,
+                ..state.sleep
+            }),
             "sync-clock" => self.sync_clock(),
             "schedule" => {
                 let mut sleep = state.sleep;
@@ -1363,6 +1473,21 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
             }
         })?;
     }
+    on_event(app, &doc, "bluetooth-wake", "change", |ctrl, event| {
+        if let Some(select) = event
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlSelectElement>().ok())
+        {
+            if let Ok(seconds) = select.value().parse::<u16>() {
+                ctrl.set_wake_options(SleepConfig {
+                    ble_wake_interval_secs: seconds,
+                    ..ctrl.model.active_state().sleep
+                });
+            }
+            // Cancelled confirmation must also put the selector back.
+            ctrl.sync_ui();
+        }
+    })?;
     for kind in ["input", "change"] {
         on_event(app, &doc, "app", kind, |ctrl, event| {
             if let Some(input) = event

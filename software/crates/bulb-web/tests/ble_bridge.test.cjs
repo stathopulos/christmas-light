@@ -64,6 +64,15 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   assert.deepEqual(states, [1, 2]);
   assert.deepEqual(writes, [[1, 2, 3]]);
 
+  // Rust web console packets for sleep fade 45s, button off, then blewake 65s.
+  // Only the last queued config is needed. It includes both earlier edits.
+  const fade = [1, 6, 25, 0, 45, 0, 3, 119, 1, 241, 4, 78, 12, 30, 0];
+  const button = [1, 6, 25, 0, 45, 0, 1, 119, 1, 241, 4, 78, 12, 30, 0];
+  const interval = [1, 6, 25, 0, 45, 0, 1, 119, 1, 241, 4, 78, 12, 65, 0];
+  for (const packet of [fade, button, interval]) bridge.writeBle(device.id, packet);
+  await new Promise(setImmediate);
+  assert.deepEqual(writes.slice(1), [fade, interval]);
+
   bridge.disconnectBle(device.id);
   await Promise.resolve();
   assert.equal(disconnects.length, 2);

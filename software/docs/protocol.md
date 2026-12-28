@@ -229,7 +229,7 @@ Reading the characteristic returns the status. Later versions may add fields to 
 
 ## 3. Shared Text Command Interface
 
-Implemented in `bulb_core::text_cmd` and exposed identically in the CLI (`bulb`), Web BLE (`window.bulbTextCmd` + terminal drawer), and iOS FFI (`bulb_sim_exec_text_cmd`):
+The CLI (`bulb`), USB console, web console (`window.bulbTextCmd`) and iPhone console share `bulb_core::text_cmd`. On iPhone over Bluetooth, use control commands only. The simulator also accepts queries, previews and `sim` commands.
 
 ```text
 status | frame | on | off | toggle | wake | identify
@@ -239,12 +239,23 @@ patterns | pattern <name> [speed=N] [intensity=N] [primary=C] [secondary=C]
 custom sequence <snap|fade|ripple|sparkle> <ms> <c1[@ms]> [c2[@ms]..8] [speed=N]
 custom paint <static|breathe|shimmer|rotate> [speed=N] <all:C|x,y:C|idx:C ...>
 sleep timer <mins> [fade=secs] | sleep off | sleep now [fade=secs]
+sleep fade <0-600s> | sleep button <on|off> | sleep blewake <secs|off>
 sleep schedule <HH:MM> <HH:MM> | sleep schedule off | sleep lowbatt <mV>
 preset <save|load> <1-8> | presets
 name <label> | powerlimit <mA> | batterycap <mAh> | clock <HH:MM>
 ble <command>
 sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>
 ```
+
+### Sleep settings
+
+The web and iPhone consoles show the current fade, button wake and BLE wake settings. Each edit sends the whole sleep configuration, preserving the other fields. Setting it again restarts an active timer.
+
+- `sleep fade 45s` sets the fade duration for future sleep events. Zero skips the fade.
+- `sleep button off` prevents a normal button press from waking a sleeping bulb.
+- `sleep blewake 90s` sets the interval between Bluetooth discovery windows. The bulb stores 0–65535 seconds and caps the wait between windows at ten minutes. Zero or `off` hides a sleeping bulb from Bluetooth. It still wakes for USB and battery checks.
+
+If you disable both wake methods, plan another way to wake the bulb, such as a daily schedule or USB. See [firmware standby behavior](firmware.md#6-sleep-policy-and-sw1-io9).
 
 ### Color and sequence arguments
 
