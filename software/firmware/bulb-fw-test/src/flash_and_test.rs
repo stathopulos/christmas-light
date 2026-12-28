@@ -139,7 +139,6 @@ pub async fn run_flash_and_test(
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    let mut all_passed = true;
     if let Some(port_name) = port {
         println!("==> Running USB Serial/JTAG board tests on {port_name}...");
         let usb_report = usb_suite::run_usb_tests(
@@ -153,8 +152,8 @@ pub async fn run_flash_and_test(
             Some(&opts.report_dir.join(format!("usb-test-{stamp}.json"))),
             Some(&opts.report_dir.join(format!("usb-test-{stamp}.md"))),
         )?;
-        all_passed &= usb_report.passed;
-        if !usb_identity_confirmed(Some(&usb_report), expected_build.as_deref()) {
+        // A failed USB test can leave a hardware override active. Stop before BLE changes the light.
+        if !ready_for_ble(Some(&usb_report), expected_build.as_deref()) {
             return Ok(false);
         }
     } else {
@@ -175,20 +174,18 @@ pub async fn run_flash_and_test(
             Some(&opts.report_dir.join(format!("ble-test-{stamp}.json"))),
             Some(&opts.report_dir.join(format!("ble-test-{stamp}.md"))),
         )?;
-        all_passed &= ble_report.passed;
+        return Ok(ble_report.passed);
     }
 
-    Ok(all_passed)
+    Ok(true)
 }
 
-fn usb_identity_confirmed(
-    report: Option<&crate::report::TestReport>,
-    expected_build: Option<&str>,
-) -> bool {
+fn ready_for_ble(report: Option<&crate::report::TestReport>, expected_build: Option<&str>) -> bool {
     let Some(report) = report else {
         return false;
     };
-    report.identity_verified
+    report.passed
+        && report.identity_verified
         && (expected_build.is_none() || report.build_id.as_deref() == expected_build)
 }
 
@@ -280,22 +277,24 @@ mod tests {
     }
 
     #[test]
-    fn ble_is_blocked_when_usb_identity_was_not_verified() {
+    fn ble_requires_a_passing_usb_report_and_verified_identity() {
         let id = "a".repeat(64);
-        assert!(!usb_identity_confirmed(None, Some(&id)));
-        assert!(!usb_identity_confirmed(None, None));
+        assert!(!ready_for_ble(None, Some(&id)));
+        assert!(!ready_for_ble(None, None));
 
         let unverified = crate::report::TestReport::from_cases("usb", "/dev/tty", vec![])
             .with_build_id(Some(id.clone()));
-        assert!(!usb_identity_confirmed(Some(&unverified), Some(&id)));
-        assert!(!usb_identity_confirmed(Some(&unverified), None));
+        assert!(!ready_for_ble(Some(&unverified), Some(&id)));
+        assert!(!ready_for_ble(Some(&unverified), None));
 
         let verified = unverified.with_identity_verified(true);
-        assert!(usb_identity_confirmed(Some(&verified), Some(&id)));
-        assert!(usb_identity_confirmed(Some(&verified), None));
-        assert!(!usb_identity_confirmed(
-            Some(&verified),
-            Some(&"b".repeat(64))
-        ));
+        assert!(ready_for_ble(Some(&verified), Some(&id)));
+        assert!(ready_for_ble(Some(&verified), None));
+        let failed = crate::report::TestReport {
+            passed: false,
+            ..verified.clone()
+        };
+        assert!(!ready_for_ble(Some(&failed), Some(&id)));
+        assert!(!ready_for_ble(Some(&verified), Some(&"b".repeat(64))));
     }
 }

@@ -44,6 +44,11 @@ pub async fn check(dist: &Path) -> Result {
         image_id: [0; 20],
     };
     let installed = status.encode();
+    let switched = UpdateStatus { slot: 1, ..status };
+    let receiving = UpdateStatus {
+        phase: UpdatePhase::Receiving,
+        ..status
+    };
     status.fw_version = [1, 2, 4];
     let newer = status.encode();
     let begin = signer.sign(&info.signed_bytes(&status.nonce));
@@ -98,9 +103,13 @@ pub async fn check(dist: &Path) -> Result {
         "stale": stale.encode().as_slice(), "small": small.encode().as_slice(),
         "wrong": wrong.encode().as_slice(), "rollback": rollback.encode().as_slice(),
         "busy": busy.encode().as_slice(), "newer": newer.as_slice(),
+        "switched": switched.encode().as_slice(), "receiving": receiving.encode().as_slice(),
         "image": image.bytes(), "key": key.as_str()
     });
     for scenario in [
+        "switched",
+        "newer",
+        "receiving",
         "stale",
         "small",
         "picker",

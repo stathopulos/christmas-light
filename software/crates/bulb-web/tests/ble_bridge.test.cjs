@@ -37,7 +37,7 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   const window = {};
   const bluetooth = { async requestDevice() { choices++; return device; } };
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-    window, navigator: { bluetooth }, queueMicrotask,
+    window, navigator: { bluetooth }, queueMicrotask, setTimeout, clearTimeout,
   });
   const bridge = window.BulbBridge;
   const errors = [];
@@ -129,6 +129,7 @@ test("diagnostics is read after state and telemetry, before clock sync, on conne
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
     window,
     navigator: { bluetooth },
+    setTimeout, clearTimeout,
     queueMicrotask,
   });
   const bridge = window.BulbBridge;
@@ -215,6 +216,7 @@ test("missing or failing optional diagnostics emits no warning and disconnect du
     runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
       window,
       navigator: { bluetooth: { async requestDevice() { return device; } } },
+      setTimeout, clearTimeout,
       queueMicrotask,
     });
     const events = { connected: [], notifies: [], errors: [] };
@@ -358,4 +360,434 @@ test("copyText uses Clipboard API and falls back to textarea inside an open moda
   assert.equal(failed.mountedParent, "body");
   assert.equal(failed.removed, true);
   assert.deepEqual(failed.results, [{ dev: "bulb-1", tok: "tok-1", ok: false }]);
+});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function fakeTimers() {
+  const pending = new Set();
+  return {
+    pending,
+    setTimeout(fn, ms) {
+      assert.equal(ms, 5000);
+      pending.add(fn);
+      return fn;
+    },
+    clearTimeout(fn) { pending.delete(fn); },
+    current() {
+      assert.equal(pending.size, 1);
+      return [...pending][0];
+    },
+  };
+}
+
+async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout }) {
+  const ops = [];
+  const reports = [];
+  const chars = {};
+  const device = new EventTarget();
+  device.id = "bulb";
+  device.gatt = {
+    async connect() { this.connected = true; return this; },
+    disconnect() {
+      this.connected = false;
+      device.dispatchEvent(new Event("gattserverdisconnected"));
+    },
+    async getPrimaryService() { return this; },
+    async getCharacteristic(kind) {
+      // V1 solid state with empty name, or current telemetry.
+      const bytes = new Uint8Array(27);
+      bytes[0] = 1;
+      if (kind === "state") bytes[21] = 255;
+      return chars[kind] = Object.assign(new EventTarget(), {
+        bytes,
+        async startNotifications() {},
+        notify(length = bytes.length) {
+          this.value = new DataView(bytes.slice(0, length).buffer);
+          this.dispatchEvent(new Event("characteristicvaluechanged"));
+          return this.value;
+        },
+        async readValue() {
+          ops.push(kind);
+          // Web Bluetooth also dispatches a value change for a read.
+          return this.notify();
+        },
+        async writeValueWithResponse() { ops.push("write"); },
+      });
+    },
+  };
+  const window = {};
+  runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
+    ...timers, window, Date: { now }, navigator: { bluetooth: { async requestDevice() { return device; } } }, queueMicrotask,
+  });
+  const bridge = window.BulbBridge;
+  bridge.registerCallbacks({
+    onBleNotify: (_, kind, bytes) => reports.push([kind, bytes.length, bytes[2]]),
+  });
+  await bridge.connectBle("service", "cmd", "state", "telemetry", "frame");
+  await settle();
+  ops.length = reports.length = 0;
+  return { bridge, ops, reports, device, ...chars };
+}
+
+test("automatic reads on a narrow link do not keep an idle bulb reserved", async () => {
+  let elapsed = 0;
+  const { bridge, ops, state, telemetry } = await snapshotLink(() => elapsed);
+  const disconnects = [];
+  bridge.registerCallbacks({ onBleDisconnected: (_, resume) => disconnects.push(resume) });
+  elapsed = 540_000;
+  bridge.writeBle("bulb", [1, 2, 42]);
+  elapsed += 599_999;
+  telemetry.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["write", "telemetry"]);
+  assert.deepEqual(disconnects, []);
+  elapsed++;
+  telemetry.notify(20);
+  state.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["write", "telemetry"]);
+  assert.equal(disconnects.length, 1);
+  assert.equal(bridge.writeBle("bulb", [1, 2, 43]), false);
+  await disconnects[0]();
+  assert.equal(bridge.writeBle("bulb", [1, 2, 44]), true);
+});
+
+test("idle release rejects commands before an asynchronous disconnect event", async () => {
+  let elapsed = 0;
+  const { bridge, ops, telemetry, device } = await snapshotLink(() => elapsed);
+  const disconnects = [];
+  const errors = [];
+  bridge.registerCallbacks({
+    onBleDisconnected: (_, resume) => disconnects.push(resume),
+    onBleError: message => errors.push(message),
+  });
+  device.gatt.disconnect = function () {
+    this.connected = false;
+    setImmediate(() => device.dispatchEvent(new Event("gattserverdisconnected")));
+  };
+  elapsed = 600_000;
+  telemetry.notify(20);
+  await Promise.resolve();
+  assert.equal(device.gatt.connected, false);
+  assert.equal(bridge.writeBle("bulb", [1, 2, 43]), false);
+  await settle();
+  assert.deepEqual(ops, []);
+  assert.deepEqual(errors, []);
+  assert.equal(disconnects.length, 1);
+  await disconnects[0]();
+  assert.equal(bridge.writeBle("bulb", [1, 2, 44]), true);
+});
+
+test("a clipped change during a long read survives the read's own value event", async () => {
+  const { ops, state, reports } = await snapshotLink();
+  state.bytes[2] = 42;
+  const read = state.readValue;
+  let finish;
+  state.readValue = async () => {
+    ops.push("state");
+    const original = new DataView(state.bytes.slice().buffer);
+    await new Promise(resolve => { finish = resolve; });
+    state.value = original;
+    state.dispatchEvent(new Event("characteristicvaluechanged"));
+    return original;
+  };
+  state.notify(20);
+  await Promise.resolve();
+  state.bytes[2] = 90;
+  state.notify(20);
+  state.readValue = read;
+  finish();
+  await settle();
+  assert.deepEqual(ops, ["state", "state"]);
+  assert.deepEqual(reports, [["state", 27, 90]]);
+});
+
+test("failed long commands explain the packet limit without blocking valid writes", async () => {
+  const { bridge, ops, cmd } = await snapshotLink();
+  const errors = [];
+  bridge.registerCallbacks({ onBleError: message => errors.push(message) });
+  bridge.writeBle("bulb", new Uint8Array(21));
+  await settle();
+  assert.deepEqual(ops, ["write"]);
+  cmd.writeValueWithResponse = async () => { throw new Error("rejected"); };
+  bridge.writeBle("bulb", new Uint8Array(21));
+  await settle();
+  bridge.writeBle("bulb", new Uint8Array(20));
+  await settle();
+  assert.match(errors[0], /rejected.*21.*MTU.*24/);
+  assert.equal(errors[1], "rejected");
+});
+
+test("20-byte state and telemetry bursts recover full snapshots after writes", async () => {
+  const { bridge, ops, reports, state, telemetry, frame } = await snapshotLink();
+  bridge.writeBle("bulb", [1, 2, 42]);
+  state.bytes[2] = 42;
+  telemetry.bytes[2] = 15;
+  for (let i = 0; i < 8; i++) {
+    state.notify(20);
+    telemetry.notify(20);
+  }
+  frame.notify(20);
+  assert.deepEqual(ops, ["write"]);
+  await settle();
+  assert.deepEqual(ops, ["write", "state", "telemetry"]);
+  assert.deepEqual(reports, [["frame", 20, 0], ["state", 27, 42], ["telemetry", 27, 15]]);
+});
+
+test("full reports supersede pending and in-flight reads, including legacy telemetry", async () => {
+  const { ops, reports, state, telemetry } = await snapshotLink();
+  telemetry.notify(20);
+  telemetry.notify(23);
+  state.notify(20);
+  await Promise.resolve(); // read has emitted its event but has not settled
+  state.bytes[2] = 80;
+  state.notify();
+  await settle();
+  assert.deepEqual(ops, ["state"]);
+  assert.deepEqual(reports, [["telemetry", 23, 0], ["state", 27, 80]]);
+});
+
+test("a write arriving during recovery takes priority over the stale snapshot", async () => {
+  const { bridge, ops, reports, state } = await snapshotLink();
+  state.notify(20);
+  await Promise.resolve();
+  bridge.writeBle("bulb", [1, 2, 70]);
+  assert.deepEqual(ops, ["state"]);
+  state.bytes[2] = 70;
+  await settle();
+  assert.deepEqual(ops, ["state", "write", "state"]);
+  assert.deepEqual(reports, [["state", 27, 70]]);
+});
+
+test("short read echoes and rejected reads do not retry or block later reports", async () => {
+  const { ops, reports, state, telemetry } = await snapshotLink();
+  const read = state.readValue;
+  state.readValue = async () => {
+    ops.push("short");
+    if (ops.length < 5) return state.notify(20);
+    throw new Error("read loop");
+  };
+  telemetry.readValue = async () => { ops.push("failed"); throw new Error("read failed"); };
+  state.notify(20);
+  telemetry.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["short", "failed"]);
+  assert.deepEqual(reports, []);
+  state.readValue = read;
+  state.notify(20);
+  await settle();
+  assert.deepEqual(reports, [["state", 27, 0]]);
+});
+
+test("disconnect discards pending reads, late results and old events", async () => {
+  const { bridge, ops, reports, state, telemetry } = await snapshotLink();
+  state.notify(20);
+  telemetry.notify(20);
+  await Promise.resolve();
+  bridge.disconnectBle("bulb");
+  state.notify();
+  telemetry.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["state"]);
+  assert.deepEqual(reports, []);
+});
+
+test("a stalled recovery releases the link and drops queued commands", async () => {
+  const timers = fakeTimers();
+  const { bridge, ops, reports, state, device } = await snapshotLink(Date.now, timers);
+  const disconnects = [];
+  bridge.registerCallbacks({ onBleDisconnected: (_, resume) => disconnects.push(resume) });
+  let finish;
+  state.readValue = () => new Promise(resolve => { finish = resolve; });
+  state.notify(20);
+  await Promise.resolve();
+  bridge.writeBle("bulb", [1, 2, 99]);
+  timers.current()();
+  await settle();
+  assert.equal(timers.pending.size, 0);
+  assert.equal(device.gatt.connected, false);
+  assert.equal(disconnects.length, 1);
+  assert.deepEqual(ops, []);
+  await disconnects[0]();
+  ops.length = reports.length = 0;
+  finish(new DataView(state.bytes.buffer));
+  await settle();
+  assert.deepEqual(ops, []);
+  assert.deepEqual(reports, []);
+  assert.equal(bridge.writeBle("bulb", [1, 2, 60]), true);
+  await settle();
+  assert.deepEqual(ops, ["write"]);
+});
+
+test("a clipped read cannot confirm the state after a failed write", async () => {
+  const { bridge, reports, cmd, state, device } = await snapshotLink();
+  cmd.writeValueWithResponse = async () => { throw new Error("lost write"); };
+  let reads = 0;
+  state.readValue = async () => {
+    reads++;
+    return state.notify(20);
+  };
+  bridge.writeBle("bulb", [1, 2, 80]);
+  await settle();
+  assert.deepEqual(reports, []);
+  assert.equal(reads, 2);
+  assert.equal(device.gatt.connected, false);
+});
+
+test("failed write reconciliation satisfies pending state recovery", async () => {
+  const { bridge, ops, reports, cmd, state } = await snapshotLink();
+  cmd.writeValueWithResponse = async () => { throw new Error("lost write"); };
+  bridge.writeBle("bulb", [1, 2, 80]);
+  state.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["state"]);
+  assert.deepEqual(reports, [["reread", 27, 0]]);
+});
+
+test("a clipped update after a read event invalidates the old snapshot", async () => {
+  const { ops, reports, state } = await snapshotLink();
+  state.notify(20);
+  await Promise.resolve();
+  state.bytes[2] = 90;
+  state.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["state", "state"]);
+  assert.deepEqual(reports, [["state", 27, 90]]);
+});
+
+test("even repeated clipped events from full reads have a bounded follow-up", async () => {
+  const { ops, reports, state } = await snapshotLink();
+  state.readValue = async () => {
+    ops.push("read");
+    if (ops.length < 5) state.notify(20);
+    return new DataView(state.bytes.buffer);
+  };
+  state.notify(20);
+  await settle();
+  assert.deepEqual(ops, ["read", "read"]);
+  assert.deepEqual(reports, [["state", 27, 0]]);
+});
+
+for (const stall of ["service", "find:frame", "sub:state", "sub:telemetry", "sub:frame",
+                     "read:state", "read:telemetry", "read:diag"]) {
+  test(`stalled setup at ${stall} releases the bulb and ignores late completion`, async () => {
+    const timers = fakeTimers();
+    const { bridge, device, reports, ops } = await snapshotLink(Date.now, timers);
+    bridge.disconnectBle(device.id);
+    await settle();
+    const errors = [];
+    const connected = [];
+    bridge.registerCallbacks({
+      onBleError: msg => errors.push(msg),
+      onBleConnected: id => connected.push(id),
+    });
+    const gatt = device.gatt;
+    const original = { ...gatt };
+    let wake, finish;
+    gatt.connect = () => new Promise(resolve => {
+      wake = () => resolve(original.connect.call(gatt));
+    });
+    const hang = () => new Promise(resolve => { finish = resolve; });
+    if (stall === "service") gatt.getPrimaryService = hang;
+    gatt.getCharacteristic = async kind => {
+      if (stall === "find:" + kind) return hang();
+      const ch = await original.getCharacteristic(kind);
+      if (stall === "sub:" + kind) ch.startNotifications = hang;
+      if (stall === "read:" + kind) ch.readValue = hang;
+      return ch;
+    };
+    const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
+    const opening = connect();
+    await settle();
+    assert.equal(timers.pending.size, 0); // waiting for the OS to connect
+    wake();
+    await settle();
+    assert.equal(typeof finish, "function");
+    assert.equal(bridge.writeBle(device.id, [1, 2, 42]), false);
+    const expire = timers.current();
+    expire();
+    assert.equal(gatt.connected, false);
+    await opening;
+    assert.equal(timers.pending.size, 0);
+    assert.deepEqual(connected, []);
+    assert.deepEqual(reports, []);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /setup timed out.*retry/i);
+
+    Object.assign(gatt, original);
+    await connect();
+    ops.length = reports.length = 0;
+    expire();
+    finish(new DataView(new ArrayBuffer(27)));
+    await settle();
+    assert.deepEqual(connected, [device.id]);
+    assert.equal(errors.length, 1);
+    assert.deepEqual(ops, []);
+    assert.deepEqual(reports, []);
+    assert.equal(gatt.connected, true);
+    assert.equal(timers.pending.size, 0);
+  });
+}
+
+for (const method of ["writeValueWithResponse", "writeValue"]) {
+  test(`stalled ${method} warns after pausing and never replays queued edits`, async () => {
+    const timers = fakeTimers();
+    const { bridge, device, cmd, state, ops, reports } = await snapshotLink(Date.now, timers);
+    const events = [];
+    bridge.registerCallbacks({
+      onBleDisconnected: (_, resume) => events.push(resume),
+      onBleError: msg => events.push(msg),
+    });
+    let fail;
+    delete cmd.writeValueWithResponse;
+    cmd[method] = () => new Promise((_, reject) => { fail = reject; });
+    device.gatt.disconnect = function () { this.connected = false; };
+    bridge.writeBle(device.id, [1, 2, 1]);
+    bridge.writeBle(device.id, [1, 2, 2]);
+    state.notify(20);
+    const expire = timers.current();
+    expire();
+    assert.equal(device.gatt.connected, false);
+    assert.equal(bridge.writeBle(device.id, [1, 2, 3]), false);
+    await settle();
+    assert.equal(timers.pending.size, 0);
+    assert.equal(events.length, 2);
+    assert.match(events[1], /write timed out.*may have applied.*reconnect/i);
+    assert.deepEqual(ops, []);
+    await events[0]();
+    ops.length = reports.length = 0;
+    device.dispatchEvent(new Event("gattserverdisconnected"));
+    expire();
+    fail(new Error("late rejection"));
+    state.notify();
+    await settle();
+    assert.deepEqual(ops, []);
+    assert.deepEqual(reports, []);
+    assert.equal(events.length, 2);
+    assert.equal(bridge.writeBle(device.id, [1, 2, 4]), true);
+    await settle();
+    assert.deepEqual(ops, ["write"]);
+    assert.equal(timers.pending.size, 0);
+  });
+}
+
+test("manual disconnect cancels a pending write without a later timeout warning", async () => {
+  const timers = fakeTimers();
+  const { bridge, device, cmd } = await snapshotLink(Date.now, timers);
+  const events = [];
+  bridge.registerCallbacks({
+    onBleDisconnected: (_, resume) => events.push(resume),
+    onBleError: msg => events.push(msg),
+  });
+  let finish;
+  cmd.writeValueWithResponse = () => new Promise(resolve => { finish = resolve; });
+  bridge.writeBle(device.id, [1, 2, 1]);
+  const expire = timers.current();
+  bridge.disconnectBle(device.id);
+  assert.equal(timers.pending.size, 0);
+  expire();
+  finish();
+  await settle();
+  assert.deepEqual(events, [undefined]);
 });

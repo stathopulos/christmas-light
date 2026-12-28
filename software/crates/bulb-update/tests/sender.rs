@@ -1,9 +1,57 @@
 use std::{cell::RefCell, collections::VecDeque, future::ready, time::Duration};
 
 use bulb_core::update::*;
-use bulb_update::{confirm, confirm_in_slot, send, Error, FirmwareImage, UpdateTransport};
+use bulb_update::{
+    confirm, confirm_in_slot, send, Error, FirmwareImage, FirmwareVersion, UpdateTransport,
+};
 use futures::executor::block_on;
 use sha2::{Digest, Sha256};
+
+#[test]
+fn parses_only_semver_that_fits_the_wire_format() {
+    for (text, expected) in [
+        ("0.2.0", [0, 2, 0]),
+        ("255.255.255", [255; 3]),
+        ("1.3.4+build.9", [1, 3, 4]),
+        ("1.3.4-beta.2+abc", [1, 3, 4]),
+    ] {
+        assert_eq!(FirmwareVersion::parse(text).unwrap().numbers, expected);
+    }
+    for text in [
+        "",
+        "0.2",
+        "1.2.3.4",
+        "v0.9.0",
+        "+1.2.3",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "256.0.0",
+        "1.256.0",
+        "1.2.256",
+        "1.2.3-",
+        "1.2.3+...",
+        "1.2.3-rc.01",
+        "1.2.3 ",
+    ] {
+        assert_eq!(FirmwareVersion::parse(text), None, "{text}");
+    }
+}
+
+#[test]
+fn comparison_treats_an_installed_version_as_a_release() {
+    let installed = [1, 9, 0];
+    for (text, older) in [
+        ("1.8.9", true),
+        ("1.9.0", false),
+        ("1.9.0+build.1", false),
+        ("1.9.0-rc.1", true),
+        ("1.10.0-rc.1", false),
+    ] {
+        let version = FirmwareVersion::parse(text).unwrap();
+        assert_eq!(version.is_downgrade_from(installed), older, "{text}");
+    }
+}
 
 fn image() -> FirmwareImage {
     let mut bytes = vec![0; 275];

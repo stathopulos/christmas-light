@@ -62,10 +62,46 @@
     if (!isOpen(entry)) return false;
     bleDevices.delete(entry.id);
     entry.writeQueue.length = 0;
+    entry.snapshots.clear();
+    if (entry.operation) {
+      clearTimeout(entry.operation.timer);
+      entry.operation.reject(new Error("Bluetooth disconnected"));
+    }
+    entry.device.removeEventListener("gattserverdisconnected", entry.onDisconnect);
     try {
       if (entry.device.gatt.connected) entry.device.gatt.disconnect();
     } catch (_) {}
     return true;
+  }
+
+  // Setup and the command queue each run one GATT operation at a time. The
+  // browser cannot cancel an individual operation, so release the whole link
+  // and unblock our caller even if the browser promise never settles.
+  async function runGatt(entry, start, writing = false) {
+    if (!isOpen(entry)) throw new Error("Bluetooth disconnected");
+    const operation = {};
+    entry.operation = operation;
+    try {
+      return await new Promise((resolve, reject) => {
+        operation.reject = reject;
+        operation.timer = setTimeout(() => {
+          if (!isOpen(entry) || entry.operation !== operation) return;
+          if (!entry.ready) {
+            closeBle(entry);
+            emitBleError("Bluetooth setup timed out. Connect again to retry.");
+            return;
+          }
+          entry.onDisconnect();
+          if (writing) {
+            emitBleError("Bluetooth write timed out. The change may have applied. Reconnect to check.");
+          }
+        }, 5000);
+        Promise.resolve(start()).then(resolve, reject);
+      });
+    } finally {
+      clearTimeout(operation.timer);
+      entry.operation = null;
+    }
   }
 
   async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid) {
@@ -107,47 +143,55 @@
       cmdChar: null,
       stateChar: null,
       ready: false,
-      rereading: false,
-      writing: false,
+      activeAt: Date.now(),
+      onDisconnect: null,
+      operation: null,
+      snapshots: new Map(),
+      reading: null,
+      busy: false,
       writeQueue: [],
     };
     bleDevices.set(id, entry);
 
     try {
       const server = await device.gatt.connect();
-      device.addEventListener(
-        "gattserverdisconnected",
-        () => {
-          if (!closeBle(entry)) return;
-          if (!entry.ready) {
-            emitBleError("Bluetooth disconnected");
-            return;
-          }
-          // A peripheral can release its idle client. Offer a fresh session on request
-          // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
-          const reconnect = openBle.bind(
-            null,
-            device,
-            id,
-            serviceUuid,
-            cmdUuid,
-            stateUuid,
-            telemUuid,
-            frameUuid,
-            diagUuid
-          );
-          invokeAsync(callbacks.onBleDisconnected, id, reconnect);
-        },
-        { once: true }
-      );
-      const service = await server.getPrimaryService(serviceUuid);
-      entry.cmdChar = await service.getCharacteristic(cmdUuid);
-      entry.stateChar = await service.getCharacteristic(stateUuid);
-      const telemChar = await service.getCharacteristic(telemUuid);
+      if (!isOpen(entry)) {
+        // A cancelled OS connection may complete after the user has left.
+        if (!bleDevices.has(id) && device.gatt.connected) device.gatt.disconnect();
+        return;
+      }
+      entry.onDisconnect = (event) => {
+        // A previous disconnect event can arrive after a manual reconnect.
+        if (event && device.gatt.connected) return;
+        if (!closeBle(entry)) return;
+        if (!entry.ready) {
+          emitBleError("Bluetooth disconnected");
+          return;
+        }
+        // A peripheral can release its idle client. Offer a fresh session on request
+        // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
+        const reconnect = openBle.bind(
+          null,
+          device,
+          id,
+          serviceUuid,
+          cmdUuid,
+          stateUuid,
+          telemUuid,
+          frameUuid,
+          diagUuid
+        );
+        invokeAsync(callbacks.onBleDisconnected, id, reconnect);
+      };
+      device.addEventListener("gattserverdisconnected", entry.onDisconnect);
+      const service = await runGatt(entry, () => server.getPrimaryService(serviceUuid));
+      entry.cmdChar = await runGatt(entry, () => service.getCharacteristic(cmdUuid));
+      entry.stateChar = await runGatt(entry, () => service.getCharacteristic(stateUuid));
+      const telemChar = await runGatt(entry, () => service.getCharacteristic(telemUuid));
 
       let frameChar = null;
       try {
-        frameChar = await service.getCharacteristic(frameUuid);
+        frameChar = await runGatt(entry, () => service.getCharacteristic(frameUuid));
       } catch (_) {
         frameChar = null;
       }
@@ -155,7 +199,7 @@
       let diagChar = null;
       if (diagUuid) {
         try {
-          diagChar = await service.getCharacteristic(diagUuid);
+          diagChar = await runGatt(entry, () => service.getCharacteristic(diagUuid));
         } catch (_) {
           diagChar = null;
         }
@@ -167,12 +211,31 @@
       const attachNotify = async (ch, kind, required = false) => {
         if (!ch) return;
         try {
-          await ch.startNotifications();
+          await runGatt(entry, () => ch.startNotifications());
+          if (!isOpen(entry)) return;
           ch.addEventListener("characteristicvaluechanged", (ev) => {
             if (!isOpen(entry)) return;
-            if (kind === "state" && entry.rereading) return;
             const val = ev.target && ev.target.value;
             if (!val) return;
+            if (kind === "state" || kind === "telemetry") {
+              // At ATT MTU 23 only 20 bytes fit. Even the shortest v1 snapshots
+              // need more. A full notification supersedes a pending read.
+              if (entry.reading?.kind === kind) {
+                // The read's own value event can arrive after a clipped change
+                // from the bulb. Remember the change across the whole read.
+                if (val.byteLength === 20) entry.reading.clipped = true;
+                else entry.reading.latest = val;
+                return;
+              }
+              if (val.byteLength === 20) {
+                if (!entry.snapshots.has(kind)) {
+                  entry.snapshots.set(kind, ch);
+                  if (entry.ready) queueMicrotask(() => flushBle(entry));
+                }
+                return;
+              }
+              entry.snapshots.delete(kind);
+            }
             const bytes = dataViewToBytes(val);
             if (!entry.ready) {
               if (kind === "state") initState = bytes;
@@ -195,25 +258,27 @@
       // so initial reads never overlap with the clock-sync write on Web Bluetooth.
       // If one fails, the bulb's answer to that write has the same values.
       try {
-        initState = dataViewToBytes(await entry.stateChar.readValue());
+        initState = dataViewToBytes(await readSnapshot(entry, "state", entry.stateChar));
       } catch (_) {}
       try {
-        initTelem = dataViewToBytes(await telemChar.readValue());
+        initTelem = dataViewToBytes(await readSnapshot(entry, "telemetry", telemChar));
       } catch (_) {}
       let initDiag = null;
       if (diagChar && isOpen(entry)) {
         try {
-          const val = await diagChar.readValue();
+          const val = await runGatt(entry, () => diagChar.readValue());
           if (val) initDiag = dataViewToBytes(val);
         } catch (_) {}
       }
       if (!isOpen(entry)) return;
 
+      entry.activeAt = Date.now();
       entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
       if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
       if (initTelem) invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
       if (initDiag) invokeAsync(callbacks.onBleNotify, id, "diagnostics", initDiag);
+      if (entry.snapshots.size) queueMicrotask(() => flushBle(entry));
     } catch (err) {
       // A disconnect was already reported.
       if (closeBle(entry)) emitBleError(err);
@@ -235,19 +300,73 @@
     }
   }
 
-  async function flushBleWrite(entry) {
-    if (entry.writing) return;
-    entry.writing = true;
+  // readValue() can itself fire characteristicvaluechanged. Keep full reports
+  // and coalesce any clipped ones into at most one follow-up per queue drain.
+  async function readSnapshot(entry, kind, ch, followUp = true) {
+    entry.snapshots.delete(kind);
+    const read = { kind, clipped: false, latest: null };
+    entry.reading = read;
+    try {
+      const value = await runGatt(entry, () => ch.readValue());
+      if (read.clipped && followUp && value.byteLength > 20 && isOpen(entry)) {
+        entry.snapshots.set(kind, ch);
+      }
+      return read.latest || value;
+    } finally {
+      entry.reading = null;
+    }
+  }
+
+  async function flushBle(entry) {
+    if (entry.busy) return;
+    entry.busy = true;
     let failed = false;
+    const followedUp = new Set();
     // Disconnecting empties the queue.
-    while (entry.writeQueue.length > 0) {
+    while (entry.writeQueue.length || entry.snapshots.size) {
+      if (!entry.writeQueue.length) {
+        // These reads reset the bulb's ten-minute idle timer. Release a narrow link
+        // ourselves when the only activity has been processing notifications.
+        if (Date.now() - entry.activeAt >= 10 * 60 * 1000) {
+          // Drop the queue synchronously. The browser can deliver its
+          // gattserverdisconnected event later, after another user action.
+          entry.onDisconnect();
+          break;
+        }
+        const [kind, ch] = entry.snapshots.entries().next().value;
+        let value;
+        try {
+          value = await readSnapshot(entry, kind, ch, !followedUp.has(kind));
+        } catch (_) {
+          // Wait for another notification instead of retrying a failed read.
+        }
+        if (!isOpen(entry)) break;
+        if (kind === "state" && entry.writeQueue.length) {
+          // A newer optimistic edit arrived during the read.
+          entry.snapshots.set(kind, ch);
+          continue;
+        }
+        if (entry.snapshots.has(kind)) {
+          followedUp.add(kind);
+          continue;
+        }
+        if (value && value.byteLength > 20) {
+          invokeAsync(callbacks.onBleNotify, entry.id, kind, dataViewToBytes(value));
+        }
+        continue;
+      }
+      const payload = entry.writeQueue.shift();
       try {
-        await writeCharacteristic(entry.cmdChar, entry.writeQueue.shift());
+        await runGatt(entry, () => writeCharacteristic(entry.cmdChar, payload), true);
       } catch (err) {
         // A disconnect was already reported.
         if (!isOpen(entry)) break;
         failed = true;
-        emitBleError(err);
+        // Web Bluetooth does not expose the negotiated MTU. Keep the original
+        // error and give a size hint only after an actual failure.
+        emitBleError(payload.length > 20
+          ? `${err?.message || err}. This ${payload.length}-byte command needs an ATT MTU of at least ${payload.length + 3}. Try a shorter command or reconnect.`
+          : err);
       }
       if (failed && entry.writeQueue.length === 0) {
         // The app already shows the lost change. Replace it with what the bulb has.
@@ -257,23 +376,22 @@
           attempt < 2 && isOpen(entry) && entry.writeQueue.length === 0;
           attempt++
         ) {
-          entry.rereading = true;
           try {
-            const state = dataViewToBytes(await entry.stateChar.readValue());
+            const state = dataViewToBytes(await readSnapshot(entry, "state", entry.stateChar));
             if (!isOpen(entry)) break;
             // A change made during the read is newer. Read again after sending it.
             if (entry.writeQueue.length > 0) {
               rereadOk = true;
               break;
             }
+            // A clipped response cannot undo the optimistic edit in the UI.
+            if (state.byteLength <= 20) continue;
             invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
             failed = false;
             rereadOk = true;
             break;
           } catch (_) {
             if (!isOpen(entry)) break;
-          } finally {
-            entry.rereading = false;
           }
         }
         if (!isOpen(entry)) break;
@@ -285,12 +403,13 @@
         }
       }
     }
-    entry.writing = false;
+    entry.busy = false;
   }
 
   function writeBle(id, bytes) {
     const entry = bleDevices.get(id);
-    if (!entry) return false;
+    if (!entry?.ready) return false;
+    entry.activeAt = Date.now();
     const payload = new Uint8Array(bytes);
     const opcode = payload.length >= 2 ? payload[1] : -1;
     const lastIdx = entry.writeQueue.length - 1;
@@ -305,7 +424,7 @@
     } else {
       entry.writeQueue.push(payload);
     }
-    flushBleWrite(entry);
+    flushBle(entry);
     return true;
   }
 

@@ -123,6 +123,8 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    ```bash
    nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble
    ```
+   `flash-and-test` starts Bluetooth checks only after USB passes. The USB runner sends `hw boost auto` after the rail check and `hw led resume` after each LED test, even if a command failed. If it cannot confirm a reset after two attempts, it stops. Reconnect the same board and send the command named in the report before continuing.
+
    For USB only, run `nix run .#fw-test -- usb --firmware result --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
 
 ## Step 6: BLE Tests and 3.3 V Supply Droop Check
@@ -143,7 +145,9 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
 A sleeping bulb switches its radio and USB port off and on about 2,500 times a day. The emulator has neither, so repeat 1 to 3 after every change to sleep, the radio or their crates. `reset=` in `hw info` must stay the same throughout.
 
 1. **Over USB:** send `hw sleep light 10800`, which sleeps as if no computer were attached. The port comes back for 5 s in every 35 s. After three hours it stays, and `hw sleep status` should show about 300 `light_sleeps` and an `asleep_s` of about 9,000. `heap_used` in `hw perf` should be what it was before.
-   To exercise more radio restarts in one hour, note the current `ble_wake_s` from `hw sleep`. In a terminal run `bulb --transport ble sleep blewake 1`. This command belongs to the Bluetooth CLI. On the USB console confirm `ble_wake_s=1`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore the original interval through the CLI (normally `bulb --transport ble sleep blewake 30`) and verify it over USB.
+   To exercise more radio restarts in one hour, note the current `ble_wake_s` from `hw sleep`. On firmware 0.1.2 or later, send `sleep blewake 1` over USB. Confirm `ble_wake_s=1` with `hw sleep`, record `boot_count` and `heap_used`, then send `hw sleep light 3600`. Expect about 600 sleeps, the same boot count and no heap growth. Restore the original interval (normally `sleep blewake 30`) and verify it with `hw sleep`.
+
+   Firmware 0.1.2 also accepts `sleep button off`, `sleep button on` and `sleep fade 30s` over USB. On older firmware, run these settings from a terminal with the Bluetooth CLI, for example `bulb --transport ble sleep blewake 1` and `bulb --transport ble sleep blewake 30` to restore the default. USB still supports `hw sleep` for readback.
 
 2. **On battery:** disconnect USB-C and all apps, and measure the current in series with `J1` (`+BATT`).
 
@@ -186,7 +190,7 @@ nix run .#fw-test -- sleep-drift --port /dev/cu.usbmodem1101 --seconds 10800
 
 The runner checks `hw sleep` and `diag state`, sends `hw sleep light 10800` once and closes the port. It leaves settings and clock alone. After the requested interval plus two seconds it allows up to a minute for the same port to return. The default is 10,800 seconds. Use 10 to 43,200 seconds, with short runs only to check the procedure.
 
-Positive ppm means the bulb gained time against the host's monotonic clock. The estimate includes awake windows and reconnect time. Each pair of clock replies brackets a firmware tick. The ppm range accounts for both serial exchanges and millisecond rounding. If it spans zero, the direction is uncertain. Seconds per day extrapolates this run and depends on host clock accuracy and the sleep pattern.
+Positive ppm means the bulb gained time against the host's monotonic clock. The estimate includes awake windows and reconnect time. At each endpoint the runner polls the cached clock with a 1 ms pause between replies and new requests, allowing up to a second to observe a change. The tick can fall anywhere from the start of the last unchanged request through receipt of the changed reply. The ppm range includes both windows, including any host or USB delays, plus millisecond rounding. If it spans zero, the direction is uncertain. Seconds per day extrapolates this run and depends on host clock accuracy and the sleep pattern.
 
 One midnight crossing is OK. The runner rejects missing light sleep, changes in boot or BLE command counts, and clock advances inconsistent with uptime. Small clock corrections can escape the whole-second uptime check. Discard the run if the host slept or anything reset or synced the bulb.
 
@@ -203,11 +207,10 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 
 ## Step 9: Updates over Bluetooth
 
-On one Rev A board, 3, 4, 6 and 7 worked, 4 also on battery, and so did 1 with `espflash`. Nobody has
-removed its power, used the web installer, watched the LEDs closely or tried 2, 8, 9 and 10. **Don't claim
-a bulb that is closed up before that has worked too**, because a mistake may only be fixable over USB.
-Use a board on the bench with its USB port in reach, and a throwaway key: add `--key test.key` to
-`claim`, `status` and `update` below.
+Use a bench bulb with its USB port in reach. A failed test may need a USB repair.
+Keep the bulb accessible until you have checked interrupted updates and recovery.
+For this test, add `--key "$HOME/bulb-test.key"` to the `claim`, `status` and `update`
+commands below. Use a throwaway key and keep it outside the served web directory.
 
 The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
 [Step 2](#step-2-flash-firmware-and-check-serial-console-no-battery-no-led-board).
@@ -216,9 +219,10 @@ The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
    name and a color, wait 5 seconds, then install the new firmware as in Step 2, and once more with
    the web installer. Check that the name and color are still there and that the bulb starts by
    itself after losing power.
-2. **Without an owner.** `bulb --transport ble update result` must fail with "nobody owns this bulb".
-   If it says that the firmware is too old, turn the computer's Bluetooth off and on. It may remember
-   the characteristics from before.
+2. **Without an owner.** Start with an unclaimed test bulb. The CLI unlocks the key before connecting.
+   If the test key doesn't exist, run `bulb owner claim --key "$HOME/bulb-test.key"` over USB
+   followed by `bulb owner release`.
+   `bulb --transport ble update result --key "$HOME/bulb-test.key"` must fail with "nobody owns this bulb".
 3. **Claim.** `bulb owner claim`, then `bulb owner status`. Remove power, and check the status again.
 4. **Update.** With a pattern running, run `bulb --transport ble update result`. Note how long it
    takes, and watch the LEDs for more than an occasional short stop. `update` on the console shows
@@ -236,6 +240,95 @@ The commands use `bulb` for `nix run .#cli --`, and `result` for the bundle from
 9. **USB after Bluetooth.** After an update that left the bulb in slot 1, install over USB with the
    web installer. `update` on the console must show `slot=0`.
 10. **Pass it on.** `bulb owner release`. The next update must be refused.
+
+### Repeat Step 9.4 on iPhone and in a browser
+
+Use a [signed iPhone build](builds.md#run-on-your-iphone-with-xcode) and Chrome with Web Bluetooth.
+Serve only the extracted [web build](builds.md#web-firmware-updates) on localhost.
+Test one client at a time with other bulbs off. Select `app.bin` from the unpacked
+`bulb-fw-esp32c3` bundle or `flash/app.bin` in `bulb-web` from the [downloads](builds.md#download-builds).
+Use the encrypted private key from the claim above (`~/.christmas-bulb-owner.key` only if
+you omitted `--key`). Keep it outside the served directory. Transfer it directly to
+**On My iPhone** in Files. Never upload the key or passphrase.
+
+1. If starting before Step 9.1 on firmware without the Update characteristic, check that
+   controls work and both updaters below direct you to USB. After Step 9.1 select the bulb
+   again (its address changes once).
+2. For [service discovery](protocol.md#discovering-new-features), start with an update-capable
+   build claimed as in Step 9.3 and a newer one that adds a known service or characteristic.
+   See the [pinned Diagnostics upgrade](#pinned-diagnostics-upgrade) for a tested pair of builds.
+   Record the starting slot with USB `update`. Connect each client, change brightness and
+   disconnect. On the same phone or computer, use a BLE inspector to check that UUID is
+   absent, then disconnect. Keep the Bluetooth cache intact. With only one release, test a
+   reinstall and mark discovery untested.
+3. On iPhone tap **Update firmware**, choose both files, enter the passphrase and tap
+   **Check firmware**. Verify **Current** and **New**, then tap **Install** with the target version.
+   On the web open **Bulbs → Update bulb firmware → Choose Bluetooth bulb**. Select the image,
+   check **Installed** and **Target**, then supply the key and passphrase and **Sign and install**.
+4. Keep the sender awake and in front through restart and confirmation. Check the opposite
+   slot and `last=Kept` with USB `update`. Reconnect to the same device
+   (**Done → Reconnect Bluetooth** on iPhone) and verify brightness control. Disconnect and
+   find the new UUID with the same inspector without forgetting the bulb or toggling Bluetooth.
+   Check its expected behavior.
+5. In separate runs, background the iPhone app or click **Cancel** in the browser mid-transfer.
+   Check the old build still runs and restart from byte zero once idle. Interrupt again during
+   reconnect (background the app or close the tab). Confirmation may already have arrived.
+   Wait five minutes, then check USB `hw info` and `update` for the actual build, slot and
+   outcome before retrying. For another discovery run, start with a scratch bulb
+   on the earlier build whose newer table the next client has never seen.
+
+Record the client build, OS and browser versions, firmware build IDs, slots, elapsed time and
+any interruption. Note whether the controls worked and which service UUIDs were visible before
+and after. Redact personal data, device identifiers and local paths. Record any cache workaround
+separately from the first result.
+
+### Pinned Diagnostics upgrade
+
+To check a real iPhone or Android cache independently of the phone updater, let the
+computer send the update. Use a Rev A test bulb that the phone has never seen, or one
+it knows only on the earlier table. Start with a blank board or one already running
+the earlier build. A reinstall of the newer build cannot demonstrate discovery.
+
+From `software/` in a clone containing both commits, with [Nix enabled](builds.md#quick-start),
+build both releases without switching branches or touching hardware.
+
+```sh
+repo="git+file://$(git rev-parse --show-toplevel)"
+before=c5fed8b394735ab41147549cd84652ef424570ca
+after=5897a08221a7c50d12ed0a73164e436e7d8794a2
+nix build --no-update-lock-file -o result-before "$repo?rev=$before&dir=software#firmware" &&
+nix build --no-update-lock-file -o result-after "$repo?rev=$after&dir=software#firmware" &&
+(cd result-before && shasum -a 256 -c SHA256SUMS) &&
+(cd result-after && shasum -a 256 -c SHA256SUMS) &&
+python3 ../.github/scripts/firmware_version.py result-before result-after
+```
+
+Expect `app.bin, merged.bin changed (0.1.0 -> 0.1.1)`. Check USB `hw info` against
+these `build_id` prefixes at each stage. Other builds also report 0.1.0.
+
+| Bundle | Version | Build ID starts with | Diagnostics |
+| --- | --- | --- | --- |
+| `result-before` | 0.1.0 | `f5176d91fb05ecb4` | Absent |
+| `result-after` | 0.1.1 | `ce33a905e40bcb13` | Readable |
+
+1. On a blank scratch board, follow Step 2 with `result-before` in place of `result`,
+   then claim it once as in Step 9.3. If already claimed on that build, use its
+   existing key throughout in place of the test key.
+   Check `bulb owner status --key "$HOME/bulb-test.key"` and the slot with USB `update`.
+2. Connect a BLE inspector on the phone. Both builds use the same [post-migration
+   address](protocol.md#discovering-new-features). Record the device identifier locally.
+   Check Service Changed (`1801` / `2A05`, Indicate) if the OS exposes it. Under the
+   [bulb service](protocol.md#2-ble-gatt-service--characteristics), verify Update
+   (`c1050006-b01b-4c48-9a54-786d61730001`, Read/Write) is present and Diagnostics
+   (`c1050007-b01b-4c48-9a54-786d61730001`) is absent. Disconnect.
+3. Run `bulb --transport ble update result-after --key "$HOME/bulb-test.key"` and wait
+   for confirmation. For the phone or browser sender test above, use `result-after/app.bin`
+   instead. Verify the new build ID, opposite slot, `last=Kept` and same owner key.
+4. Reconnect to the same bulb in the same phone inspector without refreshing the cache,
+   forgetting the device or toggling Bluetooth. Read Diagnostics. Expect `01 00 00` on
+   a healthy board with no crash record, or decode the [record](protocol.md#crash-and-recovery).
+   Record a missing UUID or failed read before any workaround. An indication during the
+   disconnected restart isn't required.
 
 ## Rev A Notes for Rev B
 
