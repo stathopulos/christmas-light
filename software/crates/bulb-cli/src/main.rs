@@ -12,26 +12,37 @@ use std::process::ExitCode;
 #[cfg(feature = "ble")]
 use std::time::Duration;
 
-#[cfg(feature = "ble")]
-use bulb_client::{connect_ble, scan_ble};
 use bulb_client::{
     list_sim_devices, list_ws_devices, BulbController, BulbDeviceInfo, BulbError, BulbTransport,
     SimTransport, WsSimTransport,
 };
+#[cfg(feature = "ble")]
+use bulb_client::{scan_ble, BtleplugTransport};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use crate::watch::WatchOptions;
 
-/// Longer than the 35 seconds between the times a bulb that is off or asleep can be found.
-#[cfg(feature = "ble")]
-const BLE_CONNECT_SECS: u64 = 40;
-/// An awake bulb is found sooner than this.
 #[cfg(feature = "ble")]
 const BLE_HINT_AFTER: Duration = Duration::from_secs(4);
 #[cfg(feature = "ble")]
-const BLE_HINT: &str = "A bulb that is off or asleep can take 35 seconds to show up. \
-                        Press its button to skip the wait.";
+fn ble_hint(flag: &str, timeout: Duration) -> String {
+    let mut hint = String::new();
+    if timeout.as_secs() < 40 {
+        hint.push_str(&format!("Try {flag} 40 for the default 35-second cycle. "));
+    }
+    if timeout.as_secs() < 320 {
+        hint.push_str(&format!("For 5-minute sleep, use {flag} 320. "));
+    }
+    if timeout.as_secs() < 620 {
+        hint.push_str(&format!("For 10-minute sleep, use {flag} 620. "));
+    }
+    hint.push_str(
+        "With Bluetooth wake off, a sleeping bulb won't appear. Press SW1 briefly if button wake is enabled, \
+         or send 'wake' over the USB console when the port appears (up to about 10 minutes).",
+    );
+    hint
+}
 
 /// Selectable transport backend for the `bulb` CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -65,8 +76,11 @@ struct Cli {
     #[arg(long, global = true, default_value = "ws://127.0.0.1:9753/ws")]
     ws_url: String,
 
-    /// Seconds per BLE scan and connection setup (default 40, or 4 for devices). Ends as soon as the
-    /// bulb is found, but one that is off or asleep only shows up for 5 seconds in every 35.
+    /// Seconds per BLE scan and separately for connection setup (default 40, update 5).
+    /// The devices command scans for the full timeout (default 4). Allow 40 for an idle switched-off
+    /// bulb or default sleep (5 seconds awake after 30 asleep). For 5-minute or 10-minute sleep
+    /// intervals use --ble-timeout 320 or 620. With Bluetooth wake off, briefly press SW1
+    /// if button wake is enabled or send 'wake' over the USB console.
     #[cfg(feature = "ble")]
     #[arg(long, global = true)]
     ble_timeout: Option<u64>,
@@ -254,34 +268,57 @@ async fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "ble")]
+impl Cli {
+    fn ble_timeout(&self) -> Duration {
+        let seconds = match self.command {
+            Commands::Devices { timeout } => timeout.or(self.ble_timeout).unwrap_or(4),
+            Commands::Update { .. } => self.ble_timeout.unwrap_or(5),
+            _ => self.ble_timeout.unwrap_or(40),
+        };
+        Duration::from_secs(seconds)
+    }
+}
+
+#[cfg(feature = "ble")]
+async fn connect_ble(
+    device: Option<&str>,
+    timeout: Duration,
+    show_hint: bool,
+) -> Result<BtleplugTransport, BulbError> {
+    let mut connecting = std::pin::pin!(bulb_client::connect_ble(device, timeout));
+    let result = tokio::select! {
+        result = &mut connecting => result,
+        () = tokio::time::sleep(BLE_HINT_AFTER), if show_hint => {
+            eprintln!("Still looking. By default, a dark bulb can take 35 seconds to appear.");
+            connecting.await
+        }
+    };
+    if show_hint && matches!(result, Err(BulbError::DeviceNotFound(_))) {
+        eprintln!("{}", ble_hint("--ble-timeout", timeout));
+    }
+    result
+}
+
 async fn run(cli: Cli) -> Result<(), BulbError> {
     match &cli.command {
         Commands::SimServer { host, port } => {
             return sim_server::run_sim_server(host, *port).await;
         }
-        Commands::Devices {
-            #[cfg(feature = "ble")]
-            timeout,
-        } => {
-            #[cfg(feature = "ble")]
-            let ble_seconds = timeout.or(cli.ble_timeout).unwrap_or(4);
+        Commands::Devices { .. } => {
             let devices = match cli.transport {
                 TransportArg::Sim => {
                     let path = resolve_state_file(cli.state_file.as_deref());
                     list_sim_devices(path.as_deref())?
                 }
                 #[cfg(feature = "ble")]
-                TransportArg::Ble => scan_ble(Duration::from_secs(ble_seconds)).await?,
+                TransportArg::Ble => scan_ble(cli.ble_timeout()).await?,
                 TransportArg::Ws => list_ws_devices(&cli.ws_url).await?,
             };
             print_devices(&devices, cli.json)?;
             #[cfg(feature = "ble")]
             if matches!(cli.transport, TransportArg::Ble) && devices.is_empty() && !cli.json {
-                if ble_seconds < BLE_CONNECT_SECS {
-                    println!("{BLE_HINT} To wait that long, add --timeout {BLE_CONNECT_SECS}.");
-                } else {
-                    println!("{BLE_HINT}");
-                }
+                println!("{}", ble_hint("--timeout", cli.ble_timeout()));
             }
             return Ok(());
         }
@@ -325,8 +362,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         Commands::Crash { since } => {
             #[cfg(feature = "ble")]
             if matches!(cli.transport, TransportArg::Ble) {
-                let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(BLE_CONNECT_SECS));
-                let bulb = connect_ble(cli.device.as_deref(), timeout).await?;
+                let bulb = connect_ble(cli.device.as_deref(), cli.ble_timeout(), !cli.json).await?;
                 let status = bulb.diagnostics().await;
                 let _ = BulbTransport::disconnect(&bulb).await;
                 let status = status?.ok_or_else(|| {
@@ -346,7 +382,8 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                 #[cfg(feature = "ble")]
                 TransportArg::Ble => update::Target::Bluetooth {
                     device: cli.device.clone(),
-                    timeout: Duration::from_secs(cli.ble_timeout.unwrap_or(5)),
+                    timeout: cli.ble_timeout(),
+                    show_hint: !cli.json,
                 },
                 _ => {
                     return Err(BulbError::Command(
@@ -395,16 +432,7 @@ async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbControlle
         }
         #[cfg(feature = "ble")]
         TransportArg::Ble => {
-            let timeout = Duration::from_secs(cli.ble_timeout.unwrap_or(BLE_CONNECT_SECS));
-            let mut connecting = std::pin::pin!(connect_ble(cli.device.as_deref(), timeout));
-            let t = tokio::select! {
-                res = &mut connecting => res?,
-                () = tokio::time::sleep(BLE_HINT_AFTER), if !cli.json => {
-                    eprintln!("Still looking. {BLE_HINT}");
-                    connecting.await?
-                }
-            };
-            Box::new(t)
+            Box::new(connect_ble(cli.device.as_deref(), cli.ble_timeout(), !cli.json).await?)
         }
         TransportArg::Ws => {
             let t = WsSimTransport::connect(&cli.ws_url, cli.device.as_deref()).await?;
@@ -642,4 +670,46 @@ fn crash_comparison_ignores_recovery_and_keeps_the_copyable_record() {
     ));
     status.crash = None;
     assert!(crash_output(&status, None, false).ends_with("crash=none"));
+}
+
+#[cfg(all(test, feature = "ble"))]
+#[test]
+fn ble_timeouts_follow_the_command_and_scan_override() {
+    for (args, seconds) in [
+        ("devices", 4),
+        ("status", 40),
+        ("crash", 40),
+        ("update app.bin", 5),
+        ("--ble-timeout 320 devices", 320),
+        ("devices --timeout 620 --ble-timeout 40", 620),
+        ("scan --timeout 0", 0),
+        ("status --ble-timeout 320", 320),
+        ("--ble-timeout 620 update app.bin", 620),
+    ] {
+        let cli = Cli::parse_from(
+            ["bulb", "--transport", "ble"]
+                .into_iter()
+                .chain(args.split_whitespace()),
+        );
+        assert_eq!(cli.ble_timeout(), Duration::from_secs(seconds), "{args}");
+    }
+}
+
+#[cfg(all(test, feature = "ble"))]
+#[test]
+fn discovery_advice_uses_the_applicable_flag_and_covers_disabled_wake() {
+    for flag in ["--timeout", "--ble-timeout"] {
+        let hint = ble_hint(flag, Duration::from_secs(4));
+        for seconds in [40, 320, 620] {
+            assert!(hint.contains(&format!("{flag} {seconds}")));
+        }
+        let medium = ble_hint(flag, Duration::from_secs(320));
+        assert!(!medium.contains(&format!("{flag} 40")));
+        assert!(!medium.contains(&format!("{flag} 320")));
+        assert!(medium.contains(&format!("{flag} 620")));
+        let long = ble_hint(flag, Duration::from_secs(620));
+        assert!(!long.contains(flag));
+        assert!(long.contains("if button wake is enabled"));
+        assert!(hint.contains("USB console"));
+    }
 }

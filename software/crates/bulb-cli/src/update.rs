@@ -36,6 +36,7 @@ pub enum Target {
     Bluetooth {
         device: Option<String>,
         timeout: Duration,
+        show_hint: bool,
     },
 }
 
@@ -50,8 +51,15 @@ impl Target {
         match self {
             Self::Usb(port) => Ok(Link::Usb(owner::open_port(port.as_deref())?)),
             #[cfg(feature = "ble")]
-            Self::Bluetooth { device, timeout } => {
-                let link = bulb_client::connect_ble(device.as_deref(), *timeout).await?;
+            Self::Bluetooth {
+                device,
+                timeout,
+                show_hint,
+            } => {
+                // A restart during an update is expected. Only hint on initial discovery.
+                let link =
+                    crate::connect_ble(device.as_deref(), *timeout, std::mem::take(show_hint))
+                        .await?;
                 // Come back to the same bulb if several are around.
                 *device = Some(bulb_client::BulbTransport::info(&link).id);
                 Ok(Link::Bluetooth(Box::new(link)))
