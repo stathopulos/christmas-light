@@ -91,6 +91,13 @@ pub async fn scan_ble(timeout: Duration) -> Result<Vec<BulbDeviceInfo>, BulbErro
     Ok(found)
 }
 
+#[derive(Clone, Copy)]
+enum Selector<'a> {
+    Strongest,
+    IdOrName(&'a str),
+    ExactId(&'a str),
+}
+
 /// Rank a discovered BLE peripheral against a normalized user selector.
 ///
 /// Higher tuples win:
@@ -98,7 +105,7 @@ pub async fn scan_ble(timeout: Duration) -> Result<Vec<BulbDeviceInfo>, BulbErro
 /// 2. `match_rank`: `3` exact ID > `2` exact name > `1` substring name (service-verified only) > `0` unselected
 /// 3. `rssi`: strongest signal
 fn rank_ble_candidate(
-    selector: Option<&str>,
+    selector: Selector<'_>,
     id: &str,
     local_name: Option<&str>,
     has_service: bool,
@@ -106,8 +113,12 @@ fn rank_ble_candidate(
 ) -> Option<BleRank> {
     let rssi_key = rssi.unwrap_or(i16::MIN);
     match selector {
-        None => has_service.then_some((true, 0, rssi_key)),
-        Some(sel) => {
+        Selector::Strongest => has_service.then_some((true, 0, rssi_key)),
+        Selector::ExactId(sel) => {
+            id.eq_ignore_ascii_case(sel)
+                .then_some((has_service, 3, rssi_key))
+        }
+        Selector::IdOrName(sel) => {
             if id.eq_ignore_ascii_case(sel) {
                 Some((has_service, 3, rssi_key))
             } else if local_name.is_some_and(|n| n.eq_ignore_ascii_case(sel)) {
@@ -127,7 +138,7 @@ fn rank_ble_candidate(
 async fn find_best_ble_candidate(
     adapter: &Adapter,
     service_uuid: Uuid,
-    selector: Option<&str>,
+    selector: Selector<'_>,
 ) -> Result<Option<RankedBleCandidate>, BulbError> {
     let peripherals = adapter
         .peripherals()
@@ -176,24 +187,101 @@ pub async fn connect_ble(
     id_or_name: Option<&str>,
     timeout: Duration,
 ) -> Result<BtleplugTransport, BulbError> {
+    let selector = id_or_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(Selector::Strongest, Selector::IdOrName);
+    connect_selected(selector, timeout).await
+}
+
+/// Open a fresh connection to an exact peripheral ID, ignoring ASCII case and
+/// surrounding whitespace. Adapter setup, scanning and GATT setup share one
+/// deadline. Cleanup can take longer. Never borrow another application's link.
+pub async fn connect_ble_by_id(
+    id: &str,
+    timeout: Duration,
+) -> Result<BtleplugTransport, BulbError> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(BulbError::DeviceNotFound("empty BLE device ID".into()));
+    }
+    connect_selected(Selector::ExactId(id), timeout).await
+}
+
+fn deadline_after(timeout: Duration) -> Result<Instant, BulbError> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| BulbError::Ble("BLE timeout is too large".into()))
+}
+
+async fn before_deadline<T>(
+    deadline: Option<Instant>,
+    phase: &str,
+    work: impl std::future::Future<Output = Result<T, BulbError>>,
+) -> Result<T, BulbError> {
+    let Some(end) = deadline else {
+        return work.await;
+    };
+    let expired = || BulbError::Ble(format!("BLE {phase} timed out"));
+    // timeout_at can poll a ready future once even after its deadline.
+    if Instant::now() >= end {
+        return Err(expired());
+    }
+    tokio::time::timeout_at(end, work)
+        .await
+        .map_err(|_| expired())?
+}
+
+fn open_new_link(connected: bool, strict_deadline: Option<Instant>) -> Result<bool, BulbError> {
+    if let Some(end) = strict_deadline {
+        if connected {
+            return Err(BulbError::Ble(
+                "device already connected. Close other Bluetooth apps and retry".into(),
+            ));
+        }
+        if Instant::now() >= end {
+            return Err(BulbError::Ble("BLE connection setup timed out".into()));
+        }
+    }
+    Ok(!connected)
+}
+
+async fn connect_selected(
+    selector: Selector<'_>,
+    timeout: Duration,
+) -> Result<BtleplugTransport, BulbError> {
     let service_uuid = parse_uuid(SERVICE_UUID)?;
     let cmd_uuid = parse_uuid(CHAR_COMMAND_UUID)?;
     let state_uuid = parse_uuid(CHAR_STATE_UUID)?;
     let telemetry_uuid = parse_uuid(CHAR_TELEMETRY_UUID)?;
     let frame_uuid = parse_uuid(CHAR_FRAME_UUID)?;
     let update_uuid = parse_uuid(CHAR_UPDATE_UUID)?;
-    let selector = id_or_name.map(str::trim).filter(|s| !s.is_empty());
 
-    let adapter = default_adapter().await?;
-    let mut deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| BulbError::Ble("BLE timeout is too large".into()))?;
-    adapter
-        .start_scan(ScanFilter {
-            services: vec![service_uuid],
-        })
-        .await
-        .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))?;
+    let strict_deadline = match selector {
+        Selector::ExactId(_) => Some(deadline_after(timeout)?),
+        _ => None,
+    };
+    let adapter =
+        before_deadline(strict_deadline, "adapter initialization", default_adapter()).await?;
+    let mut deadline = match strict_deadline {
+        Some(end) => end,
+        None => deadline_after(timeout)?,
+    };
+    let scan = before_deadline(strict_deadline, "scan start", async {
+        adapter
+            .start_scan(ScanFilter {
+                services: vec![service_uuid],
+            })
+            .await
+            .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))
+    })
+    .await;
+    if let Err(error) = scan {
+        if strict_deadline.is_some_and(|end| Instant::now() >= end) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
+        }
+        return Err(error);
+    }
 
     let scan_res: Result<Option<RankedBleCandidate>, BulbError> = async {
         let mut best: Option<RankedBleCandidate> = None;
@@ -228,25 +316,34 @@ pub async fn connect_ble(
     }
     .await;
 
-    let _ = adapter.stop_scan().await;
+    let stopped = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
     let best = scan_res?;
+    if strict_deadline.is_some() {
+        stopped
+            .map_err(|_| BulbError::Ble("stopping BLE scan timed out".into()))?
+            .map_err(|e| BulbError::Ble(format!("failed to stop BLE scan: {e}")))?;
+    }
 
     let (peripheral, info, _) = best.ok_or_else(|| {
-        BulbError::DeviceNotFound(
-            selector
-                .map(|s| format!("BLE bulb matching '{s}'"))
-                .unwrap_or_else(|| "no Christmas Bulb advertising SERVICE_UUID found".into()),
-        )
+        BulbError::DeviceNotFound(match selector {
+            Selector::Strongest => "no Christmas Bulb advertising SERVICE_UUID found".into(),
+            Selector::IdOrName(s) => format!("BLE bulb matching '{s}'"),
+            Selector::ExactId(id) => format!("BLE bulb with device ID '{id}'"),
+        })
     })?;
 
     // BlueZ can report connections opened by another application.
     let mut owns_connection = false;
-    let setup = tokio::time::timeout(timeout, async {
-        if !peripheral
+    let setup_deadline = match strict_deadline {
+        Some(end) => end,
+        None => deadline_after(timeout)?,
+    };
+    let setup = before_deadline(Some(setup_deadline), "connection setup", async {
+        let connected = peripheral
             .is_connected()
             .await
-            .map_err(|e| BulbError::Ble(format!("connection state check failed: {e}")))?
-        {
+            .map_err(|e| BulbError::Ble(format!("connection state check failed: {e}")))?;
+        if open_new_link(connected, strict_deadline)? {
             owns_connection = true;
             peripheral
                 .connect()
@@ -288,8 +385,7 @@ pub async fn connect_ble(
             update_char,
         ))
     })
-    .await
-    .unwrap_or_else(|_| Err(BulbError::Ble("BLE connection setup timed out".into())));
+    .await;
 
     let (cmd_char, state_char, telemetry_char, frame_char, update_char) = match setup {
         Ok(chars) => chars,
@@ -536,6 +632,7 @@ impl BulbTransport for BtleplugTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::Selector::{ExactId, IdOrName, Strongest};
     use super::{rank_ble_candidate, GattOperation, GattReplies, BLE_REPLY_TIMEOUT};
     use std::future::pending;
 
@@ -629,30 +726,87 @@ mod tests {
         assert!(long.contains("shorter command"));
     }
 
+    #[tokio::test]
+    async fn expired_scan_cannot_start_another_connection_budget() {
+        let expired = tokio::time::Instant::now();
+        let error: Result<(), _> =
+            super::before_deadline(Some(expired), "connection setup", async {
+                panic!("connection must not start")
+            })
+            .await;
+        assert!(error
+            .unwrap_err()
+            .to_string()
+            .contains("connection setup timed out"));
+        assert!(super::open_new_link(false, Some(expired)).is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_discovery_will_not_reuse_an_existing_link() {
+        let live = Some(super::deadline_after(std::time::Duration::from_secs(40)).unwrap());
+        assert!(super::open_new_link(true, live)
+            .unwrap_err()
+            .to_string()
+            .contains("already connected"));
+        assert!(super::open_new_link(false, live).unwrap());
+        assert!(!super::open_new_link(true, None).unwrap());
+    }
+
+    #[tokio::test]
+    async fn exact_id_requires_more_than_whitespace() {
+        let empty = super::connect_ble_by_id("  ", std::time::Duration::ZERO).await;
+        assert!(matches!(empty, Err(crate::BulbError::DeviceNotFound(_))));
+    }
+
+    #[test]
+    fn exact_id_excludes_other_bulbs_before_connection() {
+        let selector = ExactId("AB-12");
+        for name in [None, Some("AB-12"), Some("Porch AB-12")] {
+            assert_eq!(
+                rank_ble_candidate(selector, "AB-123", name, true, Some(-20)),
+                None
+            );
+        }
+        assert!(rank_ble_candidate(selector, "ab-12", None, true, Some(-90)).is_some());
+    }
+
     #[test]
     fn ble_candidate_ranking_prioritizes_service_and_exact_matches() {
         // With no selector, only service-advertising bulbs qualify.
-        assert!(rank_ble_candidate(None, "id-1", Some("Random TV"), false, Some(-40)).is_none());
-        assert!(rank_ble_candidate(None, "id-2", Some("Porch Left"), true, Some(-70)).is_some());
+        assert!(
+            rank_ble_candidate(Strongest, "id-1", Some("Random TV"), false, Some(-40)).is_none()
+        );
+        assert!(
+            rank_ble_candidate(Strongest, "id-2", Some("Porch Left"), true, Some(-70)).is_some()
+        );
 
         // Exact name beats stronger-RSSI substring match.
-        let exact = rank_ble_candidate(Some("Porch"), "id-1", Some("Porch"), true, Some(-75));
-        let substr = rank_ble_candidate(Some("Porch"), "id-2", Some("Porch Left"), true, Some(-45));
+        let exact = rank_ble_candidate(IdOrName("Porch"), "id-1", Some("Porch"), true, Some(-75));
+        let substr = rank_ble_candidate(
+            IdOrName("Porch"),
+            "id-2",
+            Some("Porch Left"),
+            true,
+            Some(-45),
+        );
         assert!(exact > substr);
 
         // Exact ID beats exact name.
-        let exact_id = rank_ble_candidate(Some("id-2"), "id-2", Some("Other"), true, Some(-80));
-        let exact_name = rank_ble_candidate(Some("id-2"), "id-1", Some("id-2"), true, Some(-40));
+        let exact_id = rank_ble_candidate(IdOrName("id-2"), "id-2", Some("Other"), true, Some(-80));
+        let exact_name =
+            rank_ble_candidate(IdOrName("id-2"), "id-1", Some("id-2"), true, Some(-40));
         assert!(exact_id > exact_name);
 
         // Unrelated peripheral without SERVICE_UUID is not matched by loose substring.
         assert!(
-            rank_ble_candidate(Some("bulb"), "id-9", Some("Hue Bulb"), false, Some(-30)).is_none()
+            rank_ble_candidate(IdOrName("bulb"), "id-9", Some("Hue Bulb"), false, Some(-30))
+                .is_none()
         );
 
         // Verified bulb advertising SERVICE_UUID beats unverified cached peripheral even on exact name.
-        let verified = rank_ble_candidate(Some("Porch"), "id-1", Some("Porch"), true, Some(-80));
-        let cached = rank_ble_candidate(Some("Porch"), "id-2", Some("Porch"), false, Some(-30));
+        let verified =
+            rank_ble_candidate(IdOrName("Porch"), "id-1", Some("Porch"), true, Some(-80));
+        let cached = rank_ble_candidate(IdOrName("Porch"), "id-2", Some("Porch"), false, Some(-30));
         assert!(verified > cached);
     }
 }

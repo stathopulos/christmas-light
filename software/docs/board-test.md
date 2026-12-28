@@ -184,6 +184,21 @@ At the default 30 s sleep interval, a sleeping bulb switches its radio and USB p
 5. **With `sleep button off`**, a sleeping bulb stays dark when you press `SW1` or hold it for 5 s. Holding it for 9 s resets it to its default name and settings.
 6. **Awake**, a short press of `SW1` toggles the light, 1.5 s shows the next preset, 3 s flashes Identify, and 8 s is the factory reset. `owner` on the console then answers `OK owner=none`.
 
+### Optional Bluetooth standby check
+
+While the bulb is awake, copy its exact ID from `bulb --transport ble devices` and close other Bluetooth apps. From `software/`, run `nix build .#fw-test -o fw-test` first so a build cannot delay the start.
+
+- **On battery**, switch the bulb off and wait at least six minutes. Repeat after `sleep now fade=0`. Start just after a wake window closes if you can see the current drop.
+- **With a USB cable**, use the default 30-second sleep interval and send `hw sleep light 120`. Close the console and start the probe as soon as the port disappears. This tests a sleeping bulb while it ignores the computer. For longer intervals, increase the time the bulb ignores USB so it extends beyond the entire test.
+
+```sh
+./fw-test/bin/bulb-fw-test sleep-discovery --device ID --timeout 40
+```
+
+Expect dark LEDs and `total_ms` at most 40,000 by default. Check `state=off` or `state=asleep` against the test you ran. The reported `ble_wake_s` setting applies only while asleep. Allow the configured interval (up to 600 seconds) plus 10 seconds. If Bluetooth wake is disabled, skip the asleep case.
+
+`connect_ms` includes adapter startup, scanning and GATT setup. They share one deadline with both full reads. The probe requires the full peripheral ID and refuses an existing connection. `total_ms` excludes disconnect. Stopping the scan and releasing the connection can delay exit briefly past the deadline. The probe sends no commands or clock sync. A connection can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. Cached peripheral details cannot establish when an advertisement arrived or verify standby current.
+
 ### Optional USB standby clock check
 
 For the three-hour USB run in Step 7, you can measure drift with this command from `software/`. Use a port path that returns after USB reconnects. Start with the clock set, the bulb already sleeping and BLE disconnected. Close the serial monitor, keep the computer awake and choose a time without a scheduled wake. Leave the button and apps alone.

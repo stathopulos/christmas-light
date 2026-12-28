@@ -12,6 +12,7 @@ mod production_boot;
 mod qemu_suite;
 mod reboot_suite;
 mod report;
+mod sleep_discovery;
 mod sleep_drift;
 mod update_suite;
 mod usb_suite;
@@ -141,6 +142,16 @@ enum Commands {
         /// Cut the power at more moments than `verify` does.
         #[arg(long)]
         every_cut: bool,
+    },
+
+    /// Time BLE connection and standby reads without syncing the clock or writing commands.
+    SleepDiscovery {
+        /// Exact BLE peripheral ID from `bulb --transport ble devices`.
+        #[arg(long)]
+        device: String,
+        /// Deadline through both reads, in seconds.
+        #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+        timeout: u32,
     },
 
     /// Estimate clock drift on an already sleeping, clock-synced Rev A bulb over USB.
@@ -378,6 +389,10 @@ async fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Commands::SimServer { host, port } => {
             bulb_fw_sim::run_firmware_sim_server(&host, port).await?;
+            Ok(true)
+        }
+        Commands::SleepDiscovery { device, timeout } => {
+            println!("{}", sleep_discovery::run(&device, timeout).await?);
             Ok(true)
         }
         Commands::SleepDrift { port, seconds } => {
