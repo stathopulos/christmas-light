@@ -123,6 +123,8 @@ Wait until [Step 5](#step-5-battery-charger-and-adc-calibration) to run the guid
    ```bash
    nix run .#fw-test -- flash-and-test result --skip-flash --interactive --ble
    ```
+   `flash-and-test` starts Bluetooth checks only after USB passes. The USB runner sends `hw boost auto` after the rail check and `hw led resume` after each LED test, even if a command failed. If it cannot confirm a reset after two attempts, it stops. Reconnect the same board and send the command named in the report before continuing.
+
    For USB only, run `nix run .#fw-test -- usb --firmware result --port /dev/ttyACM0 --interactive`. Replace `/dev/ttyACM0` with the port listed in Step 1.
 
 ## Step 6: BLE Tests and 3.3 V Supply Droop Check

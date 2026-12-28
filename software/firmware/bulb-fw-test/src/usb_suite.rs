@@ -132,12 +132,26 @@ pub fn run_usb_tests(
     expected_build: Option<&str>,
 ) -> Result<TestReport, String> {
     let mut console = SerialConsole::open(port_path, baud)?;
+    Ok(run_checks(
+        port_path,
+        interactive,
+        expected_build,
+        |command, ms| console.exec(command, ms),
+    ))
+}
+
+fn run_checks(
+    port_path: &str,
+    interactive: bool,
+    expected_build: Option<&str>,
+    mut execute: impl FnMut(&str, u64) -> Result<String, String>,
+) -> TestReport {
     let mut cases = Vec::new();
     let suite = "USB Serial/JTAG Hardware Test";
 
     // 1. Hardware info and firmware build
     let t0 = Instant::now();
-    let info = console.exec("hw info", 1_200);
+    let info = execute("hw info", 1_200);
     let build = info
         .as_deref()
         .ok()
@@ -160,77 +174,78 @@ pub fn run_usb_tests(
         metrics: None,
     });
     if !identity_ok {
-        return Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build));
+        return TestReport::from_cases(suite, port_path, cases).with_build_id(build);
     }
 
     // 2. Built-in firmware selfcheck
     let t0 = Instant::now();
     let (selfcheck_case, selfcheck_identity_ok) = evaluate_selfcheck_response(
-        console.exec("diag selfcheck", 1_500),
+        execute("diag selfcheck", 1_500),
         build.as_deref(),
         t0.elapsed().as_millis() as u64,
     );
     cases.push(selfcheck_case);
     if !selfcheck_identity_ok {
-        return Ok(TestReport::from_cases(suite, port_path, cases).with_build_id(build));
+        return TestReport::from_cases(suite, port_path, cases).with_build_id(build);
     }
+
+    let report = |cases| {
+        TestReport::from_cases(suite, port_path, cases)
+            .with_build_id(build)
+            .with_identity_verified(true)
+    };
 
     // 3. TPS61023 5V boost enable toggle (+ optional DMM check at J3)
     let t0 = Instant::now();
-    let boost_res = console.exec("hw boost on", 800).and_then(|on_resp| {
+    let boost_res = execute("hw boost on", 800).and_then(|on_resp| {
+        if !on_resp.contains("OK boost=force_on io6=1") {
+            return Err(format!("missing boost confirmation: {on_resp:?}"));
+        }
         let dmm_on_ok = if interactive {
             prompt_yes_no("Measure J3 (+5V) vs J5 (GND): is rail within 4.85 V - 5.05 V?")
         } else {
             true
         };
-        let off_resp = console.exec("hw boost off", 800)?;
+        let off_resp = execute("hw boost off", 800)?;
         // Allow BOOST_SHUTDOWN_DWELL_MS + one firmware tick for IO6 to reach Off.
         std::thread::sleep(Duration::from_millis(40));
-        let off_status = console.exec("hw boost", 800)?;
+        let off_status = execute("hw boost", 800)?;
+        if !off_resp.contains("OK boost=force_off")
+            || !off_status.contains("io6=0")
+            || !off_status.contains("rail=Off")
+        {
+            return Err(format!("unexpected shutdown: {off_resp:?} {off_status:?}"));
+        }
         let dmm_off_ok = if interactive {
             prompt_yes_no("Measure J3 (+5V) vs J5 (GND): did rail drop below 0.2 V?")
         } else {
             true
         };
-        let auto_resp = console.exec("hw boost auto", 800)?;
-        Ok((
-            on_resp,
-            off_resp,
-            off_status,
-            auto_resp,
-            dmm_on_ok && dmm_off_ok,
-        ))
-    });
-    match boost_res {
-        Ok((on_r, off_r, off_st, auto_r, dmm_ok))
-            if on_r.contains("io6=1")
-                && off_r.contains("OK boost=force_off")
-                && off_st.contains("io6=0")
-                && off_st.contains("rail=Off")
-                && auto_r.contains("OK boost=auto")
-                && dmm_ok =>
-        {
-            cases.push(TestCaseResult {
-                id: "USB-03".into(),
-                name: "TPS61023 5V boost control (IO6)".into(),
-                passed: true,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: if interactive {
-                    "IO6 force_on -> force_off -> auto and J3 +5V DMM checks confirmed".into()
-                } else {
-                    "IO6 force_on -> force_off (io6=0, rail=Off) -> auto confirmed".into()
-                },
-                metrics: None,
-            });
+        if !dmm_on_ok || !dmm_off_ok {
+            return Err("J3 voltage check failed".to_string());
         }
-        other => cases.push(TestCaseResult {
-            id: "USB-03".into(),
-            name: "TPS61023 5V boost control (IO6)".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("boost check failed: {other:?}"),
-            metrics: None,
-        }),
+        Ok(())
+    });
+    // A missing reply can mean the command took effect. Always clear the override.
+    let automatic = release(&mut execute, "hw boost auto", "boost=auto");
+    let mut boost = TestCaseResult {
+        id: "USB-03".into(),
+        name: "TPS61023 5V boost control (IO6)".into(),
+        passed: boost_res.is_ok(),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        detail: if let Err(error) = boost_res {
+            format!("boost check failed: {error}")
+        } else if interactive {
+            "IO6 force_on -> force_off and J3 +5V DMM checks confirmed".into()
+        } else {
+            "IO6 force_on -> force_off (io6=0, rail=Off) confirmed".into()
+        },
+        metrics: None,
+    };
+    let restored = record_release(&mut boost, automatic);
+    cases.push(boost);
+    if !restored {
+        return report(cases);
     }
 
     // 4. LED channels & serpentine walk
@@ -243,8 +258,8 @@ pub fn run_usb_tests(
         "hw led white",
         "hw led walk",
     ] {
-        match console.exec(step, 800) {
-            Ok(r) if r.contains("OK") => {
+        match execute(step, 800) {
+            Ok(r) if r.contains("OK led_override=") => {
                 if interactive {
                     std::thread::sleep(Duration::from_millis(600));
                 }
@@ -260,8 +275,8 @@ pub fn run_usb_tests(
             "Did all 9 LEDs show clean R/G/B/W and walk LED9 (bottom-right) -> LED1 (top-left)?",
         );
     }
-    let _ = console.exec("hw led resume", 800);
-    cases.push(TestCaseResult {
+    let resumed = release(&mut execute, "hw led resume", "led_override=none");
+    let mut leds = TestCaseResult {
         id: "USB-04".into(),
         name: "SKC6812RGBW channels & serpentine walk".into(),
         passed: led_ok,
@@ -277,16 +292,21 @@ pub fn run_usb_tests(
             "commands_acked": led_ok,
             "visual_verified": interactive && led_ok
         })),
-    });
+    };
+    let restored = record_release(&mut leds, resumed);
+    cases.push(leds);
+    if !restored {
+        return report(cases);
+    }
 
     // 5. SW1 button test (automated idle check; interactive press count increment)
     let t0 = Instant::now();
-    let btn_res = console.exec("hw button", 800).and_then(|before| {
+    let btn_res = execute("hw button", 800).and_then(|before| {
         if interactive {
             println!("[INTERACTIVE] Press and release SW1 (IO9) once, then press Enter...");
             let mut dummy = String::new();
             let _ = io::stdin().read_line(&mut dummy);
-            let after = console.exec("hw button", 800)?;
+            let after = execute("hw button", 800)?;
             Ok((before, Some(after)))
         } else {
             Ok((before, None))
@@ -332,7 +352,7 @@ pub fn run_usb_tests(
 
     // 6. NOR flash persistence verify
     let t0 = Instant::now();
-    match console.exec("hw flash verify", 1_500) {
+    match execute("hw flash verify", 1_500) {
         Ok(r) if r.contains("OK flash_verify") => cases.push(TestCaseResult {
             id: "USB-06".into(),
             name: "Internal NOR flash A/B CRC32 verify".into(),
@@ -353,7 +373,7 @@ pub fn run_usb_tests(
 
     // 7. Capture final test state JSON
     let t0 = Instant::now();
-    match console.exec("diag state", 1_000) {
+    match execute("diag state", 1_000) {
         Ok(resp) => {
             let metrics = resp
                 .lines()
@@ -389,30 +409,56 @@ pub fn run_usb_tests(
     let t0 = Instant::now();
     let perf = (|| {
         for command in ["hw led walk", "hw flash save", "hw perf"] {
-            let response = console.exec(command, 1_500)?;
+            let response = execute(command, 1_500)?;
             if !response.contains("OK ") {
                 return Err(format!("`{command}` failed: {response:?}"));
             }
         }
         std::thread::sleep(Duration::from_secs(3));
-        console.exec("hw perf", 800)
+        execute("hw perf", 800)
     })();
+    let resumed = release(&mut execute, "hw led resume", "led_override=none");
     let mut case = perf_check::case(
         "USB-08",
         perf,
         &perf_check::BOARD,
         t0.elapsed().as_millis() as u64,
     );
-    let resumed = console.exec("hw led resume", 800);
-    if !matches!(&resumed, Ok(r) if r.contains("OK led_override=none")) {
-        case.passed = false;
-        case.detail += &format!(", then `hw led resume` failed: {resumed:?}");
-    }
+    record_release(&mut case, resumed);
     cases.push(case);
+    report(cases)
+}
 
-    Ok(TestReport::from_cases(suite, port_path, cases)
-        .with_build_id(build)
-        .with_identity_verified(true))
+// Both reset commands are idempotent. Retry once if the port lost the reply.
+// Do not accept an echo, the previous command's OK, or a truncated value.
+fn release(
+    execute: &mut impl FnMut(&str, u64) -> Result<String, String>,
+    command: &str,
+    expected: &str,
+) -> Result<(), String> {
+    let mut attempt = || {
+        let response = execute(command, 800)?;
+        if response
+            .lines()
+            .any(|line| line.split_whitespace().take(2).eq(["OK", expected]))
+        {
+            Ok(())
+        } else {
+            Err(format!("unexpected reply {response:?}"))
+        }
+    };
+    attempt().or_else(|_| attempt()).map_err(|error| {
+        format!("Could not confirm `{command}` after two attempts. Check the USB connection and run `{command}` manually. {error}")
+    })
+}
+
+fn record_release(case: &mut TestCaseResult, release: Result<(), String>) -> bool {
+    if let Err(error) = release {
+        case.passed = false;
+        case.detail += &format!(". {error}");
+        return false;
+    }
+    true
 }
 
 fn evaluate_selfcheck_response(
@@ -504,6 +550,107 @@ fn validate_selfcheck(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The virtual board has no physical ELF. Supply only its build ID here and
+    // let the real console handle the test commands, including the overrides.
+    fn board_reply(board: &mut bulb_fw_sim::VirtualBoard, command: &str) -> String {
+        board.advance(50, 5);
+        let (_, response) = board.console_cmd(command);
+        match command {
+            "hw info" | "diag selfcheck" => response.replacen("none", &"a".repeat(64), 1),
+            _ => response,
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_boost_reset_stops_before_the_leds() {
+        let mut board = bulb_fw_sim::VirtualBoard::new();
+        let mut attempts = 0;
+        let report = run_checks("sim", false, None, |cmd, _| {
+            assert!(!cmd.starts_with("hw led"));
+            if cmd == "hw boost auto" {
+                attempts += 1;
+                // Neither an unrelated acknowledgment nor a partial response should pass.
+                return Ok("OK led_override=none\r\nOK boost=automatic\r\n".into());
+            }
+            Ok(board_reply(&mut board, cmd))
+        });
+        assert_eq!(attempts, 2);
+        assert!(report.identity_verified);
+        assert_eq!(report.total_cases, 3);
+        assert!(!report.passed);
+        assert!(report.cases[2].detail.contains("hw boost auto"));
+    }
+
+    #[test]
+    fn lost_replies_do_not_leave_the_boost_or_leds_under_test_control() {
+        for dropped in ["hw boost on", "hw boost off", "hw boost", "hw led blue"] {
+            let mut board = bulb_fw_sim::VirtualBoard::new();
+            let mut retried = false;
+            let mut lost = false;
+            let report = run_checks("sim", false, None, |cmd, _| {
+                if cmd == "hw boost auto" && !retried {
+                    retried = true;
+                    return Err("write failed".into());
+                }
+                // Stop at the start of the performance test without waiting three seconds.
+                if cmd == "hw perf" {
+                    return Err("no hardware counters".into());
+                }
+                let reply = board_reply(&mut board, cmd);
+                if cmd == dropped {
+                    lost = true;
+                    return Err("read failed".into());
+                }
+                Ok(reply)
+            });
+            assert!(lost && retried, "{report:?}");
+            assert_eq!(report.total_cases, 8);
+            assert_eq!(
+                report.cases[2].passed,
+                dropped == "hw led blue",
+                "{report:?}"
+            );
+            assert_eq!(
+                report.cases[3].passed,
+                dropped != "hw led blue",
+                "{report:?}"
+            );
+            assert_eq!(
+                board.app.boost_override(),
+                bulb_fw_core::BoostOverride::Auto
+            );
+            assert!(board.app.test_led_override().is_none());
+        }
+    }
+
+    #[test]
+    fn failed_led_release_stops_before_the_button_and_flash() {
+        let mut board = bulb_fw_sim::VirtualBoard::new();
+        let mut attempts = 0;
+        let report = run_checks("sim", false, None, |cmd, _| {
+            if cmd == "hw led resume" {
+                attempts += 1;
+                return Err("disconnected".into());
+            }
+            Ok(board_reply(&mut board, cmd))
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(report.total_cases, 4);
+        assert!(!report.passed);
+        assert!(report.cases[3].detail.contains("hw led resume"));
+        assert!(report.cases[3].detail.contains("disconnected"));
+    }
+
+    #[test]
+    fn mismatched_board_receives_no_override_or_cleanup() {
+        let report = run_checks("sim", false, Some(&"b".repeat(64)), |cmd, _| {
+            assert_eq!(cmd, "hw info");
+            Ok(board_reply(&mut bulb_fw_sim::VirtualBoard::new(), cmd))
+        });
+        assert_eq!(report.total_cases, 1);
+        assert!(!report.passed && !report.identity_verified);
+    }
 
     #[test]
     fn selfcheck_requires_matching_build_id() {
