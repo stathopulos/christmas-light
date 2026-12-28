@@ -118,6 +118,9 @@
 					AA0000060000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
 					};
+					AA0000060000000000000002 = {
+						TestTargetID = AA0000060000000000000001;
+					};
 				};
 			};
 			buildConfigurationList = AA0000090000000000000001 /* Build configuration list for PBXProject "ChristmasBulb" */;
