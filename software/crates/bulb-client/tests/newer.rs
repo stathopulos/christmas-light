@@ -41,7 +41,7 @@ impl BulbTransport for NewerGatt {
 
     /// This one is optional, and then the client renders the frame itself.
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
-        Err(BulbError::Ble("no frame characteristic".into()))
+        Err(BulbError::MissingFrame)
     }
 }
 

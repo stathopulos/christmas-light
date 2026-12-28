@@ -40,6 +40,7 @@ public enum BulbConnectionStatus: Equatable, Sendable {
 }
 
 public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
+    case commandTooLarge(size: Int, limit: Int)
     case notConnected
     case deviceNotFound(String)
     case bluetoothUnavailable(String)
@@ -49,6 +50,8 @@ public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case let .commandTooLarge(size, limit):
+            return "This command needs \(size) bytes. This Bluetooth connection allows only \(limit) bytes per command."
         case .notConnected:
             return "No bulb connected"
         case let .deviceNotFound(id):
@@ -298,8 +301,10 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     /// Tests put a fake bulb here. It must be set before scanning.
     var makeCentral: (any BluetoothCentralDelegate) -> any BluetoothCentral = SystemBluetoothCentral.init
-    /// Bounded wait for initial state and telemetry after service discovery.
+    /// Bounded wait for initial and recovery snapshots.
     var initialReadTimeout: Duration = .seconds(5)
+    var now: () -> ContinuousClock.Instant = { .now }
+    private var lastActivity = ContinuousClock.now
     private var central: (any BluetoothCentral)?
     private var peripheralsById: [String: any BluetoothPeripheral] = [:]
     private var rssiById: [String: Int] = [:]
@@ -320,7 +325,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     // With response can permit long writes. Also cap packets at a single ATT payload.
-    private func updateLimit(_ peripheral: any BluetoothPeripheral) -> Int {
+    private func packetLimit(_ peripheral: any BluetoothPeripheral) -> Int {
         min(peripheral.maximumWriteValueLength(for: .withResponse),
             peripheral.maximumWriteValueLength(for: .withoutResponse))
     }
@@ -342,7 +347,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         stopScanning()
         updateID = id
         updateReservationToken &+= 1
-        return (updateLimit(peripheral), updateReservationToken)
+        return (packetLimit(peripheral), updateReservationToken)
     }
 
     func releaseUpdate(token: UInt64, keepControls: Bool = false) {
@@ -365,7 +370,7 @@ public final class CoreBluetoothTransport: BulbTransport {
               connectionPhase == .ready, peripheral.state == .connected else {
             throw BulbTransportError.notConnected
         }
-        return updateLimit(peripheral)
+        return packetLimit(peripheral)
     }
 
     func updateRequest(_ bytes: Data?, until deadline: ContinuousClock.Instant? = nil) async throws -> Data {
@@ -374,7 +379,7 @@ public final class CoreBluetoothTransport: BulbTransport {
               connectionPhase == .ready, peripheral.state == .connected else {
             throw BulbTransportError.notConnected
         }
-        if let bytes, bytes.count > updateLimit(peripheral) {
+        if let bytes, bytes.count > packetLimit(peripheral) {
             throw FirmwareFailure("Bluetooth packet size too small.")
         }
         try Task.checkCancellation()
@@ -464,8 +469,10 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// Whether a state-changing write was acknowledged and its post-write state notification has
     /// not yet arrived.
     private var awaitingPostWriteState = false
-    private var recoveringState = false
-    private var recoveringTelemetry = false
+    private var recoveryTimeouts: [CBUUID: Task<Void, Never>] = [:]
+    private var clippedDuringRecovery: Set<CBUUID> = []
+    private var recoveringState: Bool { recoveryTimeouts[stateCBUUID] != nil }
+    private var recoveringTelemetry: Bool { recoveryTimeouts[telemetryCBUUID] != nil }
     private var recoveryRetriesRemaining = 0
 
     /// What the sliders send: SetBrightness, SetSolidColor, SetBuiltinPattern, SetCustomPattern,
@@ -665,13 +672,25 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     func enqueueCommand(_ bytes: Data, tag: UInt64?, expectsState: Bool) throws {
-        guard updateID == nil, isConnected else {
-            throw BulbTransportError.notConnected
-        }
+        try validateCommand(bytes)
         send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState))
     }
 
+    private func validateCommand(_ bytes: Data) throws {
+        guard updateID == nil, isConnected, let peripheral else { throw BulbTransportError.notConnected }
+        let limit = packetLimit(peripheral)
+        guard bytes.count <= limit else {
+            throw BulbTransportError.commandTooLarge(size: bytes.count, limit: limit)
+        }
+    }
+
     private func send(_ write: Write) {
+        if write.isUserWrite { lastActivity = now() }
+        if !recoveryTimeouts.isEmpty {
+            // The queued write supersedes any outstanding read. Refresh once the queue drains.
+            cancelRecovery()
+            readAgain = true
+        }
         var write = write
         // A drag can be faster than the bulb. Skip steps that are still waiting, but only next to
         // each other, so that no command overtakes another. Brightness zero can't stand in for the
@@ -695,16 +714,39 @@ public final class CoreBluetoothTransport: BulbTransport {
             peripheral.writeValue(next.bytes, for: commandChar, type: .withResponse)
         } else if readAgain {
             readAgain = false
-            recoveryRetriesRemaining = 1
-            if let stateChar {
-                recoveringState = true
-                peripheral.readValue(for: stateChar)
-            }
-            if let telemetryChar {
-                recoveringTelemetry = true
-                peripheral.readValue(for: telemetryChar)
-            }
+            if let stateChar { recover(peripheral, stateChar) }
+            if let telemetryChar { recover(peripheral, telemetryChar) }
         }
+    }
+
+    private func cancelRecovery() {
+        for timeout in recoveryTimeouts.values { timeout.cancel() }
+        recoveryTimeouts.removeAll()
+        clippedDuringRecovery.removeAll()
+    }
+
+    /// A long read captures the value at offset zero. A later notification can arrive before
+    /// the rest of that value. Coalesce those clips, keeping the same deadline until caught up.
+    private func snapshotIsCurrent(_ peripheral: any BluetoothPeripheral, _ characteristic: CBCharacteristic) -> Bool {
+        if clippedDuringRecovery.remove(characteristic.uuid) != nil {
+            peripheral.readValue(for: characteristic)
+            return false
+        }
+        recoveryTimeouts.removeValue(forKey: characteristic.uuid)?.cancel()
+        return true
+    }
+
+    private func recover(_ peripheral: any BluetoothPeripheral, _ characteristic: CBCharacteristic) {
+        // Notifications and reads share a callback. Coalesce clipped values until a complete
+        // snapshot arrives, even if the read itself was clipped. Never recursively read.
+        guard recoveryTimeouts[characteristic.uuid] == nil else { return }
+        if recoveryTimeouts.isEmpty { recoveryRetriesRemaining = 1 }
+        recoveryTimeouts[characteristic.uuid] = Task { [weak self, initialReadTimeout] in
+            do { try await Task.sleep(for: initialReadTimeout) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.failConnecting(BluetoothOperationTimedOut())
+        }
+        peripheral.readValue(for: characteristic)
     }
 
     public func cachedState() -> BulbState? {
@@ -717,6 +759,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     public func readState() async throws -> BulbState {
         if updateID == nil, let peripheral, let stateChar {
+            lastActivity = now()
             peripheral.readValue(for: stateChar)
             if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
         }
@@ -725,6 +768,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     public func readTelemetry() async throws -> DeviceTelemetry {
         if updateID == nil, let peripheral, let telemetryChar {
+            lastActivity = now()
             peripheral.readValue(for: telemetryChar)
         }
         return latestTelemetry
@@ -748,7 +792,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
         let hex = BulbCoreBridge.dataToHex(gattBytes)
         do {
-            guard updateID == nil, isConnected else { throw BulbTransportError.notConnected }
+            try validateCommand(gattBytes)
             try await withCheckedThrowingContinuation {
                 send(Write(bytes: gattBytes, tag: nil, isUserWrite: true, expectsState: true, answer: $0))
             }
@@ -840,8 +884,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         writes = []
         readAgain = false
         awaitingPostWriteState = false
-        recoveringState = false
-        recoveringTelemetry = false
+        cancelRecovery()
         recoveryRetriesRemaining = 0
         for write in unanswered { write.answer?.resume(throwing: error) }
     }
@@ -884,7 +927,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         let unixSecs = UInt64(max(0, now.timeIntervalSince1970))
         if let bytes = try? BulbCoreBridge.encodeCommand(
             .syncClock(localMinuteOfDay: localMinute, unixSecs: unixSecs)
-        ) {
+        ), let peripheral, bytes.count <= packetLimit(peripheral) {
             send(Write(bytes: bytes, tag: nil, isUserWrite: false, expectsState: false))
         }
     }
@@ -895,6 +938,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         connectContinuation = nil
         initialReadTask?.cancel()
         initialReadTask = nil
+        lastActivity = now()
         connectionPhase = .ready
         if status == .connecting {
             updateStatus(.connected)
@@ -1137,23 +1181,22 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         }
         guard connectionPhase == .settingUp || connectionPhase == .ready,
               characteristic === stateChar || characteristic === telemetryChar else { return }
-        let isRecovering = writes.isEmpty && (
-            (characteristic.uuid == stateCBUUID && recoveringState)
-                || (characteristic.uuid == telemetryCBUUID && recoveringTelemetry)
-        )
-        if let error {
+        let isRecovering = recoveryTimeouts[characteristic.uuid] != nil
+        let received = characteristic === stateChar ? hasReceivedState : hasReceivedTelemetry
+        guard error == nil, let data = characteristic.value else {
             if isRecovering {
-                handleRecoveryFailure(peripheral, characteristic: characteristic, error: error)
+                handleRecoveryFailure(peripheral, characteristic: characteristic, error: error ?? BulbTransportError.notConnected)
+            } else if connectionPhase == .settingUp, !received {
+                // Retry only the initial read that actually failed. The other may still be pending.
+                recover(peripheral, characteristic)
             }
             return
         }
-        guard let data = characteristic.value else {
-            if isRecovering {
-                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
+        if !writes.isEmpty, received {
+            // During clock sync the initial reads and their deadline still own setup.
+            if connectionPhase == .ready, data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
+                readAgain = true
             }
-            return
-        }
-        if !writes.isEmpty, characteristic.uuid == stateCBUUID ? hasReceivedState : hasReceivedTelemetry {
             // This can be from before those commands, and would undo them on the screen. The bulb
             // reports again after each one.
             return
@@ -1162,9 +1205,9 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         switch characteristic.uuid {
         case stateCBUUID:
             if let state = try? BulbCoreBridge.decodeState(data) {
+                guard snapshotIsCurrent(peripheral, characteristic) else { return }
                 latestState = state
                 hasReceivedState = true
-                recoveringState = false
                 if writes.isEmpty && !readAgain {
                     awaitingPostWriteState = false
                 }
@@ -1172,23 +1215,39 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                     onStateUpdate?(state)
                 }
                 completeSetupIfReady()
-            } else if isRecovering {
-                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
+                return
             }
         case telemetryCBUUID:
             if let telemetry = try? BulbCoreBridge.decodeTelemetry(data) {
+                guard snapshotIsCurrent(peripheral, characteristic) else { return }
                 latestTelemetry = telemetry
                 hasReceivedTelemetry = true
-                recoveringTelemetry = false
                 if wasSetupComplete {
                     onTelemetryUpdate?(telemetry)
                 }
                 completeSetupIfReady()
-            } else if isRecovering {
-                handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
+                return
             }
         default:
             break
+        }
+        if data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
+            // A clipped notification can overtake a setup retry. Leave its deadline intact.
+            guard updateID == nil, connectionPhase == .ready else { return }
+            // The firmware counts reads as activity. On small MTUs, recovering every periodic
+            // report would otherwise keep its only connection alive past the ten-minute limit.
+            if !isRecovering, now() - lastActivity >= .seconds(600) {
+                disconnect()
+                return
+            }
+            if isRecovering {
+                // Even a read's own reply can be clipped. Wait for a full value or the deadline.
+                clippedDuringRecovery.insert(characteristic.uuid)
+            } else {
+                recover(peripheral, characteristic)
+            }
+        } else if isRecovering {
+            handleRecoveryFailure(peripheral, characteristic: characteristic, error: BulbTransportError.notConnected)
         }
     }
 
@@ -1204,8 +1263,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         guard characteristic === commandChar, !writes.isEmpty else { return }
         let write = writes.removeFirst()
         if let error {
-            // The app already shows the change.
-            readAgain = true
+            // Only refresh a live session. A failed setup clock sync has no predicted edit.
+            if connectionPhase == .ready { readAgain = true }
             awaitingPostWriteState = false
             let reportError = write.answer == nil
             onWriteRejected?(write.tag, error, reportError)

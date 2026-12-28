@@ -23,30 +23,51 @@ struct FirmwareAction: Decodable {
     let total, sent, milliseconds: Int?
     let downgrade, uncertain: Bool?
 
-    var isDowngrade: Bool {
-        if let downgrade { return downgrade }
-        guard let current, let version,
-              let cur = FirmwareUpdate.parseNumericVersion(current),
-              let next = FirmwareUpdate.parseNumericVersion(version) else {
-            return false
+    // Only the shared sender can decide whether the selected image is older.
+    static func decode(_ data: Data) throws -> FirmwareAction {
+        let action = try JSONDecoder().decode(Self.self, from: data)
+        if action.kind == "review",
+           action.current == nil || action.version == nil || action.downgrade == nil {
+            throw FirmwareFailure("The firmware sender did not provide a complete version comparison.")
         }
-        return next < cur
+        return action
     }
 }
 
 final class FileCoordinatorBox: @unchecked Sendable {
     let coordinator = NSFileCoordinator()
-    func cancel() { coordinator.cancel() }
+    private let lock = NSLock()
+    private var cancelled = false
+
+    // Foundation runs the accessor outside the Swift task, including during chunked reads.
+    func checkCancellation() throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+        coordinator.cancel()
+    }
 }
 
 struct FirmwareFileHooks: Sendable {
     var startAccessing: @Sendable (URL) -> Bool = { $0.startAccessingSecurityScopedResource() }
     var stopAccessing: @Sendable (URL) -> Void = { $0.stopAccessingSecurityScopedResource() }
-    var coordinateRead: @Sendable (URL, FileCoordinatorBox, @escaping (URL) -> Void) throws -> Void = { url, box, accessor in
-        var coordinationError: NSError?
-        box.coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError, byAccessor: accessor)
-        if let coordinationError {
-            throw coordinationError
+    var coordinateRead: @Sendable (URL, FileCoordinatorBox, @escaping @Sendable (URL) throws -> Data) async throws -> Data = { url, box, accessor in
+        let intent = NSFileAccessIntent.readingIntent(with: url, options: [])
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        return try await withCheckedThrowingContinuation { continuation in
+            box.coordinator.coordinate(with: [intent], queue: queue) { error in
+                // Read inside the accessor while Foundation guarantees access.
+                continuation.resume(with: Result {
+                    if let error { throw error }
+                    try box.checkCancellation()
+                    return try accessor(intent.url)
+                })
+            }
+            // Cancellation may have raced registration of the intent.
+            if Task.isCancelled { box.cancel() }
         }
     }
 }
@@ -87,26 +108,22 @@ enum FirmwareFileAccess {
             let scoped = hooks.startAccessing(url)
             defer { if scoped { hooks.stopAccessing(url) } }
             try rejectNonRegularLocalItemIfPresent(at: url)
-            var readResult: Result<Data, Error>?
+            try Task.checkCancellation()
             do {
-                try hooks.coordinateRead(url, box) { coordinatedURL in
-                    readResult = Result {
-                        try readRegularFile(at: coordinatedURL, limit: limit)
-                    }
+                let data = try await hooks.coordinateRead(url, box) { coordinatedURL in
+                    try readRegularFile(at: coordinatedURL, limit: limit, box: box)
                 }
+                try Task.checkCancellation()
+                return data
             } catch {
                 try Task.checkCancellation()
+                if error is FirmwareFailure || error is CancellationError { throw error }
                 let nsError = error as NSError
                 if nsError.domain == NSCocoaErrorDomain, nsError.code == NSUserCancelledError {
                     throw CancellationError()
                 }
                 throw FirmwareFailure("Could not open selected file: \(error.localizedDescription)")
             }
-            try Task.checkCancellation()
-            guard let readResult else {
-                throw FirmwareFailure("Could not open selected file.")
-            }
-            return try readResult.get()
         }
         return try await withTaskCancellationHandler {
             try await worker.value
@@ -144,7 +161,7 @@ enum FirmwareFileAccess {
         }
     }
 
-    static func readRegularFile(at url: URL, limit: Int) throws -> Data {
+    private static func readRegularFile(at url: URL, limit: Int, box: FileCoordinatorBox) throws -> Data {
         guard url.isFileURL else {
             throw FirmwareFailure("Selected item is not a local file.")
         }
@@ -202,7 +219,7 @@ enum FirmwareFileAccess {
         data.reserveCapacity(min(Int(st.st_size), limit))
         var chunk = [UInt8](repeating: 0, count: min(65_536, maxRead))
         while data.count < maxRead {
-            try Task.checkCancellation()
+            try box.checkCancellation()
             let remaining = maxRead - data.count
             let toRead = min(chunk.count, remaining)
             let count = chunk.withUnsafeMutableBytes { buf -> Int in
@@ -265,7 +282,7 @@ final class FirmwareSession: @unchecked Sendable {
             bulb_update_step(handle, success, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
         }) else { throw FirmwareFailure("Firmware sender stopped.") }
         defer { bulb_string_free(result) }
-        return try JSONDecoder().decode(FirmwareAction.self, from: Data(String(cString: result).utf8))
+        return try FirmwareAction.decode(Data(String(cString: result).utf8))
     }
 }
 
@@ -306,26 +323,6 @@ final class FirmwareUpdate: ObservableObject {
 
     init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
-    }
-
-    /// Strictly parse `x.y.z` (ignoring optional `-prerelease`/`+build` suffix), matching `bulb-cli`.
-    nonisolated static func parseNumericVersion(_ version: String) -> (UInt8, UInt8, UInt8)? {
-        let core = version.split(maxSplits: 1, omittingEmptySubsequences: false) {
-            $0 == "-" || $0 == "+"
-        }.first ?? ""
-        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
-        var nums: [UInt8] = []
-        nums.reserveCapacity(3)
-        for part in parts {
-            guard !part.isEmpty,
-                  part.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
-                  let value = UInt8(part) else {
-                return nil
-            }
-            nums.append(value)
-        }
-        return (nums[0], nums[1], nums[2])
     }
 
     func start(_ transport: CoreBluetoothTransport, id: String, image: URL, key: URL, password: inout String) {
@@ -675,7 +672,7 @@ struct FirmwareView: View {
                         LabeledContent("Current", value: current)
                         LabeledContent("New", value: version)
                         if update.awaitingApproval {
-                            if info.isDowngrade {
+                            if info.downgrade == true {
                                 Text("This firmware is older than the version on the bulb.")
                                     .foregroundStyle(.orange)
                                 Button("Downgrade to \(version)", role: .destructive) { update.approve() }

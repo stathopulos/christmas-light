@@ -46,8 +46,9 @@ use crate::flash_store::EspFlashStore;
 use crate::pads::Io;
 use crate::stack;
 
-/// Long enough to compare the slow clock with the crystal to 0.01%.
-const SLOW_CLOCK_MEASUREMENT: Duration = Duration::from_millis(100);
+/// Compare against the crystal early in the wake window, before the slow
+/// oscillator warms up. Two standby ticks give about 6,000 slow-clock counts.
+const SLOW_CLOCK_MEASUREMENT: Duration = Duration::from_millis(40);
 /// Fallback deep-sleep RTC timer (24 h) so `LowPower::sleep_deep` always has a valid wakeup source.
 const DEEP_SLEEP_FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -472,13 +473,12 @@ impl<'d> BoardHal for Esp32C3Board<'d> {
 
                 crash::arm_watchdog(&mut self.wdt);
                 self.rtc.rwdt.disable();
-                self.woke_at = Some(critical_section::with(|_| {
-                    (Instant::now(), self.rtc.time_since_power_up())
-                }));
-
                 if matches!(sleep_result, LightSleep::Refused) {
                     return WakeEvent::BleOrConsole;
                 }
+                self.woke_at = Some(critical_section::with(|_| {
+                    (Instant::now(), self.rtc.time_since_power_up())
+                }));
 
                 if self.button_sw1.caused_wakeup() || self.button_sw1.is_low() {
                     WakeEvent::Button

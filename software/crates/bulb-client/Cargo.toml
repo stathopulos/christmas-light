@@ -27,3 +27,4 @@ btleplug = { version = "0.11", optional = true }
 bulb-testkit = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

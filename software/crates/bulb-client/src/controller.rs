@@ -300,7 +300,7 @@ impl BulbController {
     ) -> Result<[Rgbw; LED_COUNT], BulbError> {
         match self.read_frame().await {
             Ok(frame) => Ok(frame),
-            Err(_) if self.transport.info().kind == TransportKind::Ble => {
+            Err(BulbError::MissingFrame) if self.transport.info().kind == TransportKind::Ble => {
                 let fade = if telemetry.is_sleeping { 0 } else { 255 };
                 Ok(PatternEngine::render_frame(
                     state,

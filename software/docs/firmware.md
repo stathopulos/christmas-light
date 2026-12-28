@@ -76,6 +76,10 @@ Every app sets the time when it connects. The daily schedule needs it.
 
 Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the time and the count of the RTC timer in RTC memory, which does not wear out. After a restart, the timer shows how long ago that was. If its oscillator were off by 5%, a `reboot` would move the clock by up to 0.15 seconds and a hang by up to 0.65. `diag state` has the time as `clock_ms`, in milliseconds since midnight.
 
+In light sleep the bulb times the interval with its internal RC oscillator. Its rate changes as the chip warms after waking. Starting with 0.1.4 the bulb compares the oscillator with the crystal on the first control tick at least 40 ms after wake, usually about 47 ms. It applies that measurement to the next sleep. The first sleep after boot still uses the startup calibration.
+
+On one Rev A board, with the default 30 s interval, the clock gained 276 ms in a 10-minute [USB drift check](board-test.md#optional-usb-standby-clock-check) across 18 sleeps. The same board gained 663 ms on 0.1.3. With 300 s intervals the gains were 1.66 s and 2.30 s over about 632 s. These short runs include the awake windows and USB reconnect. Drift varies with temperature, wake interval and the previous sleep. Reconnect an app to set the time before relying on the schedule.
+
 ### 5. BLE 5.0 GATT Peripheral (`esp-radio` + `trouble-host`)
 - Uses the service and 4 characteristics (`Command`, `State`, `Telemetry`, `Frame`) from `docs/protocol.md`.
 - [The server](../firmware/bulb-fw-core/src/ble_gatt.rs) works with any HCI controller, so the [Bluetooth tests](#bluetooth-tests) run the same code as the bulb.
@@ -86,16 +90,18 @@ Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the t
 
 ### 6. Sleep Policy and `SW1` (`IO9`)
 
-A dark bulb that nobody uses switches its radio and USB console off and light-sleeps. Every 30 s it wakes for 5 s, so that apps and computers find it. A connected app, a computer or a press of `SW1` keeps it awake. [standby.rs](../firmware/bulb-fw-core/src/standby.rs) has the rule.
+An idle dark bulb stops the radio and USB console so the ESP32-C3 can enter light sleep. A connected app or computer keeps it awake. [standby.rs](../firmware/bulb-fw-core/src/standby.rs) times each 5 s window **after** the sleep interval.
 
-| | Goes to sleep | Wakes for 5 s |
-| --- | --- | --- |
-| Switched off | 5 minutes after it was last used | every 30 s |
-| Asleep | 5 s after it was last used | every `sleep blewake` seconds, at least every 10 minutes |
+| Mode | First sleeps after last use | Time asleep between windows | Bluetooth and USB |
+| --- | --- | --- | --- |
+| Switched off, regardless of sleep settings | 5 minutes | 30 s | Both every 35 s |
+| Asleep, `sleep blewake 30` (default) | 5 s | 30 s | Both every 35 s |
+| Asleep, `sleep blewake 300` or `600` | 5 s | 5 or 10 minutes | Both every 305 or 605 s |
+| Asleep, `sleep blewake off` | 5 s | 10 minutes | USB only every 605 s |
 
-- **Why it stops the radio and USB:** the ESP32-C3 refuses light sleep while `BleConnector` or `UsbSerialJtag` exists. Plugging in a computer can't wake it either, so the port takes up to 35 s to appear.
+Other positive intervals are capped at 600 s. Plugging in a computer during light sleep leaves the port unavailable until the next window. With Bluetooth wake disabled, the bulb still measures its battery at each window. To wake it, briefly press `SW1` if button wake is enabled or send `wake` on the USB console once the port appears. Firmware on trial can still advertise for update confirmation.
+
 - **`SW1`** ends light sleep, but not deep sleep, because `GPIO9` isn't an RTC pin. It has no external pull-up, so the firmware enables `Pull::Up`. With `sleep button off`, a sleeping bulb ignores every press except the factory reset after 8 seconds.
-- **`sleep blewake off`** hides a sleeping bulb from apps. It still wakes every 10 minutes for a computer and to measure its battery.
 - **Low battery** (`<= low_battery_mv`) leads to **deep sleep** (~45–50 µA target, RTC timer or `SW2` reset wake). Waking from it is a restart.
 - **If the radio stays silent** for 3 s although it should advertise, the chip restarts.
 

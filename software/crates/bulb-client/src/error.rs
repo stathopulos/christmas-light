@@ -21,6 +21,12 @@ pub enum BulbError {
     #[error("BLE error: {0}")]
     Ble(String),
 
+    #[error(
+        "BLE error: device does not expose frame characteristic {}",
+        bulb_core::CHAR_FRAME_UUID
+    )]
+    MissingFrame,
+
     #[error("WebSocket error: {0}")]
     WebSocket(String),
 

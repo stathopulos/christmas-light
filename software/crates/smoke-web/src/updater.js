@@ -93,10 +93,14 @@
     }
     const expected = { older: "1.2.4", stale: "1.2.3" }[scenario] || "1.2.2";
     check($("bulb").textContent.includes(expected));
-    select("image", new Uint8Array(fixture.image));
-    if (scenario === "older") {
+    const malformed = scenario === "invalid";
+    const candidate = scenario === "candidate";
+    select("image", new Uint8Array(malformed || candidate ? fixture[scenario] : fixture.image));
+    if (scenario === "older" || candidate || malformed) {
       await wait(() => !$("again").hidden);
-      return report(!mismatch && writes === 0 && $("status").textContent.includes("older") ? "passed" : "downgrade");
+      const reason = malformed ? "firmware version" : "older";
+      check(writes === 0 && $("credentials").hidden && !gatt.connected);
+      return report(!mismatch && $("status").textContent.includes(reason) ? "passed" : "version rejection: " + $("status").textContent);
     }
     await wait(() => !$("credentials").hidden);
     check($("target").textContent.includes("1.2.3"));

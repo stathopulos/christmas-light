@@ -50,7 +50,8 @@ pub trait BulbTransport: Send + Sync {
     /// Read raw binary GATT telemetry bytes from `CHAR_TELEMETRY_UUID`.
     async fn read_gatt_telemetry(&self) -> Result<Vec<u8>, BulbError>;
 
-    /// Read raw 36-byte live LED frame from `CHAR_FRAME_UUID`.
+    /// Read the 36-byte live LED frame from `CHAR_FRAME_UUID`.
+    /// Return [`BulbError::MissingFrame`] only if the bulb omits the characteristic.
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError>;
 
     /// Optional simulator-only hook for `sim ...` controls (and preset inspection).

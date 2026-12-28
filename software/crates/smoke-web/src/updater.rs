@@ -23,13 +23,16 @@ pub async fn check(dist: &Path) -> Result {
         )?
         .to_openssh(LineEnding::LF)?;
     let signer = OwnerFile::parse(key.as_bytes())?.unlock("test")?;
-    let mut bytes = vec![0; 512];
-    bytes[0] = 0xe9;
-    bytes[12] = 5;
-    bytes[48..53].copy_from_slice(b"1.2.3");
-    bytes[80..95].copy_from_slice(b"bulb-fw-esp32c3");
-    bytes.extend_from_slice(&Sha256::digest(&bytes));
-    let image = FirmwareImage::parse(bytes)?;
+    let app = |version: &str| {
+        let mut bytes = vec![0; 512];
+        bytes[0] = 0xe9;
+        bytes[12] = 5;
+        bytes[48..48 + version.len()].copy_from_slice(version.as_bytes());
+        bytes[80..95].copy_from_slice(b"bulb-fw-esp32c3");
+        bytes.extend_from_slice(&Sha256::digest(&bytes));
+        bytes
+    };
+    let image = FirmwareImage::parse(app("1.2.3"))?;
     let info = image.info();
     let mut status = UpdateStatus {
         phase: UpdatePhase::Idle,
@@ -104,7 +107,8 @@ pub async fn check(dist: &Path) -> Result {
         "wrong": wrong.encode().as_slice(), "rollback": rollback.encode().as_slice(),
         "busy": busy.encode().as_slice(), "newer": newer.as_slice(),
         "switched": switched.encode().as_slice(), "receiving": receiving.encode().as_slice(),
-        "image": image.bytes(), "key": key.as_str()
+        "image": image.bytes(), "key": key.as_str(),
+        "candidate": app("1.2.2-rc.1"), "invalid": app("1.2.3-")
     });
     for scenario in [
         "switched",
@@ -114,6 +118,8 @@ pub async fn check(dist: &Path) -> Result {
         "small",
         "picker",
         "older",
+        "candidate",
+        "invalid",
         "interrupt",
         "cancel",
         "wrong",
