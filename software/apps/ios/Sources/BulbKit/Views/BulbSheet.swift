@@ -82,6 +82,7 @@ private struct BulbPicker: View {
     @ObservedObject var viewModel: BulbViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var hubExpanded = false
+    @State private var startedConnection: BulbDeviceKind?
 
     var body: some View {
         VStack(spacing: 8) {
@@ -93,11 +94,15 @@ private struct BulbPicker: View {
             }
             if viewModel.wsStatus == .connected {
                 ForEach(viewModel.wsDevices) { device in
-                    row(device, detail: "Simulator hub") { viewModel.selectWSDevice(device.id) }
+                    row(device, detail: "Simulator hub") {
+                        startedConnection = .wsHub
+                        viewModel.selectWSDevice(device.id)
+                    }
                 }
             }
             ForEach(viewModel.bleDevices) { device in
                 row(device, detail: device.rssi.map { "Bluetooth · \($0) dBm" } ?? "Bluetooth") {
+                    startedConnection = .ble
                     viewModel.connectBLEDevice(device.id)
                 }
             }
@@ -123,7 +128,8 @@ private struct BulbPicker: View {
         }
         .buttonStyle(ControlButtonStyle())
         .onDisappear {
-            viewModel.cancelConnection()
+            // Looking at other bulbs must not cancel a reconnect started on the main screen.
+            if let startedConnection { viewModel.cancelConnection(for: startedConnection) }
             if viewModel.isScanningBLE { viewModel.stopBLEScan() }
         }
         if viewModel.isScanningBLE || viewModel.bleTransport.waitingForPeripheral {
@@ -147,7 +153,9 @@ private struct BulbPicker: View {
                     switch viewModel.wsStatus {
                     case .connected: viewModel.disconnectWSHub()
                     case .connecting: viewModel.cancelConnection(for: .wsHub)
-                    default: viewModel.connectWSHub()
+                    default:
+                        startedConnection = .wsHub
+                        viewModel.connectWSHub()
                     }
                 } label: {
                     Text(hubAction).frame(maxWidth: .infinity)
