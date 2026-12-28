@@ -86,6 +86,46 @@ fn plug_in(board: &mut VirtualBoard, computer: bool) {
 }
 
 #[test]
+fn injected_commands_start_their_timers_after_a_long_sleep() {
+    for input in ["typed", "raw", "console"] {
+        let mut board = idle(ASLEEP, |sleep| {
+            sleep.timer_mins = 1;
+            sleep.fade_out_secs = 0;
+            sleep.ble_wake_interval_secs = 0;
+        });
+        board.advance(5 * MINUTE_MS, 100);
+        assert!(board.is_light_sleeping());
+        let before = board.app.light_sleep_stats();
+
+        match input {
+            "typed" => {
+                board.send_ble_command(&Command::Wake).unwrap();
+            }
+            "raw" => {
+                let mut bytes = [0; bulb_core::MAX_PACKET_LEN];
+                let n = bulb_core::encode_command(&Command::Wake, &mut bytes).unwrap();
+                board.write_gatt_raw(&bytes[..n]).unwrap();
+            }
+            _ => assert!(board.console_cmd("wake").0),
+        }
+        board.advance(40, 4);
+        assert!(
+            !board.app.is_sleeping(),
+            "{input} consumed the new timer while asleep"
+        );
+        assert_eq!(board.app.light_sleep_stats().0, before.0 + 1);
+        assert_eq!(
+            board.read_ble_frame().unwrap(),
+            board.app.hal().physical_leds()
+        );
+        board.advance(MINUTE_MS - 80, 20);
+        assert!(!board.app.is_sleeping());
+        board.advance(100, 20);
+        assert!(board.app.is_sleeping());
+    }
+}
+
+#[test]
 fn an_idle_bulb_spends_its_time_in_light_sleep_and_writes_nothing() {
     for how in [ASLEEP, OFF] {
         let mut board = idle(how, |_| {});
