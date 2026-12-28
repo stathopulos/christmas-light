@@ -1,7 +1,9 @@
 //! The battery level must follow the charge, not the voltage, for packs the gauge knows little about.
 
 use bulb_core::{battery_mv_to_percent, estimate_led_current_ma, BuiltinPattern, Command, Rgbw};
-use bulb_fw_core::{BatteryMonitor, FuelGauge, GaugeSample, ResetReason, SAVE_DEBOUNCE_MS};
+use bulb_fw_core::{
+    BatteryMonitor, FuelGauge, GaugeSample, ResetReason, BLE_WAKE_WINDOW_MS, SAVE_DEBOUNCE_MS,
+};
 use bulb_fw_sim::recording::{self, BATTERY_RUN, CONTACT_S, PLUGGED_S, UNPLUGGED_S};
 use bulb_fw_sim::VirtualBoard;
 
@@ -618,7 +620,7 @@ fn firmware_keeps_the_level_through_timed_deep_sleep() {
     let mut board = lit_board(3_800);
     let level = board.app.telemetry().battery_pct;
     for _ in 0..20 {
-        board.advance(5_000, 100);
+        board.advance(BLE_WAKE_WINDOW_MS, 100);
         enter_timed_deep_sleep(&mut board);
         assert!(board.app.hal().rtc_retention.unwrap().battery.is_some());
         board = board.reboot(ResetReason::DeepSleepWakeTimer);
@@ -883,6 +885,13 @@ fn reconnecting_at_100_percent_needs_a_new_charge_stop() {
 
 #[test]
 fn disconnected_standby_prediction_tracks_time_to_cutoff() {
+    // Shorter windows extend the longest run and increase the cost, in
+    // standby minutes, of the initial five minutes awake when switched off.
+    let (max_hours, off_cost_mins) = match BLE_WAKE_WINDOW_MS {
+        5_000 => (700, 25..=32),
+        2_000 => (900, 65..=75),
+        _ => panic!("check standby predictions for the new wake window"),
+    };
     let mut predictions = Vec::new();
     for interval in [None, Some(10), Some(30), Some(300), Some(600), Some(0)] {
         let mut board = VirtualBoard::new();
@@ -904,7 +913,7 @@ fn disconnected_standby_prediction_tracks_time_to_cutoff() {
         board.disconnect_ble();
         while !board.app.battery_reading().low_battery_cutoff {
             standby_step(&mut board);
-            assert!(board.now_ms() - start < 700 * 3_600_000);
+            assert!(board.now_ms() - start < max_hours * 3_600_000);
         }
         let actual = (board.now_ms() - start) / 60_000;
         let predicted = u64::from(t.estimated_runtime_mins);
@@ -915,6 +924,6 @@ fn disconnected_standby_prediction_tracks_time_to_cutoff() {
         predictions.push(predicted);
     }
     // Same 30 s cycle, but off spends five minutes awake before the first sleep.
-    assert!((25..=32).contains(&(predictions[2] - predictions[0])));
+    assert!(off_cost_mins.contains(&(predictions[2] - predictions[0])));
     assert_eq!(predictions[4], predictions[5]);
 }

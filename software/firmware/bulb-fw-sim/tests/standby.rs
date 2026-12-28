@@ -91,7 +91,8 @@ fn an_idle_bulb_spends_its_time_in_light_sleep_and_writes_nothing() {
         let mut board = idle(how, |_| {});
         let writes = board.app.hal().flash_ref().write_ops();
         let asleep = asleep_percent(&mut board, 100 * CYCLE_MS);
-        assert!((84..=86).contains(&asleep), "{asleep}%");
+        let expected = 100 * WAKE_INTERVAL_MS / CYCLE_MS;
+        assert!(asleep.abs_diff(expected) <= 1, "{asleep}%");
         assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
         assert_dark(&board, how);
     }
@@ -183,6 +184,21 @@ fn apps_find_an_idle_bulb_and_keep_it_awake() {
         board.advance(1_000, 20);
         assert!(!board.app.ble_stats().advertising);
     }
+}
+
+/// A short connection can start and end between two firmware polls. Power may
+/// disappear during the first light sleep, before the next chance to save.
+#[test]
+fn a_quick_rename_survives_power_loss_during_the_first_sleep() {
+    let mut board = idle(ASLEEP, |_| {});
+    advance_until(&mut board, CYCLE_MS, |b| b.app.ble_stats().advertising);
+    board.advance(500, 20);
+    assert!(board.connect_ble());
+    let name = BulbName::from_str_trunc("Attic");
+    board.send_ble_command(&Command::SetName { name }).unwrap();
+    board.disconnect_ble();
+    advance_until(&mut board, CYCLE_MS, VirtualBoard::is_light_sleeping);
+    assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
 }
 
 /// The radio task accepts the connection after the firmware asked it to stop, but before it did.
@@ -320,9 +336,14 @@ fn the_fuel_gauge_counts_time_asleep_as_time_asleep() {
     let mut board = idle(ASLEEP, |_| {});
     let level = board.app.telemetry().battery_pct;
     let slept = asleep_percent(&mut board, 24 * 60 * MINUTE_MS);
-    assert!((84..=87).contains(&slept), "slept {slept}% of a day");
+    let expected = 100 * WAKE_INTERVAL_MS / CYCLE_MS;
+    assert!(
+        (expected - 1..=expected + 2).contains(&slept),
+        "slept {slept}% of a day"
+    );
     let used = level - board.app.telemetry().battery_pct;
-    // At 70 mA awake and 250 µA asleep the pack supplies about 245 mAh a day.
+    // At 70 mA awake and 250 µA asleep the pack supplies about 245 mAh a day
+    // with 5 s windows or 111 mAh with 2 s windows.
     // The gauge shows the usable part between the 4.1 V charger and the cutoff,
     // with a different cell curve from the virtual board. Always awake would
     // cost 1,680 mAh, over a third of the pack.
