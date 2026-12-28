@@ -201,13 +201,15 @@ Expect dark LEDs and `total_ms` at most 40,000 by default. Check `state=off` or 
 
 ### Optional USB standby clock check
 
-For the three-hour USB run in Step 7, you can measure drift with this command from `software/`. Use a port path that returns after USB reconnects. Start with the clock set, the bulb already sleeping and BLE disconnected. Close the serial monitor, keep the computer awake and choose a time without a scheduled wake. Leave the button and apps alone.
+For either USB run in Step 7, use this command from `software/` in place of the manual `hw sleep light` command. Use a port path that returns after USB reconnects. Start with the clock set, the bulb already sleeping and BLE disconnected. Close the serial monitor, keep the computer awake and choose a time without a scheduled wake. Leave the button and apps alone.
 
 ```sh
-nix run .#fw-test -- sleep-drift --port /dev/cu.usbmodem1101 --seconds 10800
+nix run .#fw-test -- sleep-drift --port /dev/cu.usbmodem1101 --seconds 10800 --check-heap
 ```
 
-The runner checks `hw sleep` and `diag state`, sends `hw sleep light 10800` once and closes the port. It leaves settings and clock alone. After the requested interval plus two seconds it allows up to a minute for the same port to return. The default is 10,800 seconds. Use 10 to 43,200 seconds, with short runs only to check the procedure.
+For the one-hour run, confirm `ble_wake_s=1` first and substitute `--seconds 3600`. Restore the interval afterward as in Step 7. Optional `--check-heap` prints both boot counts and compares consecutive matching `heap_used` readings while BLE advertises with no connection. Growth, unavailable advertising, unstable readings or missing heap stats fail the check. Each `hw perf` read resets frame timing counters. Omit the flag for drift alone.
+
+The runner checks `hw sleep` and `diag state`, sends `hw sleep light` once with the requested duration and closes the port. It leaves settings and clock alone. After the requested interval plus two seconds it allows up to a minute for the same port to return. The default is 10,800 seconds. Use 10 to 43,200 seconds, with short runs only to check the procedure.
 
 Positive ppm means the bulb gained time against the host's monotonic clock. The estimate includes awake windows and reconnect time. At each endpoint the runner polls the cached clock with a 1 ms pause between replies and new requests, allowing up to a second to observe a change. The tick can fall anywhere from the start of the last unchanged request through receipt of the changed reply. The ppm range includes both windows, including any host or USB delays, plus millisecond rounding. If it spans zero, the direction is uncertain. Seconds per day extrapolates this run and depends on host clock accuracy and the sleep pattern.
 
