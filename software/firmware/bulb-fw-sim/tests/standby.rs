@@ -3,10 +3,10 @@
 
 use bulb_core::{BulbName, Command, DailySchedule, SleepConfig};
 use bulb_fw_core::{
-    ResetReason, SleepMode, BLE_WAKE_WINDOW_MS, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS,
-    RADIO_START_TIMEOUT_MS, WAKE_INTERVAL_MS,
+    BoardHal, ResetReason, SleepMode, BLE_WAKE_WINDOW_MS, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS,
+    RADIO_START_TIMEOUT_MS, SAVE_DEBOUNCE_MS, WAKE_INTERVAL_MS,
 };
-use bulb_fw_sim::VirtualBoard;
+use bulb_fw_sim::{FlashFault, VirtualBoard};
 
 const MINUTE_MS: u64 = 60_000;
 const CYCLE_MS: u64 = WAKE_INTERVAL_MS + BLE_WAKE_WINDOW_MS;
@@ -91,7 +91,8 @@ fn an_idle_bulb_spends_its_time_in_light_sleep_and_writes_nothing() {
         let mut board = idle(how, |_| {});
         let writes = board.app.hal().flash_ref().write_ops();
         let asleep = asleep_percent(&mut board, 100 * CYCLE_MS);
-        assert!((84..=86).contains(&asleep), "{asleep}%");
+        let expected = 100 * WAKE_INTERVAL_MS / CYCLE_MS;
+        assert!(asleep.abs_diff(expected) <= 1, "{asleep}%");
         assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
         assert_dark(&board, how);
     }
@@ -183,6 +184,77 @@ fn apps_find_an_idle_bulb_and_keep_it_awake() {
         board.advance(1_000, 20);
         assert!(!board.app.ble_stats().advertising);
     }
+}
+
+/// A short connection can start and end between two firmware polls. Power may
+/// disappear during the first light sleep, before the next chance to save.
+#[test]
+fn a_quick_rename_survives_power_loss_during_the_first_sleep() {
+    for how in [ASLEEP, OFF] {
+        let mut board = idle(how, |_| {});
+        advance_until(&mut board, CYCLE_MS, |b| b.app.drivers_wanted());
+        let next_window = board.now_ms() + CYCLE_MS;
+        let writes = board.app.hal().flash_ref().write_ops();
+        board.advance(BLE_WAKE_WINDOW_MS - 500, 20);
+        assert!(board.connect_ble());
+        let name = BulbName::from_str_trunc("Attic");
+        board.send_ble_command(&Command::SetName { name }).unwrap();
+        board.disconnect_ble();
+
+        advance_until(
+            &mut board,
+            SAVE_DEBOUNCE_MS,
+            VirtualBoard::is_light_sleeping,
+        );
+        assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+        // The debounce consumes part of the sleep interval without moving the next window.
+        assert_eq!(
+            board.app.hal().light_sleep_remaining_ms(),
+            Some(next_window - board.now_ms())
+        );
+        assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
+    }
+}
+
+#[test]
+fn a_late_edit_waits_for_debounce_with_drivers_off_and_sleeps_even_if_flash_fails() {
+    let mut board = idle(ASLEEP, |sleep| sleep.ble_wake_interval_secs = 2);
+    advance_until(&mut board, CYCLE_MS, |b| b.app.drivers_wanted());
+    board.advance(BLE_WAKE_WINDOW_MS - 500, 20);
+    assert!(board.connect_ble());
+    let name = BulbName::from_str_trunc("Hall");
+    board.send_ble_command(&Command::SetName { name }).unwrap();
+    board.disconnect_ble();
+
+    let writes = board.app.hal().flash_ref().write_ops();
+    board.advance(500, 20);
+    assert!(!board.app.drivers_wanted());
+    board.advance(SAVE_DEBOUNCE_MS - 500 - 20, 20);
+    assert!(!board.is_light_sleeping());
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
+
+    board
+        .app
+        .hal_mut()
+        .flash()
+        .inject_fault(FlashFault::BitFlipAfterWrite {
+            byte_offset: 40,
+            bit_mask: 1,
+        });
+    board.advance(20, 20);
+    assert!(board.is_light_sleeping());
+    assert!(board.app.storage_stats().dirty);
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+
+    // The normal two-second interval started when the drivers stopped. The next
+    // window opens during backoff, so even a recovered flash must wait to retry.
+    board.advance(500, 20);
+    assert!(board.app.drivers_wanted());
+    board.advance(SAVE_DEBOUNCE_MS - 500 - 20, 20);
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+    board.advance(20, 20);
+    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 2);
+    assert_eq!(board.reboot(ResetReason::PowerOn).app.state().name, name);
 }
 
 /// The radio task accepts the connection after the firmware asked it to stop, but before it did.
@@ -320,9 +392,14 @@ fn the_fuel_gauge_counts_time_asleep_as_time_asleep() {
     let mut board = idle(ASLEEP, |_| {});
     let level = board.app.telemetry().battery_pct;
     let slept = asleep_percent(&mut board, 24 * 60 * MINUTE_MS);
-    assert!((84..=87).contains(&slept), "slept {slept}% of a day");
+    let expected = 100 * WAKE_INTERVAL_MS / CYCLE_MS;
+    assert!(
+        (expected - 1..=expected + 2).contains(&slept),
+        "slept {slept}% of a day"
+    );
     let used = level - board.app.telemetry().battery_pct;
-    // At 70 mA awake and 250 µA asleep the pack supplies about 245 mAh a day.
+    // At 70 mA awake and 250 µA asleep the pack supplies about 245 mAh a day
+    // with 5 s windows or 111 mAh with 2 s windows.
     // The gauge shows the usable part between the 4.1 V charger and the cutoff,
     // with a different cell curve from the virtual board. Always awake would
     // cost 1,680 mAh, over a third of the pack.
@@ -356,6 +433,29 @@ fn a_wake_lock_that_is_never_released_leaves_the_bulb_reachable() {
 }
 
 #[test]
+fn hw_sleep_light_gives_the_first_radio_restart_a_full_window_during_a_save() {
+    let mut board = VirtualBoard::new();
+    plug_in(&mut board, true);
+    board.advance(1_000, 16);
+    assert!(board.console_cmd("sleep blewake 1").0);
+    assert!(board.console_cmd("hw sleep light 30").0);
+    advance_until(&mut board, 500, |b| !b.app.drivers_wanted());
+    assert!(board.app.storage_stats().dirty);
+    assert!(!board.is_light_sleeping());
+
+    // The first radio restart arrives before the two-second save debounce.
+    // The short grace period for flushing the USB reply must not apply again.
+    advance_until(&mut board, 1_100, |b| b.app.drivers_wanted());
+    assert!(board.app.storage_stats().dirty);
+    for _ in 0..(BLE_WAKE_WINDOW_MS - 40) / 20 {
+        board.advance(20, 20);
+        assert!(board.app.drivers_wanted(), "first wake window ended early");
+    }
+    assert!(!board.app.storage_stats().dirty);
+    advance_until(&mut board, 200, VirtualBoard::is_light_sleeping);
+}
+
+#[test]
 fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     let mut board = VirtualBoard::new();
     plug_in(&mut board, true);
@@ -382,17 +482,20 @@ fn hw_sleep_light_runs_the_same_cycle_with_a_computer_attached() {
     // Afterwards the computer keeps the bulb awake again.
     assert_eq!(asleep_percent(&mut board, 10 * MINUTE_MS), 0);
 
-    // Even a short `hw sleep light 5` enters light sleep right after the USB flush grace.
+    // Even a short USB test can finish saving before the computer wakes it again.
     let mut short_board = VirtualBoard::new();
     plug_in(&mut short_board, true);
     short_board.advance(1_000, 16);
     let (ok, _) = short_board.console_cmd("hw sleep light 5");
     assert!(ok);
-    short_board.advance(2_000, 20);
+    short_board.advance(SAVE_DEBOUNCE_MS, 20);
     assert!(
         short_board.is_light_sleeping() || short_board.app.light_sleep_stats().0 > 0,
         "hw sleep light 5 never entered light sleep"
     );
+    assert!(!short_board.app.storage_stats().dirty);
+    short_board.advance(5_000 - SAVE_DEBOUNCE_MS, 20);
+    assert!(short_board.app.drivers_wanted());
 }
 
 #[test]

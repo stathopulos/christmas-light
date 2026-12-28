@@ -11,7 +11,10 @@ use std::cell::Cell;
 use bulb_client::BulbController;
 use bulb_core::update::CHAR_UPDATE_UUID;
 use bulb_core::*;
-use bulb_fw_core::{parse_advertising_packets, uuid_be_to_le};
+use bulb_fw_core::{
+    parse_advertising_packets, uuid_be_to_le, BLE_WAKE_WINDOW_MS, RADIO_START_TIMEOUT_MS,
+    WAKE_INTERVAL_MS,
+};
 use client::*;
 use embassy_futures::join::join;
 use embassy_futures::select::Either;
@@ -27,7 +30,7 @@ const SECOND: Duration = Duration::from_secs(1);
 /// Long enough for a change to reach a client. The server looks for changes every 120 ms.
 const SOON: Duration = Duration::from_millis(250);
 /// A sleeping bulb has stopped its radio this long after its last client left.
-const STOPS: Duration = Duration::from_secs(6);
+const STOPS: Duration = Duration::from_millis(BLE_WAKE_WINDOW_MS + 1_000);
 
 fn name(text: &str) -> Command {
     Command::SetName {
@@ -676,12 +679,12 @@ fn advertising_follows_sleep() {
         phone.disconnect();
         Timer::after(STOPS).await;
 
-        // Asleep, the bulb shows up for five seconds every minute.
+        // Check the last second of each window and the silence immediately after it.
         for _ in 0..3 {
             let start = Instant::now();
             assert!(phone.scan(SECOND * 70).await.is_some());
             assert!(start.elapsed() > SECOND * 50);
-            Timer::after(SECOND * 4).await;
+            Timer::after(Duration::from_millis(BLE_WAKE_WINDOW_MS - 1_000)).await;
             assert!(phone.scan(SECOND).await.is_some());
             Timer::after(SECOND).await;
             assert_eq!(phone.scan(SECOND).await, None);
@@ -1127,7 +1130,7 @@ fn the_radio_starts_again_for_every_wake_window() {
         Timer::after(STOPS).await;
         for night in 0..30 {
             let starts = sim.radio.starts();
-            Timer::after(SECOND * 35 * 3).await;
+            Timer::after(Duration::from_millis(WAKE_INTERVAL_MS + BLE_WAKE_WINDOW_MS) * 3).await;
             assert_eq!(sim.radio.starts(), starts + 3, "night {night}");
             // Connects in the window, and the bulb sleeps on afterwards.
             assert!(phone.scan(SECOND * 40).await.is_some());
@@ -1170,7 +1173,7 @@ fn unrelated_events_and_delayed_adv_stop_do_not_drop_controller_early() {
 
         // Wait until linger expires and advertising stop is in progress (unrelated events already
         // arrived, real CommandComplete(0x200A) still ~200 ms away).
-        Timer::after(Duration::from_millis(5_150)).await;
+        Timer::after(Duration::from_millis(BLE_WAKE_WINDOW_MS + 150)).await;
         assert!(
             sim.radio.is_on(),
             "controller dropped early on unrelated events before CommandComplete(0x200A)"
@@ -1198,8 +1201,11 @@ fn stalled_adv_stop_write_triggers_controlled_restart_without_dropping_controlle
         sim.radio.stall_adv_stop_write();
         sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
 
-        // Wait past linger (5 s) + shutdown wait (250 ms) + recovery timeout (3 s).
-        Timer::after(Duration::from_millis(8_600)).await;
+        // Allow for linger, the 250 ms shutdown wait and the recovery timeout.
+        Timer::after(Duration::from_millis(
+            BLE_WAKE_WINDOW_MS + RADIO_START_TIMEOUT_MS + 600,
+        ))
+        .await;
         assert!(
             sim.radio.is_on(),
             "controller must never be dropped while an HCI write is stalled"
@@ -1285,7 +1291,7 @@ fn runner_error_during_stalled_write_keeps_controller_until_reboot() {
         assert!(sim.client(1).scan(SECOND).await.is_some());
         sim.radio.stall_adv_stop_write();
         sim.apply(Command::SleepNow { fade_out_secs: 0 }).await;
-        Timer::after(SECOND * 6).await;
+        Timer::after(STOPS).await;
         assert_eq!(sim.firmware(|app| app.hal().reboot_count).await, 0);
         sim.radio.fail_one_controller_read();
         Timer::after(SECOND).await;
