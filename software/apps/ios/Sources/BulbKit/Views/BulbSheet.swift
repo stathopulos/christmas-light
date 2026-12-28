@@ -328,7 +328,7 @@ private struct DiagnosticsView: View {
                         Label(copiedToken == token ? "Copied" : "Copy report", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(ControlButtonStyle())
-                } else {
+                } else if !info.recovery {
                     Text("No crash report stored.")
                 }
             } else {

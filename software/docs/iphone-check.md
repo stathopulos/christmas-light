@@ -24,7 +24,7 @@ a running timer. Leave the schedule alone.
   Close the sheet. Tap the bulb name → **Disconnect Bluetooth**. Expect **Simulator**. Find and
   select the bulb again and verify both values in **Sleep timer**.
 - [ ] **Catch a standby window.** With **Bluetooth wake** at **30 sec (default)**,
-  enable **Button wake**. Unplug USB. Tap **Sleep now**, close the sheet and wait
+  enable **Button wake**. Unplug USB. Tap **Sleep now** and wait
   through the fade for **Sleeping**. Disconnect explicitly. Wait 10 s
   (standby starts after 5 s idle). Start timing, scan and select the same bulb,
   even if already listed. Stay in front through a full **30 s sleep + 5 s window**.
