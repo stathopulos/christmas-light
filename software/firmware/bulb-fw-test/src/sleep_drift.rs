@@ -199,7 +199,7 @@ fn heap_used(line: &str) -> Result<u32, String> {
         }
         value.parse::<u32>().map_err(|_| invalid())
     };
-    number("frames=")?;
+    number("frames=").map_err(|_| invalid())?;
     let used = number("heap_used=")?;
     let peak = number("heap_peak=")?;
     let size = number("heap_size=")?;
@@ -411,6 +411,9 @@ mod tests {
             assert!(heap_used(&format!("{perf} {bad}")).is_err(), "{bad}");
         }
         assert!(heap_used("ERR frames=0 heap_used=1 heap_peak=2 heap_size=3").is_err());
+        assert!(heap_used("OK heap_used=1 heap_peak=2 heap_size=3")
+            .unwrap_err()
+            .starts_with("invalid hw perf response"));
     }
 
     #[test]
@@ -681,7 +684,7 @@ mod tests {
         let mut scheduled = false;
         // Simulate radio startup taking longer than the old 20 poll limit.
         const STARTUP_POLLS: usize = 28;
-        let mut offline = STARTUP_POLLS;
+        let mut offline = 0;
         let mut serve = |expected: &str, cached: bool| {
             let mut line = String::new();
             console.read_line(&mut line).unwrap();
@@ -723,6 +726,7 @@ mod tests {
             }
             console.get_mut().write_all(response.as_bytes()).unwrap();
             if scheduled {
+                offline = STARTUP_POLLS;
                 sleep(Duration::from_secs(1));
                 // An exclusive open succeeds only after the client has closed.
                 drop(open(path, baud).unwrap());
@@ -731,9 +735,6 @@ mod tests {
         };
         let heap_commands = ["hw ble", "hw perf", "hw ble", "hw perf", "hw ble"];
         if check_heap {
-            for _ in 0..STARTUP_POLLS {
-                serve("hw ble", false);
-            }
             for cmd in heap_commands {
                 serve(cmd, false);
             }
@@ -750,6 +751,9 @@ mod tests {
             while clock(false) == initial {}
         }
         if check_heap {
+            for _ in 0..STARTUP_POLLS {
+                serve("hw ble", false);
+            }
             for cmd in heap_commands {
                 serve(cmd, false);
             }
