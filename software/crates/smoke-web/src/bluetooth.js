@@ -9,6 +9,7 @@
   let writes = 0;
   let reports = 0;
   let hasDiagnostics = false;
+  let invalidReport = null;
   let opLog = [];
   // One-time events right before an operation. They can fail it, delay it or cut the connection.
   const before = new Map();
@@ -49,6 +50,7 @@
       const buffer = await response.arrayBuffer();
       if (link !== on) return;
       it.value = new DataView(buffer);
+      if (invalidReport === name) it.value.setUint8(0, 255); // Full length, unsupported version.
       it.dispatchEvent(new Event("characteristicvaluechanged"));
       return it.value;
     };
@@ -517,6 +519,15 @@
         connect();
         await said("Bluetooth disconnected");
         check(app().via === "Simulator", "The app shows a bulb that dropped out");
+      }
+      for (const kind of ["state", "telemetry"]) {
+        const initialWrites = writes;
+        invalidReport = kind;
+        connect();
+        await said("Cannot read bulb " + kind + ". Reconnect to retry.");
+        invalidReport = null;
+        check(!link && app().via === "Simulator" && writes === initialWrites,
+          "Invalid " + kind + " must release the link before any write");
       }
       // Someone presses the button after the app has read the state.
       before.set("read telemetry", () => changeBulb("sim button"));

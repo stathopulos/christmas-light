@@ -49,18 +49,66 @@ async fn default_adapter() -> Result<Adapter, BulbError> {
 /// Scan for nearby Rechargeable RGB Christmas Bulbs advertising `bulb_core::SERVICE_UUID`.
 pub async fn scan_ble(timeout: Duration) -> Result<Vec<BulbDeviceInfo>, BulbError> {
     let service_uuid = parse_uuid(SERVICE_UUID)?;
-    let adapter = default_adapter().await?;
+    // The advertised scan time is listening time. Bound the backend calls
+    // independently, even for an immediate snapshot (--timeout 0).
+    let adapter = start_discovery(service_uuid, deadline_after(BLE_REPLY_TIMEOUT)?).await?;
+    let end = match deadline_after(timeout) {
+        Ok(end) => end,
+        Err(err) => {
+            let _ = stop_discovery(&adapter).await;
+            return Err(err);
+        }
+    };
+    tokio::time::sleep_until(end).await;
+    stop_discovery(&adapter).await?;
+    tokio::time::timeout(
+        BLE_REPLY_TIMEOUT,
+        discovered_devices(&adapter, service_uuid),
+    )
+    .await
+    .map_err(|_| BulbError::Ble("timed out listing BLE peripherals".into()))?
+}
 
-    adapter
-        .start_scan(ScanFilter {
-            services: vec![service_uuid],
-        })
+async fn start_discovery(service_uuid: Uuid, deadline: Instant) -> Result<Adapter, BulbError> {
+    let adapter = before_deadline(
+        deadline,
+        || BulbError::Ble("BLE adapter initialization timed out".into()),
+        default_adapter(),
+    )
+    .await?;
+    let scan = before_deadline(
+        deadline,
+        || BulbError::Ble("BLE scan start timed out".into()),
+        async {
+            adapter
+                .start_scan(ScanFilter {
+                    services: vec![service_uuid],
+                })
+                .await
+                .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))
+        },
+    )
+    .await;
+    if let Err(error) = scan {
+        if Instant::now() >= deadline {
+            let _ = stop_discovery(&adapter).await;
+        }
+        return Err(error);
+    }
+    Ok(adapter)
+}
+
+async fn stop_discovery(adapter: &Adapter) -> Result<(), BulbError> {
+    tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan())
         .await
-        .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))?;
+        .map_err(|_| BulbError::Ble("stopping BLE scan timed out".into()))?
+        .map_err(|e| BulbError::Ble(format!("failed to stop BLE scan: {e}")))
+}
 
-    tokio::time::sleep(timeout).await;
-    let _ = adapter.stop_scan().await;
-
+async fn discovered_devices(
+    adapter: &Adapter,
+    service_uuid: Uuid,
+) -> Result<Vec<BulbDeviceInfo>, BulbError> {
     let peripherals = adapter
         .peripherals()
         .await
@@ -121,6 +169,14 @@ fn rank_ble_candidate(
         Selector::IdOrName(sel) => {
             if id.eq_ignore_ascii_case(sel) {
                 Some((has_service, 3, rssi_key))
+            } else if (sel.len() == 36 && Uuid::try_parse(sel).is_ok())
+                || (sel.len() == 17
+                    && sel.contains(':')
+                    && sel.parse::<btleplug::api::BDAddr>().is_ok())
+            {
+                // A full ID copied from discovery must never match a different
+                // bulb's name while the selected device is still asleep.
+                None
             } else if local_name.is_some_and(|n| n.eq_ignore_ascii_case(sel)) {
                 Some((has_service, 2, rssi_key))
             } else if has_service
@@ -182,15 +238,22 @@ async fn find_best_ble_candidate(
 }
 
 /// Connect to a physical Christmas Bulb over BLE GATT and discover its characteristics.
-/// The scan and connection setup each have their own `timeout` budget.
+/// The scan (including adapter startup) and connection setup each have their
+/// own `timeout` budget. Full UUIDs and colon-separated addresses only match
+/// IDs. Omit the selector to choose by signal strength. Blank selectors fail.
 pub async fn connect_ble(
     id_or_name: Option<&str>,
     timeout: Duration,
 ) -> Result<BtleplugTransport, BulbError> {
-    let selector = id_or_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or(Selector::Strongest, Selector::IdOrName);
+    let selector = match id_or_name.map(str::trim) {
+        None => Selector::Strongest,
+        Some("") => {
+            return Err(BulbError::DeviceNotFound(
+                "empty BLE device selector".into(),
+            ))
+        }
+        Some(value) => Selector::IdOrName(value),
+    };
     connect_selected(selector, timeout).await
 }
 
@@ -215,18 +278,15 @@ fn deadline_after(timeout: Duration) -> Result<Instant, BulbError> {
 }
 
 async fn before_deadline<T>(
-    deadline: Option<Instant>,
+    deadline: Instant,
     expired: impl FnOnce() -> BulbError,
     work: impl std::future::Future<Output = Result<T, BulbError>>,
 ) -> Result<T, BulbError> {
-    let Some(end) = deadline else {
-        return work.await;
-    };
     // timeout_at can poll a ready future once even after its deadline.
-    if Instant::now() >= end {
+    if Instant::now() >= deadline {
         return Err(expired());
     }
-    tokio::time::timeout_at(end, work)
+    tokio::time::timeout_at(deadline, work)
         .await
         .map_err(|_| expired())?
 }
@@ -235,7 +295,7 @@ async fn connection_setup<T>(
     deadline: Instant,
     work: impl std::future::Future<Output = Result<T, BulbError>>,
 ) -> Result<T, BulbError> {
-    before_deadline(Some(deadline), || BulbError::BleSetupTimeout, work).await
+    before_deadline(deadline, || BulbError::BleSetupTimeout, work).await
 }
 
 fn open_new_link(connected: bool, strict_deadline: Option<Instant>) -> Result<bool, BulbError> {
@@ -263,39 +323,9 @@ async fn connect_selected(
     let frame_uuid = parse_uuid(CHAR_FRAME_UUID)?;
     let update_uuid = parse_uuid(CHAR_UPDATE_UUID)?;
 
-    let strict_deadline = match selector {
-        Selector::ExactId(_) => Some(deadline_after(timeout)?),
-        _ => None,
-    };
-    let adapter = before_deadline(
-        strict_deadline,
-        || BulbError::Ble("BLE adapter initialization timed out".into()),
-        default_adapter(),
-    )
-    .await?;
-    let mut deadline = match strict_deadline {
-        Some(end) => end,
-        None => deadline_after(timeout)?,
-    };
-    let scan = before_deadline(
-        strict_deadline,
-        || BulbError::Ble("BLE scan start timed out".into()),
-        async {
-            adapter
-                .start_scan(ScanFilter {
-                    services: vec![service_uuid],
-                })
-                .await
-                .map_err(|e| BulbError::Ble(format!("failed to start BLE scan: {e}")))
-        },
-    )
-    .await;
-    if let Err(error) = scan {
-        if strict_deadline.is_some_and(|end| Instant::now() >= end) {
-            let _ = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
-        }
-        return Err(error);
-    }
+    let mut deadline = deadline_after(timeout)?;
+    let strict_deadline = matches!(selector, Selector::ExactId(_)).then_some(deadline);
+    let adapter = start_discovery(service_uuid, deadline).await?;
 
     let scan_res: Result<Option<RankedBleCandidate>, BulbError> = async {
         let mut best: Option<RankedBleCandidate> = None;
@@ -330,13 +360,9 @@ async fn connect_selected(
     }
     .await;
 
-    let stopped = tokio::time::timeout(Duration::from_secs(2), adapter.stop_scan()).await;
+    let stopped = stop_discovery(&adapter).await;
     let best = scan_res?;
-    if strict_deadline.is_some() {
-        stopped
-            .map_err(|_| BulbError::Ble("stopping BLE scan timed out".into()))?
-            .map_err(|e| BulbError::Ble(format!("failed to stop BLE scan: {e}")))?;
-    }
+    stopped?;
 
     let (peripheral, info, _) = best.ok_or_else(|| {
         BulbError::DeviceNotFound(match selector {
@@ -371,7 +397,12 @@ async fn connect_selected(
             .map_err(|e| BulbError::Ble(format!("GATT service discovery failed: {e}")))?;
 
         let chars = peripheral.characteristics();
-        let find_char = |uuid: Uuid| chars.iter().find(|c| c.uuid == uuid).cloned();
+        let find_char = |uuid: Uuid| {
+            chars
+                .iter()
+                .find(|c| c.service_uuid == service_uuid && c.uuid == uuid)
+                .cloned()
+        };
 
         let cmd_char = find_char(cmd_uuid).ok_or_else(|| {
             BulbError::Ble(format!(
@@ -515,11 +546,12 @@ impl BtleplugTransport {
     ) -> Result<Option<bulb_core::diagnostics::Diagnostics>, BulbError> {
         use bulb_core::diagnostics::{Diagnostics, CHAR_DIAGNOSTICS_UUID};
         let uuid = parse_uuid(CHAR_DIAGNOSTICS_UUID)?;
+        let service = parse_uuid(SERVICE_UUID)?;
         let Some(ch) = self
             .peripheral
             .characteristics()
             .into_iter()
-            .find(|c| c.uuid == uuid)
+            .find(|c| c.service_uuid == service && c.uuid == uuid)
         else {
             return Ok(None);
         };
@@ -790,6 +822,8 @@ mod tests {
 
     #[tokio::test]
     async fn exact_id_requires_more_than_whitespace() {
+        let blank = super::connect_ble(Some("  "), std::time::Duration::ZERO).await;
+        assert!(matches!(blank, Err(crate::BulbError::DeviceNotFound(_))));
         let empty = super::connect_ble_by_id("  ", std::time::Duration::ZERO).await;
         assert!(matches!(empty, Err(crate::BulbError::DeviceNotFound(_))));
     }
@@ -815,6 +849,11 @@ mod tests {
         assert!(
             rank_ble_candidate(Strongest, "id-2", Some("Porch Left"), true, Some(-70)).is_some()
         );
+
+        for id in ["01:23:45:67:89:AB", "12345678-1234-1234-1234-123456789abc"] {
+            assert!(rank_ble_candidate(IdOrName(id), "other", Some(id), true, None).is_none());
+            assert!(rank_ble_candidate(IdOrName(id), id, None, true, None).is_some());
+        }
 
         // Exact name beats stronger-RSSI substring match.
         let exact = rank_ble_candidate(IdOrName("Porch"), "id-1", Some("Porch"), true, Some(-75));

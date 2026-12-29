@@ -5,7 +5,7 @@
 [![GitHub Pages](https://github.com/stathopulos/christmas-light/actions/workflows/pages.yml/badge.svg?branch=main)](https://github.com/stathopulos/christmas-light/actions/workflows/pages.yml?query=branch%3Amain)
 
 > [!NOTE]
-> This is a work-in-progress. I haven't received boards yet.
+> Rev A software has been tested on hardware. See the [software stability checklist](software/docs/stability.md) for remaining battery, phone and update checks.
 
 A set of replacement boards for modifying the *Home Depot 3ft LED Bulb* to replace the monochrome LEDs and D Cell batteries with programmable RGB LEDs and rechargable Li-ion batteries, controllable via BLE
 

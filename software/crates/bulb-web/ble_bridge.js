@@ -7,6 +7,7 @@
   let ws = null;
   let wsUrl = "ws://127.0.0.1:9753/ws";
   let callbacks = {
+    validSnapshot: null,
     onBleConnected: null,
     onBleDisconnected: null,
     onBleNotify: null,
@@ -31,7 +32,7 @@
     callbacks = Object.assign(callbacks, cbs || {});
   }
 
-  // Always dispatch JS->WASM callbacks on a microtask so synchronous bridge calls from Rust
+  // Dispatch UI callbacks on a microtask so synchronous bridge calls from Rust
   // event handlers never re-enter `RefCell::borrow_mut()`.
   function invokeAsync(fn) {
     if (typeof fn !== "function") return;
@@ -254,15 +255,21 @@
       await attachNotify(telemChar, "telemetry");
       if (frameChar) await attachNotify(frameChar, "frame");
 
-      // Read initial snapshots BEFORE firing `onBleConnected` (which starts a `SyncClock` GATT write)
-      // so initial reads never overlap with the clock-sync write on Web Bluetooth.
-      // If one fails, the bulb's answer to that write has the same values.
-      try {
-        initState = dataViewToBytes(await readSnapshot(entry, "state", entry.stateChar));
-      } catch (_) {}
-      try {
-        initTelem = dataViewToBytes(await readSnapshot(entry, "telemetry", telemChar));
-      } catch (_) {}
+      // A sleep edit writes the entire configuration. Never let controls or
+      // automatic clock sync start from defaults after a failed or short read.
+      const initialRead = async (kind, ch) => {
+        for (let attempt = 0; attempt < 2 && isOpen(entry); attempt++) {
+          try {
+            const bytes = dataViewToBytes(await readSnapshot(entry, kind, ch));
+            if (callbacks.validSnapshot(kind, bytes)) return bytes;
+          } catch (_) {
+            // A transient read failure gets a single retry on the same link.
+          }
+        }
+        throw new Error("Cannot read bulb " + kind + ". Reconnect to retry.");
+      };
+      initState = await initialRead("state", entry.stateChar);
+      initTelem = await initialRead("telemetry", telemChar);
       let initDiag = null;
       if (diagChar && isOpen(entry)) {
         try {
@@ -272,11 +279,15 @@
       }
       if (!isOpen(entry)) return;
 
+      // A notification during later reads may have superseded the snapshot.
+      if (!callbacks.validSnapshot("state", initState) || !callbacks.validSnapshot("telemetry", initTelem)) {
+        throw new Error("Invalid bulb report during setup. Reconnect to retry.");
+      }
       entry.activeAt = Date.now();
       entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
-      if (initState) invokeAsync(callbacks.onBleNotify, id, "state", initState);
-      if (initTelem) invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
+      invokeAsync(callbacks.onBleNotify, id, "state", initState);
+      invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
       if (initDiag) invokeAsync(callbacks.onBleNotify, id, "diagnostics", initDiag);
       if (entry.snapshots.size) queueMicrotask(() => flushBle(entry));
     } catch (err) {
@@ -385,7 +396,7 @@
               break;
             }
             // A clipped response cannot undo the optimistic edit in the UI.
-            if (state.byteLength <= 20) continue;
+            if (!callbacks.validSnapshot("state", state)) continue;
             invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
             failed = false;
             rereadOk = true;
