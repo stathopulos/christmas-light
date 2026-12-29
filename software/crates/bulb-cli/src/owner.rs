@@ -159,7 +159,7 @@ fn drain_quiet(port: &mut dyn Read, max_wait: Duration) -> Result<(), BulbError>
     Ok(())
 }
 
-fn find_port() -> Result<String, BulbError> {
+pub(crate) fn find_port() -> Result<String, BulbError> {
     let ports = serialport::available_ports()
         .map_err(|err| BulbError::Transport(format!("can't list the serial ports: {err}")))?;
     let mut bulbs: Vec<_> = ports

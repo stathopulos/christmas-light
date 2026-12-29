@@ -231,31 +231,36 @@ impl BulbController {
                     frame,
                 })
             }
-            TextAction::TogglePower => {
-                let cmd = Command::SetPower {
-                    on: !current_state.power,
+            TextAction::TogglePower | TextAction::Command(_) => {
+                let cmd = match action {
+                    TextAction::Command(cmd) => cmd,
+                    _ => Command::SetPower {
+                        on: !current_state.power,
+                    },
                 };
                 let hex = self.send_command(&cmd).await?;
-                let state = self.read_state().await?;
-                let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&state, &telemetry).await?;
+                // The write was acknowledged. Retrying a toggle after a failed read
+                // could undo it, so distinguish this from a failed command.
+                let (state, telemetry, frame) = async {
+                    let state = self.read_state().await?;
+                    let telemetry = self.read_telemetry().await?;
+                    let frame = self.read_frame_or_render(&state, &telemetry).await?;
+                    Ok::<_, BulbError>((state, telemetry, frame))
+                }
+                .await
+                .map_err(|err| {
+                    BulbError::Transport(format!(
+                        "command sent, but refresh failed ({err}). Check status before retrying"
+                    ))
+                })?;
+                let message = if action == TextAction::TogglePower {
+                    format!("power -> {}", if state.power { "ON" } else { "OFF" })
+                } else {
+                    format_status(&state, &telemetry)
+                };
                 Ok(TextResult {
                     ok: true,
-                    message: format!("power -> {}", if state.power { "ON" } else { "OFF" }),
-                    gatt_hex: Some(hex),
-                    state,
-                    telemetry,
-                    frame,
-                })
-            }
-            TextAction::Command(cmd) => {
-                let hex = self.send_command(&cmd).await?;
-                let state = self.read_state().await?;
-                let telemetry = self.read_telemetry().await?;
-                let frame = self.read_frame_or_render(&state, &telemetry).await?;
-                Ok(TextResult {
-                    ok: true,
-                    message: format_status(&state, &telemetry),
+                    message,
                     gatt_hex: Some(hex),
                     state,
                     telemetry,

@@ -1588,6 +1588,20 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
 fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
     let cbs = Object::new();
 
+    // Pure codec check. The bridge can call this synchronously without
+    // borrowing the controller or exposing a partially initialized device.
+    {
+        let cb = Closure::<dyn Fn(String, Uint8Array) -> bool>::new(
+            |kind: String, bytes: Uint8Array| match kind.as_str() {
+                "state" => bulb_core::decode_state(&bytes.to_vec()).is_ok(),
+                "telemetry" => bulb_core::decode_telemetry(&bytes.to_vec()).is_ok(),
+                _ => false,
+            },
+        );
+        Reflect::set(&cbs, &JsValue::from_str("validSnapshot"), cb.as_ref())?;
+        app.borrow_mut()._closures.push(cb.into_js_value());
+    }
+
     // onBleConnected(id, name)
     {
         let app_c = Rc::clone(app);

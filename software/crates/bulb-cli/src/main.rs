@@ -374,6 +374,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             return res;
         }
         Commands::Owner { command, port } => {
+            require_usb_target(&cli)?;
             print_done(&owner::run(command, port.as_deref())?, cli.json);
             return Ok(());
         }
@@ -396,7 +397,10 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         }
         Commands::Update { args, usb, port } => {
             let target = match cli.transport {
-                _ if *usb || port.is_some() => update::Target::Usb(port.clone()),
+                _ if *usb || port.is_some() => {
+                    require_usb_target(&cli)?;
+                    update::Target::Usb(port.clone())
+                }
                 #[cfg(feature = "ble")]
                 TransportArg::Ble => update::Target::Bluetooth {
                     device: cli.device.clone(),
@@ -430,6 +434,15 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         println!("{}", result.message);
+    }
+    Ok(())
+}
+
+fn require_usb_target(cli: &Cli) -> Result<(), BulbError> {
+    if cli.device.is_some() || cli.transport != TransportArg::Sim {
+        return Err(BulbError::Command(
+            "choose the USB bulb with --port, without --device or --transport".into(),
+        ));
     }
     Ok(())
 }

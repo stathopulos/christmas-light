@@ -65,6 +65,30 @@ A command must fit in one write. Its minimum ATT MTU is the encoded length plus
 three bytes. At MTU 23, commands longer than 20 bytes cannot be sent because the
 bulb doesn't support queued writes. Never split a command across ordinary writes.
 
+### State
+
+Read fields consecutively with no padding. The mode and name have variable sizes.
+An RGBW color is four bytes in red, green, blue, white order. Conversion to GRBW
+happens at the LED driver.
+
+| Position | Field | Encoding |
+| --- | --- | --- |
+| 0 | Version | `u8` |
+| 1 | Power | `0` off, `1` on |
+| 2 | Brightness | `u8`, 0–255 |
+| 3 | Light mode | One kind byte and its [mode body](#new-patterns-and-light-modes) |
+| After mode | Sleep settings | 13 bytes, the body of [SetSleepConfig](#command-opcodes) |
+| After sleep | Active preset | One byte, 0–7 or `0xFF` for none |
+| Next | LED current limit | `u16` in mA |
+| Next | Battery capacity | `u16` in mAh |
+| Last | Name | Byte count `u8`, then that many UTF-8 bytes, up to 24 |
+
+In sleep settings, bit 0 of flags enables the schedule and bit 1 enables button wake.
+Send zero in unused bits. Both clock fields are minutes since midnight, 0–1439.
+A zero timer cancels the countdown. A zero BLE interval disables periodic discovery.
+Read back the full configuration before editing a single setting. Older bulbs can
+report a higher current limit than modern boards accept.
+
 ### Telemetry
 
 | Offset | Field | Meaning |
@@ -126,6 +150,16 @@ stable and append new bulb characteristics after Update.
 | `0x0E` | `SetPowerLimit` | `limit_ma: u16` (`50..370`) |
 | `0x0F` | `SetBatteryCapacity` | `capacity_mah: u16` (`500..30000`) |
 | `0x10` | `RequestState` | _(empty)_ |
+
+IDs start at zero in each list, in wire order.
+
+- Built-in patterns are solid, fire, candle, breathe, twinkle, rainbow, aurora, Christmas and snowfall.
+- Sequence transitions are snap, fade, ripple and sparkle. The count is 1–8 and each duration is in tenths of a second.
+- Paint motions are static, breathe, shimmer and rotate. Send all nine colors in wire index order.
+
+Compare encoded values with the [historical fixtures](../crates/bulb-testkit/fixtures/README.md).
+For example, `01 02 80` sets brightness to 128 and `01 0b 00` saves the first preset.
+The text command for that slot is `preset save 1`.
 
 ### Crash and recovery
 

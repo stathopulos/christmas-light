@@ -62,3 +62,26 @@ fn saved_simulators_survive_an_update() {
     }
     report.finish();
 }
+
+#[tokio::test]
+async fn a_running_simulator_refuses_to_replace_an_unreadable_store() {
+    use bulb_client::{BulbTransport, SimTransport};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bulbs.json");
+    let running = SimTransport::open(Some(path.clone()), None).unwrap();
+    let mut newer = json!(SimStoreFile::default_bulbs());
+    newer["version"] = json!(2);
+    let mut duplicate = json!(SimStoreFile::default_bulbs());
+    duplicate["bulbs"][1]["id"] = json!("SIM-1");
+    for raw in [
+        String::new(),
+        json!({"version":1,"bulbs":[]}).to_string(),
+        newer.to_string(),
+        duplicate.to_string(),
+    ] {
+        std::fs::write(&path, &raw).unwrap();
+        assert!(SimTransport::open(Some(path.clone()), None).is_err());
+        assert!(running.exec_sim_text("off").await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}

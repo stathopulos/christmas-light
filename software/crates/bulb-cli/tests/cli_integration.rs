@@ -63,6 +63,14 @@ fn updates_need_a_real_bulb_a_firmware_image_and_a_key() {
         );
     };
     fails_with(&["update", firmware], "only a real bulb");
+    fails_with(
+        &["update", firmware, "--usb", "--device", "Porch"],
+        "choose the USB bulb",
+    );
+    fails_with(
+        &["--transport", "ws", "owner", "status", "--port", "unused"],
+        "choose the USB bulb",
+    );
     fails_with(&["update", firmware, "--usb"], "can't read");
     std::fs::write(firmware, vec![0xE9; 100_000]).unwrap();
     fails_with(&["update", firmware, "--usb"], "isn't a firmware image");

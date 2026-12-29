@@ -48,6 +48,23 @@ Use `nix run .#headless -- sim-server` for a temporary instance.
 The Nix CLI packages depend on their store closures. Use the downloadable
 archives below to run outside Nix.
 
+### Scripting and recovery
+
+A one-shot control command exits successfully when it has a result. With
+`--json`, runtime failures return a nonzero exit status and an object with
+`ok: false` and `error`. Argument parsing errors go to stderr. The JSON REPL
+continues after command errors, so check each line's `ok` field. Opening the
+REPL syncs the clock. Use one-shot `status` for a read without sync.
+
+With several bulbs, use the full ID printed by `bulb --transport ble devices`.
+Names can match more than one device. Omitting the selector chooses by signal
+strength and a blank Bluetooth selector fails. After a timeout or a failed
+refresh, reconnect and read status before repeating a command such as `toggle`.
+
+A missing simulator state file starts with two virtual bulbs. An empty file,
+unsupported format, duplicate ID or unknown pattern stops the command. Keep
+a copy for recovery and use `--state-file none` for a fresh in-memory session.
+
 ## Web controller
 
 ```sh

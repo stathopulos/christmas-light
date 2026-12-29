@@ -395,6 +395,13 @@ mod tests {
             Err(BulbError::Protocol(_))
         ));
 
+        let err = ble_ctrl.exec_text("toggle").await.unwrap_err().to_string();
+        assert!(
+            err.contains("command sent") && err.contains("Check status"),
+            "{err}"
+        );
+        assert!(!ble_ctrl.read_state().await.unwrap().power);
+
         // Watch polls both characteristics. A clipped read must not silently
         // reuse the previous frame's state or telemetry.
         read_limit.store(20, Ordering::SeqCst);

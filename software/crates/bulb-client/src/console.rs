@@ -24,6 +24,11 @@ impl<S: Read + Write + Send> Console<S> {
 
     /// Run a command that answers with one `OK` or `ERR` line, and return what follows the word.
     pub fn exec(&self, command: &str) -> Result<String, BulbError> {
+        if command.contains(['\r', '\n']) {
+            return Err(BulbError::Command(
+                "expected one USB command without line breaks".into(),
+            ));
+        }
         let mut port = self
             .0
             .lock()
@@ -84,7 +89,13 @@ impl<S: Read + Write + Send> Console<S> {
     }
 
     pub fn release(&self) -> Result<(), BulbError> {
-        self.exec("owner release").map(drop)
+        let reply = self.exec("owner release")?;
+        if reply != "owner=none" {
+            return Err(BulbError::Command(format!(
+                "owner release was not confirmed ({reply})"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -104,5 +115,23 @@ impl<S: Read + Write + Send> UpdateTransport for Console<S> {
         // The same in words follows the hex.
         let hex = reply.split_whitespace().next().unwrap_or_default();
         decode_hex(hex.trim_start_matches("update="))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_release_requires_its_own_confirmation() {
+        let port = |reply: &str| {
+            let mut data = vec![0; "owner release\n".len()];
+            data.extend_from_slice(reply.as_bytes());
+            Console::new(std::io::Cursor::new(data))
+        };
+        let console = port("OK owner=none\n");
+        assert!(console.exec("owner\nowner release").is_err());
+        console.release().unwrap();
+        assert!(port("OK flash_saved seq=3\n").release().is_err());
     }
 }
