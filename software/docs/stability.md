@@ -5,6 +5,33 @@ Keep the control path usable with older bulbs even when diagnostics or updates
 are unavailable. Report update support, battery estimates and ordinary control
 separately. A successful build alone cannot establish all three.
 
+## Assessment of the December recovery changes
+
+These results apply to [the tested software tree](https://github.com/stathopulos/christmas-light/commit/a49a2dd327733c3b1a7a988b320cf592b7dbf1d3)
+based on `341cc23`. **Met** covers only the capability named in the row.
+**Open** identifies a known behavior to fix. **Needs hardware** means an
+automated check passed but the corresponding field behavior remains unverified.
+Use the acceptance criteria below when repeating the assessment.
+
+| Component | Verdict | Evidence and remaining work |
+| --- | --- | --- |
+| Core library | **Met** for rendering, simulation and feature builds. **Open** for text input. | Property tests and the embedded builds with and without allocation passed. Extra arguments and nested previews still need the [shared parser changes](https://github.com/stathopulos/christmas-light/pull/112). |
+| Binary protocol | **Met** for valid packets and backward compatibility. **Open** for invalid sequence lengths. | Prior fixtures, unknown-mode tests and truncated report checks passed. The existing encoder can clamp an invalid stop count. The fix is in the same draft. |
+| Rust client | **Met** for ordinary control and reconnection on the tested Mac. | Repeated BLE reads and previews agreed with USB. An older bulb correctly reported that Diagnostics was unavailable. Fixtures and simulated radios cover the newer replies. |
+| CLI | **Met** for target selection, scripting and inspection. | Both feature sets passed. Tested JSON exit status, REPL errors, ownership target conflicts, USB input clearing and live frames from a newer hub. Strict text parsing depends on the core change. |
+| Simulator and hub | **Met** for local storage and multi-client simulation. | File recovery, concurrent edits, invalid remote selectors, lag and explicit disconnects passed. The hub is intentionally in memory. |
+| Web controller | **Needs hardware** | The Node bridge tests and Chrome smoke suite passed, including incomplete reports and lost connections. Repeat the [browser checks](https://github.com/stathopulos/christmas-light/issues/114) with a real peripheral. |
+| iPhone and C bridge | **Met** for bridge compatibility. **Needs hardware** for phone behavior. | The Swift suite passed on macOS and iOS Simulator, including a missing state notification, service changes and loss of the final install reply. Check backgrounding, permission recovery and the real phone cache on a device. |
+| Firmware | **Open** for USB input. **Needs hardware** for battery and wake claims. | All 12 virtual board checks, both longer standby tests and the radio and flash suites passed. Sparse-wake tests cover charge detection and disconnected runtime. Retain the existing wake window until current and phone discovery are measured. |
+| USB installer | **Met** for image checks. **Needs hardware** for recovery. | The application download matches the USB app. Chrome rejected an image with a damaged bootloader and intact app. Verify preservation of owner and settings on a physical reinstall from slot two. |
+| Update senders | **Needs hardware** | Automated tests cover explicit refusals, interrupted transfers, lost install replies, stale slots and rollback. Repeat with a test owner and controlled power cuts before relying on updates in a sealed bulb. |
+
+The production firmware comparison passed for the tested tree. The separate
+[firmware draft](https://github.com/stathopulos/christmas-light/pull/112) changes
+production bytes and must wait for a firmware version change. The attached
+older bulb was left on its existing firmware. No upgrade, ownership change or
+power interruption was part of this assessment.
+
 ## What to verify
 
 | Component | Acceptance criteria | Evidence to keep |
@@ -58,6 +85,8 @@ and keys. Repeat with Diagnostics absent and present.
 
 ## Outstanding physical evidence
 
+- [Browser and phone control](https://github.com/stathopulos/christmas-light/issues/114)
+  needs an interactive device chooser, permission changes and a real radio.
 - [Phone service discovery](https://github.com/stathopulos/christmas-light/issues/44)
   needs a phone that cached the older table before the upgrade.
 - [Standby and battery life](https://github.com/stathopulos/christmas-light/issues/48)
