@@ -87,10 +87,7 @@ fn parse_command<const ALLOW_SIM: bool>(
         "on" | "off" | "toggle" | "wake" | "identify" | "blink" | "flash" if !rest.is_empty() => {
             Err(format!("{head} takes no arguments"))
         }
-        "brightness" | "bri" | "b" | "powerlimit" | "limit" | "batterycap" | "capacity"
-        | "clock"
-            if rest.len() > 1 =>
-        {
+        "brightness" | "bri" | "b" | "clock" if rest.len() > 1 => {
             Err(format!("{head} takes one argument"))
         }
         "help" | "?" => Ok(TextAction::Help),
@@ -136,14 +133,7 @@ fn parse_command<const ALLOW_SIM: bool>(
             }))
         }
         "powerlimit" | "limit" => {
-            let v = rest
-                .first()
-                .ok_or_else(|| "usage: powerlimit <50-370 mA>".to_string())?;
-            let ma: u16 = v
-                .trim_end_matches("ma")
-                .trim_end_matches("mA")
-                .parse()
-                .map_err(|_| format!("invalid mA value: {v}"))?;
+            let ma = parse_measurement(rest, "mA", "ma")?;
             if !(MIN_POWER_LIMIT_MA..=MAX_POWER_LIMIT_MA).contains(&ma) {
                 return Err(format!(
                     "power limit must be {MIN_POWER_LIMIT_MA}..={MAX_POWER_LIMIT_MA} mA"
@@ -152,14 +142,7 @@ fn parse_command<const ALLOW_SIM: bool>(
             Ok(TextAction::Command(Command::SetPowerLimit { limit_ma: ma }))
         }
         "batterycap" | "capacity" => {
-            let v = rest
-                .first()
-                .ok_or_else(|| "usage: batterycap <mAh>".to_string())?;
-            let mah: u16 = v
-                .trim_end_matches("mah")
-                .trim_end_matches("mAh")
-                .parse()
-                .map_err(|_| format!("invalid mAh value: {v}"))?;
+            let mah = parse_measurement(rest, "mAh", "mah")?;
             if !(500..=30_000).contains(&mah) {
                 return Err("battery capacity must be 500..=30000 mAh".to_string());
             }
@@ -619,6 +602,21 @@ fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, 
     }
 }
 
+// Accept a bare number or one matching unit, attached or separated by whitespace.
+fn parse_measurement(args: &[String], unit: &str, lowercase: &str) -> Result<u16, String> {
+    let digits = match args {
+        [value] => value
+            .strip_suffix(unit)
+            .or_else(|| value.strip_suffix(lowercase))
+            .unwrap_or(value),
+        [value, suffix] if suffix == unit || suffix == lowercase => value,
+        _ => return Err(format!("expected one value in {unit}")),
+    };
+    digits
+        .parse()
+        .map_err(|_| format!("invalid {unit} value '{digits}'"))
+}
+
 fn parse_fade(value: &str) -> Result<u16, String> {
     value
         .strip_suffix(['s', 'S'])
@@ -688,14 +686,7 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "lowbatt" | "cutoff" => {
-            let [_, v] = args else {
-                return Err("usage: sleep lowbatt <mV>".to_string());
-            };
-            cfg.low_battery_mv = v
-                .trim_end_matches("mv")
-                .trim_end_matches("mV")
-                .parse()
-                .map_err(|_| format!("bad mV '{v}'"))?;
+            cfg.low_battery_mv = parse_measurement(&args[1..], "mV", "mv")?;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "fade" => {
@@ -768,6 +759,9 @@ fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
     }
     match args[0].to_ascii_lowercase().as_str() {
         "button" | "btn" | "sw1" if args.len() != 1 => Err("usage: sim button".to_string()),
+        "battery" | "batt" => {
+            parse_measurement(&args[1..], "mV", "mv").map(TextAction::SimBatteryMv)
+        }
         _ if args.len() > 2 => Err("unexpected extra simulator argument".to_string()),
         "tick" => {
             let v = args
@@ -775,17 +769,6 @@ fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
                 .ok_or_else(|| "usage: sim tick <ms|Ns|Nm>".to_string())?;
             let ms = parse_duration_ms(v)?;
             Ok(TextAction::SimTickMs(ms))
-        }
-        "battery" | "batt" => {
-            let v = args
-                .get(1)
-                .ok_or_else(|| "usage: sim battery <mV>".to_string())?;
-            let mv: u16 = v
-                .trim_end_matches("mv")
-                .trim_end_matches("mV")
-                .parse()
-                .map_err(|_| format!("invalid mV '{v}'"))?;
-            Ok(TextAction::SimBatteryMv(mv))
         }
         "charge" | "charging" => {
             let v = args
@@ -845,6 +828,15 @@ fn parse_sequence_stop(tok: &str, default_duration_ds: Option<u16>) -> Result<Cu
     })
 }
 
+fn parse_kelvin(digits: &str) -> Result<Rgbw, String> {
+    digits
+        .parse::<u16>()
+        .ok()
+        .filter(|k| (1800..=6500).contains(k))
+        .map(Rgbw::from_kelvin)
+        .ok_or_else(|| format!("invalid kelvin '{digits}' (expected 1800..=6500)"))
+}
+
 fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
     let first = tokens[0].to_ascii_lowercase();
     let byte = |s: &String| {
@@ -855,10 +847,7 @@ fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
         ("kelvin" | "k", 2) => {
             let ks = &tokens[1];
             let digits = ks.strip_suffix(['K', 'k']).unwrap_or(ks);
-            let k = digits
-                .parse()
-                .map_err(|_| format!("invalid kelvin '{ks}'"))?;
-            Ok(Rgbw::from_kelvin(k))
+            parse_kelvin(digits)
         }
         ("hsv", 4 | 5) => {
             let hue = tokens[1]
@@ -907,9 +896,7 @@ pub fn parse_single_color(tok: &str) -> Result<Rgbw, String> {
         _ => {}
     }
     if let Some(ks) = lower.strip_suffix('k') {
-        if let Ok(k) = ks.parse::<u16>() {
-            return Ok(Rgbw::from_kelvin(k));
-        }
+        return parse_kelvin(ks);
     }
     Rgbw::from_hex(tok).ok_or_else(|| {
         format!("invalid color '{tok}' (use #rrggbb, #rrggbbww, 2700k, or named color)")
@@ -951,10 +938,12 @@ fn parse_duration_ms(s: &str) -> Result<u64, String> {
         v.parse().map_err(|_| format!("invalid ms '{s}'"))
     } else if let Some(v) = lower.strip_suffix('s') {
         let secs: u64 = v.parse().map_err(|_| format!("invalid secs '{s}'"))?;
-        Ok(secs.saturating_mul(1000))
+        secs.checked_mul(1000)
+            .ok_or_else(|| format!("duration too long: {s}"))
     } else if let Some(v) = lower.strip_suffix('m') {
         let mins: u64 = v.parse().map_err(|_| format!("invalid mins '{s}'"))?;
-        Ok(mins.saturating_mul(60_000))
+        mins.checked_mul(60_000)
+            .ok_or_else(|| format!("duration too long: {s}"))
     } else {
         lower.parse().map_err(|_| format!("invalid duration '{s}'"))
     }
@@ -1099,6 +1088,27 @@ mod tests {
     }
 
     #[test]
+    fn measurement_units_are_optional_and_may_follow_a_space() {
+        let state = BulbState::default();
+        for (command, value, unit) in [
+            ("powerlimit", "100", "mA"),
+            ("batterycap", "2500", "mAh"),
+            ("sleep lowbatt", "3200", "mV"),
+            ("sim battery", "3900", "mV"),
+        ] {
+            let bare = format!("{command} {value}");
+            let expected = parse_text_command(&bare, &state).unwrap();
+            for line in [format!("{bare}{unit}"), format!("{bare} {unit}")] {
+                assert_eq!(
+                    parse_text_command(&line, &state),
+                    Ok(expected.clone()),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejected_commands_leave_the_simulator_unchanged() {
         let mut sim = VirtualBulb::default();
         let before = sim.clone();
@@ -1117,6 +1127,13 @@ mod tests {
             "sleep schedule 11:00 13:00 15:00",
             "sleep lowbatt 3200 0",
             "sleep 10 off",
+            "powerlimit 100mAmA",
+            "powerlimit 100 mAh",
+            "batterycap 2500mAh mAh",
+            "sleep lowbatt 3200mVmV",
+            "color kelvin 1799",
+            "color 6501K",
+            "sim tick 18446744073709551615m",
             "powerlimit 49",
             "powerlimit 371",
             "batterycap 499",
@@ -1230,6 +1247,8 @@ mod tests {
             assert_eq!(parse_single_color(name), Ok(expected));
         }
         for (line, color) in [
+            ("color kelvin 1800", Rgbw::from_kelvin(1800)),
+            ("color 6500K", Rgbw::from_kelvin(6500)),
             ("color hsv 30 255 255", Rgbw::rgb(255, 30, 0)),
             ("color #ff800014", Rgbw::new(255, 128, 0, 20)),
             ("color 255 128 0 20", Rgbw::new(255, 128, 0, 20)),
