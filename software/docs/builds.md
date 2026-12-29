@@ -62,8 +62,10 @@ strength and a blank Bluetooth selector fails. After a timeout or a failed
 refresh, reconnect and read status before repeating a command such as `toggle`.
 
 A missing simulator state file starts with two virtual bulbs. An empty file,
-unsupported format, duplicate ID or unknown pattern stops the command. Keep
-a copy for recovery and use `--state-file none` for a fresh in-memory session.
+unsupported format, duplicate ID or unknown pattern stops the command. The
+simulator also checks every bulb and preset for sequences outside the allowed
+range of one to eight stops. It leaves an invalid file untouched. Keep a copy
+for recovery and use `--state-file none` for a fresh in-memory session.
 
 For the local simulator, a blank selector keeps the default bulb. A new name
 must fit in 24 UTF-8 bytes so the same selector can find it again. The hub and
