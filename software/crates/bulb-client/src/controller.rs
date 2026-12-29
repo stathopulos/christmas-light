@@ -337,12 +337,16 @@ pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<Tex
     if words
         .next()
         .is_some_and(|s| s.eq_ignore_ascii_case("clock"))
-        && words
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("sync") || s.eq_ignore_ascii_case("now"))
     {
+        const USAGE: &str = "usage: clock <HH:MM|sync>";
+        let Some(arg) = words.next() else {
+            return Err(USAGE.to_string());
+        };
+        if !arg.eq_ignore_ascii_case("sync") && !arg.eq_ignore_ascii_case("now") {
+            return parse_text_command(input, current);
+        }
         if words.next().is_some() {
-            return Err("usage: clock <HH:MM|sync>".to_string());
+            return Err(USAGE.to_string());
         }
         let clock = BulbController::local_clock_command();
         return Ok(if preview.is_some() {

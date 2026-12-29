@@ -296,6 +296,11 @@ mod tests {
         let ctrl = BulbController::from_transport(Box::new(SimTransport::in_memory("Desk")));
         assert!(!ctrl.read_telemetry().await.unwrap().clock_synced);
 
+        for bare in ["clock", "ble clock"] {
+            let error = ctrl.exec_text(bare).await.unwrap_err();
+            assert!(error.to_string().contains("clock <HH:MM|sync>"));
+        }
+
         // `ble clock sync` dumps GATT hex without mutating state.
         let inspect = ctrl.exec_text("ble clock sync").await.unwrap();
         assert!(inspect.gatt_hex.as_deref().unwrap().starts_with("0109"));
