@@ -128,7 +128,8 @@ enum Commands {
         step_ms: u64,
     },
 
-    /// Start the local multi-bulb Virtual Bulb Hub (WebSocket `/ws` + CORS HTTP `/api/*`).
+    /// Start an in-memory Virtual Bulb Hub (WebSocket `/ws` + CORS HTTP `/api/*`).
+    /// Hub edits disappear on exit. Omit --device, --transport and --state-file.
     SimServer {
         /// Host address to bind.
         #[arg(long, default_value = "127.0.0.1")]
@@ -321,6 +322,17 @@ fn connection_hint(
 async fn run(cli: Cli) -> Result<(), BulbError> {
     match &cli.command {
         Commands::SimServer { host, port } => {
+            if cli.device.is_some()
+                || cli.transport.is_some()
+                || cli
+                    .state_file
+                    .as_deref()
+                    .is_some_and(|path| resolve_state_file(Some(path)).is_some())
+            {
+                return Err(BulbError::Command(
+                    "sim-server runs in memory. Omit --state-file, --device and --transport".into(),
+                ));
+            }
             return sim_server::run_sim_server(host, *port).await;
         }
         Commands::Devices { .. } => {

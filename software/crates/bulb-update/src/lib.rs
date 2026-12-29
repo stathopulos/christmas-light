@@ -184,15 +184,27 @@ pub async fn send<T: UpdateTransport>(
     sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
     progress: impl FnMut(usize),
 ) -> Result<(), Error<T::Error>> {
-    send_with_status(transport, image, |_, bytes| sign(bytes), progress).await
+    send_inner(transport, image, |_, bytes| sign(bytes), progress, false).await
 }
 
-/// Like [`send`], with the challenge status available for review before signing.
+/// Send with a reviewed starting slot. Always follow this with [`confirm_in_slot`].
+/// If the reboot interrupts both the Install reply and its status read, this returns
+/// `Ok(())` to allow verification. Only confirmation proves the new image is running.
 pub async fn send_with_status<T: UpdateTransport>(
     transport: &T,
     image: &FirmwareImage,
     sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+    progress: impl FnMut(usize),
+) -> Result<(), Error<T::Error>> {
+    send_inner(transport, image, sign, progress, true).await
+}
+
+async fn send_inner<T: UpdateTransport>(
+    transport: &T,
+    image: &FirmwareImage,
+    sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
     mut progress: impl FnMut(usize),
+    verify_slot: bool,
 ) -> Result<(), Error<T::Error>> {
     if transport.write_limit() < BEGIN_LEN {
         return Err(Error::Transport(
@@ -265,11 +277,15 @@ pub async fn send_with_status<T: UpdateTransport>(
     let Err(err) = write(transport, UpdateRequest::Install).await else {
         return Ok(());
     };
+    if !matches!(err, Error::Adapter(_)) {
+        return Err(err);
+    }
     // A restart can race the last reply. Never repeat Install or attribute an
     // earlier successful installation of the same image to this transfer.
     match read_status(transport).await {
         Ok(status)
-            if status.image_id == info.id()
+            if status.error.is_none()
+                && status.image_id == info.id()
                 && matches!(status.phase, UpdatePhase::Restarting | UpdatePhase::Trial) =>
         {
             Ok(())
@@ -283,7 +299,11 @@ pub async fn send_with_status<T: UpdateTransport>(
         Ok(_) => Err(Error::Command(
             "the bulb did not start the selected firmware update".into(),
         )),
-        Err(_) => Err(err),
+        // Only callers with the original slot can distinguish an old installation
+        // of the same image from a lost reply. Never repeat the Install write.
+        Err(Error::Adapter(_)) if verify_slot => Ok(()),
+        Err(Error::Adapter(_)) => Err(err),
+        Err(other) => Err(other),
     }
 }
 

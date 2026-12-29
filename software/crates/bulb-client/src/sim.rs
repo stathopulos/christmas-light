@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -146,8 +147,10 @@ impl SimStoreFile {
             .and_then(|s| s.to_str())
             .unwrap_or("bulb-sim.json");
         let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
-        std::fs::write(&tmp_path, json)?;
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let mut tmp = File::create_new(&tmp_path)?;
+        let result = tmp.write_all(json.as_bytes());
+        drop(tmp);
+        if let Err(err) = result.and_then(|()| std::fs::rename(&tmp_path, path)) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err.into());
         }
@@ -213,8 +216,9 @@ pub struct SimTransport {
 impl SimTransport {
     /// Open (or create) a virtual bulb by id or name, optionally backed by a multi-bulb JSON file.
     ///
-    /// - If `device` is `None`, selects `"Porch Left"` (or the first bulb in the store).
-    /// - If `device` does not match an existing bulb, creates a new virtual bulb with that name.
+    /// - If `device` is absent or blank, selects `"Porch Left"` (or the first bulb in the store).
+    /// - A new name creates a bulb if it fits the UTF-8 byte limit. Longer IDs can still
+    ///   select an existing entry.
     pub fn open(state_file: Option<PathBuf>, device: Option<&str>) -> Result<Self, BulbError> {
         let _lock = state_file.as_deref().map(SimStoreFile::lock).transpose()?;
         let mut store = match &state_file {
@@ -228,6 +232,12 @@ impl SimTransport {
                 if let Some(i) = store.find_index(sel) {
                     i
                 } else {
+                    if sel.len() > bulb_core::MAX_NAME_LEN {
+                        return Err(BulbError::Command(format!(
+                            "a new simulated name cannot exceed {} UTF-8 bytes",
+                            bulb_core::MAX_NAME_LEN
+                        )));
+                    }
                     let id = store.next_id();
                     let bulb = VirtualBulb::new(sel);
                     store.bulbs.push(SimStoreEntry { id, bulb });
@@ -294,7 +304,11 @@ impl SimTransport {
         let _lock = SimStoreFile::lock(path)?;
         let existing = path.try_exists()?;
         let mut store = SimStoreFile::load_or_default(path)?;
-        let entry = match store.bulbs.iter_mut().find(|e| e.id == self.id) {
+        let entry = match store
+            .bulbs
+            .iter_mut()
+            .find(|e| e.id.eq_ignore_ascii_case(&self.id))
+        {
             Some(entry) => entry,
             None => {
                 store.bulbs.push(SimStoreEntry {
@@ -333,7 +347,11 @@ impl SimTransport {
                 let _lock = SimStoreFile::lock(path)?;
                 if path.try_exists()? {
                     let store = SimStoreFile::load_or_default(path)?;
-                    if let Some(entry) = store.bulbs.into_iter().find(|e| e.id == self.id) {
+                    if let Some(entry) = store
+                        .bulbs
+                        .into_iter()
+                        .find(|e| e.id.eq_ignore_ascii_case(&self.id))
+                    {
                         *bulb = entry.bulb;
                     }
                 }

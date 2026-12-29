@@ -142,7 +142,8 @@ impl SimHub {
 }
 
 fn find_entry_index(entries: &[HubEntry], selector: Option<&str>) -> Option<usize> {
-    match selector.map(str::trim).filter(|s| !s.is_empty()) {
+    match selector.map(str::trim) {
+        Some("") => None,
         None => (!entries.is_empty()).then_some(0),
         Some(needle) => entries
             .iter()
@@ -347,11 +348,18 @@ async fn http_cmd(
                     .or_else(|| map.get("line"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                let dev = map
-                    .get("device_id")
-                    .or_else(|| map.get("device"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
+                let dev = match map.get("device_id").or_else(|| map.get("device")) {
+                    None => None,
+                    Some(serde_json::Value::String(id)) => Some(id.clone()),
+                    Some(_) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "ok": false, "error": "device selector must be a string"
+                            })),
+                        )
+                    }
+                };
                 match cmd {
                     Some(c) => (c, dev),
                     None => {

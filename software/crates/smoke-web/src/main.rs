@@ -65,6 +65,25 @@ async fn main() -> Result {
             return Err("the Bluetooth download differs from the USB application".into());
         }
         bulb_update::FirmwareImage::parse(app)?;
+        // Corrupt the bootloader alone. The embedded application digest still matches.
+        let mut damaged = image;
+        damaged[0] ^= 1;
+        let routes = Router::new().route("/firmware.bin", get(move || async move { damaged }));
+        let script = r#"
+          Object.defineProperty(navigator, "serial", { value: {} });
+          const timer = setInterval(() => {
+            const button = document.getElementById("install");
+            const log = document.getElementById("log").textContent;
+            if (button.disabled && !log) return;
+            clearInterval(timer);
+            const rejected = button.disabled && log.includes("does not match this installer");
+            fetch("/result", {method: "POST", body: rejected ? "rejected" : "unexpected: " + log});
+          }, 20);
+        "#;
+        let result = run_page(&installer, script, routes, Duration::from_secs(20)).await?;
+        if result.as_deref() != Some("rejected") {
+            return Err(format!("installer failed the damaged image check: {result:?}").into());
+        }
     }
     controls(&dist).await?;
     bluetooth(&dist).await?;

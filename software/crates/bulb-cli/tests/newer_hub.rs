@@ -107,9 +107,10 @@ async fn a_newer_pattern_can_be_seen_kept_and_replaced() {
         status.starts_with("Porch [ON] bri=78% (200) mode=newer pattern"),
         "{status}"
     );
-    assert!(bulb(&["watch", "--plain", "--frames", "1"])
-        .await
-        .contains("Mode: newer pattern"));
+    let watch = bulb(&["watch", "--plain", "--frames", "1"]).await;
+    assert!(watch.contains("Mode: newer pattern"));
+    // The hub still knows the live frame. A local rendering of Unknown is all black.
+    assert!(!watch.contains("#000000+w00"), "{watch}");
     assert!(
         newer.lock().unwrap().received.is_empty(),
         "looking changed something"

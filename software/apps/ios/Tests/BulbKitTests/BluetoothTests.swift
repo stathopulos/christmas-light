@@ -1706,6 +1706,20 @@ final class BluetoothTests: XCTestCase {
         }
     }
 
+    func testMissingStateAfterAcknowledgementReadsBackWithoutResending() async throws {
+        try await find()
+        try await connected(to: mantel)
+        vm.bleTransport.commandTimeout = .milliseconds(100)
+        let before = mantel.accepted.count
+        let release = mantel.hold("notify state")
+        defer { release() }
+        vm.setBrightness(165, debounced: false)
+        try await until("Recovery read reconciled the edit") {
+            self.vm.bleTransport.cachedState()?.brightness == 165 && !self.vm.bleTransport.hasPendingWrites
+        }
+        XCTAssertEqual(mantel.accepted.count, before + 1)
+    }
+
     func testFailedRecoveryReadRetriesOnceThenDisconnects() async throws {
         try await find()
         try await connected(to: mantel)

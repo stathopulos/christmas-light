@@ -751,7 +751,7 @@ mod tests {
             }
         }
 
-        // Adapter drop on Install (no refusal read): uncertain == true.
+        // A reboot swallowed both replies. Verify on a new connection.
         let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 128);
         assert_eq!(session.step(true, &[])["kind"], "read");
         assert_eq!(session.step(true, &status.encode())["kind"], "review");
@@ -761,9 +761,11 @@ mod tests {
                 let raw = packet(&next);
                 if matches!(UpdateRequest::decode(&raw), Some(UpdateRequest::Install)) {
                     assert_eq!(session.step(false, &[])["kind"], "read");
-                    let failed = session.step(false, &[]);
-                    assert_eq!(failed["kind"], "failed");
-                    assert_eq!(failed["uncertain"], true);
+                    assert_eq!(session.step(false, &[])["kind"], "reconnect");
+                    assert_eq!(session.step(true, &[])["kind"], "read");
+                    let mut old = status;
+                    old.outcome = UpdateOutcome::Kept;
+                    assert_eq!(session.step(true, &old.encode())["kind"], "failed");
                     break;
                 }
                 next = session.step(true, &[]);

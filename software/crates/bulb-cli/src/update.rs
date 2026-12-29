@@ -1,7 +1,7 @@
 //! `bulb update`: send new firmware to a bulb that you own.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,7 @@ pub async fn run(args: &UpdateArgs, target: Target) -> Result<String, BulbError>
 
     eprintln!("Restarting the bulb to check the new firmware. This takes about 15 seconds.");
     let deadline = Instant::now() + RECONNECT_TIMEOUT;
+    let mut confirmation_failures = 0;
     loop {
         tokio::time::sleep(RESTART).await;
         let result = match reconnect
@@ -153,6 +154,18 @@ pub async fn run(args: &UpdateArgs, target: Target) -> Result<String, BulbError>
                 })
                 .await;
                 link.close().await;
+                // Allow one fresh link for a bad packet size or unreadable status.
+                // Closed ports and timeouts are I/O errors and keep the reconnect window.
+                if let Err(BulbError::Transport(reason)) = &result {
+                    confirmation_failures += 1;
+                    if confirmation_failures >= 2 {
+                        return Err(BulbError::Transport(format!(
+                            "could not confirm the update ({reason}). Check the running firmware before retrying"
+                        )));
+                    }
+                } else {
+                    confirmation_failures = 0;
+                }
                 result
             }
             Err(err) => Err(err),
@@ -255,8 +268,25 @@ fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
     } else {
         path.to_owned()
     };
-    let bytes = fs::read(&file)
-        .map_err(|err| BulbError::Command(format!("can't read {}: {err}", file.display())))?;
+    // Match the iPhone import limit. Check before opening a pipe or device, and
+    // bound the read too in case an ordinary file grows after the metadata check.
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let failed = |err| BulbError::Command(format!("can't read {}: {err}", file.display()));
+    let metadata = fs::metadata(&file).map_err(failed)?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err(BulbError::Command(
+            "expected a regular firmware file up to 8 MiB".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&file)
+        .map_err(failed)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(BulbError::Command("firmware file exceeds 8 MiB".into()));
+    }
     let image = FirmwareImage::parse(bytes)?;
     // Reject a malformed descriptor before opening the key or contacting the bulb.
     firmware_version(image.version())?;
@@ -274,6 +304,7 @@ mod tests {
         statuses: std::collections::VecDeque<UpdateStatus>,
         command: Vec<u8>,
         allow_writes: bool,
+        write_status: UpdateStatus,
     }
 
     impl Write for Port {
@@ -295,10 +326,10 @@ mod tests {
             let reply = if self.command == b"update\n" {
                 encode_hex(&self.statuses.pop_front().unwrap().encode())
             } else {
-                "accepted".into()
+                encode_hex(&self.write_status.encode())
             };
             self.command.clear();
-            io::Read::read(&mut format!("OK {reply}\n").as_bytes(), buf)
+            io::Read::read(&mut format!("OK update={reply}\n").as_bytes(), buf)
         }
     }
 
@@ -328,6 +359,7 @@ mod tests {
                 statuses,
                 command: vec![],
                 allow_writes,
+                write_status: idle,
             })
         };
         let refuse = |_: &[u8]| panic!("unexpected signature");

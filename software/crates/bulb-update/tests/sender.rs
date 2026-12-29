@@ -82,6 +82,7 @@ fn trial(image: &FirmwareImage) -> UpdateStatus {
 struct Link {
     reads: RefCell<VecDeque<UpdateStatus>>,
     replies: RefCell<VecDeque<Result<(), Error<&'static str>>>>,
+    offline_after_reads: bool,
     writes: RefCell<Vec<Vec<u8>>>,
     max_write: usize,
 }
@@ -94,6 +95,7 @@ impl Link {
         Self {
             reads: reads.into().into(),
             replies: replies.into().into(),
+            offline_after_reads: false,
             writes: RefCell::default(),
             max_write: MAX_UPDATE_LEN,
         }
@@ -108,6 +110,9 @@ impl UpdateTransport for Link {
     }
 
     async fn read_update(&self) -> Result<Vec<u8>, Error<Self::Error>> {
+        if self.offline_after_reads && self.reads.borrow().is_empty() {
+            return Err(Error::Adapter("link gone"));
+        }
         Ok(self
             .reads
             .borrow_mut()
@@ -595,6 +600,33 @@ fn lost_install_reply_requires_the_matching_image_to_be_restarting_or_on_trial()
             assert!(matches!(result, Err(Error::Command(_))), "{result:?}");
         }
         assert_eq!(link.writes.borrow().len(), 7);
+    }
+}
+
+#[test]
+fn lost_link_only_allows_slot_checked_recovery_after_the_last_chunk() {
+    let image = image();
+    let start = UpdateStatus {
+        phase: UpdatePhase::Idle,
+        ..trial(&image)
+    };
+    for (reviewed, successes, recover) in [(true, 5, false), (true, 6, true), (false, 6, false)] {
+        let mut replies = (0..successes).map(|_| Ok(())).collect::<VecDeque<_>>();
+        replies.push_back(Err(Error::Adapter("lost write")));
+        let mut link = Link::new([start], replies);
+        link.offline_after_reads = true;
+        let result = if reviewed {
+            block_on(bulb_update::send_with_status(
+                &link,
+                &image,
+                |_, _| Ok([4; SIGNATURE_LEN]),
+                |_| {},
+            ))
+        } else {
+            block_on(send(&link, &image, |_| Ok([4; SIGNATURE_LEN]), |_| {}))
+        };
+        assert_eq!(result.is_ok(), recover);
+        assert_eq!(link.writes.borrow().len(), successes + 1);
     }
 }
 

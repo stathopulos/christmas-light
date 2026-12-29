@@ -723,6 +723,8 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// learns of any that the bulb didn't get.
     private func sendNext() {
         guard let peripheral, let commandChar else { return }
+        commandTask?.cancel()
+        commandTask = nil
         if let next = writes.first {
             // Only the queue head is on the wire. A missing acknowledgement (even for
             // clock sync) blocks every later control. Never advance or retry on timeout.
@@ -738,6 +740,15 @@ public final class CoreBluetoothTransport: BulbTransport {
             readAgain = false
             if let stateChar { recover(peripheral, stateChar) }
             if let telemetryChar { recover(peripheral, telemetryChar) }
+        } else if awaitingPostWriteState {
+            // The report may have arrived before the acknowledgement or gone missing.
+            // Give notifications time to arrive, then use the bounded read path.
+            commandTask = Task { [weak self, commandTimeout] in
+                do { try await Task.sleep(for: commandTimeout) } catch { return }
+                guard !Task.isCancelled, let self, self.awaitingPostWriteState,
+                      let peripheral = self.peripheral, let state = self.stateChar else { return }
+                self.recover(peripheral, state)
+            }
         }
     }
 
@@ -1261,6 +1272,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
                 latestState = state
                 hasReceivedState = true
                 if writes.isEmpty && !readAgain {
+                    commandTask?.cancel()
+                    commandTask = nil
                     awaitingPostWriteState = false
                 }
                 if wasSetupComplete {
