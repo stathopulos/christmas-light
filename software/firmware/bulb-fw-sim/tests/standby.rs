@@ -2,6 +2,7 @@
 //! wake lock, and light sleep stops the firmware.
 
 use bulb_core::{BulbName, Command, DailySchedule, SleepConfig};
+use bulb_fw_core::update::owner::OwnerState;
 use bulb_fw_core::{
     BoardHal, ResetReason, SleepMode, BLE_WAKE_WINDOW_MS, MAX_WAKE_INTERVAL_MS, OFF_DELAY_MS,
     RADIO_START_TIMEOUT_MS, SAVE_DEBOUNCE_MS, WAKE_INTERVAL_MS,
@@ -373,9 +374,13 @@ fn the_button_lights_an_idle_bulb_at_any_time() {
 #[test]
 fn with_its_button_off_only_a_factory_reset_wakes_a_sleeping_bulb() {
     let name = BulbName::from_str_trunc("Attic");
+    let owner = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+        .verifying_key()
+        .to_bytes();
     // While the chip is stopped, and in the wake window.
     for wait_ms in [10_000, 31_000] {
         let mut board = dark(ASLEEP, |sleep| sleep.wake_on_button = false);
+        board.app.set_owner(Some(&owner)).unwrap();
         board.send_ble_command(&Command::SetName { name }).unwrap();
         board.advance(10_000, 20);
         for hold_ms in [20, 100, 1_000, 1_500, 3_500, 7_900] {
@@ -392,10 +397,17 @@ fn with_its_button_off_only_a_factory_reset_wakes_a_sleeping_bulb() {
         assert_dark(&board, ASLEEP);
         assert_eq!(board.app.state().name, name);
 
+        assert_eq!(board.app.owner(), OwnerState::Key(owner));
         press(&mut board, 8_200);
         assert!(!board.app.is_sleeping() && board.app.boost_enabled());
         assert_ne!(board.app.state().name, name);
         assert_eq!(board.app.hal().reboot_count, 0);
+        assert!(board.app.state().sleep.wake_on_button);
+        assert_eq!(board.app.owner(), OwnerState::None);
+        assert_eq!(
+            board.reboot(ResetReason::PowerOn).app.owner(),
+            OwnerState::None
+        );
     }
 }
 

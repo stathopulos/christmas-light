@@ -296,14 +296,26 @@ mod tests {
         let ctrl = BulbController::from_transport(Box::new(SimTransport::in_memory("Desk")));
         assert!(!ctrl.read_telemetry().await.unwrap().clock_synced);
 
-        for bare in ["clock", "ble clock"] {
-            let error = ctrl.exec_text(bare).await.unwrap_err();
+        for invalid in [
+            "clock",
+            "ble clock",
+            "clock now extra",
+            r#"ble "clock sync extra""#,
+        ] {
+            let error = ctrl.exec_text(invalid).await.unwrap_err();
             assert!(error.to_string().contains("clock <HH:MM|sync>"));
         }
 
-        // `ble clock sync` dumps GATT hex without mutating state.
-        let inspect = ctrl.exec_text("ble clock sync").await.unwrap();
-        assert!(inspect.gatt_hex.as_deref().unwrap().starts_with("0109"));
+        for nested in ["ble ble on", r#"ble "BLE clock sync""#] {
+            let error = ctrl.exec_text(nested).await.unwrap_err();
+            assert!(error.to_string().contains("cannot preview another preview"));
+        }
+
+        // Previewing host time must not set the bulb clock.
+        for line in ["ble clock sync", r#"BLE "clock now""#] {
+            let inspect = ctrl.exec_text(line).await.unwrap();
+            assert!(inspect.gatt_hex.as_deref().unwrap().starts_with("0109"));
+        }
         assert!(!ctrl.read_telemetry().await.unwrap().clock_synced);
 
         // `clock sync` syncs real host wall clock.

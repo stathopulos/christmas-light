@@ -321,8 +321,7 @@ impl BulbController {
 
 /// Extend the shared grammar with host-local clock sync, including inside BLE inspection.
 pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
-    // Only host clock sync needs special handling. Let the shared parser own
-    // all other previews, including rejecting nested ones at a bounded depth.
+    // Look inside one preview for host clock sync without recursively parsing the line.
     let trimmed = input.trim();
     let preview = trimmed
         .split_once(char::is_whitespace)
@@ -334,10 +333,11 @@ pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<Tex
                 .unwrap_or(rest)
         });
     let mut words = preview.unwrap_or(trimmed).split_whitespace();
-    if words
-        .next()
-        .is_some_and(|s| s.eq_ignore_ascii_case("clock"))
-    {
+    let head = words.next().unwrap_or_default();
+    if preview.is_some() && head.eq_ignore_ascii_case("ble") {
+        return Err("cannot preview another preview".to_string());
+    }
+    if head.eq_ignore_ascii_case("clock") {
         const USAGE: &str = "usage: clock <HH:MM|sync>";
         let Some(arg) = words.next() else {
             return Err(USAGE.to_string());

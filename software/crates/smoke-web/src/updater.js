@@ -56,7 +56,16 @@
   };
   const gatt = {
     disconnect() { this.connected = false; },
-    async connect() { links++; this.connected = true; return this; },
+    async connect() {
+      links++;
+      // The tab leaves while the OS is reconnecting. The late connection
+      // must be released without confirming the trial.
+      if (scenario === "pagehide" && links === 2) {
+        window.dispatchEvent(new PageTransitionEvent("pagehide"));
+      }
+      this.connected = true;
+      return this;
+    },
     async getPrimaryService(uuid) {
       check(uuid === fixture.service);
       return { async getCharacteristic(id) {
@@ -112,7 +121,9 @@
     check(!$("password").value && !$("key").files.length && !gatt.connected && requests === 1);
     check($("status").textContent.includes("Verified") === (scenario === "success"));
     if (scenario === "success") check(links === 3 && keptReads > 0 && retried);
-    else if (changedChallenge) {
+    else if (scenario === "pagehide") {
+      check(links === 2 && writes === install && $("status").textContent.includes("five minutes"));
+    } else if (changedChallenge) {
       check(links === 1 && writes === 1 && /changed|already in progress/.test($("status").textContent));
     } else if (scenario === "small") {
       check(links === 4 && writes === install && $("status").textContent.includes("packets are too small"));

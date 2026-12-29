@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bulb_core::text_cmd::TextResult;
-use bulb_core::{BuiltinPattern, Command, LightMode, VirtualBulb, MAX_PACKET_LEN};
+use bulb_core::{
+    BuiltinPattern, Command, CustomPattern, LightMode, VirtualBulb, MAX_CUSTOM_STOPS,
+    MAX_PACKET_LEN,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::controller::execute_text_on_sim_ext;
@@ -99,17 +102,28 @@ impl SimStoreFile {
                     entry.id
                 )));
             }
-        }
-        // Every command writes the whole file, which would replace a mode that can't be read.
-        let mut modes = self.bulbs.iter().flat_map(|entry| {
+            // A write replaces the whole file, including other bulbs and inactive presets.
             let presets = entry.bulb.presets.iter().map(|slot| slot.mode);
-            presets.chain([entry.bulb.state.mode])
-        });
-        if modes.any(|mode| mode == LightMode::Unknown) {
-            return Err(BulbError::Transport(format!(
-                "{} has a pattern from a newer version of bulb",
-                path.display()
-            )));
+            for mode in presets.chain([entry.bulb.state.mode]) {
+                match mode {
+                    LightMode::Unknown => {
+                        return Err(BulbError::Transport(format!(
+                            "{} has a pattern from a newer version of bulb",
+                            path.display()
+                        )))
+                    }
+                    LightMode::Custom {
+                        custom: CustomPattern::Sequence { len, .. },
+                    } if !(1..=MAX_CUSTOM_STOPS).contains(&usize::from(len)) => {
+                        return Err(BulbError::Transport(format!(
+                            "{} contains an invalid sequence length {len} for bulb {:?}",
+                            path.display(),
+                            entry.id
+                        )));
+                    }
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
