@@ -122,6 +122,7 @@ pub async fn check(dist: &Path) -> Result {
         "invalid",
         "interrupt",
         "cancel",
+        "pagehide",
         "wrong",
         "rollback",
         "success",
