@@ -648,6 +648,24 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(vm.telemetry, try other.telemetry())
     }
 
+    @MainActor
+    func testDelayedDuplicateCountdownDoesNotCancelAFade() async throws {
+        let bulb = Remote(BulbState(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 60)))
+        let lit = bulb.level
+        try await bulb.tap { $0.sleepNow() }
+        bulb.seconds += 1
+        let sample = DeviceTelemetry(uptimeSecs: 10, sleepRemainingSecs: 60)
+        bulb.report(sample)
+        bulb.seconds += 20
+        bulb.report(sample)
+        bulb.report(DeviceTelemetry(uptimeSecs: 30, sleepRemainingSecs: 40))
+        XCTAssertLessThan(bulb.level, lit)
+
+        // A new report with the full timer means the bulb woke again.
+        bulb.report(DeviceTelemetry(uptimeSecs: 31, sleepRemainingSecs: 60))
+        XCTAssertEqual(bulb.level, lit)
+    }
+
     /// The bulb doesn't report fades. Its countdown shows when something else has woken it.
     @MainActor
     func testAFadeEndsWhenSomethingElseWakesTheBulb() async throws {
