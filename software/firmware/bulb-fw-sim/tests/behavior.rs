@@ -759,6 +759,7 @@ fn the_console_accepts_corrections_while_typing() {
         lines.collect::<Vec<_>>()
     };
     assert_eq!(type_in("\x08hw inf\x08\x7Ffo\r\n"), ["hw ifo"]);
+    assert_eq!(type_in("name Noël 🎄\x08⭐\r\n"), ["name Noël ⭐"]);
     // Arrow keys and other control codes don't end up in the command.
     assert_eq!(type_in("sta\x01\x1Btus\x00\n"), ["status"]);
 
@@ -920,4 +921,33 @@ fn the_console_shows_what_the_board_is_doing() {
     );
     let (_, out) = board.console_cmd("hw pins");
     assert!(out.contains("usb=0"), "{out}");
+}
+
+#[test]
+fn malformed_usb_lines_cannot_run_a_partial_command() {
+    let mut line = LineBuffer::<32>::new();
+    let received: Vec<_> = b"o\xffn\nstatus\n"
+        .iter()
+        .filter_map(|&byte| line.push_byte(byte).map(str::to_string))
+        .collect();
+    assert_eq!(received, ["status"]);
+
+    let mut board = VirtualBoard::new();
+    assert!(board.console_cmd("name Noël 🎄").0);
+    assert!(board.console_cmd("hw flash save").0);
+    let before = *board.app.state();
+    for command in [
+        "hw flash factory-reset later",
+        "hw flash erase now",
+        "reboot later",
+        "update 0101 extra",
+        "sleep now fdae=1",
+        "ble ble on",
+    ] {
+        let (ok, reply) = board.console_cmd(command);
+        assert!(!ok && reply.starts_with("ERR"), "{command}: {reply}");
+        assert_eq!(board.app.state(), &before);
+        assert!(!board.app.reboot_requested());
+    }
+    assert!(board.console_cmd("hw flash verify").0);
 }

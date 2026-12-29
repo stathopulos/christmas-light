@@ -99,7 +99,7 @@ fn plain() -> impl Strategy<Value = (String, Command)> {
                     },
                 )
             }),
-        fade_secs().prop_map(|fade_out_secs| (
+        (0..=600u16).prop_map(|fade_out_secs| (
             format!("sleep now fade={fade_out_secs}"),
             Command::SleepNow { fade_out_secs }
         )),
@@ -124,11 +124,11 @@ fn plain() -> impl Strategy<Value = (String, Command)> {
             format!("preset load {}", slot + 1),
             Command::RecallPreset { slot }
         )),
-        any::<u16>().prop_map(|limit_ma| (
+        (50..=370u16).prop_map(|limit_ma| (
             format!("powerlimit {limit_ma}"),
             Command::SetPowerLimit { limit_ma }
         )),
-        any::<u16>().prop_map(|capacity_mah| (
+        (500..=30_000u16).prop_map(|capacity_mah| (
             format!("batterycap {capacity_mah}"),
             Command::SetBatteryCapacity { capacity_mah }
         )),
@@ -233,7 +233,7 @@ fn paint(state: BulbState) -> impl Strategy<Value = (String, Command)> {
 /// Each line edits one part of the current sleep settings.
 fn sleep(current: SleepConfig) -> impl Strategy<Value = (String, Command)> {
     prop_oneof![
-        (0..=1440u16, option::of(fade_secs())).prop_map(move |(mins, fade)| {
+        (0..=1440u16, option::of(0..=600u16)).prop_map(move |(mins, fade)| {
             let mut sleep = current;
             sleep.timer_mins = mins;
             let mut text = format!("sleep timer {mins}");

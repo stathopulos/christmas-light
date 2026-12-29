@@ -247,6 +247,18 @@ ble <command>
 sim <tick <ms|Ns|Nm> | battery <mV> | charge <on|off> | button>
 ```
 
+A control line describes one edit. Close double quotes and give each fixed argument once.
+A `ble` preview takes one control command and cannot contain another preview. Text commands
+reject a timer above 1,440 minutes, a fade above 600 seconds, a power limit outside
+50–370 mA or a capacity outside 500–30,000 mAh. Earlier versions could silently
+cap these values. Binary receivers still apply their existing limits to older writes.
+The sequence encoder rejects counts outside 1–8 instead of sending a different number of stops.
+
+The USB console accepts up to 256 bytes of UTF-8 before CR or LF. A backspace removes
+one character. It discards oversized lines and invalid UTF-8 through the line ending.
+Send `reboot`, `hw flash` subcommands and `update [hex]` on their own lines without
+trailing comments.
+
 ### Sleep settings
 
 The web and iPhone consoles show the current fade, button wake and BLE wake settings. Each edit sends the whole sleep configuration, preserving the other fields. Setting it again restarts an active timer.

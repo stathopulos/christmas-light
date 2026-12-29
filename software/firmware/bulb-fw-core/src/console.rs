@@ -54,13 +54,13 @@ impl<const N: usize> LineBuffer<N> {
                 core::str::from_utf8(&self.buf[..len]).ok()
             }
             0x08 | 0x7F => {
-                // Backspace / DEL for interactive terminal use
-                if self.len > 0 {
-                    self.len -= 1;
+                // Backspace / DEL removes a whole UTF-8 character.
+                if let Ok(line) = core::str::from_utf8(&self.buf[..self.len]) {
+                    self.len = line.floor_char_boundary(self.len.saturating_sub(1));
                 }
                 None
             }
-            b if b.is_ascii_graphic() || b == b' ' || b == b'\t' => {
+            b if !b.is_ascii_control() || b == b'\t' => {
                 if self.len < N {
                     self.buf[self.len] = b;
                     self.len += 1;
@@ -161,6 +161,10 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
         return handle_diag_cmd(app, parts, now_ms, out);
     }
     if head.eq_ignore_ascii_case("reboot") {
+        if parts.next().is_some() {
+            let _ = writeln!(out, "ERR usage: reboot");
+            return false;
+        }
         return match app.schedule_reboot() {
             Ok(()) => {
                 let _ = writeln!(out, "OK rebooting");
@@ -555,6 +559,10 @@ fn handle_hw_flash<'a, H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     let sub = parts.next().unwrap_or("info");
+    if parts.next().is_some() {
+        let _ = writeln!(out, "ERR unexpected argument after hw flash {sub}");
+        return false;
+    }
     if sub.eq_ignore_ascii_case("info") {
         let st = app.storage_stats();
         let _ = writeln!(

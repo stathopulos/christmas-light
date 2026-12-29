@@ -82,7 +82,13 @@ proptest! {
     #[test]
     fn whatever_encodes_also_decodes(cmd in unchecked_command()) {
         let mut buf = [0u8; MAX_PACKET_LEN];
-        if let Ok(n) = encode_command(&cmd, &mut buf) {
+        let result = encode_command(&cmd, &mut buf);
+        if let Command::SetCustomPattern { custom: CustomPattern::Sequence { len, .. } } = cmd {
+            if !(1..=MAX_CUSTOM_STOPS).contains(&usize::from(len)) {
+                prop_assert_eq!(result, Err(ProtocolError::InvalidValue));
+            }
+        }
+        if let Ok(n) = result {
             let decoded = decode_command(&buf[..n]);
             prop_assert!(decoded.is_ok(), "sent {cmd:?}, bulb rejects it with {decoded:?}");
             prop_assert_eq!(bytes(|out| encode_command(&decoded.unwrap(), out)), &buf[..n]);
