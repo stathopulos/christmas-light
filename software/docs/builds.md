@@ -48,6 +48,32 @@ Use `nix run .#headless -- sim-server` for a temporary instance.
 The Nix CLI packages depend on their store closures. Use the downloadable
 archives below to run outside Nix.
 
+### Scripting and recovery
+
+A one-shot control command exits successfully when it has a result. With
+`--json`, runtime failures return a nonzero exit status and an object with
+`ok: false` and `error`. Argument parsing errors go to stderr. The JSON REPL
+continues after command errors, so check each line's `ok` field. Opening the
+REPL syncs the clock. Use one-shot `status` for a read without sync.
+
+With several bulbs, use the full ID printed by `bulb --transport ble devices`.
+Names can match more than one device. Omitting the selector chooses by signal
+strength and a blank Bluetooth selector fails. After a timeout or a failed
+refresh, reconnect and read status before repeating a command such as `toggle`.
+
+A missing simulator state file starts with two virtual bulbs. An empty file,
+unsupported format, duplicate ID or unknown pattern stops the command. Keep
+a copy for recovery and use `--state-file none` for a fresh in-memory session.
+
+For the local simulator, a blank selector keeps the default bulb. A new name
+must fit in 24 UTF-8 bytes so the same selector can find it again. The hub and
+Bluetooth client reject blank targets. Omit the selector to use the default.
+`sim-server` starts a fresh in-memory hub and rejects a state file path.
+To keep edits on disk, use the local simulator with `--state-file`.
+
+The CLI accepts a regular firmware file up to 8 MiB or a directory containing
+`app.bin`. It checks the image before opening the owner key or the connection.
+
 ## Web controller
 
 ```sh
@@ -100,6 +126,12 @@ then serve `result-flasher/` over HTTPS or localhost.
 ```sh
 nix build .#flasher --out-link result-flasher
 ```
+
+The build embeds the complete USB image digest in the installer. The browser
+checks it before reading erase addresses, then verifies the flash layout and
+application digest. Publish the script and image together. A stale copy of either
+can prevent installation. Reload the page if the files do not match. Obtain both
+from a trusted build, since a matching digest alone cannot identify the publisher.
 
 The [Pages workflow](../../.github/workflows/pages.yml) serves the controller with
 the installer under `flash/` (`nix build .#site`). Before a deploy it verifies

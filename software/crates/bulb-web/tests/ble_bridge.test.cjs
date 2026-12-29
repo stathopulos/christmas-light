@@ -44,6 +44,7 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   const states = [];
   const disconnects = [];
   bridge.registerCallbacks({
+    validSnapshot: () => true,
     onBleError: error => errors.push(error),
     onBleNotify(id, kind, bytes) {
       if (kind === "state") states.push(bytes[0]);
@@ -146,6 +147,7 @@ test("diagnostics is read after state and telemetry, before clock sync, on conne
   const diagnostics = [];
   const disconnects = [];
   bridge.registerCallbacks({
+    validSnapshot: () => true,
     onBleConnected(id) {
       // Simulate SyncClock (opcode 0x09) sent immediately on connect.
       bridge.writeBle(id, [1, 9, 0, 0]);
@@ -230,6 +232,7 @@ test("missing or failing optional diagnostics emits no warning and disconnect du
     });
     const events = { connected: [], notifies: [], errors: [] };
     window.BulbBridge.registerCallbacks({
+      validSnapshot: () => true,
       onBleConnected: (id, name) => events.connected.push([id, name]),
       onBleNotify: (id, kind, bytes) => events.notifies.push([id, kind, [...bytes]]),
       onBleError: err => events.errors.push(err),
@@ -431,6 +434,7 @@ async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout 
   });
   const bridge = window.BulbBridge;
   bridge.registerCallbacks({
+    validSnapshot: (kind, bytes) => bytes.length === 27 || (kind === "telemetry" && bytes.length === 23),
     onBleNotify: (_, kind, bytes) => reports.push([kind, bytes.length, bytes[2]]),
   });
   await bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");

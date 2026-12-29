@@ -53,6 +53,8 @@ jobs:
             ${{ hashFiles('software/Cargo.lock', 'software/crates/*/Cargo.toml', 'software/xtask/Cargo.toml',
             'software/firmware/**/Cargo.toml', 'software/firmware/**/Cargo.lock', 'software/nix/esp-qemu.nix',
             'software/nix/flasher.nix', 'software/nix/flasher/package-lock.json') }}
+      - name: Test Bluetooth reconnects, timeouts and partial reads
+        run: node --test crates/bulb-web/tests/ble_bridge.test.cjs
       - name: Check the WASM target and build the site
         run: |
           nix build -L --no-link .#checks.x86_64-linux.web .#checks.x86_64-linux.firmware .#smoke-web .#esp-qemu .#verify-firmware

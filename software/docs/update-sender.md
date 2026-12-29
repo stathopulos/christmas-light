@@ -63,6 +63,13 @@ slot or installed version changed since review. See [the CLI](../crates/bulb-cli
 Progress reports bytes against `image.bytes().len()`. The sender handles the challenge,
 chunk sizing, lost data replies and installation. A successful send still needs confirmation.
 
+If the connection drops during `Install` and the status read also loses the
+link, `send_with_status` can return success so the caller proceeds to
+`confirm_in_slot`. This applies only after every data chunk was acknowledged.
+Never send `Install` twice. A refusal or a live report that the selected image
+did not start is terminal. The simpler `send` returns the error on loss of both
+replies because its caller may lack the original slot.
+
 Close the original link. The CLI and iPhone wait three seconds between connection attempts
 and allow 90 seconds for reconnection. Bound each reconnect attempt and individual GATT
 read/write so a stalled post-reboot link drops and retries within the reconnect window

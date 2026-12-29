@@ -1,6 +1,8 @@
 //! Local virtual-bulb transport backed by `bulb_core::VirtualBulb` with optional multi-bulb JSON persistence.
 
+use std::collections::HashSet;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +16,7 @@ use crate::controller::execute_text_on_sim_ext;
 use crate::error::BulbError;
 use crate::transport::{BulbDeviceInfo, BulbTransport, TransportKind};
 
+const STORE_VERSION: u32 = 1;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One named virtual bulb entry stored inside a multi-bulb JSON state file.
@@ -42,7 +45,7 @@ impl SimStoreFile {
         });
 
         Self {
-            version: 1,
+            version: STORE_VERSION,
             bulbs: vec![
                 SimStoreEntry {
                     id: "sim-1".to_string(),
@@ -58,19 +61,47 @@ impl SimStoreFile {
 
     /// Load a store from disk, or return the default 2-bulb store if the file does not exist.
     pub fn load_or_default(path: &Path) -> Result<Self, BulbError> {
-        if !path.exists() {
-            return Ok(Self::default_bulbs());
-        }
-        let raw = std::fs::read_to_string(path)?;
-        if raw.trim().is_empty() {
-            return Ok(Self::default_bulbs());
-        }
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default_bulbs())
+            }
+            Err(err) => return Err(err.into()),
+        };
         let store: Self = serde_json::from_str(&raw)?;
-        if store.bulbs.is_empty() {
-            return Ok(Self::default_bulbs());
+        store.validate(path)?;
+        Ok(store)
+    }
+
+    fn validate(&self, path: &Path) -> Result<(), BulbError> {
+        if self.version != STORE_VERSION {
+            return Err(BulbError::Transport(format!(
+                "{} uses unsupported simulator format {}",
+                path.display(),
+                self.version
+            )));
+        }
+        if self.bulbs.is_empty() {
+            return Err(BulbError::Transport(format!(
+                "{} contains no bulbs",
+                path.display()
+            )));
+        }
+        let mut ids = HashSet::new();
+        for entry in &self.bulbs {
+            if entry.id.trim().is_empty()
+                || entry.id.trim() != entry.id
+                || !ids.insert(entry.id.to_ascii_lowercase())
+            {
+                return Err(BulbError::Transport(format!(
+                    "{} contains an invalid or duplicate bulb ID {:?}",
+                    path.display(),
+                    entry.id
+                )));
+            }
         }
         // Every command writes the whole file, which would replace a mode that can't be read.
-        let mut modes = store.bulbs.iter().flat_map(|entry| {
+        let mut modes = self.bulbs.iter().flat_map(|entry| {
             let presets = entry.bulb.presets.iter().map(|slot| slot.mode);
             presets.chain([entry.bulb.state.mode])
         });
@@ -80,7 +111,7 @@ impl SimStoreFile {
                 path.display()
             )));
         }
-        Ok(store)
+        Ok(())
     }
 
     // Lock a stable sibling because saving replaces the JSON file by rename.
@@ -102,6 +133,7 @@ impl SimStoreFile {
 
     /// Atomically write the store JSON to disk (creating parent directories as needed).
     pub fn save_to_path(&self, path: &Path) -> Result<(), BulbError> {
+        self.validate(path)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -115,8 +147,10 @@ impl SimStoreFile {
             .and_then(|s| s.to_str())
             .unwrap_or("bulb-sim.json");
         let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
-        std::fs::write(&tmp_path, json)?;
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let mut tmp = File::create_new(&tmp_path)?;
+        let result = tmp.write_all(json.as_bytes());
+        drop(tmp);
+        if let Err(err) = result.and_then(|()| std::fs::rename(&tmp_path, path)) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err.into());
         }
@@ -141,7 +175,11 @@ impl SimStoreFile {
         let mut n = self.bulbs.len() + 1;
         loop {
             let candidate = format!("sim-{n}");
-            if !self.bulbs.iter().any(|e| e.id == candidate) {
+            if !self
+                .bulbs
+                .iter()
+                .any(|e| e.id.eq_ignore_ascii_case(&candidate))
+            {
                 return candidate;
             }
             n += 1;
@@ -178,8 +216,9 @@ pub struct SimTransport {
 impl SimTransport {
     /// Open (or create) a virtual bulb by id or name, optionally backed by a multi-bulb JSON file.
     ///
-    /// - If `device` is `None`, selects `"Porch Left"` (or the first bulb in the store).
-    /// - If `device` does not match an existing bulb, creates a new virtual bulb with that name.
+    /// - If `device` is absent or blank, selects `"Porch Left"` (or the first bulb in the store).
+    /// - A new name creates a bulb if it fits the UTF-8 byte limit. Longer IDs can still
+    ///   select an existing entry.
     pub fn open(state_file: Option<PathBuf>, device: Option<&str>) -> Result<Self, BulbError> {
         let _lock = state_file.as_deref().map(SimStoreFile::lock).transpose()?;
         let mut store = match &state_file {
@@ -193,6 +232,12 @@ impl SimTransport {
                 if let Some(i) = store.find_index(sel) {
                     i
                 } else {
+                    if sel.len() > bulb_core::MAX_NAME_LEN {
+                        return Err(BulbError::Command(format!(
+                            "a new simulated name cannot exceed {} UTF-8 bytes",
+                            bulb_core::MAX_NAME_LEN
+                        )));
+                    }
                     let id = store.next_id();
                     let bulb = VirtualBulb::new(sel);
                     store.bulbs.push(SimStoreEntry { id, bulb });
@@ -259,7 +304,11 @@ impl SimTransport {
         let _lock = SimStoreFile::lock(path)?;
         let existing = path.try_exists()?;
         let mut store = SimStoreFile::load_or_default(path)?;
-        let entry = match store.bulbs.iter_mut().find(|e| e.id == self.id) {
+        let entry = match store
+            .bulbs
+            .iter_mut()
+            .find(|e| e.id.eq_ignore_ascii_case(&self.id))
+        {
             Some(entry) => entry,
             None => {
                 store.bulbs.push(SimStoreEntry {
@@ -298,7 +347,11 @@ impl SimTransport {
                 let _lock = SimStoreFile::lock(path)?;
                 if path.try_exists()? {
                     let store = SimStoreFile::load_or_default(path)?;
-                    if let Some(entry) = store.bulbs.into_iter().find(|e| e.id == self.id) {
+                    if let Some(entry) = store
+                        .bulbs
+                        .into_iter()
+                        .find(|e| e.id.eq_ignore_ascii_case(&self.id))
+                    {
                         *bulb = entry.bulb;
                     }
                 }

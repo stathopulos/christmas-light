@@ -26,7 +26,10 @@ const terminal = {
 // settings survive. Only the boot selection has to go, or a bulb that last
 // updated over Bluetooth would keep starting that firmware from its other slot.
 async function readImage(bytes) {
-  const view = new DataView(bytes.buffer);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hex = Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
+  if (hex !== "@firmwareSha256@") throw new Error("firmware.bin does not match this installer");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const partitions = [];
   for (let at = PARTITION_TABLE; view.getUint16(at, true) === PARTITION_MAGIC; at += 32) {
     partitions.push({
@@ -37,7 +40,9 @@ async function readImage(bytes) {
   }
   const bootSelection = partitions.find(({ kind }) => kind === 0x0100);
   const app = partitions.find(({ kind }) => kind >> 8 === 0)?.address;
-  if (app && bootSelection) {
+  // Only these ranges are writable on the supported board (partitions.csv).
+  if (app === 0x10000 && bytes.length <= 0x1f0000 &&
+      bootSelection?.address === 0x3d0000 && bootSelection.size === 0x2000) {
     // The app ends with its own SHA-256, so a cut or padded file fails here.
     const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(app, -32)));
     if (!hash.every((byte, i) => byte === bytes.at(i - 32))) throw new Error("firmware.bin is damaged");
@@ -55,7 +60,7 @@ async function readImage(bytes) {
     ];
     return { version, build, files };
   }
-  throw new Error("firmware.bin has no app partition");
+  throw new Error("firmware.bin has an unsupported flash layout");
 }
 
 async function install({ version, files }) {

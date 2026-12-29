@@ -1,7 +1,7 @@
 //! Compact binary BLE GATT wire protocol shared between ESP32-C3 firmware and all client apps.
 //!
-//! Every packet fits comfortably in a single BLE 5.0 ATT MTU payload (<= 128 bytes) and is
-//! encoded/decoded with zero heap allocations (`#![no_std]`).
+//! Codecs use caller-provided buffers without heap allocation. A write needs an ATT MTU
+//! of at least the encoded length plus three bytes, regardless of [`MAX_PACKET_LEN`].
 
 use core::fmt;
 

@@ -60,9 +60,9 @@ enum TransportArg {
     about = "Control, simulate, and visualize Rechargeable RGB Christmas Bulbs"
 )]
 struct Cli {
-    /// How to connect to the bulb.
-    #[arg(long, global = true, value_enum, default_value_t = TransportArg::Sim)]
-    transport: TransportArg,
+    /// How to connect for control commands (defaults to sim). Omit for USB.
+    #[arg(long, global = true, value_enum)]
+    transport: Option<TransportArg>,
 
     /// Target bulb name or device ID (defaults to "Porch Left" in sim mode).
     #[arg(long, global = true)]
@@ -128,7 +128,8 @@ enum Commands {
         step_ms: u64,
     },
 
-    /// Start the local multi-bulb Virtual Bulb Hub (WebSocket `/ws` + CORS HTTP `/api/*`).
+    /// Start an in-memory Virtual Bulb Hub (WebSocket `/ws` + CORS HTTP `/api/*`).
+    /// Hub edits disappear on exit. Omit --device, --transport and --state-file.
     SimServer {
         /// Host address to bind.
         #[arg(long, default_value = "127.0.0.1")]
@@ -321,10 +322,21 @@ fn connection_hint(
 async fn run(cli: Cli) -> Result<(), BulbError> {
     match &cli.command {
         Commands::SimServer { host, port } => {
+            if cli.device.is_some()
+                || cli.transport.is_some()
+                || cli
+                    .state_file
+                    .as_deref()
+                    .is_some_and(|path| resolve_state_file(Some(path)).is_some())
+            {
+                return Err(BulbError::Command(
+                    "sim-server runs in memory. Omit --state-file, --device and --transport".into(),
+                ));
+            }
             return sim_server::run_sim_server(host, *port).await;
         }
         Commands::Devices { .. } => {
-            let devices = match cli.transport {
+            let devices = match cli.transport.unwrap_or(TransportArg::Sim) {
                 TransportArg::Sim => {
                     let path = resolve_state_file(cli.state_file.as_deref());
                     list_sim_devices(path.as_deref())?
@@ -335,7 +347,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             };
             print_devices(&devices, cli.json)?;
             #[cfg(feature = "ble")]
-            if matches!(cli.transport, TransportArg::Ble) && devices.is_empty() && !cli.json {
+            if cli.transport == Some(TransportArg::Ble) && devices.is_empty() && !cli.json {
                 println!("{}", ble_hint("--timeout", cli.ble_timeout()));
             }
             return Ok(());
@@ -374,12 +386,13 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
             return res;
         }
         Commands::Owner { command, port } => {
+            require_usb_target(&cli)?;
             print_done(&owner::run(command, port.as_deref())?, cli.json);
             return Ok(());
         }
         Commands::Crash { since } => {
             #[cfg(feature = "ble")]
-            if matches!(cli.transport, TransportArg::Ble) {
+            if cli.transport == Some(TransportArg::Ble) {
                 let bulb = connect_ble(cli.device.as_deref(), cli.ble_timeout(), !cli.json).await?;
                 let status = bulb.diagnostics().await;
                 let _ = BulbTransport::disconnect(&bulb).await;
@@ -396,9 +409,12 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         }
         Commands::Update { args, usb, port } => {
             let target = match cli.transport {
-                _ if *usb || port.is_some() => update::Target::Usb(port.clone()),
+                _ if *usb || port.is_some() => {
+                    require_usb_target(&cli)?;
+                    update::Target::Usb(port.clone())
+                }
                 #[cfg(feature = "ble")]
-                TransportArg::Ble => update::Target::Bluetooth {
+                Some(TransportArg::Ble) => update::Target::Bluetooth {
                     device: cli.device.clone(),
                     timeout: cli.ble_timeout(),
                     show_hint: !cli.json,
@@ -434,6 +450,15 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
     Ok(())
 }
 
+fn require_usb_target(cli: &Cli) -> Result<(), BulbError> {
+    if cli.device.is_some() || cli.transport.is_some() {
+        return Err(BulbError::Command(
+            "choose the USB bulb with --port, without --device or --transport".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn print_done(message: &str, json_mode: bool) {
     if json_mode {
         println!("{}", json!({ "ok": true, "message": message }));
@@ -443,7 +468,7 @@ fn print_done(message: &str, json_mode: bool) {
 }
 
 async fn connect_controller(cli: &Cli, sync_clock: bool) -> Result<BulbController, BulbError> {
-    let transport: Box<dyn BulbTransport> = match cli.transport {
+    let transport: Box<dyn BulbTransport> = match cli.transport.unwrap_or(TransportArg::Sim) {
         TransportArg::Sim => {
             let path = resolve_state_file(cli.state_file.as_deref());
             Box::new(SimTransport::open(path, cli.device.as_deref())?)

@@ -63,7 +63,36 @@ fn updates_need_a_real_bulb_a_firmware_image_and_a_key() {
         );
     };
     fails_with(&["update", firmware], "only a real bulb");
+    fails_with(
+        &["update", firmware, "--usb", "--device", "Porch"],
+        "choose the USB bulb",
+    );
+    fails_with(
+        &["--transport", "ws", "owner", "status", "--port", "unused"],
+        "choose the USB bulb",
+    );
+    fails_with(
+        &["--transport", "sim", "owner", "release", "--port", "unused"],
+        "choose the USB bulb",
+    );
+    fails_with(
+        &[
+            "update",
+            firmware,
+            "--usb",
+            "--transport",
+            "sim",
+            "--port",
+            "unused",
+        ],
+        "choose the USB bulb",
+    );
     fails_with(&["update", firmware, "--usb"], "can't read");
+    std::fs::File::create(firmware)
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    fails_with(&["update", firmware, "--usb"], "8 MiB");
     std::fs::write(firmware, vec![0xE9; 100_000]).unwrap();
     fails_with(&["update", firmware, "--usb"], "isn't a firmware image");
 
@@ -594,6 +623,7 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
 
     // 5. Test `WsSimTransport` + `BulbController` against the live hub
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
+    assert!(WsSimTransport::connect(&ws_url, Some(" ")).await.is_err());
     let ws_transport = WsSimTransport::connect(&ws_url, Some("Porch Left"))
         .await
         .unwrap();
@@ -704,7 +734,19 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
         }
     ));
 
+    for (body, expected) in [
+        (r#"{"device_id":"  ","cmd":"off"}"#, 404),
+        (r#"{"device":false,"cmd":"off"}"#, 400),
+    ] {
+        let (status, _, _) = http_request(port, "POST", "/api/cmd", Some("application/json"), body)
+            .await
+            .unwrap();
+        assert_eq!(status, expected);
+    }
     controller.exec_text("name sim-2").await.unwrap();
+    controller.disconnect().await.unwrap();
+    assert!(controller.read_state().await.is_err());
+    controller.disconnect().await.unwrap();
     let tree = WsSimTransport::connect(&format!("ws://127.0.0.1:{port}/ws"), Some("sim-2"))
         .await
         .unwrap();
@@ -785,6 +827,20 @@ async fn sim_server_http_ws_and_cli_ws_transport_end_to_end() {
 fn cli_clock_sync_sleep_extensions_blank_device_and_watch_edge_cases() {
     let dir = tempdir().unwrap();
     let sf = dir.path().join("audit.json");
+    let out = run_bulb(&[
+        "--state-file",
+        sf.to_str().unwrap(),
+        "--device",
+        "more than twenty four bytes",
+        "--json",
+        "off",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["ok"],
+        false
+    );
+    assert!(!sf.exists());
     let sf_str = sf.to_str().unwrap();
 
     // Blank `--device ""` falls back to default bulb and never persists a nameless phantom bulb.

@@ -252,6 +252,8 @@ mod tests {
         assert_eq!(reader.info().name, "Porch Left");
         assert_eq!(list_sim_devices(Some(&path)).unwrap().len(), 2);
 
+        let upper_case =
+            SimTransport::from_shared("SIM-1", reader.shared_bulb(), Some(path.clone()));
         // External writer mutates the shared JSON file.
         let writer = BulbController::from_transport(Box::new(
             SimTransport::open(Some(path.clone()), Some("sim-1")).unwrap(),
@@ -261,6 +263,16 @@ mod tests {
             .await
             .unwrap();
         writer.exec_text("name Window Bulb").await.unwrap();
+
+        assert_eq!(
+            decode_state(&upper_case.read_gatt_state().await.unwrap())
+                .unwrap()
+                .name
+                .as_str(),
+            "Window Bulb"
+        );
+        upper_case.exec_sim_text("sim tick 1s").await.unwrap();
+        assert_eq!(list_sim_devices(Some(&path)).unwrap().len(), 2);
 
         // Reader observes updated state & frame directly via read_gatt_* without mutating first.
         let reader_ctrl = BulbController::from_transport(Box::new(reader));
@@ -394,6 +406,13 @@ mod tests {
             ble_ctrl.exec_text("frame").await,
             Err(BulbError::Protocol(_))
         ));
+
+        let err = ble_ctrl.exec_text("toggle").await.unwrap_err().to_string();
+        assert!(
+            err.contains("command sent") && err.contains("Check status"),
+            "{err}"
+        );
+        assert!(!ble_ctrl.read_state().await.unwrap().power);
 
         // Watch polls both characteristics. A clipped read must not silently
         // reuse the previous frame's state or telemetry.

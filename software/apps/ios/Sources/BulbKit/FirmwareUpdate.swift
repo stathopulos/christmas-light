@@ -492,6 +492,9 @@ final class FirmwareUpdate: ObservableObject {
                 #endif
                 status = "Sending firmware…"
             case "read", "write":
+                // Once every chunk is acknowledged a disconnect can be the install reboot.
+                // Pass failed I/O to the sender so it can verify the new slot on reconnect.
+                let installing = sent > 0 && sent == review?.total
                 if let deadline, ContinuousClock.now >= deadline {
                     if let reconnectEnd, ContinuousClock.now >= reconnectEnd {
                         throw FirmwareFailure("Confirmation timed out.")
@@ -510,7 +513,7 @@ final class FirmwareUpdate: ObservableObject {
                     reply = try await transport.updateRequest(action.bytes.map { Data($0) }, until: requestLimit)
                 } catch is BluetoothOperationTimedOut {
                     try Task.checkCancellation()
-                    if !trial {
+                    if !trial && !installing {
                         throw FirmwareFailure("Bluetooth update timed out.")
                     }
                     if let reconnectEnd, ContinuousClock.now >= reconnectEnd {
@@ -533,7 +536,7 @@ final class FirmwareUpdate: ObservableObject {
                     success = false
                 } catch {
                     try Task.checkCancellation()
-                    if !trial, transport.activeDeviceId == nil { throw error }
+                    if !trial, !installing, transport.activeDeviceId == nil { throw error }
                     success = false // Let Rust read the refusal, recover a lost reply, or reconnect.
                 }
             case "reconnect":

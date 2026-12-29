@@ -170,6 +170,12 @@ bulb --transport ble update result/     # from then on, without one
 three to four minutes on a Rev A board. The bulb stays lit during the transfer, restarts, and keeps the new firmware
 once `bulb` has reached it again. Until somebody claims a bulb, it refuses every update.
 
+Close other Bluetooth clients before updating. After restart the CLI looks for
+the original Bluetooth ID or USB port. For USB owner commands and updates use
+`--port` to choose between boards. Leave out `--device` and `--transport`.
+If the port changes during restart, check the running slot and outcome with
+`update` on the USB console after the trial window before trying again.
+
 **Your key.** The first claim makes a key pair. The bulb gets the public half. The private half
 stays in `~/.christmas-bulb-owner.key`, a standard OpenSSH key file encrypted with a password that
 you choose. Nothing secret ever goes over Bluetooth or to the bulb. One key works for all your bulbs.

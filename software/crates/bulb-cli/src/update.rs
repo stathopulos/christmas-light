@@ -1,11 +1,13 @@
 //! `bulb update`: send new firmware to a bulb that you own.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bulb_client::update::{confirm_in_slot, read_status, send_with_status};
+#[cfg(feature = "ble")]
+use bulb_client::BulbTransport;
 use bulb_client::{BulbError, FirmwareImage, UpdateTransport};
 use bulb_core::update::{UpdatePhase, SIGNATURE_LEN};
 use bulb_update::FirmwareVersion;
@@ -46,23 +48,60 @@ enum Link {
     Bluetooth(Box<bulb_client::BtleplugTransport>),
 }
 
-impl Target {
-    async fn connect(&mut self) -> Result<Link, BulbError> {
+enum Reconnect {
+    Usb(String),
+    #[cfg(feature = "ble")]
+    Bluetooth {
+        id: String,
+        timeout: Duration,
+    },
+}
+
+impl Reconnect {
+    async fn connect(&self, remaining: Duration) -> Result<Link, BulbError> {
+        if remaining.is_zero() {
+            return Err(BulbError::Transport("reconnection deadline expired".into()));
+        }
         match self {
-            Self::Usb(port) => Ok(Link::Usb(owner::open_port(port.as_deref())?)),
+            Self::Usb(port) => Ok(Link::Usb(owner::open_port(Some(port))?)),
+            #[cfg(feature = "ble")]
+            Self::Bluetooth { id, timeout } => {
+                let link = bulb_client::connect_ble_by_id(id, remaining.min(*timeout)).await?;
+                Ok(Link::Bluetooth(Box::new(link)))
+            }
+        }
+    }
+}
+
+impl Target {
+    async fn connect(self) -> Result<(Link, Reconnect), BulbError> {
+        match self {
+            Self::Usb(port) => {
+                let path = match port {
+                    Some(path) => path,
+                    None => owner::find_port()?,
+                };
+                let link = Link::Usb(owner::open_port(Some(&path))?);
+                Ok((link, Reconnect::Usb(path)))
+            }
             #[cfg(feature = "ble")]
             Self::Bluetooth {
                 device,
                 timeout,
                 show_hint,
             } => {
-                // A restart during an update is expected. Only hint on initial discovery.
-                let link =
-                    crate::connect_ble(device.as_deref(), *timeout, std::mem::take(show_hint))
-                        .await?;
-                // Come back to the same bulb if several are around.
-                *device = Some(bulb_client::BulbTransport::info(&link).id);
-                Ok(Link::Bluetooth(Box::new(link)))
+                let link = crate::connect_ble(device.as_deref(), timeout, show_hint).await?;
+                if !link.owns_ble_connection() {
+                    return Err(BulbError::Ble(
+                        "device already connected. Close other Bluetooth apps before updating"
+                            .into(),
+                    ));
+                }
+                let reconnect = Reconnect::Bluetooth {
+                    id: link.info().id,
+                    timeout,
+                };
+                Ok((Link::Bluetooth(Box::new(link)), reconnect))
             }
         }
     }
@@ -85,11 +124,11 @@ impl Link {
     }
 }
 
-pub async fn run(args: &UpdateArgs, mut target: Target) -> Result<String, BulbError> {
+pub async fn run(args: &UpdateArgs, target: Target) -> Result<String, BulbError> {
     let image = load(&args.firmware)?;
     let signer = Signer::unlock(&args.key.path()?)?;
 
-    let link = target.connect().await?;
+    let (link, reconnect) = target.connect().await?;
     let sent = send_image(
         link.transport(),
         &image,
@@ -102,15 +141,31 @@ pub async fn run(args: &UpdateArgs, mut target: Target) -> Result<String, BulbEr
 
     eprintln!("Restarting the bulb to check the new firmware. This takes about 15 seconds.");
     let deadline = Instant::now() + RECONNECT_TIMEOUT;
+    let mut confirmation_failures = 0;
     loop {
         tokio::time::sleep(RESTART).await;
-        let result = match target.connect().await {
+        let result = match reconnect
+            .connect(deadline.saturating_duration_since(Instant::now()))
+            .await
+        {
             Ok(link) => {
                 let result = confirm_in_slot(link.transport(), &image, expected_slot, |bytes| {
                     Ok(signer.sign(bytes))
                 })
                 .await;
                 link.close().await;
+                // Allow one fresh link for a bad packet size or unreadable status.
+                // Closed ports and timeouts are I/O errors and keep the reconnect window.
+                if let Err(BulbError::Transport(reason)) = &result {
+                    confirmation_failures += 1;
+                    if confirmation_failures >= 2 {
+                        return Err(BulbError::Transport(format!(
+                            "could not confirm the update ({reason}). Check the running firmware before retrying"
+                        )));
+                    }
+                } else {
+                    confirmation_failures = 0;
+                }
                 result
             }
             Err(err) => Err(err),
@@ -213,8 +268,25 @@ fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
     } else {
         path.to_owned()
     };
-    let bytes = fs::read(&file)
-        .map_err(|err| BulbError::Command(format!("can't read {}: {err}", file.display())))?;
+    // Match the iPhone import limit. Check before opening a pipe or device, and
+    // bound the read too in case an ordinary file grows after the metadata check.
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let failed = |err| BulbError::Command(format!("can't read {}: {err}", file.display()));
+    let metadata = fs::metadata(&file).map_err(failed)?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err(BulbError::Command(
+            "expected a regular firmware file up to 8 MiB".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&file)
+        .map_err(failed)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(BulbError::Command("firmware file exceeds 8 MiB".into()));
+    }
     let image = FirmwareImage::parse(bytes)?;
     // Reject a malformed descriptor before opening the key or contacting the bulb.
     firmware_version(image.version())?;
@@ -232,6 +304,7 @@ mod tests {
         statuses: std::collections::VecDeque<UpdateStatus>,
         command: Vec<u8>,
         allow_writes: bool,
+        write_status: UpdateStatus,
     }
 
     impl Write for Port {
@@ -253,10 +326,10 @@ mod tests {
             let reply = if self.command == b"update\n" {
                 encode_hex(&self.statuses.pop_front().unwrap().encode())
             } else {
-                "accepted".into()
+                encode_hex(&self.write_status.encode())
             };
             self.command.clear();
-            io::Read::read(&mut format!("OK {reply}\n").as_bytes(), buf)
+            io::Read::read(&mut format!("OK update={reply}\n").as_bytes(), buf)
         }
     }
 
@@ -286,6 +359,7 @@ mod tests {
                 statuses,
                 command: vec![],
                 allow_writes,
+                write_status: idle,
             })
         };
         let refuse = |_: &[u8]| panic!("unexpected signature");

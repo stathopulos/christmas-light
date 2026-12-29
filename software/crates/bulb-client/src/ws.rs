@@ -6,10 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bulb_core::text_cmd::TextResult;
-use bulb_core::{
-    encode_frame, encode_state, encode_telemetry, BulbState, DeviceTelemetry, Rgbw, LED_COUNT,
-    MAX_PACKET_LEN,
-};
+use bulb_core::{BulbState, DeviceTelemetry, Rgbw, LED_COUNT, MAX_PACKET_LEN};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
@@ -67,45 +64,6 @@ impl WsDeviceSnapshot {
             telemetry_hex,
             frame_hex,
         }
-    }
-
-    fn state_bytes(&self) -> Option<Vec<u8>> {
-        if let Some(hex) = &self.state_hex {
-            if let Ok(b) = decode_hex(hex) {
-                return Some(b);
-            }
-        }
-        let mut buf = [0u8; MAX_PACKET_LEN];
-        encode_state(&self.state, &mut buf)
-            .ok()
-            .map(|n| buf[..n].to_vec())
-    }
-
-    fn telemetry_bytes(&self) -> Option<Vec<u8>> {
-        if let Some(hex) = &self.telemetry_hex {
-            if let Ok(b) = decode_hex(hex) {
-                return Some(b);
-            }
-        }
-        let mut buf = [0u8; MAX_PACKET_LEN];
-        encode_telemetry(&self.telemetry, &mut buf)
-            .ok()
-            .map(|n| buf[..n].to_vec())
-    }
-
-    fn frame_bytes(&self) -> Option<Vec<u8>> {
-        if let Some(hex) = &self.frame_hex {
-            if let Ok(b) = decode_hex(hex) {
-                return Some(b);
-            }
-        }
-        if let Some(frame) = &self.frame {
-            let mut buf = [0u8; MAX_PACKET_LEN];
-            return encode_frame(frame, &mut buf)
-                .ok()
-                .map(|n| buf[..n].to_vec());
-        }
-        None
     }
 }
 
@@ -220,7 +178,7 @@ pub async fn list_ws_devices(ws_url: &str) -> Result<Vec<BulbDeviceInfo>, BulbEr
     .await
     .map_err(|_| BulbError::WebSocket("timed out waiting for device list".into()))??;
 
-    let _ = ws_stream.close(None).await;
+    let _ = tokio::time::timeout(WS_REQUEST_TIMEOUT, ws_stream.close(None)).await;
 
     Ok(devices
         .into_iter()
@@ -246,9 +204,6 @@ enum TextRequest {
 
 struct WsSharedState {
     name: String,
-    state_bytes: Option<Vec<u8>>,
-    telemetry_bytes: Option<Vec<u8>>,
-    frame_bytes: Option<Vec<u8>>,
     pending_rpc: Option<PendingRpc>,
     pending_text: TextRequest,
     closed: bool,
@@ -258,14 +213,20 @@ struct WsSharedState {
 pub struct WsSimTransport {
     device_id: String,
     shared: Arc<Mutex<WsSharedState>>,
-    outbound_tx: mpsc::UnboundedSender<String>,
+    outbound_tx: mpsc::Sender<String>,
+    shutdown: Mutex<Option<oneshot::Sender<()>>>,
     op_lock: AsyncMutex<()>,
     next_req_id: AtomicU64,
 }
 
 impl WsSimTransport {
-    /// Connect to a `bulb sim-server` WebSocket endpoint and select a bulb by id or name.
+    /// Connect to a `bulb sim-server` WebSocket endpoint and select a bulb by ID or name.
+    /// Omit the selector for the default. A blank selector is an error.
+    /// [`BulbTransport::disconnect`] ends the session and rejects subsequent operations.
     pub async fn connect(ws_url: &str, device_selector: Option<&str>) -> Result<Self, BulbError> {
+        if device_selector.is_some_and(|s| s.trim().is_empty()) {
+            return Err(BulbError::DeviceNotFound("empty WS device selector".into()));
+        }
         let url = normalize_ws_url(ws_url);
         let (ws_stream, _) =
             tokio::time::timeout(WS_REQUEST_TIMEOUT, tokio_tungstenite::connect_async(&url))
@@ -294,7 +255,7 @@ impl WsSimTransport {
         .await
         .map_err(|_| BulbError::WebSocket("timed out waiting for hub handshake".into()))??;
 
-        let selected = match device_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        let selected = match device_selector.map(str::trim) {
             Some(needle) => devices
                 .iter()
                 .find(|d| d.id.eq_ignore_ascii_case(needle))
@@ -326,16 +287,16 @@ impl WsSimTransport {
             device_id: device_id.clone(),
             req_id: Some(select_req_id),
         })?;
-        write
-            .send(Message::Text(select_json.into()))
-            .await
-            .map_err(|e| BulbError::WebSocket(format!("ws send failed: {e}")))?;
+        tokio::time::timeout(
+            WS_REQUEST_TIMEOUT,
+            write.send(Message::Text(select_json.into())),
+        )
+        .await
+        .map_err(|_| BulbError::WebSocket("timed out sending hub selection".into()))?
+        .map_err(|e| BulbError::WebSocket(format!("ws send failed: {e}")))?;
 
         let shared = Arc::new(Mutex::new(WsSharedState {
             name: selected.name.clone(),
-            state_bytes: selected.state_bytes(),
-            telemetry_bytes: selected.telemetry_bytes(),
-            frame_bytes: selected.frame_bytes(),
             pending_rpc: None,
             pending_text: TextRequest::Idle,
             closed: false,
@@ -346,43 +307,42 @@ impl WsSimTransport {
             st.pending_rpc = Some((select_req_id, "state".to_string(), select_tx));
         }
 
-        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
+        // Operations are serialized. A stalled socket must not accumulate writes
+        // that could still run after a timeout or disconnect.
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(1);
+        let (shutdown, mut closing) = oneshot::channel();
 
         let shared_bg = Arc::clone(&shared);
         let target_id = device_id.clone();
 
         tokio::spawn(async move {
             loop {
-                tokio::select! {
-                    maybe_out = outbound_rx.recv() => {
-                        match maybe_out {
-                            Some(json) => {
-                                if write.send(Message::Text(json.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => {
-                                let _ = write.close().await;
-                                break;
-                            }
-                        }
-                    }
+                let outgoing = tokio::select! {
+                    biased;
+                    _ = &mut closing => break,
+                    maybe_out = outbound_rx.recv() => match maybe_out {
+                        Some(json) => Message::Text(json.into()),
+                        None => break,
+                    },
                     maybe_in = read.next() => {
                         match maybe_in {
                             Some(Ok(Message::Text(text))) => {
                                 if let Ok(server_msg) = serde_json::from_str::<WsServerMessage>(text.as_str()) {
                                     handle_server_msg(&shared_bg, &target_id, server_msg);
                                 }
+                                continue;
                             }
-                            Some(Ok(Message::Ping(data))) => {
-                                let _ = write.send(Message::Pong(data)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                                break;
-                            }
-                            Some(Ok(_)) => {}
+                            Some(Ok(Message::Ping(data))) => Message::Pong(data),
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            Some(Ok(_)) => continue,
                         }
                     }
+                };
+                if !matches!(
+                    tokio::time::timeout(WS_REQUEST_TIMEOUT, write.send(outgoing)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
                 }
             }
 
@@ -393,18 +353,22 @@ impl WsSimTransport {
                 }
                 guard.pending_text = TextRequest::Idle;
             }
+            let _ = tokio::time::timeout(WS_REQUEST_TIMEOUT, write.close()).await;
         });
 
-        let _ = tokio::time::timeout(WS_REQUEST_TIMEOUT, select_rx)
+        let selected_state = tokio::time::timeout(WS_REQUEST_TIMEOUT, select_rx)
             .await
             .map_err(|_| BulbError::WebSocket("timed out waiting for select ack".into()))?
             .map_err(|_| BulbError::WebSocket("websocket closed during select".into()))?
             .map_err(BulbError::WebSocket)?;
 
+        bulb_core::decode_state(&selected_state)?;
+
         Ok(Self {
             device_id,
             shared,
             outbound_tx,
+            shutdown: Mutex::new(Some(shutdown)),
             op_lock: AsyncMutex::new(()),
             next_req_id: AtomicU64::new(select_req_id + 1),
         })
@@ -413,8 +377,8 @@ impl WsSimTransport {
     fn send_msg(&self, msg: &WsClientMessage) -> Result<(), BulbError> {
         let json = serde_json::to_string(msg)?;
         self.outbound_tx
-            .send(json)
-            .map_err(|_| BulbError::WebSocket("websocket background task closed".into()))
+            .try_send(json)
+            .map_err(|_| BulbError::WebSocket("websocket busy or closed".into()))
     }
 
     async fn call_rpc(
@@ -482,16 +446,7 @@ fn handle_server_msg(shared: &Arc<Mutex<WsSharedState>>, target_id: &str, msg: W
     match msg {
         WsServerMessage::Devices { devices } => {
             if let Some(dev) = devices.into_iter().find(|d| d.id == target_id) {
-                st.name = dev.name.clone();
-                if let Some(b) = dev.state_bytes() {
-                    st.state_bytes = Some(b);
-                }
-                if let Some(b) = dev.telemetry_bytes() {
-                    st.telemetry_bytes = Some(b);
-                }
-                if let Some(b) = dev.frame_bytes() {
-                    st.frame_bytes = Some(b);
-                }
+                st.name = dev.name;
             }
         }
         WsServerMessage::GattNotify {
@@ -500,33 +455,21 @@ fn handle_server_msg(shared: &Arc<Mutex<WsSharedState>>, target_id: &str, msg: W
             hex,
             req_id,
         } if device_id == target_id => {
-            if let Ok(bytes) = decode_hex(&hex) {
-                match characteristic.as_str() {
-                    "state" => {
-                        if let Ok(decoded) = bulb_core::decode_state(&bytes) {
-                            st.name = decoded.name.to_string();
-                        }
-                        st.state_bytes = Some(bytes.clone());
-                    }
-                    "telemetry" => {
-                        st.telemetry_bytes = Some(bytes.clone());
-                    }
-                    "frame" => {
-                        st.frame_bytes = Some(bytes.clone());
-                    }
-                    _ => {}
+            let bytes = decode_hex(&hex);
+            if characteristic == "state" {
+                if let Some(state) = bytes
+                    .as_ref()
+                    .ok()
+                    .and_then(|b| bulb_core::decode_state(b).ok())
+                {
+                    st.name = state.name.to_string();
                 }
-                if let Some(rid) = req_id {
-                    let matches_pending = matches!(
-                        &st.pending_rpc,
-                        Some((pending_id, pending_char, _))
-                            if *pending_id == rid && *pending_char == characteristic
-                    );
-                    if matches_pending {
-                        if let Some((_, _, tx)) = st.pending_rpc.take() {
-                            let _ = tx.send(Ok(bytes));
-                        }
-                    }
+            }
+            if matches!((&st.pending_rpc, req_id),
+                (Some((id, expected, _)), Some(rid)) if *id == rid && *expected == characteristic)
+            {
+                if let Some((_, _, tx)) = st.pending_rpc.take() {
+                    let _ = tx.send(bytes.map_err(|err| err.to_string()));
                 }
             }
         }
@@ -541,6 +484,9 @@ fn handle_server_msg(shared: &Arc<Mutex<WsSharedState>>, target_id: &str, msg: W
             message,
             req_id,
         } => {
+            if device_id.as_deref().is_some_and(|id| id != target_id) {
+                return;
+            }
             if let Some(rid) = req_id {
                 if matches!(&st.pending_rpc, Some((pending_id, _, _)) if *pending_id == rid) {
                     if let Some((_, _, tx)) = st.pending_rpc.take() {
@@ -549,16 +495,14 @@ fn handle_server_msg(shared: &Arc<Mutex<WsSharedState>>, target_id: &str, msg: W
                 }
                 return;
             }
-            if device_id.is_none() || device_id.as_deref() == Some(target_id) {
-                match std::mem::take(&mut st.pending_text) {
-                    TextRequest::Waiting(tx) => {
+            match std::mem::take(&mut st.pending_text) {
+                TextRequest::Waiting(tx) => {
+                    let _ = tx.send(Err(message));
+                }
+                TextRequest::TimedOut => {}
+                TextRequest::Idle => {
+                    if let Some((_, _, tx)) = st.pending_rpc.take() {
                         let _ = tx.send(Err(message));
-                    }
-                    TextRequest::TimedOut => {}
-                    TextRequest::Idle => {
-                        if let Some((_, _, tx)) = st.pending_rpc.take() {
-                            let _ = tx.send(Err(message));
-                        }
                     }
                 }
             }
@@ -588,17 +532,23 @@ impl BulbTransport for WsSimTransport {
     async fn write_gatt_command(&self, payload: &[u8]) -> Result<(), BulbError> {
         let dev = self.device_id.clone();
         let hex = encode_hex(payload);
-        self.call_rpc(
-            "state",
-            move |req_id| WsClientMessage::GattWrite {
-                device_id: dev,
-                hex,
-                req_id: Some(req_id),
-            },
-            "timed out waiting for gatt_write ack",
-        )
-        .await
-        .map(|_| ())
+        let ack = self
+            .call_rpc(
+                "state",
+                move |req_id| WsClientMessage::GattWrite {
+                    device_id: dev,
+                    hex,
+                    req_id: Some(req_id),
+                },
+                "timed out waiting for gatt_write ack",
+            )
+            .await?;
+        bulb_core::decode_state(&ack).map_err(|err| {
+            BulbError::WebSocket(format!(
+                "invalid state after write ({err}). Check status before retrying"
+            ))
+        })?;
+        Ok(())
     }
 
     async fn read_gatt_state(&self) -> Result<Vec<u8>, BulbError> {
@@ -611,6 +561,24 @@ impl BulbTransport for WsSimTransport {
 
     async fn read_gatt_frame(&self) -> Result<Vec<u8>, BulbError> {
         self.read_char("frame").await
+    }
+
+    async fn disconnect(&self) -> Result<(), BulbError> {
+        self.shared
+            .lock()
+            .map_err(|_| BulbError::WebSocket("ws state mutex poisoned".into()))?
+            .closed = true;
+        if let Some(shutdown) = self
+            .shutdown
+            .lock()
+            .map_err(|_| BulbError::WebSocket("ws shutdown mutex poisoned".into()))?
+            .take()
+        {
+            let _ = shutdown.send(());
+        }
+        tokio::time::timeout(WS_REQUEST_TIMEOUT, self.outbound_tx.closed())
+            .await
+            .map_err(|_| BulbError::WebSocket("timed out closing websocket".into()))
     }
 
     async fn exec_sim_text(&self, line: &str) -> Result<Option<TextResult>, BulbError> {
@@ -658,5 +626,42 @@ impl BulbTransport for WsSimTransport {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_reply_can_finish_a_request_even_if_malformed() {
+        let (tx, mut rx) = oneshot::channel();
+        let shared = Arc::new(Mutex::new(WsSharedState {
+            name: "Tree".into(),
+            pending_rpc: Some((7, "state".into(), tx)),
+            pending_text: TextRequest::Idle,
+            closed: false,
+        }));
+        let deliver = |device: &str, req_id, characteristic: &str| {
+            handle_server_msg(
+                &shared,
+                "tree",
+                WsServerMessage::GattNotify {
+                    device_id: device.into(),
+                    characteristic: characteristic.into(),
+                    req_id: Some(req_id),
+                    hex: "zz".into(),
+                },
+            );
+        };
+        deliver("porch", 7, "state");
+        deliver("tree", 6, "state");
+        deliver("tree", 7, "frame");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        deliver("tree", 7, "state");
+        assert!(rx.try_recv().unwrap().unwrap_err().contains("invalid hex"));
     }
 }

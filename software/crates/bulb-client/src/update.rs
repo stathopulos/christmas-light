@@ -49,6 +49,8 @@ type Failure = Error<BulbError>;
 fn wrap(err: BulbError) -> Failure {
     match err {
         BulbError::Update(reason) => Error::Update(reason),
+        BulbError::Command(reason) => Error::Command(reason),
+        BulbError::InvalidHex(reason) => Error::Transport(reason),
         other => Error::Adapter(other),
     }
 }
@@ -90,10 +92,18 @@ pub async fn send(
     sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
     progress: impl FnMut(usize),
 ) -> Result<(), BulbError> {
-    send_with_status(transport, image, |_, bytes| sign(bytes), progress).await
+    bulb_update::send(
+        &Native(transport),
+        &image.0,
+        |bytes| sign(bytes).map_err(wrap),
+        progress,
+    )
+    .await
+    .map_err(unwrap_error)
 }
 
-/// Like [`send`], with the challenge status available for review before signing.
+/// Review the challenge status before signing and always call [`confirm_in_slot`].
+/// A reboot can interrupt the last reply. Success here means proceed to confirmation.
 pub async fn send_with_status(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,
@@ -148,7 +158,19 @@ async fn within_trial(
     tokio::time::timeout(CONFIRM_TIMEOUT, wait)
         .await
         .map_err(|_| {
-            BulbError::Transport("the bulb didn't confirm the new firmware in time".into())
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the bulb didn't confirm the new firmware in time",
+            )
         })?
         .map_err(unwrap_error)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn an_expired_confirmation_can_retry_on_a_fresh_connection() {
+    let result = within_trial(std::future::pending()).await;
+    assert!(
+        matches!(result, Err(BulbError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
+    );
 }
