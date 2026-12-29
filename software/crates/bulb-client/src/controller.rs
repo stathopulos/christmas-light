@@ -321,45 +321,40 @@ impl BulbController {
 
 /// Extend the shared grammar with host-local clock sync, including inside BLE inspection.
 pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
+    // Look inside one preview for host clock sync without recursively parsing the line.
     let trimmed = input.trim();
-    let Some(head) = trimmed.split_whitespace().next() else {
-        return parse_text_command(input, current);
-    };
-
-    if head.eq_ignore_ascii_case("clock") {
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.len() == 1 {
-            return Err("usage: clock <HH:MM|sync>".to_string());
-        }
-        if tokens[1].eq_ignore_ascii_case("sync") || tokens[1].eq_ignore_ascii_case("now") {
-            if tokens.len() != 2 {
-                return Err("usage: clock <HH:MM|sync>".to_string());
-            }
-            return Ok(TextAction::Command(BulbController::local_clock_command()));
-        }
-        return parse_text_command(input, current);
+    let preview = trimmed
+        .split_once(char::is_whitespace)
+        .filter(|(head, _)| head.eq_ignore_ascii_case("ble"))
+        .map(|(_, rest)| {
+            let rest = rest.trim();
+            rest.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(rest)
+        });
+    let mut words = preview.unwrap_or(trimmed).split_whitespace();
+    let head = words.next().unwrap_or_default();
+    if preview.is_some() && head.eq_ignore_ascii_case("ble") {
+        return Err("cannot preview another preview".to_string());
     }
-
-    if head.eq_ignore_ascii_case("ble") {
-        let inner = trimmed[head.len()..].trim();
-        // Allow a quoted command while preserving quotes inside it, e.g. a bulb name.
-        let inner = inner
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .filter(|s| !s.contains('"'))
-            .unwrap_or(inner);
-        if inner.is_empty() {
+    if head.eq_ignore_ascii_case("clock") {
+        const USAGE: &str = "usage: clock <HH:MM|sync>";
+        let Some(arg) = words.next() else {
+            return Err(USAGE.to_string());
+        };
+        if !arg.eq_ignore_ascii_case("sync") && !arg.eq_ignore_ascii_case("now") {
             return parse_text_command(input, current);
         }
-        return match parse_client_text_command(inner, current)? {
-            TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
-            TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
-                on: !current.power,
-            })),
-            _ => Err("ble inspect requires a control command".to_string()),
-        };
+        if words.next().is_some() {
+            return Err(USAGE.to_string());
+        }
+        let clock = BulbController::local_clock_command();
+        return Ok(if preview.is_some() {
+            TextAction::BleInspect(clock)
+        } else {
+            TextAction::Command(clock)
+        });
     }
-
     parse_text_command(input, current)
 }
 

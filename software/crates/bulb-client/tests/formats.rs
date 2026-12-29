@@ -73,11 +73,27 @@ async fn a_running_simulator_refuses_to_replace_an_unreadable_store() {
     newer["version"] = json!(2);
     let mut duplicate = json!(SimStoreFile::default_bulbs());
     duplicate["bulbs"][1]["id"] = json!("SIM-1");
+    let bad_sequence = |len: u8, preset: bool| {
+        let mut store = json!(SimStoreFile::default_bulbs());
+        let bulb = &mut store["bulbs"][1]["bulb"];
+        let mode = if preset {
+            &mut bulb["presets"][7]["mode"]
+        } else {
+            &mut bulb["state"]["mode"]
+        };
+        *mode = json!(bulb_core::LightMode::Custom {
+            custom: bulb_core::CustomPattern::default(),
+        });
+        mode["custom"]["len"] = json!(len);
+        store.to_string()
+    };
     for raw in [
         String::new(),
         json!({"version":1,"bulbs":[]}).to_string(),
         newer.to_string(),
         duplicate.to_string(),
+        bad_sequence(0, false),
+        bad_sequence(9, true),
     ] {
         std::fs::write(&path, &raw).unwrap();
         assert!(SimTransport::open(Some(path.clone()), None).is_err());

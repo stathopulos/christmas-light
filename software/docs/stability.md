@@ -5,10 +5,12 @@ Keep the control path usable with older bulbs even when diagnostics or updates
 are unavailable. Report update support, battery estimates and ordinary control
 separately. A successful build alone cannot establish all three.
 
-## Assessment of the December recovery changes
+## December assessment
 
-These results cover the changes through [PR #118](https://github.com/stathopulos/christmas-light/pull/118)
-and the Rev A bench runs below. **Met** covers only the capability named in the row.
+The baseline is [PR #119](https://github.com/stathopulos/christmas-light/pull/119)
+(`66d0c31`). The client checks also cover the preview and saved sequence
+changes described below. The Rev A results identify the builds used on the board.
+**Met** covers only the capability named in the row.
 **Open** identifies a known behavior to fix. **Needs hardware** means an
 automated check passed but the corresponding field behavior remains unverified.
 Use the acceptance criteria below when repeating the assessment.
@@ -17,18 +19,22 @@ Use the acceptance criteria below when repeating the assessment.
 | --- | --- | --- |
 | Core library | **Met** for rendering, simulation and feature builds. **Open** for text input. | Property tests and the embedded builds with and without the `alloc` feature passed. Extra arguments and nested previews still need the [shared parser changes](https://github.com/stathopulos/christmas-light/pull/112). |
 | Binary protocol | **Met** for valid packets and backward compatibility. **Open** for invalid sequence lengths. | Prior fixtures, unknown-mode tests and truncated report checks passed. The existing encoder can clamp an invalid stop count. The fix is in the same draft. |
-| Rust client | **Met** for ordinary control and reconnection on the tested Mac. | Repeated BLE reads and previews agreed with USB. An older bulb correctly reported that Diagnostics was unavailable. Fixtures and simulated radios cover the newer replies. |
+| Rust client | **Met** for ordinary control and reconnection on the tested Mac. | Repeated BLE reads and previews agreed with USB. An older bulb correctly reported that Diagnostics was unavailable. Fixtures and simulated radios cover the newer replies. The client recognizes local clock sync inside a quoted preview without setting the clock. |
 | CLI | **Met** for target selection, scripting and inspection. | Both feature sets passed. Tested JSON exit status, REPL errors, ownership target conflicts, USB input clearing and live frames from a newer hub. Strict text parsing depends on the core change. |
-| Simulator and hub | **Met** for local storage and multi-client simulation. | File recovery, concurrent edits, invalid remote selectors, lag and explicit disconnects passed. The hub is intentionally in memory. |
+| Simulator and hub | **Met** for local storage and multi-client simulation. | Opening a file or editing another bulb now fails without rewriting the file if a saved sequence has zero or more than eight stops. Concurrent edits, invalid remote selectors, lag and explicit disconnects passed. The hub is intentionally in memory. |
 | Web controller | **Met** for control and reconnection on one Mac. **Needs hardware** for broader coverage. | The Node bridge and Chrome smoke suites passed. A real Chromium session recovered after a board reset. Bridge tests cover a stalled connection completing after a retry. Check system permissions and interaction on [other devices](https://github.com/stathopulos/christmas-light/issues/114). |
 | iPhone and C bridge | **Met** for bridge compatibility. **Needs hardware** for phone behavior. | The Swift suite passed on macOS and iOS Simulator, including a missing state notification, a duplicate countdown during a fade, service changes and loss of the final install reply. Check backgrounding, permission recovery and the real phone cache on a device. |
 | Firmware | **Open** for USB input. **Needs hardware** for battery and wake claims. | The crash tests passed in both standalone host configurations, with and without the `alloc` feature. All 12 virtual board checks, both longer standby tests and the radio and flash suites passed. Sparse-wake tests cover charge detection and disconnected runtime. Retain the existing wake window until current and phone discovery are measured. |
 | USB installer | **Met** for image checks and recovery from slot 1. **Needs hardware** for the native chooser. | The installer checks the complete image before opening the port. Chrome rejected a damaged bootloader with an intact app. The installer code preserved owner and settings through a physical reinstall using a serial adapter. Repeat through the browser's Web Serial picker. |
 | Update senders | **Met** for the tested CLI and browser transfers and rollback cases. **Needs hardware** for power loss and phone updates. | Automated tests cover explicit refusals, lost install replies and stale slots. Repeat on battery and with controlled power cuts before relying on updates in a sealed bulb. |
 
-The production firmware comparison passed for the tested tree. The separate
-[firmware draft](https://github.com/stathopulos/christmas-light/pull/112) changes
-production bytes and must wait for a firmware version change.
+The client changes left all five Nix firmware checksums unchanged. We tried
+building just the sequence encoder change from the
+[firmware draft](https://github.com/stathopulos/christmas-light/pull/112).
+It changed both `app.bin` and `merged.bin`. The bulb uses that encoder for
+USB previews, state reports and saved settings. A separate build changing
+only simulator argument handling in the shared parser also changed both
+images. These changes must wait for a firmware version change.
 
 ## Rev A bench results
 
@@ -185,7 +191,10 @@ and keys. Repeat with Diagnostics absent and present.
 - [Browser and phone control](https://github.com/stathopulos/christmas-light/issues/114)
   needs system permission changes and a real iPhone.
 - [Phone service discovery](https://github.com/stathopulos/christmas-light/issues/44)
-  needs a phone that cached the older table before the upgrade.
+  needs a phone that cached the older table before the upgrade. The Mac
+  discovered the new feature. The virtual radio checks that
+  [Service Changed](protocol.md#discovering-new-features) keeps its handle
+  and that a new connection starts without the old subscription.
 - [Standby and battery life](https://github.com/stathopulos/christmas-light/issues/48)
   need measured current and wake success across phones. Record the charge,
   unplug and wake readings with a stable battery contact. The simulated gauge
@@ -198,5 +207,7 @@ and keys. Repeat with Diagnostics absent and present.
   need visual confirmation, a meter, the physical switches, battery operation
   and a check of the hardware stack watchpoint.
 
-Also track the [Bluetooth dependency pin](https://github.com/stathopulos/christmas-light/issues/42)
-when updating dependencies. Retain the virtual radio regression suite.
+Keep the [Bluetooth dependency pin](https://github.com/stathopulos/christmas-light/issues/42).
+The published `trouble-host` 0.8.0 source (`42e3e04`) predates all five fixes
+tracked there. The pinned revision (`a146dcf`) includes them. Repeat the virtual
+radio and board checks when switching to a release that includes the fixes.
