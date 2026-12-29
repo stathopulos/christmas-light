@@ -155,7 +155,7 @@ pub async fn run(args: &UpdateArgs, target: Target) -> Result<String, BulbError>
                 .await;
                 link.close().await;
                 // Allow one fresh link for a bad packet size or unreadable status.
-                // A persistent incompatibility should retain its own error.
+                // Closed ports and timeouts are I/O errors and keep the reconnect window.
                 if let Err(BulbError::Transport(reason)) = &result {
                     confirmation_failures += 1;
                     if confirmation_failures >= 2 {

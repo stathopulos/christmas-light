@@ -7,7 +7,7 @@ separately. A successful build alone cannot establish all three.
 
 ## Assessment of the December recovery changes
 
-These results apply to [the tested software tree](https://github.com/stathopulos/christmas-light/commit/a49a2dd327733c3b1a7a988b320cf592b7dbf1d3)
+These results apply to [the changes in PR #115](https://github.com/stathopulos/christmas-light/pull/115)
 based on `341cc23`. **Met** covers only the capability named in the row.
 **Open** identifies a known behavior to fix. **Needs hardware** means an
 automated check passed but the corresponding field behavior remains unverified.

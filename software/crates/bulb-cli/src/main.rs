@@ -324,7 +324,10 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
         Commands::SimServer { host, port } => {
             if cli.device.is_some()
                 || cli.transport.is_some()
-                || cli.state_file.as_deref().is_some_and(|path| path != "none")
+                || cli
+                    .state_file
+                    .as_deref()
+                    .is_some_and(|path| resolve_state_file(Some(path)).is_some())
             {
                 return Err(BulbError::Command(
                     "sim-server runs in memory. Omit --state-file, --device and --transport".into(),

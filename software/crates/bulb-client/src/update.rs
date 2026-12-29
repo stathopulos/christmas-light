@@ -158,7 +158,19 @@ async fn within_trial(
     tokio::time::timeout(CONFIRM_TIMEOUT, wait)
         .await
         .map_err(|_| {
-            BulbError::Transport("the bulb didn't confirm the new firmware in time".into())
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the bulb didn't confirm the new firmware in time",
+            )
         })?
         .map_err(unwrap_error)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn an_expired_confirmation_can_retry_on_a_fresh_connection() {
+    let result = within_trial(std::future::pending()).await;
+    assert!(
+        matches!(result, Err(BulbError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut)
+    );
 }

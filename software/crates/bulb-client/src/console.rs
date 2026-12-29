@@ -50,7 +50,13 @@ impl<S: Read + Write + Send> Console<S> {
         let mut chunk = [0; 256];
         while Instant::now() < deadline {
             let n = match port.read(&mut chunk) {
-                Ok(0) => return Err(BulbError::Transport("the serial port closed".into())),
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "the serial port closed",
+                    )
+                    .into())
+                }
                 Ok(n) => n,
                 Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     continue
@@ -89,10 +95,14 @@ impl<S: Read + Write + Send> Console<S> {
                 line.clear();
             }
         }
-        Err(BulbError::Transport(format!(
-            "the bulb didn't answer `{word}` over USB within {} s",
-            REPLY_TIMEOUT.as_secs()
-        )))
+        Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!(
+                "the bulb didn't answer `{word}` over USB within {} s",
+                REPLY_TIMEOUT.as_secs()
+            ),
+        )
+        .into())
     }
 
     /// Public key of the bulb's owner in hex, or what the bulb says instead.
@@ -173,7 +183,10 @@ mod tests {
         let console = port("OK owner=none\n");
         assert!(console.exec("owner\nowner release").is_err());
         console.release().unwrap();
-        assert!(port("OK flash_saved seq=3\n").release().is_err());
+        assert!(matches!(
+            port("OK flash_saved seq=3\n").release(),
+            Err(BulbError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof
+        ));
         port("OK flash_saved seq=3\nOK owner=none\n")
             .release()
             .unwrap();
