@@ -49,6 +49,8 @@ type Failure = Error<BulbError>;
 fn wrap(err: BulbError) -> Failure {
     match err {
         BulbError::Update(reason) => Error::Update(reason),
+        BulbError::Command(reason) => Error::Command(reason),
+        BulbError::InvalidHex(reason) => Error::Transport(reason),
         other => Error::Adapter(other),
     }
 }
@@ -90,10 +92,18 @@ pub async fn send(
     sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
     progress: impl FnMut(usize),
 ) -> Result<(), BulbError> {
-    send_with_status(transport, image, |_, bytes| sign(bytes), progress).await
+    bulb_update::send(
+        &Native(transport),
+        &image.0,
+        |bytes| sign(bytes).map_err(wrap),
+        progress,
+    )
+    .await
+    .map_err(unwrap_error)
 }
 
-/// Like [`send`], with the challenge status available for review before signing.
+/// Review the challenge status before signing and always call [`confirm_in_slot`].
+/// A reboot can interrupt the last reply. Success here means proceed to confirmation.
 pub async fn send_with_status(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,

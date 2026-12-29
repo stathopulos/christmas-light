@@ -42,4 +42,6 @@ runCommand "bulb-flasher" { } ''
   cp ${firmware}/app.bin "$out/app.bin"
   # merged.bin is padded to the size of the flash. Keep the verified bytes up to the end of the app.
   head -c $((0x10000 + $(stat -c %s ${firmware}/app.bin))) ${firmware}/merged.bin > "$out/firmware.bin"
+  # Cover the bootloader and partition table too, before the browser trusts any erase range.
+  substituteInPlace "$out/flasher.js" --replace-fail '@firmwareSha256@' "$(sha256sum "$out/firmware.bin" | cut -d' ' -f1)"
 ''

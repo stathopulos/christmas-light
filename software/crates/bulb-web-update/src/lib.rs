@@ -135,26 +135,17 @@ impl Update {
                 .await
                 .map_err(|e| e.to_string())?,
         )?;
-        let mut complete = false;
-        let result = bulb_update::send_with_status(
+        bulb_update::send_with_status(
             &Link,
             &self.image,
             |challenge, bytes| {
                 check(*challenge).map_err(Error::Command)?;
                 Ok(signer.sign(bytes))
             },
-            |sent| {
-                complete = sent == self.image.bytes().len();
-                progress(sent, self.image.bytes().len());
-            },
+            |sent| progress(sent, self.image.bytes().len()),
         )
-        .await;
-        // Install may reboot the bulb before its write acknowledgement arrives.
-        // Only proceed to verification after every data byte was acknowledged.
-        match result {
-            Err(Error::Adapter(_)) if complete => Ok(()),
-            other => other.map_err(|e| e.to_string()),
-        }
+        .await
+        .map_err(|e| e.to_string())
     }
 
     // A dropped connection can also mean a lost confirmation acknowledgement.

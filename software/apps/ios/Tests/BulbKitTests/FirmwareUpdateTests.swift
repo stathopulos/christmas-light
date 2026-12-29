@@ -343,6 +343,23 @@ final class FirmwareUpdateTests: XCTestCase {
 
     // MARK: - End-to-End Happy Path
 
+    func testRebootBeforeInstallReplyVerifiesOnceOnANewLink() async throws {
+        let responder = try FakeUpdateResponder()
+        responder.onInstallAccepted = { [weak mantel] in mantel?.drop() }
+        responder.attach(to: mantel)
+        try await connectMantel()
+        let update = FirmwareUpdate(configuration: fastConfig())
+        var password = "fixture"
+        update.start(vm.bleTransport, id: mantel.identifier.uuidString, image: try makeImageFile(),
+                     key: try makeKeyFile(), password: &password)
+        try await until("Review ready") { update.awaitingApproval }
+        update.approve()
+        try await until("Reconnected and confirmed") { !update.running }
+        XCTAssertEqual(responder.installCount, 1)
+        XCTAssertEqual(responder.outcome, .kept, update.status)
+        XCTAssertEqual(responder.confirmCount, 1)
+    }
+
     func testEndToEndOwnerUpdateHappyPath() async throws {
         // Same visible name on a second bulb verifies reconnection pins peripheral UUID, not name.
         try porch.change("name Mantel")

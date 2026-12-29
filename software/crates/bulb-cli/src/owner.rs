@@ -136,7 +136,9 @@ pub fn open_port(port: Option<&str>) -> Result<UsbConsole, BulbError> {
         .open()
         .map_err(failed)?;
     port.clear(ClearBuffer::Input).map_err(failed)?;
-    // End whatever was typed before, then drain any reply until the port goes quiet.
+    // Clear all 256 input bytes before a newline can execute a previous user's
+    // unfinished command. The console accepts backspace even on older bulbs.
+    port.write_all(&[0x08; 256])?;
     port.write_all(b"\n")?;
     port.flush()?;
     drain_quiet(&mut *port, Duration::from_millis(150))?;
