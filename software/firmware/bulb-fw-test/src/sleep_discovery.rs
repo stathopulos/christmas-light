@@ -76,7 +76,7 @@ async fn probe(
             return Err(missed());
         }
         Ok(format!(
-            "device={id} connect_ms={} total_ms={} ble_wake_s={} state={}",
+            "device={id} connect_ms={} total_ms={} ble_wake_s={} state={} standby_min={}",
             connected.as_millis(),
             total.as_millis(),
             state.sleep.ble_wake_interval_secs,
@@ -84,6 +84,11 @@ async fn probe(
                 "asleep"
             } else {
                 "off"
+            },
+            match (telemetry.standby_runtime, telemetry.estimated_runtime_mins) {
+                (false, _) => "unknown".to_string(),
+                (true, u16::MAX) => "65535+".to_string(),
+                (true, minutes) => minutes.to_string(),
             }
         ))
     }
@@ -187,11 +192,37 @@ mod tests {
             let board = Board::new(false, sleeping);
             assert_eq!(
                 board.check("abc", 5).await.unwrap(),
-                format!("device=ABC connect_ms=2000 total_ms=4000 ble_wake_s=12 state={label}")
+                format!("device=ABC connect_ms=2000 total_ms=4000 ble_wake_s=12 state={label} standby_min=unknown")
             );
             for limit in [1, 3] {
                 board.expect_failure("ABC", limit, "deadline").await;
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_only_marked_standby_estimates() {
+        let mut board = Board::new(false, false);
+        for (marked, minutes, expected) in [
+            (false, u16::MAX, "unknown"),
+            (true, 0, "0"),
+            (true, 23130, "23130"),
+            (true, u16::MAX, "65535+"),
+        ] {
+            encode_telemetry(
+                &DeviceTelemetry {
+                    standby_runtime: marked,
+                    estimated_runtime_mins: minutes,
+                    ..Default::default()
+                },
+                board.telemetry.as_mut().unwrap(),
+            )
+            .unwrap();
+            let result = board.check("abc", 5).await.unwrap();
+            assert!(
+                result.ends_with(&format!(" standby_min={expected}")),
+                "{result}"
+            );
         }
     }
 
