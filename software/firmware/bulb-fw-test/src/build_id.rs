@@ -13,12 +13,42 @@ const IN_APP: usize = 0x20 + 0x90;
 
 /// The ID that firmware from this bundle reports.
 pub fn of_bundle(dir: &Path) -> Result<String, String> {
-    of_elf(&dir.join("firmware.elf"))
+    file_sha256(&dir.join("firmware.elf"))
 }
 
-pub fn of_elf(elf: &Path) -> Result<String, String> {
-    let bytes = fs::read(elf).map_err(|err| format!("{}: {err}", elf.display()))?;
+pub fn file_sha256(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
     Ok(hex(&Sha256::digest(bytes)))
+}
+
+/// Check exactly the inputs passed to espflash. Older hand-built directories
+/// may only have the three files, without the release manifest.
+pub fn for_flash(dir: &Path) -> Result<String, String> {
+    let id = of_bundle(dir)?;
+    let path = dir.join("SHA256SUMS");
+    if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(id);
+    }
+    let sums = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    check_sum(&sums, "firmware.elf", &id)?;
+    for name in ["bootloader.bin", "partitions.csv"] {
+        check_sum(&sums, name, &file_sha256(&dir.join(name))?)?;
+    }
+    Ok(id)
+}
+
+fn check_sum(sums: &str, name: &str, actual: &str) -> Result<(), String> {
+    // The Nix build uses sha256sum. Never open a path from the manifest.
+    let mut entries = sums.lines().filter_map(|line| {
+        let (hash, file) = line.split_once("  ")?;
+        (file == name).then_some(hash)
+    });
+    if entries.next() != Some(actual) || entries.next().is_some() {
+        return Err(format!(
+            "expected a single matching SHA256SUMS entry for {name}"
+        ));
+    }
+    Ok(())
 }
 
 /// The ID stored in an app image.
@@ -75,4 +105,13 @@ fn only_the_given_image_passes() {
         assert!(check(reported(info), None).is_err());
     }
     assert!(in_app(&[0; 0x200]).is_err());
+}
+
+#[test]
+fn flash_inputs_need_one_matching_checksum_each() {
+    let manifest = "aa  firmware.elf\nbb  partitions.csv\ncc  bootloader.bin\n";
+    assert!(check_sum(manifest, "bootloader.bin", "cc").is_ok());
+    assert!(check_sum(manifest, "partitions.csv", "cc").is_err());
+    assert!(check_sum(manifest, "other.bin", "cc").is_err());
+    assert!(check_sum(&manifest.repeat(2), "firmware.elf", "aa").is_err());
 }

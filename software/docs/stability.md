@@ -7,8 +7,8 @@ separately. A successful build alone cannot establish all three.
 
 ## Assessment of the December recovery changes
 
-These results apply to [the changes in PR #115](https://github.com/stathopulos/christmas-light/pull/115)
-based on `341cc23`. **Met** covers only the capability named in the row.
+These results cover [the changes in PR #115](https://github.com/stathopulos/christmas-light/pull/115)
+and the physical checks on `89a1247` below. **Met** covers only the capability named in the row.
 **Open** identifies a known behavior to fix. **Needs hardware** means an
 automated check passed but the corresponding field behavior remains unverified.
 Use the acceptance criteria below when repeating the assessment.
@@ -20,17 +20,54 @@ Use the acceptance criteria below when repeating the assessment.
 | Rust client | **Met** for ordinary control and reconnection on the tested Mac. | Repeated BLE reads and previews agreed with USB. An older bulb correctly reported that Diagnostics was unavailable. Fixtures and simulated radios cover the newer replies. |
 | CLI | **Met** for target selection, scripting and inspection. | Both feature sets passed. Tested JSON exit status, REPL errors, ownership target conflicts, USB input clearing and live frames from a newer hub. Strict text parsing depends on the core change. |
 | Simulator and hub | **Met** for local storage and multi-client simulation. | File recovery, concurrent edits, invalid remote selectors, lag and explicit disconnects passed. The hub is intentionally in memory. |
-| Web controller | **Needs hardware** | The Node bridge tests and Chrome smoke suite passed, including incomplete reports and lost connections. Repeat the [browser checks](https://github.com/stathopulos/christmas-light/issues/114) with a real peripheral. |
+| Web controller | **Met** for control and reconnection on one Mac. **Needs hardware** for broader coverage. | The Node bridge and Chrome smoke suites passed. A real Chromium session recovered after a board reset. Check system permissions and interaction on [other devices](https://github.com/stathopulos/christmas-light/issues/114). |
 | iPhone and C bridge | **Met** for bridge compatibility. **Needs hardware** for phone behavior. | The Swift suite passed on macOS and iOS Simulator, including a missing state notification, service changes and loss of the final install reply. Check backgrounding, permission recovery and the real phone cache on a device. |
 | Firmware | **Open** for USB input. **Needs hardware** for battery and wake claims. | All 12 virtual board checks, both longer standby tests and the radio and flash suites passed. Sparse-wake tests cover charge detection and disconnected runtime. Retain the existing wake window until current and phone discovery are measured. |
-| USB installer | **Met** for image checks. **Needs hardware** for recovery. | The application download matches the USB app. Chrome rejected an image with a damaged bootloader and intact app. Verify preservation of owner and settings on a physical reinstall from slot two. |
-| Update senders | **Needs hardware** | Automated tests cover explicit refusals, interrupted transfers, lost install replies, stale slots and rollback. Repeat with a test owner and controlled power cuts before relying on updates in a sealed bulb. |
+| USB installer | **Met** for image checks and recovery from slot 1. **Needs hardware** for the native chooser. | Chrome rejected a damaged bootloader with an intact app. The installer code preserved owner and settings through a physical reinstall using a serial adapter. Repeat through the browser's Web Serial picker. |
+| Update senders | **Met** for the tested CLI and browser transfers and rollback cases. **Needs hardware** for power loss and phone updates. | Automated tests cover explicit refusals, lost install replies and stale slots. Repeat on battery and with controlled power cuts before relying on updates in a sealed bulb. |
 
 The production firmware comparison passed for the tested tree. The separate
 [firmware draft](https://github.com/stathopulos/christmas-light/pull/112) changes
-production bytes and must wait for a firmware version change. The attached
-older bulb was left on its existing firmware. No upgrade, ownership change or
-power interruption was part of this assessment.
+production bytes and must wait for a firmware version change.
+
+## Rev A bench results
+
+On macOS 27.2.1, two reads of the USB-powered board's original 4 MiB flash
+matched byte for byte. We checked the release checksums and installed the
+production build from `89a1247` over the older single-app layout. The running
+build ID matched the SHA-256 of `firmware.elf` (`0c28bdd6585b` prefix).
+Both slots used the same image, so slot numbers and update outcomes were
+essential to distinguishing a successful install from a rollback.
+
+- All eight automated USB checks and five BLE checks passed. The Mac saw
+  Diagnostics after the upgrade and could read a retained crash report.
+  A separate USB run with a mismatched ELF stopped at the first check.
+- Web Bluetooth in Helium (Chromium 146) handled closing the chooser and
+  selecting the bulb on retry. A slider edit from 31 to 49 reached the board.
+  We rebooted during more edits, set brightness to 36 over USB and reconnected.
+  The browser showed 36. Restoring 31 also agreed with a fresh CLI connection.
+  Power, timer, fade and wake settings matched USB and native BLE readings.
+- With a temporary test owner, killing the CLI sender and resetting the bulb
+  during separate BLE transfers both left slot 0 usable. A subsequent signed
+  BLE update took 171 seconds including key unlock and confirmation. USB
+  reported slot 1 and `last=Kept`.
+- The shipped installer ran under Node with an adapter for the physical USB
+  port. All three write ranges verified. The board returned to slot 0 with
+  the same owner, name, pattern, brightness and presets. DeviceAccess exposed
+  the Bluetooth chooser but did not expose the serial chooser.
+- We interrupted the USB sender twice at restart. In one run we rebooted
+  during the trial. In the other we let the five-minute timer expire. Both
+  returned to slot 0 with `last=RolledBack`, retained the owner and restored
+  the saved settings.
+- The web updater cancelled a transfer at 3% and USB showed slot 0 idle.
+  A second run took 166 seconds from opening the chooser to verification.
+  The browser reconnected and confirmed the install. USB showed slot 1,
+  `last=Kept` and the same test owner.
+
+These checks used software resets and continuous USB power. They leave
+battery contact faults, physical power interruption and LED behavior untested.
+See [the recovery log](https://github.com/stathopulos/christmas-light/issues/111)
+for the return transfer and board cleanup.
 
 ## What to verify
 
@@ -86,14 +123,16 @@ and keys. Repeat with Diagnostics absent and present.
 ## Outstanding physical evidence
 
 - [Browser and phone control](https://github.com/stathopulos/christmas-light/issues/114)
-  needs an interactive device chooser, permission changes and a real radio.
+  needs system permission changes and a real iPhone.
 - [Phone service discovery](https://github.com/stathopulos/christmas-light/issues/44)
   needs a phone that cached the older table before the upgrade.
 - [Standby and battery life](https://github.com/stathopulos/christmas-light/issues/48)
   need measured current and wake success across phones. Keep estimates labelled.
 - [Interrupted updates](https://github.com/stathopulos/christmas-light/issues/111)
-  need a recoverable board and a controlled bench setup. Follow the
+  still need battery removal, a weak signal and iPhone checks. Follow the
   [firmware warning](firmware.md#updates-over-bluetooth) before sealing a bulb.
+- [Button, reset and crash checks](https://github.com/stathopulos/christmas-light/issues/116)
+  need visual confirmation, a meter and the physical switches.
 
 Also track the [Bluetooth dependency pin](https://github.com/stathopulos/christmas-light/issues/42)
 when updating dependencies. Retain the virtual radio regression suite.

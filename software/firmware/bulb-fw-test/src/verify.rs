@@ -23,6 +23,9 @@ fn check_images(app: &[u8], merged: &[u8]) -> std::result::Result<(), &'static s
     if merged.len() != qemu_suite::QEMU_FLASH_SIZE_BYTES {
         return Err("merged.bin must be a complete 4 MiB flash image");
     }
+    if app.len() > elf_audit::APP_SLOT_BYTES as usize {
+        return Err("app.bin exceeds the first app slot");
+    }
     let slots = &merged[0x10000..0x3f0000];
     if app.is_empty()
         || !slots
@@ -103,4 +106,8 @@ fn reject_mixed_or_incomplete_images_before_emulation() {
     assert!(check_images(b"ap", &flash).is_err());
     assert!(check_images(b"", &flash).is_err());
     assert!(check_images(b"app", &flash[..0x10003]).is_err());
+
+    let end = 0x10000 + elf_audit::APP_SLOT_BYTES as usize;
+    assert!(check_images(&flash[0x10000..end], &flash).is_ok());
+    assert!(check_images(&flash[0x10000..=end], &flash).is_err());
 }

@@ -482,9 +482,15 @@ the full ID from `bulb --transport ble devices`. If no ID matches, the BLE check
 fail without trying a name or another bulb. USB and BLE targets are independent.
 Only USB verifies the build ID.
 
-The tool uses the selected ELF, bootloader and partition table. It stops at the first test if
-the board does not report the build ID of that ELF, and saves the ID in its
-USB reports. `--skip-flash` tests the installed firmware instead, and still saves
+Before flashing, the tool checks the ELF, bootloader and partition table
+against the release's `SHA256SUMS` when present. A missing, duplicate or mismatched
+entry for any of those files stops the flash. A hand-built directory containing
+just the three files still works without a manifest. Use a trusted source and
+keep the directory unchanged during the run. Checksums detect damaged files
+but cannot authenticate a release.
+
+The first USB test stops if the board does not report the build ID of that ELF.
+The USB reports include the ID. `--skip-flash` tests the installed firmware instead, and still saves
 the bulb's settings. Add the directory to require that build. Firmware from
 before build IDs always fails the first test. With several boards connected,
 choose one with `--port`. Writing `merged.bin` at address zero replaces the whole
