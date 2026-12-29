@@ -828,13 +828,11 @@ fn parse_sequence_stop(tok: &str, default_duration_ds: Option<u16>) -> Result<Cu
     })
 }
 
-fn parse_kelvin(digits: &str) -> Result<Rgbw, String> {
-    digits
-        .parse::<u16>()
-        .ok()
-        .filter(|k| (1800..=6500).contains(k))
-        .map(Rgbw::from_kelvin)
-        .ok_or_else(|| format!("invalid kelvin '{digits}' (expected 1800..=6500)"))
+fn kelvin_color(k: u16) -> Result<Rgbw, String> {
+    if !(1800..=6500).contains(&k) {
+        return Err(format!("invalid kelvin '{k}' (expected 1800..=6500)"));
+    }
+    Ok(Rgbw::from_kelvin(k))
 }
 
 fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
@@ -847,7 +845,10 @@ fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
         ("kelvin" | "k", 2) => {
             let ks = &tokens[1];
             let digits = ks.strip_suffix(['K', 'k']).unwrap_or(ks);
-            parse_kelvin(digits)
+            let k = digits
+                .parse()
+                .map_err(|_| format!("invalid kelvin '{ks}'"))?;
+            kelvin_color(k)
         }
         ("hsv", 4 | 5) => {
             let hue = tokens[1]
@@ -895,8 +896,11 @@ pub fn parse_single_color(tok: &str) -> Result<Rgbw, String> {
         "black" | "off" => return Ok(Rgbw::BLACK),
         _ => {}
     }
-    if let Some(ks) = lower.strip_suffix('k') {
-        return parse_kelvin(ks);
+    if let Some(k) = lower
+        .strip_suffix('k')
+        .and_then(|digits| digits.parse().ok())
+    {
+        return kelvin_color(k);
     }
     Rgbw::from_hex(tok).ok_or_else(|| {
         format!("invalid color '{tok}' (use #rrggbb, #rrggbbww, 2700k, or named color)")
