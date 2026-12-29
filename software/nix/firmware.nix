@@ -203,7 +203,7 @@ rec {
           cargo fmt --check
           cargo clippy ${host.cargoExtraArgs} --all-targets -- -D warnings
           for features in "" alloc; do
-            cargo check --frozen -p bulb-fw-core --no-default-features --features "$features"
+            cargo test --frozen -p bulb-fw-core --no-default-features --features "$features"
             cargo check --frozen -p bulb-fw-core --no-default-features --features "$features" --target riscv32imc-unknown-none-elf
           done
         '';

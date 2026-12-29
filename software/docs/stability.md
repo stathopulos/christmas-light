@@ -7,23 +7,23 @@ separately. A successful build alone cannot establish all three.
 
 ## Assessment of the December recovery changes
 
-These results cover [the changes in PR #115](https://github.com/stathopulos/christmas-light/pull/115)
-and the physical checks on `89a1247` below. **Met** covers only the capability named in the row.
+These results cover the changes through [PR #117](https://github.com/stathopulos/christmas-light/pull/117)
+and the two Rev A bench runs below. **Met** covers only the capability named in the row.
 **Open** identifies a known behavior to fix. **Needs hardware** means an
 automated check passed but the corresponding field behavior remains unverified.
 Use the acceptance criteria below when repeating the assessment.
 
 | Component | Verdict | Evidence and remaining work |
 | --- | --- | --- |
-| Core library | **Met** for rendering, simulation and feature builds. **Open** for text input. | Property tests and the embedded builds with and without allocation passed. Extra arguments and nested previews still need the [shared parser changes](https://github.com/stathopulos/christmas-light/pull/112). |
+| Core library | **Met** for rendering, simulation and feature builds. **Open** for text input. | Property tests and the embedded builds with and without the `alloc` feature passed. Extra arguments and nested previews still need the [shared parser changes](https://github.com/stathopulos/christmas-light/pull/112). |
 | Binary protocol | **Met** for valid packets and backward compatibility. **Open** for invalid sequence lengths. | Prior fixtures, unknown-mode tests and truncated report checks passed. The existing encoder can clamp an invalid stop count. The fix is in the same draft. |
 | Rust client | **Met** for ordinary control and reconnection on the tested Mac. | Repeated BLE reads and previews agreed with USB. An older bulb correctly reported that Diagnostics was unavailable. Fixtures and simulated radios cover the newer replies. |
 | CLI | **Met** for target selection, scripting and inspection. | Both feature sets passed. Tested JSON exit status, REPL errors, ownership target conflicts, USB input clearing and live frames from a newer hub. Strict text parsing depends on the core change. |
 | Simulator and hub | **Met** for local storage and multi-client simulation. | File recovery, concurrent edits, invalid remote selectors, lag and explicit disconnects passed. The hub is intentionally in memory. |
-| Web controller | **Met** for control and reconnection on one Mac. **Needs hardware** for broader coverage. | The Node bridge and Chrome smoke suites passed. A real Chromium session recovered after a board reset. Check system permissions and interaction on [other devices](https://github.com/stathopulos/christmas-light/issues/114). |
-| iPhone and C bridge | **Met** for bridge compatibility. **Needs hardware** for phone behavior. | The Swift suite passed on macOS and iOS Simulator, including a missing state notification, service changes and loss of the final install reply. Check backgrounding, permission recovery and the real phone cache on a device. |
-| Firmware | **Open** for USB input. **Needs hardware** for battery and wake claims. | All 12 virtual board checks, both longer standby tests and the radio and flash suites passed. Sparse-wake tests cover charge detection and disconnected runtime. Retain the existing wake window until current and phone discovery are measured. |
-| USB installer | **Met** for image checks and recovery from slot 1. **Needs hardware** for the native chooser. | Chrome rejected a damaged bootloader with an intact app. The installer code preserved owner and settings through a physical reinstall using a serial adapter. Repeat through the browser's Web Serial picker. |
+| Web controller | **Met** for control and reconnection on one Mac. **Needs hardware** for broader coverage. | The Node bridge and Chrome smoke suites passed. A real Chromium session recovered after a board reset. Bridge tests cover a stalled connection completing after a retry. Check system permissions and interaction on [other devices](https://github.com/stathopulos/christmas-light/issues/114). |
+| iPhone and C bridge | **Met** for bridge compatibility. **Needs hardware** for phone behavior. | The Swift suite passed on macOS and iOS Simulator, including a missing state notification, a duplicate countdown during a fade, service changes and loss of the final install reply. Check backgrounding, permission recovery and the real phone cache on a device. |
+| Firmware | **Open** for USB input. **Needs hardware** for battery and wake claims. | The crash tests passed in both standalone host configurations, with and without the `alloc` feature. All 12 virtual board checks, both longer standby tests and the radio and flash suites passed. Sparse-wake tests cover charge detection and disconnected runtime. Retain the existing wake window until current and phone discovery are measured. |
+| USB installer | **Met** for image checks and recovery from slot 1. **Needs hardware** for the native chooser. | The installer checks the complete image before opening the port. Chrome rejected a damaged bootloader with an intact app. The installer code preserved owner and settings through a physical reinstall using a serial adapter. Repeat through the browser's Web Serial picker. |
 | Update senders | **Met** for the tested CLI and browser transfers and rollback cases. **Needs hardware** for power loss and phone updates. | Automated tests cover explicit refusals, lost install replies and stale slots. Repeat on battery and with controlled power cuts before relying on updates in a sealed bulb. |
 
 The production firmware comparison passed for the tested tree. The separate
@@ -36,7 +36,7 @@ On macOS 27.2.1, two reads of the USB-powered board's original 4 MiB flash
 matched byte for byte. We checked the release checksums and installed the
 production build from `89a1247` over the older single-app layout. The running
 build ID matched the SHA-256 of `firmware.elf` (`0c28bdd6585b` prefix).
-Both slots used the same image, so slot numbers and update outcomes were
+In this first run both slots used the same image, so slot numbers and update outcomes were
 essential to distinguishing a successful install from a rollback.
 
 - All eight automated USB checks and five BLE checks passed. The Mac saw
@@ -68,6 +68,55 @@ These checks used software resets and continuous USB power. They leave
 battery contact faults, physical power interruption and LED behavior untested.
 See [the recovery log](https://github.com/stathopulos/christmas-light/issues/111)
 for the return transfer and board cleanup.
+
+### Distinct images on the same bulb
+
+We repeated the test on USB power with two separately checksummed builds of
+the same firmware version. The CLI signed each BLE transfer with a disposable
+owner key. USB readback confirmed the running ELF hash, slot and outcome.
+
+| Source | Destination | Time including confirmation | USB result |
+| --- | --- | --- | --- |
+| `62e11fe` in slot 0 | [Draft #112](https://github.com/stathopulos/christmas-light/pull/112) at `eb16f30` | 170.9 s | Slot 1, `45b3c0aa6663`, `Kept` |
+| `eb16f30` in slot 1 | `62e11fe` | 171.2 s | Slot 0, `0c28bdd6585b`, `Kept` |
+
+Both transfers preserved the test owner, Candle pattern, brightness (31/255)
+and saved presets. These readings confirm state after restart. Check the
+actual light output separately.
+
+We then sent three signed test builds by USB from slot 0. A panic at entry
+(`6eca5354f164`), a hang at entry (`68f7ae5e3f40`) and a hang just after
+watchdog startup (`34e7512305ad`) each returned automatically to slot 0.
+The CLI reported failure each time. USB showed the original build, `Idle`
+and `RolledBack`, with the same owner and settings. After releasing the
+claim over USB, the next BLE update was refused.
+
+### Standby and recovery
+
+On `62e11fe` the Mac read state and telemetry over BLE in 2.99 s with the
+bulb off and USB attached. After explicit sleep, we used `hw sleep light 50`
+and started scanning when the port disappeared. The reads took 33.30 s with
+a 30 s wake interval. Both replies marked the estimate as standby (22,956
+and 23,252 minutes respectively). These are predictions after disconnect.
+A meter and a visual check are still needed.
+
+A separate scratch build (`a7f9b8f7ed85`) accepted fault commands over USB.
+The time from each command to the USB startup banner was 0.37 s for a
+panic, 10.36 s for a watchdog hang and 10.38 s for a third crash. The first
+two retained the running clock and Candle settings. The third used a
+breakpoint near the stack limit. It verified exception recovery, leaving
+the hardware stack watchpoint untested. All three decoded with the matching ELF.
+
+The third restart used temporary defaults with no clock or settings scan.
+After `reboot` the saved settings returned. The crash survived reboot, a USB
+chip reset and a USB factory reset. BLE exposed the same failing function
+and withheld the message. The factory reset restored button wake, cleared
+a second disposable owner and blocked a BLE update. Clearing the record
+over USB left it absent after reboot.
+
+After testing we wrote back the original 4 MiB and verified a full read
+against both backups before boot. The original firmware started with the
+bulb off, brightness 255 and the Candle pattern.
 
 ## What to verify
 
@@ -132,7 +181,8 @@ and keys. Repeat with Diagnostics absent and present.
   still need battery removal, a weak signal and iPhone checks. Follow the
   [firmware warning](firmware.md#updates-over-bluetooth) before sealing a bulb.
 - [Button, reset and crash checks](https://github.com/stathopulos/christmas-light/issues/116)
-  need visual confirmation, a meter and the physical switches.
+  need visual confirmation, a meter, the physical switches, battery operation
+  and a check of the hardware stack watchpoint.
 
 Also track the [Bluetooth dependency pin](https://github.com/stathopulos/christmas-light/issues/42)
 when updating dependencies. Retain the virtual radio regression suite.

@@ -431,6 +431,8 @@ fn save<F: NorFlash>(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     fn record() -> CrashRecord {
