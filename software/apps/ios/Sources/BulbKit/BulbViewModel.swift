@@ -377,6 +377,13 @@ public final class BulbViewModel: ObservableObject {
         let left = Int(base.fadeUntilMs) - Int(nowMs)
         let countdown = Int(next.sleepRemainingSecs) * 1000
         let timer = Int(base.state.sleep.timerMins) * 60_000
+        // A report queued before the preview clock advanced can repeat the
+        // last sample. It says nothing new about an unfinished fade.
+        if left > 0, countdown > 0, !next.isSleeping,
+           next.uptimeSecs == base.telemetry.uptimeSecs,
+           next.sleepRemainingSecs == base.telemetry.sleepRemainingSecs {
+            return true
+        }
         // Allow for the time the command took, and for whole seconds.
         let ends = { (expected: Int) in abs(countdown - expected) <= 2000 }
         return countdown > 0 && (ends(left) || (countdown > timer && ends(left + timer)))

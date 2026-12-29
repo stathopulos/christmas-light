@@ -16,7 +16,7 @@ use crate::build_id;
 use crate::report::{TestCaseResult, TestReport};
 
 /// Size of an app slot in `firmware/bulb-fw-esp32c3/partitions.csv` (1.875 MiB).
-const APP_SLOT_BYTES: u64 = 0x1E_0000;
+pub(crate) const APP_SLOT_BYTES: u64 = 0x1E_0000;
 /// Maximum allowed flash utilization (80% leaves generous room for future features).
 const MAX_FLASH_BYTES: u64 = (APP_SLOT_BYTES * 80) / 100;
 /// Minimum free stack/RAM headroom required for Embassy + BLE tasks.
@@ -209,5 +209,5 @@ pub fn run_elf_audit(elf_path: &Path) -> Result<TestReport, String> {
         elf_path.display().to_string(),
         cases,
     )
-    .with_build_id(Some(build_id::of_elf(elf_path)?)))
+    .with_build_id(Some(build_id::file_sha256(elf_path)?)))
 }

@@ -78,7 +78,7 @@
   // Setup and the command queue each run one GATT operation at a time. The
   // browser cannot cancel an individual operation, so release the whole link
   // and unblock our caller even if the browser promise never settles.
-  async function runGatt(entry, start, writing = false) {
+  async function runGatt(entry, start, { writing = false, timeout = 5000 } = {}) {
     if (!isOpen(entry)) throw new Error("Bluetooth disconnected");
     const operation = {};
     entry.operation = operation;
@@ -96,7 +96,7 @@
           if (writing) {
             emitBleError("Bluetooth write timed out. The change may have applied. Reconnect to check.");
           }
-        }, 5000);
+        }, timeout);
         Promise.resolve(start()).then(resolve, reject);
       });
     } finally {
@@ -155,12 +155,16 @@
     bleDevices.set(id, entry);
 
     try {
-      const server = await device.gatt.connect();
-      if (!isOpen(entry)) {
-        // A cancelled OS connection may complete after the user has left.
-        if (!bleDevices.has(id) && device.gatt.connected) device.gatt.disconnect();
-        return;
-      }
+      // The OS can wait for a sleeping bulb's next advertisement. Allow the
+      // longest wake interval plus setup time, without reserving the ID forever.
+      const server = await runGatt(entry, async () => {
+        const link = await device.gatt.connect();
+        // The browser can finish connecting after cancellation or timeout.
+        // A retry may already be using the same GATT server.
+        if (!bleDevices.has(id) && link.connected) link.disconnect();
+        return link;
+      }, { timeout: 620_000 });
+      if (!isOpen(entry)) return;
       entry.onDisconnect = (event) => {
         // A previous disconnect event can arrive after a manual reconnect.
         if (event && device.gatt.connected) return;
@@ -368,7 +372,7 @@
       }
       const payload = entry.writeQueue.shift();
       try {
-        await runGatt(entry, () => writeCharacteristic(entry.cmdChar, payload), true);
+        await runGatt(entry, () => writeCharacteristic(entry.cmdChar, payload), { writing: true });
       } catch (err) {
         // A disconnect was already reported.
         if (!isOpen(entry)) break;

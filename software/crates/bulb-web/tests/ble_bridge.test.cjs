@@ -381,7 +381,8 @@ function fakeTimers() {
   return {
     pending,
     setTimeout(fn, ms) {
-      assert.equal(ms, 5000);
+      assert.ok(ms === 5000 || ms === 620_000);
+      fn.delay = ms;
       pending.add(fn);
       return fn;
     },
@@ -726,6 +727,37 @@ test("even repeated clipped events from full reads have a bounded follow-up", as
   assert.deepEqual(reports, [["state", 27, 0]]);
 });
 
+test("a stalled OS connection releases the ID and late completion respects a retry", async () => {
+  const timers = fakeTimers();
+  const { bridge, device } = await snapshotLink(Date.now, timers);
+  const errors = [];
+  bridge.registerCallbacks({ onBleError: msg => errors.push(msg) });
+  const gatt = device.gatt;
+  const original = gatt.connect;
+  const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
+  for (const retry of [false, true]) {
+    bridge.disconnectBle(device.id);
+    let finish;
+    gatt.connect = () => new Promise(resolve => {
+      finish = () => resolve(original.call(gatt));
+    });
+    const opening = connect();
+    await settle();
+    timers.current()();
+    await opening;
+    assert.match(errors.shift(), /setup timed out.*retry/i);
+    gatt.connect = original;
+    if (retry) await connect();
+    finish();
+    await settle();
+    assert.equal(gatt.connected, retry);
+    assert.equal(bridge.writeBle(device.id, [1, 2, 42]), retry);
+    await settle();
+    assert.equal(timers.pending.size, 0);
+    assert.deepEqual(errors, []);
+  }
+});
+
 for (const stall of ["service", "find:frame", "sub:state", "sub:telemetry", "sub:frame",
                      "read:state", "read:telemetry", "read:diag"]) {
   test(`stalled setup at ${stall} releases the bulb and ignores late completion`, async () => {
@@ -757,10 +789,11 @@ for (const stall of ["service", "find:frame", "sub:state", "sub:telemetry", "sub
     const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
     const opening = connect();
     await settle();
-    assert.equal(timers.pending.size, 0); // waiting for the OS to connect
+    assert.equal(timers.current().delay, 620_000); // waiting for the OS to connect
     wake();
     await settle();
     assert.equal(typeof finish, "function");
+    assert.equal(timers.current().delay, 5000);
     assert.equal(bridge.writeBle(device.id, [1, 2, 42]), false);
     const expire = timers.current();
     expire();
