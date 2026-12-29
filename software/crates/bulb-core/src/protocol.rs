@@ -203,7 +203,10 @@ impl<'a> Writer<'a> {
                 transition,
                 speed,
             } => {
-                let count = (len as usize).clamp(1, MAX_CUSTOM_STOPS);
+                let count = len as usize;
+                if !(1..=MAX_CUSTOM_STOPS).contains(&count) {
+                    return Err(ProtocolError::InvalidValue);
+                }
                 self.push_u8(0)?;
                 self.push_u8(transition as u8)?;
                 self.push_u8(speed)?;

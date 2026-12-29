@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use crate::color::{Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 use crate::hardware::{
     estimate_led_current_ma, index_to_designator, xy_to_index, GRID_HEIGHT, GRID_WIDTH, LED_COUNT,
+    MAX_POWER_LIMIT_MA, MIN_POWER_LIMIT_MA,
 };
 use crate::protocol::{encode_command, Command, MAX_PACKET_LEN};
 use crate::sim::VirtualBulb;
@@ -57,24 +58,25 @@ pub struct TextResult {
 /// Parse a single text command line using `current_state` for contextual defaults (e.g. modifying
 /// sleep settings or painting on top of the current 3×3 canvas).
 pub fn parse_text_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
-    parse_command::<true>(input, current)
+    parse_command::<true>(input, current, true)
 }
 
 /// Parse USB console input without linking the simulator command handlers into firmware.
 pub fn parse_device_command(input: &str, current: &BulbState) -> Result<TextAction, String> {
-    parse_command::<false>(input, current)
+    parse_command::<false>(input, current, true)
 }
 
 fn parse_command<const ALLOW_SIM: bool>(
     input: &str,
     current: &BulbState,
+    allow_preview: bool,
 ) -> Result<TextAction, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("empty command (try 'help')".to_string());
     }
 
-    let tokens = tokenize(trimmed);
+    let tokens = tokenize(trimmed)?;
     if tokens.is_empty() {
         return Err("empty command".to_string());
     }
@@ -82,6 +84,12 @@ fn parse_command<const ALLOW_SIM: bool>(
     let rest = &tokens[1..];
 
     match head.as_str() {
+        "on" | "off" | "toggle" | "wake" | "identify" | "blink" | "flash" if !rest.is_empty() => {
+            Err(format!("{head} takes no arguments"))
+        }
+        "brightness" | "bri" | "b" | "clock" if rest.len() > 1 => {
+            Err(format!("{head} takes one argument"))
+        }
         "help" | "?" => Ok(TextAction::Help),
         "status" | "st" | "info" => Ok(TextAction::Status),
         "frame" | "leds" | "grid" | "preview" => Ok(TextAction::Frame),
@@ -125,25 +133,19 @@ fn parse_command<const ALLOW_SIM: bool>(
             }))
         }
         "powerlimit" | "limit" => {
-            let v = rest
-                .first()
-                .ok_or_else(|| "usage: powerlimit <50-370 mA>".to_string())?;
-            let ma: u16 = v
-                .trim_end_matches("ma")
-                .trim_end_matches("mA")
-                .parse()
-                .map_err(|_| format!("invalid mA value: {v}"))?;
+            let ma = parse_measurement(rest, "mA", "ma")?;
+            if !(MIN_POWER_LIMIT_MA..=MAX_POWER_LIMIT_MA).contains(&ma) {
+                return Err(format!(
+                    "power limit must be {MIN_POWER_LIMIT_MA}..={MAX_POWER_LIMIT_MA} mA"
+                ));
+            }
             Ok(TextAction::Command(Command::SetPowerLimit { limit_ma: ma }))
         }
         "batterycap" | "capacity" => {
-            let v = rest
-                .first()
-                .ok_or_else(|| "usage: batterycap <mAh>".to_string())?;
-            let mah: u16 = v
-                .trim_end_matches("mah")
-                .trim_end_matches("mAh")
-                .parse()
-                .map_err(|_| format!("invalid mAh value: {v}"))?;
+            let mah = parse_measurement(rest, "mAh", "mah")?;
+            if !(500..=30_000).contains(&mah) {
+                return Err("battery capacity must be 500..=30000 mAh".to_string());
+            }
             Ok(TextAction::Command(Command::SetBatteryCapacity {
                 capacity_mah: mah,
             }))
@@ -158,6 +160,7 @@ fn parse_command<const ALLOW_SIM: bool>(
                 unix_secs: 0,
             }))
         }
+        "ble" if !allow_preview => Err("cannot preview another preview".to_string()),
         "ble" => {
             if rest.is_empty() {
                 return Err("usage: ble <command> (prints exact GATT hex bytes)".to_string());
@@ -172,7 +175,7 @@ fn parse_command<const ALLOW_SIM: bool>(
                         .1
                 }
             };
-            match parse_command::<ALLOW_SIM>(inner, current)? {
+            match parse_command::<ALLOW_SIM>(inner, current, false)? {
                 TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
                 TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
                     on: !current.power,
@@ -599,6 +602,44 @@ fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, 
     }
 }
 
+// Accept a bare number or one matching unit, attached or separated by whitespace.
+fn parse_measurement(args: &[String], unit: &str, lowercase: &str) -> Result<u16, String> {
+    let digits = match args {
+        [value] => value
+            .strip_suffix(unit)
+            .or_else(|| value.strip_suffix(lowercase))
+            .unwrap_or(value),
+        [value, suffix] if suffix == unit || suffix == lowercase => value,
+        _ => return Err(format!("expected one value in {unit}")),
+    };
+    digits
+        .parse()
+        .map_err(|_| format!("invalid {unit} value '{digits}'"))
+}
+
+fn parse_fade(value: &str) -> Result<u16, String> {
+    value
+        .strip_suffix(['s', 'S'])
+        .unwrap_or(value)
+        .parse()
+        .ok()
+        .filter(|&secs| secs <= 600)
+        .ok_or_else(|| format!("invalid fade duration '{value}' (expected 0..=600s)"))
+}
+
+fn sleep_fade_option(args: &[String], default: u16) -> Result<u16, String> {
+    match args {
+        [] => Ok(default),
+        [option] => match option.split_once('=') {
+            Some((key, value)) if key.eq_ignore_ascii_case("fade") => parse_fade(value),
+            _ => Err(format!(
+                "invalid sleep option '{option}' (expected fade=<seconds>)"
+            )),
+        },
+        _ => Err("expected one optional fade=<seconds>".to_string()),
+    }
+}
+
 fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction, String> {
     if args.is_empty() {
         return Err(
@@ -608,42 +649,21 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
     }
     let mut cfg = *current;
     match args[0].to_ascii_lowercase().as_str() {
+        "off" | "cancel" if args.len() != 1 => Err("usage: sleep off".to_string()),
         "off" | "cancel" => {
             cfg.timer_mins = 0;
             cfg.schedule.enabled = false;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
-        "now" => {
-            let mut fade = cfg.fade_out_secs;
-            for tok in &args[1..] {
-                if let Some((k, v)) = tok.split_once('=') {
-                    if k.eq_ignore_ascii_case("fade") {
-                        fade = v
-                            .trim_end_matches('s')
-                            .parse()
-                            .map_err(|_| format!("bad fade '{v}'"))?;
-                    }
-                }
-            }
-            Ok(TextAction::Command(Command::SleepNow {
-                fade_out_secs: fade,
-            }))
-        }
+        "now" => Ok(TextAction::Command(Command::SleepNow {
+            fade_out_secs: sleep_fade_option(&args[1..], cfg.fade_out_secs)?,
+        })),
         "timer" => {
             let mins_s = args
                 .get(1)
                 .ok_or_else(|| "usage: sleep timer <mins> [fade=secs]".to_string())?;
             cfg.timer_mins = parse_minutes(mins_s)?;
-            for tok in &args[2..] {
-                if let Some((k, v)) = tok.split_once('=') {
-                    if k.eq_ignore_ascii_case("fade") {
-                        cfg.fade_out_secs = v
-                            .trim_end_matches('s')
-                            .parse()
-                            .map_err(|_| format!("bad fade '{v}'"))?;
-                    }
-                }
-            }
+            cfg.fade_out_secs = sleep_fade_option(&args[2..], cfg.fade_out_secs)?;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "schedule" | "sched" => {
@@ -651,39 +671,29 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
                 .get(1)
                 .ok_or_else(|| "usage: sleep schedule <HH:MM> <HH:MM> | off".to_string())?;
             if first.eq_ignore_ascii_case("off") {
+                if args.len() != 2 {
+                    return Err("usage: sleep schedule off".to_string());
+                }
                 cfg.schedule.enabled = false;
                 return Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }));
             }
-            let second = args
-                .get(2)
-                .ok_or_else(|| "usage: sleep schedule <on HH:MM> <off HH:MM>".to_string())?;
+            let [_, _, second] = args else {
+                return Err("usage: sleep schedule <on HH:MM> <off HH:MM>".to_string());
+            };
             cfg.schedule.enabled = true;
             cfg.schedule.on_minute = parse_hhmm(first)?;
             cfg.schedule.off_minute = parse_hhmm(second)?;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "lowbatt" | "cutoff" => {
-            let v = args
-                .get(1)
-                .ok_or_else(|| "usage: sleep lowbatt <mV>".to_string())?;
-            cfg.low_battery_mv = v
-                .trim_end_matches("mv")
-                .trim_end_matches("mV")
-                .parse()
-                .map_err(|_| format!("bad mV '{v}'"))?;
+            cfg.low_battery_mv = parse_measurement(&args[1..], "mV", "mv")?;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "fade" => {
             let [_, value] = args else {
                 return Err("usage: sleep fade <0-600s>".to_string());
             };
-            let raw = value.strip_suffix(['s', 'S']).unwrap_or(value);
-            cfg.fade_out_secs = raw
-                .parse()
-                .map_err(|_| format!("invalid fade duration '{value}' (expected 0..=600s)"))?;
-            if cfg.fade_out_secs > 600 {
-                return Err("fade duration must be 0..=600 seconds".to_string());
-            }
+            cfg.fade_out_secs = parse_fade(value)?;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "button" | "wakebutton" => {
@@ -713,15 +723,16 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         // Shorthand: `sleep 30m` or `sleep 45`
-        shorthand => {
+        shorthand if args.len() == 1 => {
             cfg.timer_mins = parse_minutes(shorthand)?;
             Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
+        _ => Err("usage: sleep timer <mins> [fade=secs]".to_string()),
     }
 }
 
 fn parse_preset_cmd(args: &[String]) -> Result<TextAction, String> {
-    if args.len() < 2 {
+    if args.len() != 2 {
         return Err("usage: preset <save|load> <1-8>".to_string());
     }
     let idx: u8 = args[1]
@@ -747,6 +758,11 @@ fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
         );
     }
     match args[0].to_ascii_lowercase().as_str() {
+        "button" | "btn" | "sw1" if args.len() != 1 => Err("usage: sim button".to_string()),
+        "battery" | "batt" => {
+            parse_measurement(&args[1..], "mV", "mv").map(TextAction::SimBatteryMv)
+        }
+        _ if args.len() > 2 => Err("unexpected extra simulator argument".to_string()),
         "tick" => {
             let v = args
                 .get(1)
@@ -754,22 +770,15 @@ fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
             let ms = parse_duration_ms(v)?;
             Ok(TextAction::SimTickMs(ms))
         }
-        "battery" | "batt" => {
-            let v = args
-                .get(1)
-                .ok_or_else(|| "usage: sim battery <mV>".to_string())?;
-            let mv: u16 = v
-                .trim_end_matches("mv")
-                .trim_end_matches("mV")
-                .parse()
-                .map_err(|_| format!("invalid mV '{v}'"))?;
-            Ok(TextAction::SimBatteryMv(mv))
-        }
         "charge" | "charging" => {
             let v = args
                 .get(1)
                 .ok_or_else(|| "usage: sim charge <on|off>".to_string())?;
-            let on = matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes");
+            let on = match v.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "yes" => true,
+                "off" | "0" | "false" | "no" => false,
+                _ => return Err("usage: sim charge <on|off>".to_string()),
+            };
             Ok(TextAction::SimCharging(on))
         }
         "button" | "btn" | "sw1" => Ok(TextAction::SimButton),
@@ -819,6 +828,13 @@ fn parse_sequence_stop(tok: &str, default_duration_ds: Option<u16>) -> Result<Cu
     })
 }
 
+fn kelvin_color(k: u16) -> Result<Rgbw, String> {
+    if !(1800..=6500).contains(&k) {
+        return Err(format!("invalid kelvin '{k}' (expected 1800..=6500)"));
+    }
+    Ok(Rgbw::from_kelvin(k))
+}
+
 fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
     let first = tokens[0].to_ascii_lowercase();
     let byte = |s: &String| {
@@ -832,7 +848,7 @@ fn parse_color_tokens(tokens: &[String]) -> Result<Rgbw, String> {
             let k = digits
                 .parse()
                 .map_err(|_| format!("invalid kelvin '{ks}'"))?;
-            Ok(Rgbw::from_kelvin(k))
+            kelvin_color(k)
         }
         ("hsv", 4 | 5) => {
             let hue = tokens[1]
@@ -880,10 +896,11 @@ pub fn parse_single_color(tok: &str) -> Result<Rgbw, String> {
         "black" | "off" => return Ok(Rgbw::BLACK),
         _ => {}
     }
-    if let Some(ks) = lower.strip_suffix('k') {
-        if let Ok(k) = ks.parse::<u16>() {
-            return Ok(Rgbw::from_kelvin(k));
-        }
+    if let Some(k) = lower
+        .strip_suffix('k')
+        .and_then(|digits| digits.parse().ok())
+    {
+        return kelvin_color(k);
     }
     Rgbw::from_hex(tok).ok_or_else(|| {
         format!("invalid color '{tok}' (use #rrggbb, #rrggbbww, 2700k, or named color)")
@@ -904,16 +921,19 @@ fn parse_hhmm(s: &str) -> Result<u16, String> {
 
 fn parse_minutes(s: &str) -> Result<u16, String> {
     let lower = s.to_ascii_lowercase();
-    if let Some(h) = lower.strip_suffix('h') {
+    let minutes = if let Some(h) = lower.strip_suffix('h') {
         let v: u16 = h.parse().map_err(|_| format!("invalid hours '{s}'"))?;
-        Ok(v.saturating_mul(60).min(1440))
+        v.saturating_mul(60)
     } else {
         let stripped = lower.strip_suffix('m').unwrap_or(&lower);
-        let v: u16 = stripped
+        stripped
             .parse()
-            .map_err(|_| format!("invalid minutes '{s}'"))?;
-        Ok(v.min(1440))
+            .map_err(|_| format!("invalid minutes '{s}'"))?
+    };
+    if minutes > 1440 {
+        return Err("sleep timer must be at most 24 hours".to_string());
     }
+    Ok(minutes)
 }
 
 fn parse_duration_ms(s: &str) -> Result<u64, String> {
@@ -922,17 +942,19 @@ fn parse_duration_ms(s: &str) -> Result<u64, String> {
         v.parse().map_err(|_| format!("invalid ms '{s}'"))
     } else if let Some(v) = lower.strip_suffix('s') {
         let secs: u64 = v.parse().map_err(|_| format!("invalid secs '{s}'"))?;
-        Ok(secs.saturating_mul(1000))
+        secs.checked_mul(1000)
+            .ok_or_else(|| format!("duration too long: {s}"))
     } else if let Some(v) = lower.strip_suffix('m') {
         let mins: u64 = v.parse().map_err(|_| format!("invalid mins '{s}'"))?;
-        Ok(mins.saturating_mul(60_000))
+        mins.checked_mul(60_000)
+            .ok_or_else(|| format!("duration too long: {s}"))
     } else {
         lower.parse().map_err(|_| format!("invalid duration '{s}'"))
     }
 }
 
 /// Simple quote-aware whitespace tokenizer.
-fn tokenize(input: &str) -> Vec<String> {
+fn tokenize(input: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -951,7 +973,10 @@ fn tokenize(input: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    out
+    if in_quotes {
+        return Err("unclosed double quote".to_string());
+    }
+    Ok(out)
 }
 
 /// With its hardware commands, the firmware prints this from a 3,072-byte buffer.
@@ -1067,6 +1092,66 @@ mod tests {
     }
 
     #[test]
+    fn measurement_units_are_optional_and_may_follow_a_space() {
+        let state = BulbState::default();
+        for (command, value, unit) in [
+            ("powerlimit", "100", "mA"),
+            ("batterycap", "2500", "mAh"),
+            ("sleep lowbatt", "3200", "mV"),
+            ("sim battery", "3900", "mV"),
+        ] {
+            let bare = format!("{command} {value}");
+            let expected = parse_text_command(&bare, &state).unwrap();
+            for line in [format!("{bare}{unit}"), format!("{bare} {unit}")] {
+                assert_eq!(
+                    parse_text_command(&line, &state),
+                    Ok(expected.clone()),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_commands_leave_the_simulator_unchanged() {
+        let mut sim = VirtualBulb::default();
+        let before = sim.clone();
+        for line in [
+            "on off",
+            "brightness 100 20",
+            "preset save 1 2",
+            "name \"Tree",
+            "sleep now fdae=5",
+            "sleep now fade=601",
+            "sleep timer 15 fade=1 fade=2",
+            "sleep timer 25h",
+            "sleep 1441",
+            "sleep off tomorrow",
+            "sleep schedule off 17:00",
+            "sleep schedule 11:00 13:00 15:00",
+            "sleep lowbatt 3200 0",
+            "sleep 10 off",
+            "powerlimit 100mAmA",
+            "powerlimit 100 mAh",
+            "batterycap 2500mAh mAh",
+            "sleep lowbatt 3200mVmV",
+            "color kelvin 1799",
+            "color 6501K",
+            "sim tick 18446744073709551615m",
+            "powerlimit 49",
+            "powerlimit 371",
+            "batterycap 499",
+            "batterycap 30001",
+            "sim charge maybe",
+            "sim button off",
+            "ble ble on",
+        ] {
+            assert!(execute_text_on_sim(&mut sim, line).is_err(), "{line}");
+            assert_eq!(sim, before, "{line}");
+        }
+    }
+
+    #[test]
     fn sleep_edits_require_one_valid_value() {
         let state = BulbState::default();
         for line in [
@@ -1166,6 +1251,8 @@ mod tests {
             assert_eq!(parse_single_color(name), Ok(expected));
         }
         for (line, color) in [
+            ("color kelvin 1800", Rgbw::from_kelvin(1800)),
+            ("color 6500K", Rgbw::from_kelvin(6500)),
             ("color hsv 30 255 255", Rgbw::rgb(255, 30, 0)),
             ("color #ff800014", Rgbw::new(255, 128, 0, 20)),
             ("color 255 128 0 20", Rgbw::new(255, 128, 0, 20)),

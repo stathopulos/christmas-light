@@ -59,6 +59,10 @@ pub(crate) fn update<'a, H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     let message = args.next();
+    if args.next().is_some() {
+        let _ = writeln!(out, "ERR usage: update [hex]");
+        return false;
+    }
     let result = match message {
         None => Ok(()),
         Some(hex) => {
