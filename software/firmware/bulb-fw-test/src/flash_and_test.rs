@@ -105,7 +105,11 @@ pub async fn run_flash_and_test(
     let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
 
     let firmware = opts.firmware.as_deref();
-    let expected_build = firmware.map(build_id::of_bundle).transpose()?;
+    let expected_build = match firmware {
+        Some(dir) if !opts.skip_flash => Some(build_id::for_flash(dir)?),
+        Some(dir) => Some(build_id::of_bundle(dir)?),
+        None => None,
+    };
     // Flash and test the same board.
     let port = match &opts.port {
         Some(p) => Some(p.clone()),
