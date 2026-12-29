@@ -7,8 +7,8 @@ separately. A successful build alone cannot establish all three.
 
 ## Assessment of the December recovery changes
 
-These results cover the changes through [PR #117](https://github.com/stathopulos/christmas-light/pull/117)
-and the two Rev A bench runs below. **Met** covers only the capability named in the row.
+These results cover the changes through [PR #118](https://github.com/stathopulos/christmas-light/pull/118)
+and the Rev A bench runs below. **Met** covers only the capability named in the row.
 **Open** identifies a known behavior to fix. **Needs hardware** means an
 automated check passed but the corresponding field behavior remains unverified.
 Use the acceptance criteria below when repeating the assessment.
@@ -176,9 +176,12 @@ and keys. Repeat with Diagnostics absent and present.
 - [Phone service discovery](https://github.com/stathopulos/christmas-light/issues/44)
   needs a phone that cached the older table before the upgrade.
 - [Standby and battery life](https://github.com/stathopulos/christmas-light/issues/48)
-  need measured current and wake success across phones. Keep estimates labelled.
+  need measured current and wake success across phones. Record the charge,
+  unplug and wake readings with a stable battery contact. The simulated gauge
+  can still mistake unplugging during the taper for a full battery.
 - [Interrupted updates](https://github.com/stathopulos/christmas-light/issues/111)
-  still need battery removal, a weak signal and iPhone checks. Follow the
+  still need battery operation, controlled power cuts, a weak signal, iPhone
+  checks and the native Web Serial picker. Follow the
   [firmware warning](firmware.md#updates-over-bluetooth) before sealing a bulb.
 - [Button, reset and crash checks](https://github.com/stathopulos/christmas-light/issues/116)
   need visual confirmation, a meter, the physical switches, battery operation

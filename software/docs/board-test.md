@@ -323,8 +323,12 @@ you omitted `--key`). Keep it outside the served directory. Transfer it directly
 5. In separate runs, background the iPhone app or click **Cancel** in the browser mid-transfer.
    Check the old build still runs and restart from byte zero once idle. Interrupt again during
    reconnect (background the app or close the tab). Confirmation may already have arrived.
-   Wait five minutes, then check USB `hw info` and `update` for the actual build, slot and
-   outcome before retrying. For another discovery run, start with a scratch bulb
+   As soon as USB returns, record `hw info` and `update`. If the new slot reports
+   `phase=Trial`, keep the sender disconnected for the full five minutes. Read both again
+   after the restart and expect the original slot with `last=RolledBack`. If the new
+   slot already reports `last=Kept`, repeat the interruption earlier. Compare the slot
+   and outcome even when both builds report the same version. Check the owner and
+   saved settings before retrying. For another discovery run, start with a scratch bulb
    on the earlier build whose newer table the next client has never seen.
 
 Record the client build, OS and browser versions, firmware build IDs, slots, elapsed time and
