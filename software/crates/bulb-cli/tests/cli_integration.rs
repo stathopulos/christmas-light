@@ -71,6 +71,22 @@ fn updates_need_a_real_bulb_a_firmware_image_and_a_key() {
         &["--transport", "ws", "owner", "status", "--port", "unused"],
         "choose the USB bulb",
     );
+    fails_with(
+        &["--transport", "sim", "owner", "release", "--port", "unused"],
+        "choose the USB bulb",
+    );
+    fails_with(
+        &[
+            "update",
+            firmware,
+            "--usb",
+            "--transport",
+            "sim",
+            "--port",
+            "unused",
+        ],
+        "choose the USB bulb",
+    );
     fails_with(&["update", firmware, "--usb"], "can't read");
     std::fs::write(firmware, vec![0xE9; 100_000]).unwrap();
     fails_with(&["update", firmware, "--usb"], "isn't a firmware image");
