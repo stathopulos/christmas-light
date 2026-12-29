@@ -118,6 +118,17 @@ After testing we wrote back the original 4 MiB and verified a full read
 against both backups before boot. The original firmware started with the
 bulb off, brightness 255 and the Candle pattern.
 
+### Closing the web updater during reconnect
+
+On `a23f0c4`, Helium directed the older bulb without the update service to
+USB. After a USB install, we signed a BLE reinstall of the same build
+(`0c28bdd6585b`). We closed the updater tab when it showed Reconnecting,
+153 seconds after opening the chooser. USB showed slot 1 in `Trial`.
+After five minutes with the sender closed, slot 0 reported `RolledBack`.
+The owner, Candle settings and all eight presets matched. We released the
+test claim and restored the original flash. A full read matched both
+backups before boot. USB and BLE confirmed the original off state.
+
 ## What to verify
 
 | Component | Acceptance criteria | Evidence to keep |

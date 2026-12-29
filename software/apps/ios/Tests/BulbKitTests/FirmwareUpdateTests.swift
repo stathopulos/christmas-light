@@ -329,7 +329,10 @@ final class FirmwareUpdateTests: XCTestCase {
         vm.startBLEScan()
         try await until("Bulbs discovered") { vm.bleDevices.count == 2 }
         vm.connectBLEDevice(mantel.identifier.uuidString)
-        try await until("Mantel connected") { vm.readyForCommands && vm.activeDeviceId == mantel.identifier.uuidString }
+        // Controls can be ready before the initial clock write finishes.
+        try await until("Mantel connected and synced") {
+            vm.readyForCommands && vm.activeDeviceId == mantel.identifier.uuidString && mantel.isIdle
+        }
     }
 
     private func isFree(_ bulb: FakeBulb, file: StaticString = #filePath, line: UInt = #line) async throws {

@@ -271,7 +271,10 @@ final class FirmwareUpdatePlatformTests: XCTestCase {
         vm.startBLEScan()
         try await until("Bulbs discovered") { vm.bleDevices.count == 2 }
         vm.connectBLEDevice(mantel.identifier.uuidString)
-        try await until("Mantel connected") { vm.readyForCommands && vm.activeDeviceId == mantel.identifier.uuidString }
+        // Controls can be ready before the initial clock write finishes.
+        try await until("Mantel connected and synced") {
+            vm.readyForCommands && vm.activeDeviceId == mantel.identifier.uuidString && mantel.isIdle
+        }
     }
 
     private func isFree(_ bulb: FakeBulb, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -628,6 +631,7 @@ final class FirmwareUpdatePlatformTests: XCTestCase {
         XCTAssertEqual(link.activeDeviceId, porch.identifier.uuidString, "Prior connect cancellation must not tear down new connection")
 
         // 2. Timeout from an already-completed updateRequest cannot tear down the next updateRequest.
+        try await until("Porch clock synced") { porch.isIdle }
         _ = try link.reserveUpdate(porch.identifier.uuidString)
         porch.updateStatus = Data([0xAA])
         let quickDeadline = ContinuousClock.now + .milliseconds(40)
