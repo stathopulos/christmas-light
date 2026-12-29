@@ -218,6 +218,8 @@ While the bulb is awake, copy its exact ID from `bulb --transport ble devices` a
 
 Expect dark LEDs and `total_ms` at most 40,000 by default. Check `state=off` or `state=asleep` against the test you ran. The reported `ble_wake_s` setting applies only while asleep. Allow the configured interval (up to 600 seconds) plus 10 seconds. If Bluetooth wake is disabled, skip the asleep case.
 
+Record `standby_min` for each case. It estimates minutes after the app and USB disconnect, even when the connection is keeping the bulb awake. A reading of `0` is valid near cutoff. The probe prints `65535+` at saturation and `unknown` when the [standby flag](protocol.md#telemetry) is absent. An older bulb may report only its active runtime.
+
 `connect_ms` includes adapter startup, scanning and GATT setup. They share one deadline with both full reads. The probe requires the full peripheral ID and refuses an existing connection. `total_ms` excludes disconnect. Stopping the scan and releasing the connection can delay exit briefly past the deadline. The probe sends no commands or clock sync. A connection can keep the bulb awake, so repeat the idle wait between runs. A successful read proves reachability. Cached peripheral details cannot establish when an advertisement arrived or verify standby current.
 
 ### Optional USB standby clock check
@@ -250,7 +252,7 @@ The emulator checks [crash records](firmware.md#7-crash-records), but it does no
 2. Measure `J3` (`+5V`) during the restart. See [note 4](#rev-a-notes-for-rev-b).
 3. Check that the serial monitor shows the record after the restart, and that `nix run .#fw-test -- crash <dir>` names the function.
 4. Repeat with an endless loop and with a function that calls itself until the stack is full. The record should say `hang` after 10 seconds, and `exception` with `stack` in the message.
-5. Crash it three times in a row. The third restart should wait 10 seconds with `J3` below 0.2 V, and pressing and releasing `SW1` should end the wait without switching the light off.
+5. Trigger three crashes, each within a minute of startup. On the third restart, time the 10-second wait and check that `J3` stays below 0.2 V. In [temporary recovery](firmware.md#7-crash-records), expect defaults, `clock_ms=null` in `diag state` and `storage_ok=false` in `diag selfcheck`. Send `reboot` to retry the saved settings and check the same crash is still present. Repeat the sequence and press and release `SW1` during the wait to check that it starts early without toggling the light.
 6. Press `SW2`, then remove all power. `hw crash` should still have the record. Then send `hw crash clear`.
 
 ## Step 9: Updates over Bluetooth
