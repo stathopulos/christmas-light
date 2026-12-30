@@ -168,7 +168,15 @@ impl Update {
         }
         if status.phase == UpdatePhase::Idle && status.outcome == UpdateOutcome::RolledBack {
             definitive_failure();
-            return Err("The bulb rolled back to the previous firmware.".into());
+            // A lost Install can also leave an earlier rollback report intact.
+            return Err(if status.image_id == self.image.info().id()
+                && status.slot == self.original.slot
+                && status.fw_version == self.original.version
+            {
+                "The previous firmware is running. The last recorded installation of this image rolled back."
+            } else {
+                "The selected firmware was not verified. The rollback report does not match this update."
+            }.into());
         }
         // A lost Install write can leave the previous Kept status intact. When
         // reinstalling the same bytes, only a slot switch proves that we booted them.

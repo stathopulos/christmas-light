@@ -883,7 +883,11 @@ impl AppModel {
     pub fn on_ble_connected(&mut self, remote_id: &str, name: &str) -> bool {
         let key = format!("ble:{remote_id}");
         // The picker may repeat a cached advertising name after a rename.
-        if self.active_id == key || self.select_device(&key) {
+        if self.active_id == key {
+            self.select_first_ws = false;
+            return false;
+        }
+        if self.select_device(&key) {
             return false;
         }
         self.devices
@@ -1658,7 +1662,14 @@ mod tests {
     fn ble_connect_and_disconnect_lifecycle() {
         let mut m = AppModel::new(true);
         assert!(m.on_ble_connected("ble-abc", "Mantle Bulb"));
+        m.on_ws_status(WsStatus::Connecting);
         assert!(!m.on_ble_connected("ble-abc", "Cached name"));
+        m.on_ws_status(WsStatus::Connected);
+        m.on_ws_devices_json(
+            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(m.active_device().state().name.as_str(), "Mantle Bulb");
         assert_eq!(m.active_id, "ble:ble-abc");
         assert_eq!(m.active_device().transport(), TransportKind::Ble);

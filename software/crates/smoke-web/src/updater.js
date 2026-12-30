@@ -141,8 +141,9 @@
       check(links === 1 && writes === 1 && /changed|already in progress/.test($("status").textContent));
     } else if (scenario === "small") {
       check(links === 4 && writes === install && $("status").textContent.includes("packets are too small"));
-    } else if (["stale", "wrong", "rollback"].includes(scenario)) {
+    } else if (["stale", "wrong", "prior", "rollback"].includes(scenario)) {
       check(links === 2 && writes === install);
+      if (scenario === "prior") check($("status").textContent.includes("does not match"));
       if (scenario === "rollback") {
         check($("status").textContent.includes("rolled back") && !$("status").textContent.includes("five minutes"));
       }
