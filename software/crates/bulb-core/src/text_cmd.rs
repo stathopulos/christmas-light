@@ -247,7 +247,8 @@ pub fn execute_text_on_sim(sim: &mut VirtualBulb, input: &str) -> Result<TextRes
         }
         TextAction::SimBatteryMv(mv) => {
             sim.set_battery_mv(mv);
-            format!("battery -> {}mV ({}%)", mv, sim.telemetry().battery_pct)
+            let t = sim.telemetry();
+            format!("battery -> {}mV ({}%)", t.battery_mv, t.battery_pct)
         }
         TextAction::SimCharging(on) => {
             sim.set_charging(on);

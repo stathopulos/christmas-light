@@ -203,7 +203,9 @@ unchecked data as firmware. The bootloader then starts the new image once. If it
 loses power or can't be reached over Bluetooth before `bulb` confirms it, the next start is the
 previous firmware again. That needs [our own build of the bootloader](../firmware/bulb-fw-esp32c3/bootloader/README.md),
 because the one in `espflash` leaves this feature out. Firmware on trial doesn't save settings, in
-case the previous version can't read them.
+case the previous version can't read them. During a trial, USB `reboot` discards temporary edits.
+Flash save, verify, erase and factory reset (including the button gesture) are disabled until
+confirmation or rollback.
 
 **Limits.** The bulb needs 20% charge or USB power. The LEDs skip up to three frames for every 4 KiB,
 when flash is erased, and stop for about half a second before the restart. Anybody in range can

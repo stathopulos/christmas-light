@@ -421,6 +421,25 @@ async fn firmware_on_trial_leaves_settings_alone_and_stays_awake() {
     });
     // No other update can start, because the way back is still needed.
     assert_eq!(bulb.offer(image(2).info(), &owner), Err(UpdateError::Busy));
+    bulb.with(|board| {
+        let before = *board.app.state();
+        for command in [
+            "hw flash save",
+            "hw flash verify",
+            "hw flash erase",
+            "hw flash factory-reset",
+        ] {
+            let (ok, reply) = board.console_cmd(command);
+            assert!(
+                !ok && reply.contains("FirmwareOnTrial"),
+                "{command}: {reply}"
+            );
+        }
+        assert_eq!(board.app.state(), &before);
+        assert!(board.console_cmd("reboot").0);
+        assert!(board.app.reboot_requested());
+        assert!(board.app.hal().flash_ref().raw_bytes() == saved);
+    });
     // A radio-recovery restart during trial must not flush dirty settings to flash either.
     bulb.with(|board| {
         board.app.request_radio_restart();

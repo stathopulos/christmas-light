@@ -111,6 +111,10 @@ proptest! {
         bulb.state.sleep.schedule.enabled = false;
         bulb.apply_command(Command::Wake);
         bulb.apply_command(Command::SleepNow { fade_out_secs: secs });
+        let mut sleep = bulb.state.sleep;
+        sleep.timer_mins = 10;
+        bulb.apply_command(Command::SetSleepConfig { sleep });
+        prop_assert_eq!(bulb.telemetry().sleep_remaining_secs, u32::from(secs));
         let mut last = bulb.current_fade_scale();
         prop_assert_eq!(last, 255);
         for ms in ticks {
