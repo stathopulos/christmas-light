@@ -15,6 +15,13 @@
     $(id).files = files.files;
     $(id).dispatchEvent(new Event("change"));
   };
+  // Exercise discovery, read and write timeouts without spending the whole smoke budget.
+  let releaseDiscovery;
+  if (scenario === "stalled") {
+    const schedule = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) =>
+      schedule(fn, ms === 10000 ? 150 : ms === 3000 ? 50 : ms, ...args);
+  }
   let links = 0, requests = 0, writes = 0, keptReads = 0, mismatch = false;
   const check = ok => { if (!ok) mismatch = true; };
   let busy = false, retried = false;
@@ -23,6 +30,8 @@
   const channel = {
     async readValue() {
       if (!gatt.connected) throw Error();
+      if (scenario === "stalled" && links === 3) return new Promise(() => {});
+      if (scenario === "stalled" && links === 5) releaseDiscovery({});
       const kept = writes === fixture.writes.length;
       if (kept) keptReads++;
       let bytes = scenario === "older" ? fixture.newer : fixture.installed;
@@ -35,6 +44,7 @@
       return new DataView(new Uint8Array([99, ...bytes, 99]).buffer, 1, bytes.length);
     },
     async writeValueWithResponse(bytes) {
+      if (scenario === "stalled" && links === 4) return new Promise(() => {});
       const expected = fixture.writes[writes++];
       check(expected?.length === bytes.length && bytes.every((b, i) => b === expected[i]));
       if (scenario === "cancel" && writes === 4) {
@@ -70,6 +80,9 @@
       check(uuid === fixture.service);
       return { async getCharacteristic(id) {
         check(id === fixture.characteristic);
+        if (scenario === "stalled" && links === 2) {
+          return new Promise(resolve => { releaseDiscovery = resolve; });
+        }
         return channel;
       }};
     },
@@ -119,8 +132,9 @@
     $("send").click();
     await wait(() => !$("again").hidden);
     check(!$("password").value && !$("key").files.length && !gatt.connected && requests === 1);
-    check($("status").textContent.includes("Verified") === (scenario === "success"));
+    check($("status").textContent.includes("Verified") === ["success", "stalled"].includes(scenario));
     if (scenario === "success") check(links === 3 && keptReads > 0 && retried);
+    else if (scenario === "stalled") check(links === 6 && keptReads > 0 && retried);
     else if (scenario === "pagehide") {
       check(links === 2 && writes === install && $("status").textContent.includes("five minutes"));
     } else if (changedChallenge) {
@@ -129,6 +143,9 @@
       check(links === 4 && writes === install && $("status").textContent.includes("packets are too small"));
     } else if (["stale", "wrong", "rollback"].includes(scenario)) {
       check(links === 2 && writes === install);
+      if (scenario === "rollback") {
+        check($("status").textContent.includes("rolled back") && !$("status").textContent.includes("five minutes"));
+      }
     } else check(writes === 4 && links === 1);
     await report(mismatch ? "Unexpected GATT sequence or outcome: " + $("status").textContent : "passed");
   } catch (error) {

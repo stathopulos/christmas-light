@@ -2,10 +2,11 @@ const $ = id => document.getElementById(id);
 const status = text => { $("status").textContent = text; };
 const worker = new Worker("./worker.js", { type: "module" });
 let device, channel, service, characteristic, deadline, timer, stopped = false;
-let installing = false;
+let installing = false, attempt = 0, confirmBy;
+const attemptMs = 10000;
 const rollback = " Check the installed version before retrying. Unless confirmed, the bulb returns to its previous firmware within five minutes.";
 
-function finish(message, success = false) {
+function finish(message, definitive = false) {
   if (stopped) return;
   stopped = true;
   clearTimeout(timer);
@@ -14,7 +15,7 @@ function finish(message, success = false) {
   $("key").value = $("password").value = "";
   for (const id of ["choose", "files", "credentials", "cancel", "meter"]) $(id).hidden = true;
   $("again").hidden = false;
-  status(message + (installing && !success ? rollback : ""));
+  status(message + (installing && !definitive ? rollback : ""));
 }
 
 function watchdog(ms, message) {
@@ -22,21 +23,43 @@ function watchdog(ms, message) {
   timer = setTimeout(() => finish(message), ms);
 }
 
+// Web Bluetooth has no abort signal. Ignore late completions from abandoned links.
+async function bounded(operation, ms) {
+  let timeout;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        channel = undefined;
+        device.gatt.disconnect();
+        reject(Error("Bluetooth operation timed out"));
+      }, ms);
+    })]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function connect() {
+  const current = ++attempt;
   const server = await device.gatt.connect();
   if (stopped) return server.disconnect();
+  if (current !== attempt) return;
   const primary = await server.getPrimaryService(service);
   if (stopped) return server.disconnect();
-  channel = await primary.getCharacteristic(characteristic);
-  if (stopped) server.disconnect();
+  if (current !== attempt) return;
+  const next = await primary.getCharacteristic(characteristic);
+  if (stopped) return server.disconnect();
+  if (current === attempt) channel = next;
 }
 
 async function io(bytes) {
   const reply = { op: "reply" };
   try {
-    if (bytes) await channel.writeValueWithResponse(bytes);
-    else {
-      const view = await channel.readValue();
+    const remaining = deadline ? (confirmBy ?? deadline) - performance.now() : Infinity;
+    if (!channel || remaining <= 0) throw Error("Confirmation link unavailable");
+    const operation = bytes ? channel.writeValueWithResponse(bytes) : channel.readValue();
+    const view = deadline ? await bounded(operation, Math.min(attemptMs, remaining)) : await operation;
+    if (!bytes) {
       reply.bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
     }
   } catch {
@@ -49,15 +72,18 @@ async function restart() {
   status("Reconnecting to the same bulb to confirm the new firmware…");
   deadline ??= performance.now() + 150000;
   watchdog(deadline - performance.now(), "Could not verify the update in time.");
+  confirmBy = undefined;
   while (!stopped) {
+    channel = undefined;
     device.gatt.disconnect();
     await new Promise(resolve => setTimeout(resolve, 3000));
     if (stopped) return;
     try {
-      await connect();
+      await bounded(connect(), attemptMs);
       if (!stopped) worker.postMessage({ op: "verify" });
       return;
     } catch {
+      ++attempt;
       // The bulb may still be restarting or out of range.
     }
   }
@@ -95,12 +121,12 @@ worker.onmessage = ({ data }) => {
       status(installing ? "Installing…" : "Sending firmware · " + Math.floor(100 * data.sent / data.total) + "%");
       break;
     case "confirming":
-      watchdog(Math.min(data.ms, deadline - performance.now()), "Confirmation timed out.");
+      confirmBy = Math.min(deadline, performance.now() + data.ms);
       status("Checking the running image and confirming it with your key…");
       break;
     case "restart": restart(); break;
     case "done": finish("Verified. The bulb is running and has kept the selected firmware.", true); break;
-    case "error": finish(data.reason); break;
+    case "error": finish(data.reason, data.definitive); break;
   }
 };
 

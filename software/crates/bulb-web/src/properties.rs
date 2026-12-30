@@ -296,7 +296,7 @@ proptest! {
         let mut app = AppModel::new(true);
         for event in events {
             match event {
-                Event::BleConnected(id) => app.on_ble_connected(&format!("b{id}"), "Mantel"),
+                Event::BleConnected(id) => { app.on_ble_connected(&format!("b{id}"), "Mantel"); }
                 Event::BleDisconnected(id) => app.on_ble_disconnected(&format!("b{id}")),
                 Event::WsStatus(status) => app.on_ws_status(status),
                 // The JavaScript bridge drops messages unless the socket is open.

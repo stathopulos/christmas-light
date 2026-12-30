@@ -125,6 +125,7 @@ pub async fn check(dist: &Path) -> Result {
         "pagehide",
         "wrong",
         "rollback",
+        "stalled",
         "success",
     ] {
         let script = format!(

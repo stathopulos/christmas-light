@@ -1611,12 +1611,14 @@ fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsV
             if let Some(seen) = load_seen_crash(&ctrl.window, &id) {
                 ctrl.model.seed_seen_crash(&id, seen);
             }
-            ctrl.model.on_ble_connected(&id, &name);
-            let (local_min, unix_secs) = browser_clock();
-            ctrl.send_command(Command::SyncClock {
-                local_minute_of_day: local_min,
-                unix_secs,
-            });
+            if ctrl.model.on_ble_connected(&id, &name) {
+                let (local_min, unix_secs) = browser_clock();
+                ctrl.send_command(Command::SyncClock {
+                    local_minute_of_day: local_min,
+                    unix_secs,
+                });
+            }
+            let name = ctrl.model.active_device().state().name;
             ctrl.sync_ui();
             ctrl.show_toast(&format!("Connected to {name}"));
         });
