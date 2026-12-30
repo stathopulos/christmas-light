@@ -85,7 +85,7 @@ struct Cli {
     #[arg(long, global = true)]
     ble_timeout: Option<u64>,
 
-    /// Emit structured JSON on stdout (NDJSON in `repl`).
+    /// Emit structured JSON on stdout (NDJSON in `repl` and `watch`).
     #[arg(long, global = true)]
     json: bool,
 
@@ -333,7 +333,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                     "sim-server runs in memory. Omit --state-file, --device and --transport".into(),
                 ));
             }
-            return sim_server::run_sim_server(host, *port).await;
+            return sim_server::run_sim_server(host, *port, cli.json).await;
         }
         Commands::Devices { .. } => {
             let devices = match cli.transport.unwrap_or(TransportArg::Sim) {
@@ -377,6 +377,7 @@ async fn run(cli: Cli) -> Result<(), BulbError> {
                 &controller,
                 WatchOptions {
                     plain: *plain,
+                    json: cli.json,
                     frames: *frames,
                     step_ms: *step_ms,
                 },

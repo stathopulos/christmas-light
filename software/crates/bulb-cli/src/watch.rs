@@ -14,6 +14,7 @@ use bulb_core::{
 #[derive(Debug, Clone, Copy)]
 pub struct WatchOptions {
     pub plain: bool,
+    pub json: bool,
     pub frames: Option<usize>,
     pub step_ms: u64,
 }
@@ -26,7 +27,8 @@ pub async fn run_watch(controller: &BulbController, opts: WatchOptions) -> Resul
 
     let info = controller.info();
     let step_ms = opts.step_ms.max(1);
-    let interactive_ansi = !opts.plain && opts.frames.is_none() && io::stdout().is_terminal();
+    let interactive_ansi =
+        !opts.json && !opts.plain && opts.frames.is_none() && io::stdout().is_terminal();
 
     let result = tokio::select! {
         // Register the signal handler before the first frame hides the cursor.
@@ -63,22 +65,32 @@ async fn watch_loop(
         let telemetry = controller.read_telemetry().await?;
         let frame = controller.read_frame_or_render(&state, &telemetry).await?;
 
-        let rendered = render_dashboard(
-            &state,
-            &telemetry,
-            &frame,
-            *kind,
-            opts.plain,
-            opts.frames.map(|total| (frame_idx + 1, total)),
-        );
-
-        if interactive_ansi {
-            write!(stdout, "\x1b[H{rendered}")?;
+        if opts.json {
+            writeln!(
+                stdout,
+                "{}",
+                serde_json::json!({
+                    "ok": true, "state": state, "telemetry": telemetry, "frame": frame
+                })
+            )?;
         } else {
-            if frame_idx > 0 {
-                writeln!(stdout)?;
+            let rendered = render_dashboard(
+                &state,
+                &telemetry,
+                &frame,
+                *kind,
+                opts.plain,
+                opts.frames.map(|total| (frame_idx + 1, total)),
+            );
+
+            if interactive_ansi {
+                write!(stdout, "\x1b[H{rendered}")?;
+            } else {
+                if frame_idx > 0 {
+                    writeln!(stdout)?;
+                }
+                write!(stdout, "{rendered}")?;
             }
-            write!(stdout, "{rendered}")?;
         }
         stdout.flush()?;
 

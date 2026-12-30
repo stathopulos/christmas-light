@@ -436,6 +436,31 @@ quit
 }
 
 #[test]
+fn allocating_an_id_does_not_redirect_an_existing_name() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bulbs.json");
+    let path = path.to_str().unwrap();
+    for (name, value) in [("Sim-4", "75"), ("NewBulb", "150")] {
+        assert!(
+            run_bulb(&["--state-file", path, "--device", name, "brightness", value])
+                .status
+                .success()
+        );
+    }
+    let out = run_bulb(&[
+        "--state-file",
+        path,
+        "--device",
+        "sim-4",
+        "--json",
+        "status",
+    ]);
+    let status: TextResult = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status.state.name.as_str(), "Sim-4");
+    assert_eq!(status.state.brightness, 75);
+}
+
+#[test]
 fn watch_plain_and_ansi_render_deterministically() {
     let dir = tempdir().unwrap();
     let sf = dir.path().join("watch.json");
@@ -444,6 +469,17 @@ fn watch_plain_and_ansi_render_deterministically() {
     // Activate fire pattern first
     let prep = run_bulb(&["--state-file", sf_str, "pattern", "fire", "speed=160"]);
     assert!(prep.status.success());
+
+    let out = run_bulb(&["--state-file", sf_str, "--json", "watch", "--frames", "2"]);
+    assert!(out.status.success());
+    let lines = std::str::from_utf8(&out.stdout).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    for line in lines.lines() {
+        let snapshot: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(snapshot["ok"], true);
+        assert!(snapshot["state"].is_object() && snapshot["telemetry"].is_object());
+        assert_eq!(snapshot["frame"].as_array().unwrap().len(), 9);
+    }
 
     // Plain ASCII mode: 3 deterministic frames, ZERO ANSI escapes
     let out = run_bulb(&[
