@@ -44,6 +44,9 @@ bulb sim-server
 The hub listens on loopback. On your laptop, use
 `ssh -L 9753:127.0.0.1:9753 user@vps` and connect to `ws://127.0.0.1:9753/ws`.
 Use `nix run .#headless -- sim-server` for a temporary instance.
+The iPhone hub console accepts one command at a time. A reply timeout closes
+the connection because a late reply could be mistaken for the next command.
+Reconnect and check the state before repeating a change.
 `bulb update` installs new firmware on [a bulb that you own](firmware.md#updates-over-bluetooth).
 The Nix CLI packages depend on their store closures. Use the downloadable
 archives below to run outside Nix.
@@ -55,6 +58,8 @@ A one-shot control command exits successfully when it has a result. With
 `ok: false` and `error`. Argument parsing errors go to stderr. The JSON REPL
 continues after command errors, so check each line's `ok` field. Opening the
 REPL syncs the clock. Use one-shot `status` for a read without sync.
+`--json watch` prints a JSON object with `ok`, `state`, `telemetry` and `frame`
+on each line. `--json sim-server` reports the bound `http` and `ws` URLs at startup.
 
 With several bulbs, use the full ID printed by `bulb --transport ble devices`.
 Names can match more than one device. Omitting the selector chooses by signal
