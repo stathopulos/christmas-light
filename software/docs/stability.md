@@ -40,7 +40,7 @@ Firmware 0.1.8 passed the virtual board tests and the production image used
 a change of clock and power during a trial. Rollback restores the previous
 clock and power. Confirmation keeps the changes even on an immediate restart.
 The board refuses USB settings writes, erases and factory resets during a
-trial. The physical results below identify the earlier firmware they cover.
+trial. We repeated these checks on a [Rev A bulb](#firmware-018).
 
 The CLI tests now cover a name that looks like a future simulator ID and
 line-delimited JSON from `watch`. Browser tests cover stalled service discovery,
@@ -49,6 +49,37 @@ The phone tests use a local WebSocket hub to check dropped connections,
 overlapping commands and a reply for a different device.
 
 ## Rev A bench results
+
+### Firmware 0.1.8
+
+On macOS 27.2.1 with the CLI from `8cd52ce`, we tested the production image
+(`7c14b6e328cf`) on one USB-powered Rev A bulb. We compared two full flash
+backups before installing 0.1.7 in slot 0 and claiming it with a temporary key.
+
+- **Rollback.** We sent a signed USB update and stopped the sender before
+  confirmation. In slot 1 on trial, we changed the clock from 12:00 to 19:00,
+  renamed the bulb, reduced brightness from 24 to 9 and turned it off.
+  USB save, verify, erase and factory reset all returned `FirmwareOnTrial`.
+  The flash sequence stayed at 3. USB `reboot` returned to 0.1.7 in slot 0
+  with `RolledBack`, the previous owner and name, brightness 24, the light
+  on and the clock advancing from 12:00.
+- **Confirmation.** A signed Bluetooth upgrade took 166.1 seconds including
+  unlock, restart and confirmation. USB reported the expected build in slot 1
+  with `Kept`. All eight automated USB checks and five BLE checks passed.
+  During a signed USB reinstall of the same image into slot 0, we set the
+  clock to 19:00 and turned the bulb off. We requested a reboot as soon as
+  the CLI reported success. The clock continued from 19:00 and the bulb
+  stayed off in slot 0 with `Kept`.
+- **Presets and sleep.** After restart, USB listed all eight saved eight-stop
+  sequences. With a ten-minute timer configured, changing button wake during
+  a 30-second fade left the countdown at 30 seconds. After 30 seconds the
+  bulb reported that it was asleep.
+
+We released the test owner and restored the original 4 MiB flash. The complete
+readback matched both backups before boot. USB confirmed the original firmware
+and presets. USB and BLE agreed on the off state, Candle and brightness 255.
+The automated checks did not verify LED appearance, physical switch actuation
+or behavior during loss of external power.
 
 ### Firmware 0.1.7
 
