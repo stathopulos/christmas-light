@@ -39,6 +39,46 @@ final class ViewModelPropertyTests: XCTestCase {
         }
     }
 
+    func testHubDropDiscardsSliderDraftAndIgnoresDisconnectedEdits() async throws {
+        let hub = try Hub()
+        let url = await hub.start()
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.debounceNanoseconds = 10_000_000_000
+        vm.connectWSHub(url: url)
+        for _ in 0..<2000 where vm.activeDeviceId != "bulb" { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(vm.readyForCommands)
+        let original = vm.state.brightness
+        vm.setBrightness(original ^ 1)
+        XCTAssertNotEqual(vm.state.brightness, original)
+        hub.drop()
+        for _ in 0..<2000 where vm.wsStatus != .disconnected { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(vm.wsStatus, .disconnected)
+        XCTAssertEqual(vm.state.brightness, original)
+        vm.setBrightness(original ^ 2)
+        XCTAssertEqual(vm.state.brightness, original)
+        XCTAssertEqual(hub.writes, 0)
+    }
+
+    func testHubConsoleCannotMisattributeAnUntaggedReply() async throws {
+        let hub = try Hub()
+        let url = await hub.start()
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.connectWSHub(url: url)
+        for _ in 0..<2000 where vm.activeDeviceId != "bulb" { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(vm.readyForCommands)
+        hub.holdStatus = true
+        let first = Task { await vm.runTextCommand("status") }
+        for _ in 0..<2000 where !hub.holdingReply { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertTrue(hub.holdingReply)
+        let second = await vm.runTextCommand("off")
+        XCTAssertFalse(second.ok)
+        XCTAssertTrue(second.message.contains("pending"))
+        let timedOut = await first.value
+        XCTAssertTrue(timedOut.message.contains("Timed out"))
+        XCTAssertEqual(vm.consoleHistory.last?.message, timedOut.message)
+        XCTAssertEqual(vm.wsStatus, .disconnected)
+    }
+
     func testInspectingSaveDoesNotInvalidateHubPreset() async throws {
         let hub = try Hub()
         let url = await hub.start()
@@ -359,12 +399,15 @@ private extension Generator {
 
 /// Stands in for `bulb sim-server`, with one bulb behind a real WebSocket.
 @MainActor
-private final class Hub {
+final class Hub {
     var bulb = RustVirtualBulb()
     /// Commands received.
     var writes = 0
     private let listener: NWListener
     private var connection: NWConnection?
+    var holdStatus = false
+    var holdingReply = false
+    func drop() { connection?.cancel() }
 
     private struct Device: Encodable {
         let id = "bulb"
@@ -442,7 +485,10 @@ private final class Hub {
             send(Message(type: "gatt_notify", char: "state", hex: BulbCoreBridge.dataToHex(try bulb.readStateGatt()), req_id: message.req_id))
             send(Message(type: "gatt_notify", char: "telemetry", hex: BulbCoreBridge.dataToHex(try bulb.readTelemetryGatt()), req_id: message.req_id))
         } else if let line = message.line {
-            if line.hasPrefix("ble ") {
+            if holdStatus && line == "status" {
+                holdingReply = true
+                send(Message(type: "text_result", device_id: "another", result: try bulb.execTextCommand(line)))
+            } else if line.hasPrefix("ble ") {
                 let inner = String(line.dropFirst(4))
                 let state = try bulb.state()
                 let telemetry = try bulb.telemetry()

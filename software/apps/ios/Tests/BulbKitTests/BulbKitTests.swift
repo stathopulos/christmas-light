@@ -574,21 +574,41 @@ final class BulbKitTests: XCTestCase {
         let vm = BulbViewModel(startBackgroundTick: false)
         var seconds = 100.0
 
-        init(_ state: BulbState = BulbState(), _ telemetry: DeviceTelemetry = DeviceTelemetry()) {
+        private let hub: Hub
+        private let receiveState: (BulbState) -> Void
+        private let receiveTelemetry: (DeviceTelemetry) -> Void
+
+        init(_ state: BulbState = BulbState(), _ telemetry: DeviceTelemetry = DeviceTelemetry()) async throws {
+            hub = try Hub()
+            vm.connectWSHub(url: await hub.start())
+            for _ in 0..<2000 where !vm.readyForCommands || vm.activeTransportKind != .wsHub {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertTrue(vm.readyForCommands && vm.activeTransportKind == .wsHub)
+            // Keep the real connection and acknowledgements. Deliver only the reports
+            // chosen by the test, at the times chosen by the test.
+            receiveState = try XCTUnwrap(vm.wsTransport.onStateUpdate)
+            receiveTelemetry = try XCTUnwrap(vm.wsTransport.onTelemetryUpdate)
+            vm.wsTransport.onStateUpdate = nil
+            vm.wsTransport.onTelemetryUpdate = nil
             vm.now = { [unowned self, start = vm.clockStart] in start.addingTimeInterval(self.seconds) }
-            vm.activeTransportKind = .wsHub
             report(state)
             report(telemetry)
         }
 
         var level: UInt8 { vm.renderFrame(at: vm.now())[0].w }
-        func report(_ state: BulbState) { vm.wsTransport.onStateUpdate?(state) }
-        func report(_ telemetry: DeviceTelemetry) { vm.wsTransport.onTelemetryUpdate?(telemetry) }
+        func report(_ state: BulbState) { receiveState(state) }
+        func report(_ telemetry: DeviceTelemetry) { receiveTelemetry(telemetry) }
 
         /// Do something in the app, and let its command go out.
         func tap(_ action: (BulbViewModel) -> Void) async throws {
+            let writes = hub.writes
             action(vm)
-            try await Task.sleep(for: .milliseconds(10))
+            for _ in 0..<2000 where writes == hub.writes || vm.wsTransport.hasPendingWrite {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertGreaterThan(hub.writes, writes)
+            XCTAssertFalse(vm.wsTransport.hasPendingWrite)
         }
     }
 
@@ -596,7 +616,7 @@ final class BulbKitTests: XCTestCase {
     @MainActor
     func testLateReportsDoNotUndoATap() async throws {
         let asleep = DeviceTelemetry(isSleeping: true)
-        let bulb = Remote(BulbState(power: false, sleep: SleepConfig(timerMins: 1)), asleep)
+        let bulb = try await Remote(BulbState(power: false, sleep: SleepConfig(timerMins: 1)), asleep)
         try await bulb.tap { $0.wake() }
         bulb.seconds += 1 // Longer than usual, but the bulb hasn't answered.
         bulb.report(asleep)
@@ -610,7 +630,7 @@ final class BulbKitTests: XCTestCase {
     /// The bulb can join the reports of quick edits into one.
     @MainActor
     func testEditsThatEndWhereTheyStartedAreConfirmed() async throws {
-        let bulb = Remote(BulbState(brightness: 110))
+        let bulb = try await Remote(BulbState(brightness: 110))
         try await bulb.tap { $0.setBrightness(111, debounced: false) }
         let between = bulb.vm.state
         try await bulb.tap { $0.setBrightness(110, debounced: false) }
@@ -628,7 +648,7 @@ final class BulbKitTests: XCTestCase {
 
     @MainActor
     func testALostCommandDoesNotFreezeTheScreen() async throws {
-        let bulb = Remote()
+        let bulb = try await Remote()
         try await bulb.tap { $0.setBrightness(9, debounced: false) }
         bulb.seconds += 3
         bulb.report(DeviceTelemetry(batteryPct: 10))
@@ -650,7 +670,7 @@ final class BulbKitTests: XCTestCase {
 
     @MainActor
     func testDelayedDuplicateCountdownDoesNotCancelAFade() async throws {
-        let bulb = Remote(BulbState(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 60)))
+        let bulb = try await Remote(BulbState(sleep: SleepConfig(timerMins: 1, fadeOutSecs: 60)))
         let lit = bulb.level
         try await bulb.tap { $0.sleepNow() }
         bulb.seconds += 1
@@ -671,7 +691,7 @@ final class BulbKitTests: XCTestCase {
     func testAFadeEndsWhenSomethingElseWakesTheBulb() async throws {
         // After so many seconds of a 90 second fade, with a sleep timer of so many minutes.
         for (elapsed, timer) in [(10.0, 0), (10, 1), (10, 30), (89, 0), (89, 1), (89, 30)] {
-            let bulb = Remote(BulbState(sleep: SleepConfig(timerMins: UInt16(timer), fadeOutSecs: 90)))
+            let bulb = try await Remote(BulbState(sleep: SleepConfig(timerMins: UInt16(timer), fadeOutSecs: 90)))
             let lit = bulb.level
             try await bulb.tap { $0.sleepNow() }
             bulb.seconds += elapsed
@@ -684,7 +704,7 @@ final class BulbKitTests: XCTestCase {
 
     @MainActor
     func testIdentifyEndsWhenTheBulbFallsAsleep() async throws {
-        let bulb = Remote()
+        let bulb = try await Remote()
         let lit = bulb.level
         try await bulb.tap { $0.identify() }
         bulb.seconds += 1
@@ -697,7 +717,7 @@ final class BulbKitTests: XCTestCase {
     /// Slot 7 is empty as far as the app knows, but a remote bulb may have something in it.
     @MainActor
     func testSavingAnUnknownPresetDoesNotGuessWhatIsInIt() async throws {
-        let bulb = Remote()
+        let bulb = try await Remote()
         try await bulb.tap { $0.recallPreset(6) }
         try await bulb.tap { $0.savePreset(0) }
         XCTAssertFalse(bulb.vm.presets[0].occupied)

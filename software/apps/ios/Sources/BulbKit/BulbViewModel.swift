@@ -308,7 +308,11 @@ public final class BulbViewModel: ObservableObject {
         }
 
         wsTransport.onStatusChanged = { [weak self] status in
-            self?.wsStatus = status
+            guard let self else { return }
+            self.wsStatus = status
+            if status == .disconnected && self.activeTransportKind == .wsHub {
+                self.resetPendingCommands()
+            }
         }
         wsTransport.onDevicesChanged = { [weak self] list in
             guard let self else { return }
@@ -422,14 +426,16 @@ public final class BulbViewModel: ObservableObject {
         (try? BulbCoreBridge.apply(command, to: bulb, nowMs: atMs ?? nowMs)) ?? bulb
     }
 
+    // A reconnect can select the same device before a queued send gets to run.
+    private func resetPendingCommands() {
+        cancelPendingWrites()
+        showPendingEdits()
+        transportSession &+= 1
+        sending = 0
+    }
+
     private func resetBleSession() {
-        // A reconnect can select the same device before a queued send gets to run.
-        if activeTransportKind == .ble {
-            cancelPendingWrites()
-            showPendingEdits()
-            transportSession &+= 1
-            sending = 0
-        }
+        if activeTransportKind == .ble { resetPendingCommands() }
         bleSessionDeviceId = nil
         confirmedBle = BulbSnapshot()
         bleAwaitsUnknownPreset = false
@@ -570,7 +576,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
-        guard activeTransportKind != .ble || readyForCommands else { return }
+        guard readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let kind = activeTransportKind
         let id = activeDeviceId
@@ -600,7 +606,7 @@ public final class BulbViewModel: ObservableObject {
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     /// The screen follows the bulb's answer.
     public func sendCommandNow(_ command: BulbCommand) async {
-        guard activeTransportKind != .ble || readyForCommands else { return }
+        guard readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let session = transportSession
         let items = markSent(writes)
@@ -696,9 +702,9 @@ public final class BulbViewModel: ObservableObject {
                 }
                 enqueuedCount = index + 1
             }
-            lastError = nil
+            if transportSession == session { lastError = nil }
         } catch {
-            lastError = error.localizedDescription
+            if transportSession == session { lastError = error.localizedDescription }
         }
     }
 
@@ -1192,6 +1198,7 @@ public final class BulbViewModel: ObservableObject {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let kind = activeTransportKind
         let id = activeDeviceId
+        let generation = connectionGeneration
         let gattBefore = kind != .simulator || pendingWrites["sleep_cfg"] != nil
             ? BulbCoreBridge.parseTextCommandToGatt(trimmed, state: state)
             : nil
@@ -1220,6 +1227,9 @@ public final class BulbViewModel: ObservableObject {
             }
             result = await activeTransport.execTextCommand(trimmed, currentState: state)
         }
+        // Show a disconnect error on the original console, never on a reconnected hub
+        // that happens to use the same bulb ID.
+        if kind == .wsHub, generation != connectionGeneration { return result }
         let savedSlot: Int? = if result.ok, kind != .simulator, let bytes = gattBefore,
                                  bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
             Int(bytes[2])
