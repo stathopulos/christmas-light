@@ -868,8 +868,9 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Verify flash persistence roundtrip by saving and reloading the latest record.
     pub fn verify_storage_roundtrip(&mut self) -> Result<u32, FlashError> {
+        self.require_stable_settings()?;
         let expected = self.build_persisted_config(true);
-        let seq = self.flush_storage_now(true)?;
+        let seq = self.storage.save(self.hal.flash(), &expected)?;
         let mut verifier = StorageManager::new();
         let loaded = verifier.load(self.hal.flash())?;
         if loaded.as_ref() == Some(&expected) {
