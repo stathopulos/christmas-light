@@ -1474,8 +1474,9 @@ impl<H: BoardHal> FirmwareApp<H> {
     }
 
     /// Save the clock for after a restart, if it is time to or the light was switched.
-    fn note_clock(&mut self, now_ms: u64) {
-        if self.recovery {
+    pub(crate) fn note_clock(&mut self, now_ms: u64) {
+        // The RTC note also restores power. Preserve the previous note through rollback.
+        if self.recovery || self.update.on_trial() {
             return;
         }
         let Some(ms_of_day) = self.clock_ms_of_day() else {

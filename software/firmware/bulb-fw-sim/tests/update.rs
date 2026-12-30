@@ -396,6 +396,37 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
 }
 
 #[tokio::test]
+async fn restart_keeps_the_clock_and_power_of_the_firmware_that_won() {
+    let owner = key(1);
+    for keep in [false, true] {
+        let bulb = Bulb::claimed_by(&owner);
+        bulb.with(|board| {
+            assert!(board.console_cmd("clock 12:00").0);
+            assert!(board.console_cmd("on").0);
+        });
+        bulb.send(&image(1), &owner).await.unwrap();
+        bulb.wait(TRIAL_MIN_MS);
+        bulb.with(|board| {
+            assert!(board.app.state().power);
+            assert!(board.console_cmd("clock 19:00").0);
+            assert!(board.console_cmd("off").0);
+        });
+        if keep {
+            bulb.confirm_signed(&owner).unwrap();
+        }
+        bulb.with(|board| assert!(board.console_cmd("reboot").0));
+        bulb.restart(ResetReason::Software);
+        bulb.with(|board| {
+            assert_eq!(board.app.state().power, !keep);
+            assert_eq!(
+                board.app.clock_ms_of_day().unwrap() / 3_600_000,
+                if keep { 19 } else { 12 }
+            );
+        });
+    }
+}
+
+#[tokio::test]
 async fn firmware_on_trial_leaves_settings_alone_and_stays_awake() {
     let (owner, new) = (key(1), image(1));
     let bulb = Bulb::claimed_by(&owner);
