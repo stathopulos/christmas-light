@@ -1430,6 +1430,7 @@ public final class WsSimTransport: BulbTransport {
 
     private struct PendingTextRequest {
         let id: UUID
+        let deviceId: String
         let continuation: CheckedContinuation<TextResult, Never>
         let timeoutTask: Task<Void, Never>
     }
@@ -1592,10 +1593,12 @@ public final class WsSimTransport: BulbTransport {
     }
 
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
-        guard isConnected else {
+        // Text replies carry a device ID but no request ID. Never let a second
+        // command take over the continuation waiting for the first reply.
+        guard isConnected, pendingTextRequest == nil else {
             return TextResult(
                 ok: false,
-                message: "Not connected to sim-server (\(urlString))",
+                message: isConnected ? "A console command is still pending" : "Not connected to sim-server (\(urlString))",
                 gattHex: nil,
                 state: currentState,
                 telemetry: DeviceTelemetry(),
@@ -1605,11 +1608,6 @@ public final class WsSimTransport: BulbTransport {
         let deviceId = activeDeviceId ?? devices.first?.id ?? "sim-1"
         let requestId = UUID()
         return await withCheckedContinuation { cont in
-            self.failPendingTextRequest(
-                message: "Superseded by newer command",
-                deviceId: deviceId,
-                fallbackState: currentState
-            )
             let timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled,
@@ -1623,14 +1621,17 @@ public final class WsSimTransport: BulbTransport {
                     deviceId: deviceId,
                     fallbackState: currentState
                 )
+                // Discard the socket so a late reply cannot satisfy a future command.
+                self.disconnect()
             }
             self.pendingTextRequest = PendingTextRequest(
                 id: requestId,
+                deviceId: deviceId,
                 continuation: cont,
                 timeoutTask: timeoutTask
             )
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.pendingTextRequest?.id == requestId else { return }
                 do {
                     try await self.sendJSON([
                         "type": "text_cmd",
@@ -1644,6 +1645,7 @@ public final class WsSimTransport: BulbTransport {
                         deviceId: deviceId,
                         fallbackState: currentState
                     )
+                    self.disconnect()
                 }
             }
         }
@@ -1661,8 +1663,7 @@ public final class WsSimTransport: BulbTransport {
         deviceId: String? = nil,
         fallbackState: BulbState? = nil
     ) {
-        guard pendingTextRequest != nil else { return }
-        let id = deviceId ?? activeDeviceId ?? "sim-1"
+        guard let id = pendingTextRequest?.deviceId, deviceId == nil || deviceId == id else { return }
         let st = latestStates[id] ?? fallbackState ?? BulbState()
         let tel = latestTelemetry[id] ?? DeviceTelemetry()
         finishPendingTextRequest(with: TextResult(
@@ -1769,6 +1770,7 @@ public final class WsSimTransport: BulbTransport {
             }
 
         case let .textResult(deviceId, result):
+            guard pendingTextRequest?.deviceId == deviceId else { return }
             latestStates[deviceId] = result.state
             latestTelemetry[deviceId] = result.telemetry
             if deviceId == activeDeviceId {

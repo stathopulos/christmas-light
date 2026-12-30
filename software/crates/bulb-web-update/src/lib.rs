@@ -13,6 +13,8 @@ extern "C" {
     async fn exchange(bytes: JsValue) -> Result<JsValue, JsValue>;
     fn progress(sent: usize, total: usize);
     fn confirming(limit_ms: u32);
+    #[wasm_bindgen(js_name = definitiveFailure)]
+    fn definitive_failure();
     async fn delay(ms: u32);
 }
 
@@ -145,7 +147,12 @@ impl Update {
             |sent| progress(sent, self.image.bytes().len()),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            if matches!(e, Error::Command(_) | Error::Update(_)) {
+                definitive_failure();
+            }
+            e.to_string()
+        })
     }
 
     // A dropped connection can also mean a lost confirmation acknowledgement.
@@ -158,6 +165,18 @@ impl Update {
         };
         if status.phase == UpdatePhase::Restarting {
             return Ok(false);
+        }
+        if status.phase == UpdatePhase::Idle && status.outcome == UpdateOutcome::RolledBack {
+            definitive_failure();
+            // A lost Install can also leave an earlier rollback report intact.
+            return Err(if status.image_id == self.image.info().id()
+                && status.slot == self.original.slot
+                && status.fw_version == self.original.version
+            {
+                "The previous firmware is running. The last recorded installation of this image rolled back."
+            } else {
+                "The selected firmware was not verified. The rollback report does not match this update."
+            }.into());
         }
         // A lost Install write can leave the previous Kept status intact. When
         // reinstalling the same bytes, only a slot switch proves that we booted them.
@@ -202,6 +221,10 @@ impl Update {
             Error::Transport(_) if self.transport_failures < 2 => {
                 self.transport_failures += 1;
                 Ok(false)
+            }
+            Error::Command(reason) => {
+                definitive_failure();
+                Err(reason)
             }
             other => Err(other.to_string()),
         }

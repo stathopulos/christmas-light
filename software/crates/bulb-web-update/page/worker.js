@@ -1,7 +1,8 @@
 import init, { service, characteristic, current, Update } from "./sender.js";
 
 // Rust performs one acknowledged operation at a time. Only the window can use GATT.
-let pending;
+let pending, definitive = false;
+self.definitiveFailure = () => { definitive = true; };
 self.exchange = bytes => new Promise((resolve, reject) => {
   pending = { resolve, reject };
   postMessage({ op: "io", bytes });
@@ -39,7 +40,7 @@ self.onmessage = async ({ data }) => {
         break;
     }
   } catch (error) {
-    postMessage({ op: "error", reason: typeof error === "string" ? error : "Cannot process this update." });
+    postMessage({ op: "error", definitive, reason: typeof error === "string" ? error : "Cannot process this update." });
   }
 };
 await init();

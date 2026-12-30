@@ -189,11 +189,8 @@ impl SimStoreFile {
         let mut n = self.bulbs.len() + 1;
         loop {
             let candidate = format!("sim-{n}");
-            if !self
-                .bulbs
-                .iter()
-                .any(|e| e.id.eq_ignore_ascii_case(&candidate))
-            {
+            // An ID takes precedence over a name. Keep existing names selectable.
+            if self.find_index(&candidate).is_none() {
                 return candidate;
             }
             n += 1;

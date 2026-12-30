@@ -879,20 +879,21 @@ impl AppModel {
         }
     }
 
-    /// Register or update a connected Web BLE bulb and select it.
-    pub fn on_ble_connected(&mut self, remote_id: &str, name: &str) {
+    /// Select a BLE bulb. Only a new connection needs a clock sync and initial snapshots.
+    pub fn on_ble_connected(&mut self, remote_id: &str, name: &str) -> bool {
         let key = format!("ble:{remote_id}");
-        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
-            if let BulbBackend::Remote { state, .. } = &mut dev.backend {
-                state.name = BulbName::from_str_trunc(name);
-            }
-        } else {
-            self.devices
-                .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
+        // The picker may repeat a cached advertising name after a rename.
+        if self.active_id == key {
+            self.select_first_ws = false;
+            return false;
         }
-        self.select_first_ws = false;
-        self.active_id = key;
-        self.open_active_mode();
+        if self.select_device(&key) {
+            return false;
+        }
+        self.devices
+            .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
+        self.select_device(&key);
+        true
     }
 
     /// Remove a disconnected BLE bulb and fall back safely if it was selected.
@@ -1660,7 +1661,16 @@ mod tests {
     #[test]
     fn ble_connect_and_disconnect_lifecycle() {
         let mut m = AppModel::new(true);
-        m.on_ble_connected("ble-abc", "Mantle Bulb");
+        assert!(m.on_ble_connected("ble-abc", "Mantle Bulb"));
+        m.on_ws_status(WsStatus::Connecting);
+        assert!(!m.on_ble_connected("ble-abc", "Cached name"));
+        m.on_ws_status(WsStatus::Connected);
+        m.on_ws_devices_json(
+            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(m.active_device().state().name.as_str(), "Mantle Bulb");
         assert_eq!(m.active_id, "ble:ble-abc");
         assert_eq!(m.active_device().transport(), TransportKind::Ble);
 

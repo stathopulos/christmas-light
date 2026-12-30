@@ -268,7 +268,7 @@ pub fn spawn_ticker(hub: Arc<SimHub>) -> tokio::task::JoinHandle<()> {
 }
 
 /// Start `bulb sim-server` bound to `{host}:{port}` until Ctrl-C.
-pub async fn run_sim_server(host: &str, port: u16) -> Result<(), BulbError> {
+pub async fn run_sim_server(host: &str, port: u16, json_mode: bool) -> Result<(), BulbError> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| BulbError::Transport(format!("invalid bind address '{host}:{port}': {e}")))?;
@@ -280,11 +280,18 @@ pub async fn run_sim_server(host: &str, port: u16) -> Result<(), BulbError> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
 
-    println!("Christmas Bulb Virtual Hub listening on http://{bound}");
-    println!("  WebSocket: ws://{bound}/ws");
-    println!("  HTTP API:  GET /api/devices | GET /api/state | POST /api/cmd");
-    println!("  Bulbs:     sim-1 (\"Porch Left\" - Warm White), sim-2 (\"Tree Top\" - Fire)");
-    println!("Press Ctrl-C to stop.");
+    if json_mode {
+        println!(
+            "{}",
+            json!({"ok":true, "http": format!("http://{bound}"), "ws": format!("ws://{bound}/ws")})
+        );
+    } else {
+        println!("Christmas Bulb Virtual Hub listening on http://{bound}");
+        println!("  WebSocket: ws://{bound}/ws");
+        println!("  HTTP API:  GET /api/devices | GET /api/state | POST /api/cmd");
+        println!("  Bulbs:     sim-1 (\"Porch Left\" - Warm White), sim-2 (\"Tree Top\" - Fire)");
+        println!("Press Ctrl-C to stop.");
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

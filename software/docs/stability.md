@@ -33,6 +33,21 @@ at 28.91% of one slot. The web installer contains the same bootloader,
 partition table and app bytes as the production image, with trailing erased
 flash omitted. The downloadable app also matched byte for byte.
 
+## Follow-up checks
+
+Firmware 0.1.8 passed the virtual board tests and the production image used
+28.87% of one app slot. The update tests now restart the simulated board after
+a change of clock and power during a trial. Rollback restores the previous
+clock and power. Confirmation keeps the changes even on an immediate restart.
+The board refuses USB settings writes, erases and factory resets during a
+trial. The physical results below identify the earlier firmware they cover.
+
+The CLI tests now cover a name that looks like a future simulator ID and
+line-delimited JSON from `watch`. Browser tests cover stalled service discovery,
+reads and writes after installation and a late reply from an abandoned link.
+The phone tests use a local WebSocket hub to check dropped connections,
+overlapping commands and a reply for a different device.
+
 ## Rev A bench results
 
 ### Firmware 0.1.7

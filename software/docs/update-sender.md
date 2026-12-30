@@ -71,7 +71,9 @@ did not start is terminal. The simpler `send` returns the error on loss of both
 replies because its caller may lack the original slot.
 
 Close the original link. The CLI and iPhone wait three seconds between connection attempts
-and allow 90 seconds for reconnection. Bound each reconnect attempt and individual GATT
+and allow 90 seconds for reconnection. The browser uses a 150-second overall window,
+with up to ten seconds for each connection attempt or GATT operation after restart.
+Bound each reconnect attempt and individual GATT
 read/write so a stalled post-reboot link drops and retries within the reconnect window
 instead of blocking until the outer deadline. Reopen the **same device** by its stable
 identifier, even when several have the same name, refresh the connection's `write_limit`,

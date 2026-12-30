@@ -75,6 +75,9 @@ pub async fn check(dist: &Path) -> Result {
     rollback.phase = UpdatePhase::Idle;
     rollback.outcome = UpdateOutcome::RolledBack;
     rollback.fw_version = [1, 2, 2];
+    rollback.slot = 0;
+    let mut prior = rollback;
+    prior.image_id[0] ^= 1;
     let mut busy = status;
     busy.error = Some(UpdateError::Busy);
     let confirm = signer.sign(&confirm_signed_bytes(&status.nonce, &status.image_id));
@@ -104,6 +107,7 @@ pub async fn check(dist: &Path) -> Result {
         "service": SERVICE_UUID, "characteristic": CHAR_UPDATE_UUID, "writes": writes,
         "installed": installed.as_slice(), "trial": trial.as_slice(), "kept": status.encode().as_slice(),
         "stale": stale.encode().as_slice(), "small": small.encode().as_slice(),
+        "prior": prior.encode().as_slice(),
         "wrong": wrong.encode().as_slice(), "rollback": rollback.encode().as_slice(),
         "busy": busy.encode().as_slice(), "newer": newer.as_slice(),
         "switched": switched.encode().as_slice(), "receiving": receiving.encode().as_slice(),
@@ -124,7 +128,9 @@ pub async fn check(dist: &Path) -> Result {
         "cancel",
         "pagehide",
         "wrong",
+        "prior",
         "rollback",
+        "stalled",
         "success",
     ] {
         let script = format!(
