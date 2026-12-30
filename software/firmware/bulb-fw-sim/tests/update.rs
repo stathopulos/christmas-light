@@ -396,6 +396,37 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
 }
 
 #[tokio::test]
+async fn restart_keeps_the_clock_and_power_of_the_firmware_that_won() {
+    let owner = key(1);
+    for keep in [false, true] {
+        let bulb = Bulb::claimed_by(&owner);
+        bulb.with(|board| {
+            assert!(board.console_cmd("clock 12:00").0);
+            assert!(board.console_cmd("on").0);
+        });
+        bulb.send(&image(1), &owner).await.unwrap();
+        bulb.wait(TRIAL_MIN_MS);
+        bulb.with(|board| {
+            assert!(board.app.state().power);
+            assert!(board.console_cmd("clock 19:00").0);
+            assert!(board.console_cmd("off").0);
+        });
+        if keep {
+            bulb.confirm_signed(&owner).unwrap();
+        }
+        bulb.with(|board| assert!(board.console_cmd("reboot").0));
+        bulb.restart(ResetReason::Software);
+        bulb.with(|board| {
+            assert_eq!(board.app.state().power, !keep);
+            assert_eq!(
+                board.app.clock_ms_of_day().unwrap() / 3_600_000,
+                if keep { 19 } else { 12 }
+            );
+        });
+    }
+}
+
+#[tokio::test]
 async fn firmware_on_trial_leaves_settings_alone_and_stays_awake() {
     let (owner, new) = (key(1), image(1));
     let bulb = Bulb::claimed_by(&owner);
@@ -421,6 +452,25 @@ async fn firmware_on_trial_leaves_settings_alone_and_stays_awake() {
     });
     // No other update can start, because the way back is still needed.
     assert_eq!(bulb.offer(image(2).info(), &owner), Err(UpdateError::Busy));
+    bulb.with(|board| {
+        let before = *board.app.state();
+        for command in [
+            "hw flash save",
+            "hw flash verify",
+            "hw flash erase",
+            "hw flash factory-reset",
+        ] {
+            let (ok, reply) = board.console_cmd(command);
+            assert!(
+                !ok && reply.contains("FirmwareOnTrial"),
+                "{command}: {reply}"
+            );
+        }
+        assert_eq!(board.app.state(), &before);
+        assert!(board.console_cmd("reboot").0);
+        assert!(board.app.reboot_requested());
+        assert!(board.app.hal().flash_ref().raw_bytes() == saved);
+    });
     // A radio-recovery restart during trial must not flush dirty settings to flash either.
     bulb.with(|board| {
         board.app.request_radio_restart();

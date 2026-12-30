@@ -153,7 +153,7 @@ impl VirtualBulb {
                 sleep.schedule.on_minute %= 1440;
                 sleep.schedule.off_minute %= 1440;
                 self.state.sleep = sleep;
-                if self.state.power && !self.is_sleeping {
+                if self.state.power && !self.is_sleeping && self.fade_remaining_ms == 0 {
                     self.arm_timer_if_configured();
                 } else if sleep.timer_mins == 0 {
                     self.sleep_remaining_ms = 0;

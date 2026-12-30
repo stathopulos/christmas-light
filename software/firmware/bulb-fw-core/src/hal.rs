@@ -87,6 +87,7 @@ pub enum FlashError {
     OutOfBounds,
     Unaligned,
     NotErased,
+    FirmwareOnTrial,
     NotInitialized,
     IoError,
     PowerLoss,

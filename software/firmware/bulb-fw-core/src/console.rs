@@ -792,7 +792,8 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     use bulb_core::text_cmd::{
-        bytes_to_hex, format_frame_grid, format_status, parse_device_command, TextAction, HELP_TEXT,
+        bytes_to_hex, format_frame_grid, format_mode_brief, format_status, parse_device_command,
+        TextAction, HELP_TEXT,
     };
     use bulb_core::{encode_command, BuiltinPattern, Command, MAX_PACKET_LEN};
 
@@ -841,10 +842,10 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
                 if slot.occupied {
                     let _ = writeln!(
                         out,
-                        "{mark} [{}] bri={} mode={:?}",
+                        "{mark} [{}] bri={} mode={}",
                         i + 1,
                         slot.brightness,
-                        slot.mode
+                        format_mode_brief(&slot.mode)
                     );
                 } else {
                     let _ = writeln!(out, "{mark} [{}] (empty)", i + 1);

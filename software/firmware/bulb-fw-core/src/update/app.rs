@@ -22,8 +22,14 @@ impl<H: BoardHal> FirmwareApp<H> {
         let battery_ok = self.is_usb_connected()
             || (!battery.low_battery_cutoff
                 && (battery.charging_detected || battery.battery_pct >= MIN_UPDATE_BATTERY_PCT));
+        let trial = self.update.on_trial();
         self.update
-            .handle(self.hal.update_hal(), raw, link, battery_ok, now_ms)
+            .handle(self.hal.update_hal(), raw, link, battery_ok, now_ms)?;
+        if trial && !self.update.on_trial() {
+            // Confirmation can be followed immediately by a software reset.
+            self.note_clock(now_ms);
+        }
+        Ok(())
     }
 
     pub fn update_status(&mut self, max_message: usize) -> UpdateStatus {

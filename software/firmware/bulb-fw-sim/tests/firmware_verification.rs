@@ -587,6 +587,27 @@ fn usb_console_sleep_settings_survive_power_loss() {
 }
 
 #[test]
+fn usb_lists_every_custom_preset_in_the_board_response_buffer() {
+    let mut board = VirtualBoard::new();
+    board
+        .send_ble_command(&Command::SetCustomPattern {
+            custom: CustomPattern::default(),
+        })
+        .unwrap();
+    for slot in 0..bulb_core::PRESET_COUNT {
+        board
+            .send_ble_command(&Command::SavePreset { slot: slot as u8 })
+            .unwrap();
+    }
+    let (ok, response) = board.console_cmd("presets");
+    assert!(ok);
+    assert_eq!(
+        response.matches("custom:seq(").count(),
+        bulb_core::PRESET_COUNT
+    );
+}
+
+#[test]
 fn usb_console_commands_and_deferred_reboot() {
     let mut board = VirtualBoard::new();
     board.advance(25, 5);

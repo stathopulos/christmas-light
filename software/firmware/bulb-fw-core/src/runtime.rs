@@ -619,7 +619,7 @@ impl<H: BoardHal> FirmwareApp<H> {
     /// Recovery deliberately skips the settings scan. Discard its temporary changes
     /// on restart, but still surface a failed scan or save on a normal boot.
     pub fn schedule_reboot(&mut self) -> Result<(), FlashError> {
-        if !self.recovery {
+        if !self.recovery && !self.update.on_trial() {
             self.flush_storage_now(true)?;
         }
         self.reboot_requested = true;
@@ -832,8 +832,18 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
     }
 
+    // Trial edits must not survive rollback, including explicit USB saves and erases.
+    fn require_stable_settings(&self) -> Result<(), FlashError> {
+        if self.update.on_trial() {
+            Err(FlashError::FirmwareOnTrial)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Flush the current configuration immediately to NOR flash.
     pub fn flush_storage_now(&mut self, clean_shutdown: bool) -> Result<u32, FlashError> {
+        self.require_stable_settings()?;
         if self.recovery {
             return Err(FlashError::NotInitialized);
         }
@@ -858,6 +868,7 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Verify flash persistence roundtrip by saving and reloading the latest record.
     pub fn verify_storage_roundtrip(&mut self) -> Result<u32, FlashError> {
+        self.require_stable_settings()?;
         let expected = self.build_persisted_config(true);
         let seq = self.storage.save(self.hal.flash(), &expected)?;
         let mut verifier = StorageManager::new();
@@ -872,6 +883,7 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Erase both NOR flash persistence sectors.
     pub fn erase_storage_all(&mut self) -> Result<(), FlashError> {
+        self.require_stable_settings()?;
         match self.storage.erase_all(self.hal.flash()) {
             Ok(()) => {
                 self.recovery = false;
@@ -891,6 +903,7 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Restore factory default state & presets, erase flash, and commit clean defaults.
     pub fn factory_reset(&mut self, now_ms: u64) -> Result<u32, FlashError> {
+        self.require_stable_settings()?;
         self.bulb.state = BulbState::default();
         self.bulb.presets = bulb_core::default_presets();
         // Also cancels any running sleep timer or fade, using the default sleep config above.
@@ -1462,8 +1475,9 @@ impl<H: BoardHal> FirmwareApp<H> {
     }
 
     /// Save the clock for after a restart, if it is time to or the light was switched.
-    fn note_clock(&mut self, now_ms: u64) {
-        if self.recovery {
+    pub(crate) fn note_clock(&mut self, now_ms: u64) {
+        // The RTC note also restores power. Preserve the previous note through rollback.
+        if self.recovery || self.update.on_trial() {
             return;
         }
         let Some(ms_of_day) = self.clock_ms_of_day() else {
