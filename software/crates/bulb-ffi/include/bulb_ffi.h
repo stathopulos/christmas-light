@@ -92,15 +92,6 @@ int32_t bulb_render_frame_json(
     uint8_t out_rgbw_36[36]
 );
 
-/* Blend an RGBW pixel into an sRGB preview triplet `[r, g, b]` in `out_rgb_3`. */
-void bulb_rgbw_to_srgb_preview(
-    uint8_t r,
-    uint8_t g,
-    uint8_t b,
-    uint8_t w,
-    uint8_t out_rgb_3[3]
-);
-
 /* Picker conversions. RGB is 0x00RRGGBB, HSV is 0xHHHHSSVV (degrees, bytes). */
 uint32_t bulb_hsv_to_rgb(uint16_t h, uint8_t s, uint8_t v);
 uint32_t bulb_rgb_to_hsv(uint8_t r, uint8_t g, uint8_t b);
@@ -171,14 +162,8 @@ int32_t bulb_sim_render_frame(
 /* Advance simulator clock, sleep timer, fade-out, schedule, and battery model. */
 void bulb_sim_tick(BulbSim *sim, uint64_t delta_ms);
 
-/* Override simulated battery voltage in millivolts (clamped to 2400..4250 mV). */
-void bulb_sim_set_battery_mv(BulbSim *sim, uint16_t mv);
-
 /* Set simulated USB-C BQ25302 charging state. */
 void bulb_sim_set_charging(BulbSim *sim, bool charging);
-
-/* Simulate pressing physical button SW1 (IO9). */
-void bulb_sim_press_button(BulbSim *sim);
 
 /* Return a newly allocated JSON string of the simulator's `BulbState`
  * (free with `bulb_string_free`), or NULL if `sim` is NULL. */

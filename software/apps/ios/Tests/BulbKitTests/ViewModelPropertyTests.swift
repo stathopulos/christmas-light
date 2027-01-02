@@ -302,7 +302,7 @@ private enum Tap {
     case addStep, duplicateStep, removeStep, moveStep(Int), matchSteps
     case stepColor(Rgbw, debounced: Bool), stepLength(UInt16)
     case paint(Int, Rgbw), fill(Rgbw), clearPaint
-    case timer(UInt16), fade(UInt16), schedule(Bool, on: UInt16, off: UInt16), lowBattery(UInt16)
+    case timer(UInt16), fade(UInt16), schedule(Bool, on: UInt16, off: UInt16)
     case sleepNow, wake, recall(UInt8), save(UInt8), identify
     case powerLimit(UInt16), name(String), syncClock
 
@@ -330,7 +330,6 @@ private enum Tap {
         case let .timer(minutes): vm.setSleepTimer(minutes: minutes)
         case let .fade(secs): vm.setFadeOutSecs(secs)
         case let .schedule(enabled, on, off): vm.setSchedule(enabled: enabled, onMinute: on, offMinute: off)
-        case let .lowBattery(mv): vm.setLowBatteryMv(mv)
         case .sleepNow: vm.sleepNow()
         case .wake: vm.wake()
         case let .recall(slot): vm.recallPreset(slot)
@@ -365,8 +364,7 @@ private extension Generator {
         case 14, 15: .timer(pick([0, 15, 30, 60, 120, 240]))
         case 16: .fade(.random(in: 0...600, using: &self))
         case 17: .schedule(chance(), on: .random(in: 0..<1440, using: &self), off: .random(in: 0..<1440, using: &self))
-        case 18: .lowBattery(.random(in: 0...3600, using: &self))
-        case 19, 20: .sleepNow
+        case 18, 19, 20: .sleepNow
         case 21: .wake
         case 22, 23: .recall(slot)
         case 24: .save(slot)
@@ -498,8 +496,7 @@ final class Hub {
                     message: "inspect",
                     gattHex: gatt.map(BulbCoreBridge.dataToHex),
                     state: state,
-                    telemetry: telemetry,
-                    frame: bulb.renderFrame(timeMs: 0)
+                    telemetry: telemetry
                 )
                 send(Message(type: "text_result", result: result))
             } else {

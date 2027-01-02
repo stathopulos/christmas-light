@@ -404,25 +404,6 @@ pub unsafe extern "C" fn bulb_render_frame_json(
     })
 }
 
-/// Convert an RGBW pixel to an sRGB preview triplet `[r, g, b]` in `out_rgb_3`.
-///
-/// # Safety
-/// `out_rgb_3` must be `NULL` or valid for writes of 3 bytes.
-#[no_mangle]
-pub unsafe extern "C" fn bulb_rgbw_to_srgb_preview(r: u8, g: u8, b: u8, w: u8, out_rgb_3: *mut u8) {
-    ffi_guard_unit(|| {
-        if out_rgb_3.is_null() {
-            return;
-        }
-        let (sr, sg, sb) = Rgbw::new(r, g, b, w).to_srgb_preview();
-        let raw = [sr, sg, sb];
-        // SAFETY: `out_rgb_3` is non-null and caller guarantees 3 writable bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(raw.as_ptr(), out_rgb_3, 3);
-        }
-    });
-}
-
 /// Convert the picker hue to RGB drive levels, packed as 0x00RRGGBB.
 #[no_mangle]
 pub extern "C" fn bulb_hsv_to_rgb(h: u16, s: u8, v: u8) -> u32 {
@@ -730,21 +711,6 @@ pub unsafe extern "C" fn bulb_sim_tick(sim: *mut BulbSim, delta_ms: u64) {
     });
 }
 
-/// Override simulated battery voltage in millivolts.
-///
-/// # Safety
-/// `sim` must be `NULL` or a valid `BulbSim` pointer.
-#[no_mangle]
-pub unsafe extern "C" fn bulb_sim_set_battery_mv(sim: *mut BulbSim, mv: u16) {
-    ffi_guard_unit(|| {
-        if sim.is_null() {
-            return;
-        }
-        // SAFETY: `sim` is non-null and exclusively accessed.
-        unsafe { (&mut *sim).inner.set_battery_mv(mv) };
-    });
-}
-
 /// Toggle simulated USB-C charging state.
 ///
 /// # Safety
@@ -757,21 +723,6 @@ pub unsafe extern "C" fn bulb_sim_set_charging(sim: *mut BulbSim, charging: bool
         }
         // SAFETY: `sim` is non-null and exclusively accessed.
         unsafe { (&mut *sim).inner.set_charging(charging) };
-    });
-}
-
-/// Simulate pressing physical button SW1 (IO9).
-///
-/// # Safety
-/// `sim` must be `NULL` or a valid `BulbSim` pointer.
-#[no_mangle]
-pub unsafe extern "C" fn bulb_sim_press_button(sim: *mut BulbSim) {
-    ffi_guard_unit(|| {
-        if sim.is_null() {
-            return;
-        }
-        // SAFETY: `sim` is non-null and exclusively accessed.
-        unsafe { (&mut *sim).inner.press_button() };
     });
 }
 
@@ -1103,12 +1054,6 @@ mod tests {
         assert_eq!(rc_zero, 36);
         assert_eq!(raw, [0u8; 36]);
 
-        // RGBW -> sRGB preview
-        let mut rgb = [0u8; 3];
-        unsafe { bulb_rgbw_to_srgb_preview(24, 8, 0, 255, rgb.as_mut_ptr()) };
-        let (er, eg, eb) = Rgbw::WARM_WHITE.to_srgb_preview();
-        assert_eq!(rgb, [er, eg, eb]);
-
         // Kelvin -> RGBW
         let mut rgbw = [0u8; 4];
         unsafe { bulb_kelvin_to_rgbw(2700, rgbw.as_mut_ptr()) };
@@ -1195,31 +1140,16 @@ mod tests {
         );
         assert_eq!(sim_frame, direct_frame);
 
-        // Battery, charging, tick, and button press
+        // Charging and tick
         unsafe {
             bulb_sim_set_charging(sim, true);
-            bulb_sim_set_battery_mv(sim, 3600);
             bulb_sim_tick(sim, 10_000);
         }
         let tel: DeviceTelemetry =
             serde_json::from_str(&unsafe { take_owned_c_string(bulb_sim_telemetry_json(sim)) })
                 .unwrap();
         assert!(tel.charging);
-        assert!(tel.battery_mv >= 3600);
         assert_eq!(tel.uptime_secs, 10);
-
-        // Press button toggles power off, then back on
-        unsafe { bulb_sim_press_button(sim) };
-        let st_off: BulbState =
-            serde_json::from_str(&unsafe { take_owned_c_string(bulb_sim_state_json(sim)) })
-                .unwrap();
-        assert!(!st_off.power);
-
-        unsafe { bulb_sim_press_button(sim) };
-        let st_on: BulbState =
-            serde_json::from_str(&unsafe { take_owned_c_string(bulb_sim_state_json(sim)) })
-                .unwrap();
-        assert!(st_on.power);
 
         // Invalid GATT write -> -3
         let bad_gatt = [0x99u8, 0x01];
@@ -1276,13 +1206,6 @@ mod tests {
         );
         assert_eq!(sleep_frame, [0u8; 36]);
 
-        // Button press wakes from sleep
-        unsafe { bulb_sim_press_button(sim) };
-        let awake_tel: DeviceTelemetry =
-            serde_json::from_str(&unsafe { take_owned_c_string(bulb_sim_telemetry_json(sim)) })
-                .unwrap();
-        assert!(!awake_tel.is_sleeping);
-
         unsafe {
             bulb_sim_free(sim_empty);
             bulb_sim_free(sim_default);
@@ -1294,8 +1217,6 @@ mod tests {
     fn null_pointer_and_invalid_utf8_safety() {
         let mut buf = [0u8; MAX_PACKET_LEN];
         let mut frame = [0u8; 36];
-        let mut rgb = [0u8; 3];
-        let mut rgbw = [0u8; 4];
         let valid_cmd = CString::new(r#"{"cmd":"wake"}"#).unwrap();
         let valid_line = CString::new("on").unwrap();
         let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
@@ -1374,9 +1295,7 @@ mod tests {
                 bulb_render_frame_json(valid_cmd.as_ptr(), 0, false, 255, frame.as_mut_ptr()),
                 BULB_ERR_INVALID_JSON
             );
-            bulb_rgbw_to_srgb_preview(1, 2, 3, 4, ptr::null_mut());
             bulb_kelvin_to_rgbw(3000, ptr::null_mut());
-            let _ = (&mut rgb, &mut rgbw);
 
             // Simulator null checks
             assert_eq!(
@@ -1396,9 +1315,7 @@ mod tests {
                 BULB_ERR_NULL_OR_UTF8
             );
             bulb_sim_tick(ptr::null_mut(), 100);
-            bulb_sim_set_battery_mv(ptr::null_mut(), 3700);
             bulb_sim_set_charging(ptr::null_mut(), true);
-            bulb_sim_press_button(ptr::null_mut());
             assert!(bulb_sim_state_json(ptr::null()).is_null());
             assert!(bulb_sim_telemetry_json(ptr::null()).is_null());
             assert!(bulb_sim_presets_json(ptr::null()).is_null());

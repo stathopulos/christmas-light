@@ -6,8 +6,6 @@ import SwiftUI
 /// Hardware constants and physical 3x3 serpentine LED mapping matching `crates/bulb-core/src/hardware.rs`.
 public enum BulbHardware {
     public static let ledCount: Int = 9
-    public static let gridWidth: Int = 3
-    public static let gridHeight: Int = 3
     public static let maxCustomStops: Int = 8
     public static let presetCount: Int = 8
     public static let defaultPowerLimitMa: UInt16 = 370
@@ -42,34 +40,6 @@ public enum BulbHardware {
         7, 4, 1, // y = 1: LED2, LED5, LED8
         6, 5, 0, // y = 2: LED3, LED4, LED9
     ]
-
-    /// Map physical `(x, y)` coordinates (`0..2`, `0..2`) to daisy-chain wire index (`0..8`).
-    public static func xyToIndex(x: Int, y: Int) -> Int? {
-        switch (x, y) {
-        case (0, 0): return 8 // LED1
-        case (1, 0): return 3 // LED6
-        case (2, 0): return 2 // LED7
-        case (0, 1): return 7 // LED2
-        case (1, 1): return 4 // LED5
-        case (2, 1): return 1 // LED8
-        case (0, 2): return 6 // LED3
-        case (1, 2): return 5 // LED4
-        case (2, 2): return 0 // LED9
-        default: return nil
-        }
-    }
-
-    /// Map daisy-chain wire index (`0..8`) to physical `(x, y)` grid coordinates.
-    public static func indexToXY(_ index: Int) -> (x: Int, y: Int)? {
-        guard index >= 0 && index < ledCount else { return nil }
-        return ledCoords[index]
-    }
-
-    /// Map daisy-chain wire index (`0..8`) to silkscreen designator (`"LED9"`..`"LED1"`).
-    public static func indexToDesignator(_ index: Int) -> String? {
-        guard index >= 0 && index < ledCount else { return nil }
-        return ledDesignators[index]
-    }
 }
 
 // MARK: - Color Model
@@ -123,14 +93,6 @@ public struct Rgbw: Codable, Equatable, Hashable, Sendable {
     public var previewLuminance: Double {
         let rgb = BulbCoreBridge.pickerRGB(self)
         return 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b
-    }
-
-    /// Compact hex representation (`#rrggbb` or `#rrggbbww`).
-    public var hexString: String {
-        if w == 0 {
-            return String(format: "#%02x%02x%02x", r, g, b)
-        }
-        return String(format: "#%02x%02x%02x%02x", r, g, b, w)
     }
 
     var driveHex: String { String(format: "#%02X%02X%02X%02X", r, g, b, w) }
@@ -256,10 +218,6 @@ public struct PatternParams: Codable, Equatable, Hashable, Sendable {
         self.primary = primary
         self.secondary = secondary
     }
-
-    public static var `default`: PatternParams {
-        BulbCoreBridge.defaultPatternParams(for: .fire)
-    }
 }
 
 /// Transition behavior between consecutive stops of a custom color sequence.
@@ -319,14 +277,10 @@ public enum PaintMotion: String, CaseIterable, Codable, Equatable, Hashable, Sen
 }
 
 /// One stop in a custom color sequence matching `bulb_core::CustomStop`.
-public struct CustomStop: Codable, Equatable, Hashable, Sendable, Identifiable {
+public struct CustomStop: Codable, Equatable, Hashable, Sendable {
     public var color: Rgbw
     /// Duration of this stop in deciseconds (`1...6000`, e.g. `15` = 1.5s).
     public var durationDs: UInt16
-
-    public var id: String {
-        "\(color.r)-\(color.g)-\(color.b)-\(color.w)-\(durationDs)"
-    }
 
     public init(color: Rgbw = .warmWhite, durationDs: UInt16 = 15) {
         self.color = color
@@ -609,34 +563,6 @@ public struct BulbState: Codable, Equatable, Hashable, Sendable {
         case batteryCapacityMah = "battery_capacity_mah"
         case name
     }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.power = try c.decode(Bool.self, forKey: .power)
-        self.brightness = try c.decode(UInt8.self, forKey: .brightness)
-        self.mode = try c.decode(LightMode.self, forKey: .mode)
-        self.sleep = try c.decode(SleepConfig.self, forKey: .sleep)
-        self.activePreset = try c.decodeIfPresent(UInt8.self, forKey: .activePreset)
-        self.powerLimitMa = try c.decode(UInt16.self, forKey: .powerLimitMa)
-        self.batteryCapacityMah = try c.decode(UInt16.self, forKey: .batteryCapacityMah)
-        self.name = try c.decode(String.self, forKey: .name)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(power, forKey: .power)
-        try c.encode(brightness, forKey: .brightness)
-        try c.encode(mode, forKey: .mode)
-        try c.encode(sleep, forKey: .sleep)
-        if let activePreset {
-            try c.encode(activePreset, forKey: .activePreset)
-        } else {
-            try c.encodeNil(forKey: .activePreset)
-        }
-        try c.encode(powerLimitMa, forKey: .powerLimitMa)
-        try c.encode(batteryCapacityMah, forKey: .batteryCapacityMah)
-        try c.encode(name, forKey: .name)
-    }
 }
 
 /// Live device telemetry matching `bulb_core::DeviceTelemetry`.
@@ -916,23 +842,6 @@ public struct TextResult: Codable, Equatable, Sendable {
     public var gattHex: String?
     public var state: BulbState
     public var telemetry: DeviceTelemetry
-    public var frame: [Rgbw]
-
-    public init(
-        ok: Bool,
-        message: String,
-        gattHex: String?,
-        state: BulbState,
-        telemetry: DeviceTelemetry,
-        frame: [Rgbw]
-    ) {
-        self.ok = ok
-        self.message = message
-        self.gattHex = gattHex
-        self.state = state
-        self.telemetry = telemetry
-        self.frame = frame
-    }
 
     private enum CodingKeys: String, CodingKey {
         case ok
@@ -940,6 +849,5 @@ public struct TextResult: Codable, Equatable, Sendable {
         case gattHex = "gatt_hex"
         case state
         case telemetry
-        case frame
     }
 }

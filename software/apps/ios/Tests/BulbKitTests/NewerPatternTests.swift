@@ -61,9 +61,10 @@ final class NewerPatternTests: XCTestCase {
                 (.savePreset(slot: 6), { vm.savePreset(6) }),
                 (.setPower(on: false), { vm.setPower(false) }),
             ]
+            let slider = PatternParams(speed: 9, intensity: 9, primary: .warmWhite, secondary: .black)
             for (index, (command, change)) in changes.enumerated() {
                 // A slider for the last pattern can still be moving when the bulb gets a newer one.
-                vm.updatePatternParams(.default, debounced: false)
+                vm.updatePatternParams(slider, debounced: false)
                 change()
                 try await wait("\(name) to stay after \(command)") {
                     hub.received.count > index && (try? hub.bulb.state()).map(shows) == true
