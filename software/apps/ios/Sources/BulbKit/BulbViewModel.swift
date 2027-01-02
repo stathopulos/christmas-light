@@ -3,26 +3,24 @@ import Foundation
 
 // MARK: - Navigation & Console Models
 
-public enum BulbTab: String, CaseIterable, Identifiable, Sendable {
+enum BulbTab: String, CaseIterable, Identifiable, Sendable {
     case white, color, patterns, custom
 
-    public var id: Self { self }
-    public var title: String { rawValue.capitalized }
+    var id: Self { self }
+    var title: String { rawValue.capitalized }
 }
 
-public enum BuilderSubmode: String, CaseIterable, Identifiable, Sendable {
+enum BuilderSubmode: String, CaseIterable, Identifiable, Sendable {
     case sequence, paint3x3
 
-    public var id: Self { self }
-    public var title: String { self == .sequence ? "Sequence" : "Paint LEDs" }
+    var id: Self { self }
+    var title: String { self == .sequence ? "Sequence" : "Paint LEDs" }
 }
 
-public struct ConsoleEntry: Identifiable, Equatable, Sendable {
-    public let id = UUID()
-    public let command: String
-    public let ok: Bool
-    public let message: String
-    public let gattHex: String?
+struct ConsoleEntry: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let command: String
+    let reply: ConsoleReply
 }
 
 // MARK: - BulbViewModel
@@ -30,12 +28,12 @@ public struct ConsoleEntry: Identifiable, Equatable, Sendable {
 /// Main SwiftUI view model driving the Rechargeable RGB Christmas Bulb app.
 /// Routes every control action through Rust `BulbCoreBridge` binary BLE GATT encoding.
 @MainActor
-public final class BulbViewModel: ObservableObject {
+final class BulbViewModel: ObservableObject {
     // MARK: Transports
 
-    public let simTransport: SimBulbTransport
-    public let bleTransport: CoreBluetoothTransport
-    public let wsTransport: WsSimTransport
+    let simTransport: SimBulbTransport
+    let bleTransport: CoreBluetoothTransport
+    let wsTransport: WsSimTransport
 
     private var activeTransport: any BulbTransport {
         switch activeTransportKind {
@@ -51,42 +49,42 @@ public final class BulbViewModel: ObservableObject {
     @Published private(set) var shown: BulbSnapshot
     /// The bulb once it has handled every command sent so far. Its reports land here.
     private var sent: BulbSnapshot
-    public var state: BulbState { shown.state }
-    public var telemetry: DeviceTelemetry { shown.telemetry }
-    public var presets: [PresetSlot] { shown.presets }
+    var state: BulbState { shown.state }
+    var telemetry: DeviceTelemetry { shown.telemetry }
+    var presets: [PresetSlot] { shown.presets }
 
-    @Published public var selectedTab: BulbTab = .white
-    @Published public var activeTransportKind: BulbDeviceKind = .simulator
-    @Published public var activeDeviceId: String = "sim-1"
+    @Published var selectedTab: BulbTab = .white
+    @Published var activeTransportKind: BulbDeviceKind = .simulator
+    @Published var activeDeviceId: String = "sim-1"
 
-    @Published public var simDevices: [BulbDeviceDescriptor] = []
-    @Published public var bleDevices: [BulbDeviceDescriptor] = []
-    @Published public var wsDevices: [BulbDeviceDescriptor] = []
+    @Published var simDevices: [BulbDeviceDescriptor] = []
+    @Published var bleDevices: [BulbDeviceDescriptor] = []
+    @Published var wsDevices: [BulbDeviceDescriptor] = []
 
-    @Published public var bleStatus: BulbConnectionStatus = .disconnected
-    @Published public var wsStatus: BulbConnectionStatus = .disconnected
-    @Published public var wsURLString: String = WsSimTransport.defaultURLString
+    @Published var bleStatus: BulbConnectionStatus = .disconnected
+    @Published var wsStatus: BulbConnectionStatus = .disconnected
+    @Published var wsURLString: String = WsSimTransport.defaultURLString
 
-    @Published public var showLedInspector: Bool = false
-    @Published public var consoleHistory: [ConsoleEntry] = []
-    @Published public var lastError: String?
+    @Published var showLedInspector: Bool = false
+    @Published var consoleHistory: [ConsoleEntry] = []
+    @Published var lastError: String?
 
     // Independent drafts for color and white light.
-    @Published public var solidDraft = Rgbw(r: 255, g: 30, b: 0)
-    @Published public var whiteDraft = Rgbw.warmWhite
-    @Published public var paletteSwatches: [Rgbw]
+    @Published var solidDraft = Rgbw(r: 255, g: 30, b: 0)
+    @Published var whiteDraft = Rgbw.warmWhite
+    @Published var paletteSwatches: [Rgbw]
 
     // Custom Pattern Builder draft state
-    @Published public var builderSubmode: BuilderSubmode = .sequence
-    @Published public var sequenceStops: [CustomStop] = []
-    @Published public var selectedStopIndex: Int = 0
-    @Published public var sequenceTransition: TransitionMode = .fade
-    @Published public var sequenceSpeed: UInt8 = 116
+    @Published var builderSubmode: BuilderSubmode = .sequence
+    @Published var sequenceStops: [CustomStop] = []
+    @Published var selectedStopIndex: Int = 0
+    @Published var sequenceTransition: TransitionMode = .fade
+    @Published var sequenceSpeed: UInt8 = 116
 
-    @Published public var paintLeds: [Rgbw] = []
-    @Published public var paintMotion: PaintMotion = .shimmer
-    @Published public var paintSpeed: UInt8 = 128
-    @Published public var selectedBrush: Rgbw = Rgbw(r: 255, g: 0, b: 0)
+    @Published var paintLeds: [Rgbw] = []
+    @Published var paintMotion: PaintMotion = .shimmer
+    @Published var paintSpeed: UInt8 = 128
+    @Published var selectedBrush: Rgbw = Rgbw(r: 255, g: 0, b: 0)
 
     // Debounce & animation clock
     let clockStart = Date()
@@ -94,7 +92,7 @@ public final class BulbViewModel: ObservableObject {
     private var connectionTask: Task<Void, Never>?
     private var connectingKind: BulbDeviceKind?
     private var connectionGeneration: UInt64 = 0
-    public var isConnectingRemote: Bool { connectingKind != nil }
+    var isConnectingRemote: Bool { connectingKind != nil }
     private(set) var pendingWrites: [String: (command: BulbCommand, task: Task<Void, Never>)] = [:]
     /// The last confirmed state, then what each command since should make of it. Bluetooth doesn't
     /// need those. The bulb answers each command, and the transport drops reports from before it.
@@ -140,7 +138,7 @@ public final class BulbViewModel: ObservableObject {
         defaults.set(token, forKey: crashKey(deviceId))
     }
 
-    public init(startBackgroundTick: Bool = true, defaults: UserDefaults = .standard) {
+    init(startBackgroundTick: Bool = true, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let sim = SimBulbTransport(startTicker: startBackgroundTick)
         let ble = CoreBluetoothTransport()
@@ -494,7 +492,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     /// Use optimistic state for the preview before debounced writes reach the transport.
-    public func renderFrame(at date: Date = Date()) -> [Rgbw] {
+    func renderFrame(at date: Date = Date()) -> [Rgbw] {
         let ms = previewMs(at: date)
         return (try? BulbCoreBridge.renderFrame(
             state: state,
@@ -505,7 +503,7 @@ public final class BulbViewModel: ObservableObject {
     }
 
     /// Active builtin pattern if in builtin mode, else nil.
-    public var activeBuiltinPattern: BuiltinPattern? {
+    var activeBuiltinPattern: BuiltinPattern? {
         if case let .builtin(pattern, _) = state.mode {
             return pattern
         }
@@ -513,18 +511,18 @@ public final class BulbViewModel: ObservableObject {
     }
 
     /// Active builtin pattern params (falls back to Fire defaults when not in builtin mode).
-    public var activePatternParams: PatternParams {
+    var activePatternParams: PatternParams {
         if case let .builtin(_, params) = state.mode {
             return params
         }
         return BulbCoreBridge.defaultPatternParams(for: .fire)
     }
 
-    public var isScanningBLE: Bool {
+    var isScanningBLE: Bool {
         bleStatus == .scanning
     }
 
-    public var activeDeviceLabel: String {
+    var activeDeviceLabel: String {
         state.name.isEmpty ? "Christmas Bulb" : state.name
     }
 
@@ -558,7 +556,7 @@ public final class BulbViewModel: ObservableObject {
         let expectsState: Bool
     }
 
-    public func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
+    func sendCommand(_ command: BulbCommand, debounceKey: String? = nil) {
         guard readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let kind = activeTransportKind
@@ -588,7 +586,7 @@ public final class BulbViewModel: ObservableObject {
 
     /// Async direct send (awaits GATT write completion — ideal for deterministic tests and sequential ops).
     /// The screen follows the bulb's answer.
-    public func sendCommandNow(_ command: BulbCommand) async {
+    func sendCommandNow(_ command: BulbCommand) async {
         guard readyForCommands else { return }
         let writes = orderedWrites(for: command)
         let session = transportSession
@@ -698,7 +696,7 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Power & Brightness
 
-    public func togglePower() {
+    func togglePower() {
         if telemetry.isSleeping {
             wake()
             return
@@ -706,17 +704,17 @@ public final class BulbViewModel: ObservableObject {
         setPower(!state.power)
     }
 
-    public func setPower(_ on: Bool) {
+    func setPower(_ on: Bool) {
         sendCommand(.setPower(on: on))
     }
 
-    public func setBrightness(_ brightness: UInt8, debounced: Bool = true) {
+    func setBrightness(_ brightness: UInt8, debounced: Bool = true) {
         sendCommand(.setBrightness(brightness: brightness), debounceKey: debounced ? "brightness" : nil)
     }
 
     // MARK: Solid Color, Color Mode vs White Mode
 
-    public func setSolidColor(_ color: Rgbw, debounced: Bool = false) {
+    func setSolidColor(_ color: Rgbw, debounced: Bool = false) {
         if selectedTab != .white { solidDraft = color }
         if selectedTab == .white || color.whiteTemperature != nil { whiteDraft = color }
         sendCommand(.setSolidColor(color: color), debounceKey: debounced ? "color" : nil)
@@ -724,7 +722,7 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Built-in Patterns
 
-    public func selectBuiltinPattern(_ pattern: BuiltinPattern) {
+    func selectBuiltinPattern(_ pattern: BuiltinPattern) {
         let params: PatternParams
         if case let .builtin(currentPat, currentParams) = state.mode, currentPat == pattern {
             params = currentParams
@@ -734,7 +732,7 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setBuiltinPattern(pattern: pattern, params: params))
     }
 
-    public func updatePatternParams(_ params: PatternParams, debounced: Bool = true) {
+    func updatePatternParams(_ params: PatternParams, debounced: Bool = true) {
         // Without a pattern that this app knows, there is nothing to adjust.
         guard let pattern = activeBuiltinPattern else { return }
         sendCommand(
@@ -745,7 +743,7 @@ public final class BulbViewModel: ObservableObject {
 
     // MARK: Custom Pattern Builder (Sequence & 3x3 Paint)
 
-    public func applyCustomSequence(debounced: Bool = false) {
+    func applyCustomSequence(debounced: Bool = false) {
         let safeStops = sequenceStops.isEmpty ? [CustomStop()] : sequenceStops
         let normalized = CustomPattern.normalizedStops(safeStops)
         let len = UInt8(min(max(safeStops.count, 1), BulbHardware.maxCustomStops))
@@ -758,7 +756,7 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setCustomPattern(custom: custom), debounceKey: debounced ? "custom_seq" : nil)
     }
 
-    public func addSequenceStop(color: Rgbw? = nil) {
+    func addSequenceStop(color: Rgbw? = nil) {
         guard sequenceStops.count < BulbHardware.maxCustomStops, sequenceStops.indices.contains(selectedStopIndex) else { return }
         let nextColor = color ?? paletteSwatches[12 + sequenceStops.count % 6]
         let dur = sequenceStops[selectedStopIndex].durationDs
@@ -767,21 +765,21 @@ public final class BulbViewModel: ObservableObject {
         applyCustomSequence()
     }
 
-    public func matchStepLengths() {
+    func matchStepLengths() {
         guard sequenceStops.indices.contains(selectedStopIndex) else { return }
         let length = sequenceStops[selectedStopIndex].durationDs
         for index in sequenceStops.indices { sequenceStops[index].durationDs = length }
         applyCustomSequence()
     }
 
-    public func duplicateSequenceStop() {
+    func duplicateSequenceStop() {
         guard sequenceStops.count < BulbHardware.maxCustomStops, sequenceStops.indices.contains(selectedStopIndex) else { return }
         sequenceStops.insert(sequenceStops[selectedStopIndex], at: selectedStopIndex + 1)
         selectedStopIndex += 1
         applyCustomSequence()
     }
 
-    public func moveSequenceStop(by offset: Int) {
+    func moveSequenceStop(by offset: Int) {
         let next = selectedStopIndex + offset
         guard sequenceStops.indices.contains(next), sequenceStops.indices.contains(selectedStopIndex) else { return }
         sequenceStops.swapAt(selectedStopIndex, next)
@@ -818,44 +816,44 @@ public final class BulbViewModel: ObservableObject {
         }
     }
 
-    public func removeSequenceStop(at index: Int) {
+    func removeSequenceStop(at index: Int) {
         guard sequenceStops.count > 1, sequenceStops.indices.contains(index) else { return }
         sequenceStops.remove(at: index)
         selectedStopIndex = min(selectedStopIndex, sequenceStops.count - 1)
         applyCustomSequence()
     }
 
-    public func updateSelectedStopColor(_ color: Rgbw, debounced: Bool = false) {
+    func updateSelectedStopColor(_ color: Rgbw, debounced: Bool = false) {
         guard sequenceStops.indices.contains(selectedStopIndex) else { return }
         sequenceStops[selectedStopIndex].color = color
         applyCustomSequence(debounced: debounced)
     }
 
-    public func updateSelectedStopDuration(ds: UInt16, debounced: Bool = true) {
+    func updateSelectedStopDuration(ds: UInt16, debounced: Bool = true) {
         guard sequenceStops.indices.contains(selectedStopIndex) else { return }
         let clamped = min(max(ds, 1), 6000)
         sequenceStops[selectedStopIndex].durationDs = clamped
         applyCustomSequence(debounced: debounced)
     }
 
-    public func applyCustomPaint(debounced: Bool = false) {
+    func applyCustomPaint(debounced: Bool = false) {
         let normalized = CustomPattern.normalizedLeds(paintLeds)
         let custom = CustomPattern.paint3x3(leds: normalized, motion: paintMotion, speed: paintSpeed)
         sendCommand(.setCustomPattern(custom: custom), debounceKey: debounced ? "custom_paint" : nil)
     }
 
-    public func paintLed(wireIndex: Int, color: Rgbw? = nil) {
+    func paintLed(wireIndex: Int, color: Rgbw? = nil) {
         guard wireIndex >= 0 && wireIndex < BulbHardware.ledCount else { return }
         paintLeds[wireIndex] = color ?? selectedBrush
         applyCustomPaint()
     }
 
-    public func fillAllPaint(_ color: Rgbw? = nil) {
+    func fillAllPaint(_ color: Rgbw? = nil) {
         paintLeds = Array(repeating: color ?? selectedBrush, count: BulbHardware.ledCount)
         applyCustomPaint()
     }
 
-    public func clearPaint() {
+    func clearPaint() {
         paintLeds = Array(repeating: .black, count: BulbHardware.ledCount)
         applyCustomPaint()
     }
@@ -903,19 +901,19 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setSleepConfig(sleep: next))
     }
 
-    public func setSleepTimer(minutes: UInt16) {
+    func setSleepTimer(minutes: UInt16) {
         var cfg = state.sleep
         cfg.timerMins = minutes
         sendCommand(.setSleepConfig(sleep: cfg))
     }
 
-    public func setFadeOutSecs(_ secs: UInt16, debounced: Bool = true) {
+    func setFadeOutSecs(_ secs: UInt16, debounced: Bool = true) {
         var cfg = state.sleep
         cfg.fadeOutSecs = secs
         sendCommand(.setSleepConfig(sleep: cfg), debounceKey: debounced ? "sleep_cfg" : nil)
     }
 
-    public func setSchedule(enabled: Bool, onMinute: UInt16, offMinute: UInt16) {
+    func setSchedule(enabled: Bool, onMinute: UInt16, offMinute: UInt16) {
         var cfg = state.sleep
         cfg.schedule = DailySchedule(
             enabled: enabled,
@@ -925,34 +923,34 @@ public final class BulbViewModel: ObservableObject {
         sendCommand(.setSleepConfig(sleep: cfg))
     }
 
-    public func sleepNow() {
+    func sleepNow() {
         sendCommand(.sleepNow(fadeOutSecs: state.sleep.fadeOutSecs))
     }
 
-    public func wake() {
+    func wake() {
         sendCommand(.wake)
     }
 
-    public func recallPreset(_ slot: UInt8) {
+    func recallPreset(_ slot: UInt8) {
         guard Int(slot) < BulbHardware.presetCount else { return }
         sendCommand(.recallPreset(slot: slot))
         if presets[Int(slot)].occupied { openActiveMode() }
     }
 
-    public func savePreset(_ slot: UInt8) {
+    func savePreset(_ slot: UInt8) {
         guard Int(slot) < BulbHardware.presetCount else { return }
         sendCommand(.savePreset(slot: slot))
     }
 
-    public func identify() {
+    func identify() {
         sendCommand(.identify)
     }
 
-    public func setPowerLimit(_ ma: UInt16, debounced: Bool = true) {
+    func setPowerLimit(_ ma: UInt16, debounced: Bool = true) {
         sendCommand(.setPowerLimit(limitMa: ma), debounceKey: debounced ? "power_limit" : nil)
     }
 
-    public func setName(_ name: String) {
+    func setName(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 24 else { return }
         sendCommand(.setName(name: trimmed))
@@ -962,12 +960,13 @@ public final class BulbViewModel: ObservableObject {
         state.sleep.schedule.enabled && !telemetry.clockSynced
     }
 
-    public func syncClockNow() {
+    func syncClockNow() {
+        sendCommand(Self.syncClockCommand())
+    }
+
+    static func syncClockCommand() -> BulbCommand {
         let now = Date()
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
-        let minuteOfDay = UInt16((comps.hour ?? 0) * 60 + (comps.minute ?? 0))
-        let unixSecs = UInt64(max(0, now.timeIntervalSince1970))
-        sendCommand(.syncClock(localMinuteOfDay: minuteOfDay, unixSecs: unixSecs))
+        return .syncClock(localMinuteOfDay: minuteOfDay(from: now), unixSecs: UInt64(max(0, now.timeIntervalSince1970)))
     }
 
     // MARK: Device & Transport Switching
@@ -982,7 +981,7 @@ public final class BulbViewModel: ObservableObject {
         showPendingEdits()
     }
 
-    public func selectSimDevice(_ id: String) {
+    func selectSimDevice(_ id: String) {
         switchToSimDevice(id, cancelPendingConnection: true)
     }
 
@@ -1008,11 +1007,11 @@ public final class BulbViewModel: ObservableObject {
         }
     }
 
-    public func startBLEScan() {
+    func startBLEScan() {
         bleTransport.startScanning()
     }
 
-    public func stopBLEScan() {
+    func stopBLEScan() {
         bleTransport.stopScanning()
     }
 
@@ -1127,14 +1126,14 @@ public final class BulbViewModel: ObservableObject {
         connectBLEDevice(activeDeviceId)
     }
 
-    public func connectBLEDevice(_ id: String) {
+    func connectBLEDevice(_ id: String) {
         connectRemote(.ble) { [bleTransport] in
             try await bleTransport.connect(deviceId: id)
             return id
         }
     }
 
-    public func connectWSHub(url: String? = nil) {
+    func connectWSHub(url: String? = nil) {
         let target = url ?? wsURLString
         wsURLString = target
         connectRemote(.wsHub) { [wsTransport] in
@@ -1143,20 +1142,20 @@ public final class BulbViewModel: ObservableObject {
         }
     }
 
-    public func selectWSDevice(_ id: String) {
+    func selectWSDevice(_ id: String) {
         connectRemote(.wsHub) { [wsTransport] in
             try await wsTransport.connect(deviceId: id)
             return id
         }
     }
 
-    public func disconnectBLEDevice() {
+    func disconnectBLEDevice() {
         cancelConnection(for: .ble)
         bleTransport.disconnect()
         if activeTransportKind == .ble { switchToSimDevice("sim-1", cancelPendingConnection: false) }
     }
 
-    public func disconnectWSHub() {
+    func disconnectWSHub() {
         cancelConnection(for: .wsHub)
         wsTransport.disconnect()
         if activeTransportKind == .wsHub { switchToSimDevice("sim-1", cancelPendingConnection: false) }
@@ -1165,7 +1164,7 @@ public final class BulbViewModel: ObservableObject {
     // MARK: Shared Text Command Interface (`bulb_core::text_cmd`)
 
     @discardableResult
-    public func runTextCommand(_ line: String) async -> TextResult {
+    func runTextCommand(_ line: String) async -> ConsoleReply {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let kind = activeTransportKind
         let id = activeDeviceId
@@ -1173,7 +1172,7 @@ public final class BulbViewModel: ObservableObject {
         let command = kind != .simulator || pendingWrites["sleep_cfg"] != nil
             ? BulbCoreBridge.parseTextCommand(trimmed, state: state)
             : nil
-        let result: TextResult
+        let result: ConsoleReply
         if kind == .ble, readyForCommands, let command {
             result = await sendConsoleCommand(command)
         } else {
@@ -1183,11 +1182,10 @@ public final class BulbViewModel: ObservableObject {
                 let session = transportSession
                 await sendCommandNow(draft.command)
                 guard session == transportSession else {
-                    return TextResult(ok: false, message: "Device changed", gattHex: nil,
-                                      state: state, telemetry: telemetry)
+                    return ConsoleReply(ok: false, message: "Device changed")
                 }
             }
-            result = await activeTransport.execTextCommand(trimmed, currentState: state)
+            result = await activeTransport.execTextCommand(trimmed, state: state)
         }
         // Show a disconnect error on the original console, never on a reconnected hub
         // that happens to use the same bulb ID.
@@ -1200,14 +1198,7 @@ public final class BulbViewModel: ObservableObject {
             showPendingEdits()
         }
 
-        consoleHistory.append(
-            ConsoleEntry(
-                command: trimmed,
-                ok: result.ok,
-                message: result.message,
-                gattHex: result.gattHex
-            )
-        )
+        consoleHistory.append(ConsoleEntry(command: trimmed, reply: result))
         if consoleHistory.count > 60 {
             consoleHistory.removeFirst(consoleHistory.count - 60)
         }
@@ -1216,28 +1207,26 @@ public final class BulbViewModel: ObservableObject {
 
     /// Over Bluetooth, a console command is an edit like one from the controls. Only its answer goes
     /// to the console.
-    private func sendConsoleCommand(_ command: BulbCommand) async -> TextResult {
+    private func sendConsoleCommand(_ command: BulbCommand) async -> ConsoleReply {
         let id = activeDeviceId
         let session = transportSession
         let previous = state.mode
-        var expected = state
-        var result = await bleTransport.consoleResult(of: command) { answer in
+        var expected = previous
+        let result = await bleTransport.consoleResult(of: command) { answer in
             let items = markSent(orderedWrites(for: command))
             showPendingEdits()
-            expected = state
+            expected = state.mode
             // Like `sendCommand`, so that commands go out in the order in which they were given.
             Task { await dispatchGatt(items, kind: .ble, id: id, session: session, answer: answer) }
         }
-        guard result.ok else { return result }
-        result.state = expected
-        if transportSession == session, expected.mode != previous, state.mode == expected.mode { openActiveMode() }
+        if result.ok, transportSession == session, expected != previous, state.mode == expected { openActiveMode() }
         return result
     }
 }
 
 // MARK: - Formatting
 
-public extension BulbViewModel {
+extension BulbViewModel {
     static func formatCountdown(_ secs: UInt32) -> String {
         let h = secs / 3600
         let m = (secs % 3600) / 60

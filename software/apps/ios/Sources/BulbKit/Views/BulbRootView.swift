@@ -6,7 +6,7 @@ public struct BulbRootView: View {
         let deviceID: String
     }
 
-    @StateObject private var viewModel: BulbViewModel
+    @StateObject private var viewModel = BulbViewModel()
     @State private var firmwareTarget: FirmwareSheetTarget?
     @State private var sheet: Sheet?
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -16,9 +16,7 @@ public struct BulbRootView: View {
         var id: Self { self }
     }
 
-    public init(viewModel: BulbViewModel? = nil) {
-        _viewModel = StateObject(wrappedValue: viewModel ?? BulbViewModel())
-    }
+    public init() {}
 
     public var body: some View {
         GeometryReader { geo in

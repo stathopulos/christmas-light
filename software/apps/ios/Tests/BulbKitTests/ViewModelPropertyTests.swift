@@ -91,7 +91,7 @@ final class ViewModelPropertyTests: XCTestCase {
         XCTAssertTrue(second.message.contains("pending"))
         let timedOut = await first.value
         XCTAssertTrue(timedOut.message.contains("Timed out"))
-        XCTAssertEqual(vm.consoleHistory.last?.message, timedOut.message)
+        XCTAssertEqual(vm.consoleHistory.last?.reply, timedOut)
         XCTAssertEqual(vm.wsStatus, .disconnected)
     }
 

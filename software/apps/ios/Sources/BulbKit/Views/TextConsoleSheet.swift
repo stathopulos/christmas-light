@@ -19,8 +19,8 @@ struct TextConsoleSheet: View {
                         ForEach(viewModel.consoleHistory) { entry in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("> \(entry.command)").foregroundStyle(BulbTheme.accent)
-                                Text(entry.message).foregroundStyle(entry.ok ? Color.white : .orange)
-                                if let hex = entry.gattHex {
+                                Text(entry.reply.message).foregroundStyle(entry.reply.ok ? Color.white : .orange)
+                                if let hex = entry.reply.gattHex {
                                     Text(hex).foregroundStyle(BulbTheme.muted)
                                 }
                             }

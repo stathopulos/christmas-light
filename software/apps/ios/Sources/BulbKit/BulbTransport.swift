@@ -3,35 +3,20 @@ import Foundation
 
 // MARK: - Transport Shared Types
 
-public enum BulbDeviceKind: String, Codable, Equatable, Hashable, Sendable {
+enum BulbDeviceKind: String, Codable, Equatable, Hashable, Sendable {
     case simulator
     case ble
     case wsHub
-
-    public var symbolName: String {
-        switch self {
-        case .simulator: return "cpu"
-        case .ble: return "antenna.radiowaves.left.and.right"
-        case .wsHub: return "network"
-        }
-    }
 }
 
-public struct BulbDeviceDescriptor: Identifiable, Equatable, Hashable, Sendable {
-    public let id: String
-    public var name: String
-    public let kind: BulbDeviceKind
-    public var rssi: Int?
-
-    public init(id: String, name: String, kind: BulbDeviceKind, rssi: Int? = nil) {
-        self.id = id
-        self.name = name
-        self.kind = kind
-        self.rssi = rssi
-    }
+struct BulbDeviceDescriptor: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    var name: String
+    let kind: BulbDeviceKind
+    var rssi: Int?
 }
 
-public enum BulbConnectionStatus: Equatable, Sendable {
+enum BulbConnectionStatus: Equatable, Sendable {
     case disconnected
     case scanning
     case connecting
@@ -39,7 +24,7 @@ public enum BulbConnectionStatus: Equatable, Sendable {
     case unavailable(String)
 }
 
-public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
+enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
     case commandTooLarge(size: Int, limit: Int)
     case setupTimedOut
     case commandTimedOut
@@ -49,9 +34,8 @@ public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
     case bluetoothUnavailable(String)
     case characteristicMissing(String)
     case invalidURL(String)
-    case webSocketError(String)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case let .commandTooLarge(size, limit):
             return "This command needs \(size) bytes. This Bluetooth connection allows only \(limit) bytes per command."
@@ -71,8 +55,6 @@ public enum BulbTransportError: Error, LocalizedError, Equatable, Sendable {
             return "GATT characteristic missing: \(name)"
         case let .invalidURL(url):
             return "Invalid WebSocket URL: \(url)"
-        case let .webSocketError(msg):
-            return "WebSocket error: \(msg)"
         }
     }
 }
@@ -81,19 +63,14 @@ struct BluetoothOperationTimedOut: Error, Equatable {}
 
 // MARK: - BulbTransport Protocol
 
-/// Unified transport abstraction over local Rust Virtual Bulbs, real CoreBluetooth BLE, and `bulb sim-server` WebSocket.
+/// What commands need from local Rust virtual bulbs, CoreBluetooth and the `bulb sim-server` WebSocket.
 @MainActor
-public protocol BulbTransport: AnyObject {
-    var kind: BulbDeviceKind { get }
+protocol BulbTransport: AnyObject {
     var activeDeviceId: String? { get }
-    var isConnected: Bool { get }
 
-    func connect(deviceId: String) async throws
-    func disconnect() async
     func writeGattCommand(_ bytes: Data) async throws
-    func readState() async throws -> BulbState
-    func readTelemetry() async throws -> DeviceTelemetry
-    func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult
+    /// `state` fills in what the line leaves out. Simulated bulbs use their own.
+    func execTextCommand(_ line: String, state: BulbState) async -> ConsoleReply
 }
 
 // MARK: - SimBulbTransport (RustVirtualBulb x2 + 250ms Tick)
@@ -102,25 +79,22 @@ public protocol BulbTransport: AnyObject {
 /// - `sim-1`: `"Porch Left"` (Warm White)
 /// - `sim-2`: `"Tree Top"` (Fire)
 @MainActor
-public final class SimBulbTransport: BulbTransport {
-    public let kind: BulbDeviceKind = .simulator
-
+final class SimBulbTransport: BulbTransport {
     private struct Entry {
         let id: String
         let bulb: RustVirtualBulb
     }
 
     private var entries: [Entry]
-    public private(set) var activeDeviceId: String?
-    public var isConnected: Bool { activeDeviceId != nil }
+    private(set) var activeDeviceId: String? = "sim-1"
 
     private var tickTask: Task<Void, Never>?
 
-    public var onStateUpdate: ((BulbState) -> Void)?
-    public var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
-    public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
+    var onStateUpdate: ((BulbState) -> Void)?
+    var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
+    var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
 
-    public init(startTicker: Bool = true) {
+    init(startTicker: Bool = true) {
         let porch = RustVirtualBulb(name: "Porch Left")
         let tree = RustVirtualBulb(name: "Tree Top")
 
@@ -137,7 +111,6 @@ public final class SimBulbTransport: BulbTransport {
             Entry(id: "sim-1", bulb: porch),
             Entry(id: "sim-2", bulb: tree),
         ]
-        self.activeDeviceId = "sim-1"
 
         if startTicker {
             startBackgroundTicker()
@@ -148,17 +121,16 @@ public final class SimBulbTransport: BulbTransport {
         tickTask?.cancel()
     }
 
-    public var devices: [BulbDeviceDescriptor] {
+    var devices: [BulbDeviceDescriptor] {
         entries.map { entry in
             let name = (try? entry.bulb.state().name) ?? entry.id
             return BulbDeviceDescriptor(id: entry.id, name: name, kind: .simulator)
         }
     }
 
-    public func bulb(for id: String? = nil) -> RustVirtualBulb? {
-        let targetId = id ?? activeDeviceId
-        guard let targetId else { return nil }
-        return entries.first(where: { $0.id == targetId })?.bulb
+    func bulb(for id: String? = nil) -> RustVirtualBulb? {
+        let id = id ?? activeDeviceId
+        return entries.first { $0.id == id }?.bulb
     }
 
     private func startBackgroundTicker() {
@@ -174,7 +146,7 @@ public final class SimBulbTransport: BulbTransport {
     }
 
     /// Deterministically advance all simulated bulbs by `deltaMs` (useful for background loop & unit tests).
-    public func stepTick(deltaMs: UInt64, emitTelemetry: Bool = true) {
+    func stepTick(deltaMs: UInt64, emitTelemetry: Bool = true) {
         let activeBulb = bulb()
         let prevPower = try? activeBulb?.state().power
         let prevSleep = try? activeBulb?.telemetry().isSleeping
@@ -198,7 +170,7 @@ public final class SimBulbTransport: BulbTransport {
         }
     }
 
-    public func connect(deviceId: String) throws {
+    func connect(deviceId: String) throws {
         guard let target = bulb(for: deviceId) else {
             throw BulbTransportError.deviceNotFound(deviceId)
         }
@@ -209,11 +181,7 @@ public final class SimBulbTransport: BulbTransport {
         onTelemetryUpdate?(telemetry)
     }
 
-    public func disconnect() async {
-        activeDeviceId = nil
-    }
-
-    public func writeGattCommand(_ bytes: Data) async throws {
+    func writeGattCommand(_ bytes: Data) async throws {
         guard let target = bulb() else {
             throw BulbTransportError.notConnected
         }
@@ -230,48 +198,16 @@ public final class SimBulbTransport: BulbTransport {
         onDevicesChanged?(devices)
     }
 
-    public func readState() async throws -> BulbState {
-        guard let target = bulb() else {
-            throw BulbTransportError.notConnected
-        }
-        let raw = try target.readStateGatt()
-        return try BulbCoreBridge.decodeState(raw)
-    }
-
-    public func readTelemetry() async throws -> DeviceTelemetry {
-        guard let target = bulb() else {
-            throw BulbTransportError.notConnected
-        }
-        let raw = try target.readTelemetryGatt()
-        return try BulbCoreBridge.decodeTelemetry(raw)
-    }
-
-    public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
-        guard let target = bulb() else {
-            return TextResult(
-                ok: false,
-                message: "No virtual bulb active",
-                gattHex: nil,
-                state: currentState,
-                telemetry: DeviceTelemetry()
-            )
-        }
+    func execTextCommand(_ line: String, state: BulbState) async -> ConsoleReply {
         do {
-            let res = try target.execTextCommand(line)
-            onStateUpdate?(res.state)
-            onTelemetryUpdate?(res.telemetry)
+            guard let target = bulb() else { throw BulbTransportError.notConnected }
+            let result = try target.execTextCommand(line)
+            onStateUpdate?(result.state)
+            onTelemetryUpdate?(result.telemetry)
             onDevicesChanged?(devices)
-            return res
+            return result.reply
         } catch {
-            let st = (try? target.state()) ?? currentState
-            let tel = (try? target.telemetry()) ?? DeviceTelemetry()
-            return TextResult(
-                ok: false,
-                message: error.localizedDescription,
-                gattHex: nil,
-                state: st,
-                telemetry: tel
-            )
+            return ConsoleReply(ok: false, message: error.localizedDescription)
         }
     }
 }
@@ -282,9 +218,7 @@ public final class SimBulbTransport: BulbTransport {
 /// discovering the 3 GATT characteristics, subscribing to State & Telemetry notifications,
 /// syncing the device clock on connect, and writing Rust-encoded binary GATT packets.
 @MainActor
-public final class CoreBluetoothTransport: BulbTransport {
-    public let kind: BulbDeviceKind = .ble
-
+final class CoreBluetoothTransport: BulbTransport {
     private let serviceCBUUID = CBUUID(string: BulbCoreBridge.serviceUUID)
     private let commandCBUUID = CBUUID(string: BulbCoreBridge.commandUUID)
     private let stateCBUUID = CBUUID(string: BulbCoreBridge.stateUUID)
@@ -489,28 +423,26 @@ public final class CoreBluetoothTransport: BulbTransport {
             && hasReceivedTelemetry
     }
 
-    public var activeDeviceId: String? { peripheral?.identifier.uuidString }
-    public private(set) var status: BulbConnectionStatus = .disconnected
-    public var isConnected: Bool {
+    var activeDeviceId: String? { peripheral?.identifier.uuidString }
+    private(set) var status: BulbConnectionStatus = .disconnected
+    var isConnected: Bool {
         peripheral?.state == .connected && isSetupComplete
     }
-    public var hasPendingWrites: Bool {
+    var hasPendingWrites: Bool {
         writes.contains(where: \.isUserWrite) || readAgain || recoveringState || awaitingPostWriteState
     }
 
-    public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
-    public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
-    public var onStateUpdate: ((BulbState) -> Void)?
-    public var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
+    var onStatusChanged: ((BulbConnectionStatus) -> Void)?
+    var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
+    var onStateUpdate: ((BulbState) -> Void)?
+    var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
     /// A command failed. A timeout ends the session because delivery is uncertain.
-    public var onWriteFailed: ((Error) -> Void)?
+    var onWriteFailed: ((Error) -> Void)?
     var onWriteDropped: ((UInt64) -> Void)?
     var onWriteSucceeded: ((UInt64?) -> Void)?
     var onWriteRejected: ((UInt64?, Error, Bool) -> Void)?
 
-    public init() {}
-
-    public var discoveredDevices: [BulbDeviceDescriptor] {
+    var discoveredDevices: [BulbDeviceDescriptor] {
         peripheralsById.values
             .map { p in
                 let id = p.identifier.uuidString
@@ -532,7 +464,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     /// Begin scanning for nearby Christmas Bulbs advertising `BulbCoreBridge.serviceUUID`.
-    public func startScanning() {
+    func startScanning() {
         let central = ensureCentral()
         switch central.state {
         case .poweredOn:
@@ -560,7 +492,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
     }
 
-    public func stopScanning() {
+    func stopScanning() {
         wantScanWhenPoweredOn = false
         if let central, central.state == .poweredOn {
             central.stopScan()
@@ -570,7 +502,7 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
     }
 
-    public func connect(deviceId: String) async throws {
+    func connect(deviceId: String) async throws {
         guard updateID == nil else { throw FirmwareFailure("Update in progress") }
         try await openConnection(deviceId: deviceId)
     }
@@ -655,14 +587,14 @@ public final class CoreBluetoothTransport: BulbTransport {
         }
     }
 
-    public func disconnect() {
+    func disconnect() {
         hangUp(CancellationError())
         showDisconnected()
     }
 
     /// Queues the command and returns. If this waited for the bulb, a later tap could get between two
     /// commands that belong together. `onWriteFailed` tells of one that is lost.
-    public func writeGattCommand(_ bytes: Data) async throws {
+    func writeGattCommand(_ bytes: Data) async throws {
         try enqueueCommand(bytes, tag: nil, expectsState: true)
     }
 
@@ -770,41 +702,21 @@ public final class CoreBluetoothTransport: BulbTransport {
         peripheral.readValue(for: characteristic)
     }
 
-    public func cachedState() -> BulbState? {
+    func cachedState() -> BulbState? {
         hasReceivedState ? latestState : nil
     }
 
-    public func cachedTelemetry() -> DeviceTelemetry? {
+    func cachedTelemetry() -> DeviceTelemetry? {
         hasReceivedTelemetry ? latestTelemetry : nil
     }
 
-    public func readState() async throws -> BulbState {
-        if updateID == nil, let peripheral, let stateChar {
-            lastActivity = now()
-            peripheral.readValue(for: stateChar)
-            if let diagnosticsChar { peripheral.readValue(for: diagnosticsChar) }
-        }
-        return latestState
-    }
-
-    public func readTelemetry() async throws -> DeviceTelemetry {
-        if updateID == nil, let peripheral, let telemetryChar {
-            lastActivity = now()
-            peripheral.readValue(for: telemetryChar)
-        }
-        return latestTelemetry
-    }
-
-    public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
-        guard let command = BulbCoreBridge.parseTextCommand(line, state: currentState) else {
-            return TextResult(
+    func execTextCommand(_ line: String, state: BulbState) async -> ConsoleReply {
+        guard let command = BulbCoreBridge.parseTextCommand(line, state: state) else {
+            return ConsoleReply(
                 ok: false,
                 message: line.lowercased().hasPrefix("sleep")
                     ? "Check the sleep command. Try 'sleep fade 45s' (0–600), 'sleep button on' or 'sleep blewake 30s' (0–65535 or off)."
-                    : "Bluetooth accepts control commands such as 'pattern fire', 'color warm' or 'sleep timer 30m'.",
-                gattHex: nil,
-                state: latestState,
-                telemetry: latestTelemetry
+                    : "Bluetooth accepts control commands such as 'pattern fire', 'color warm' or 'sleep timer 30m'."
             )
         }
         return await consoleResult(of: command) { answer in
@@ -822,28 +734,18 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// connection can carry the command. `send` has to see to it that the continuation is resumed.
     func consoleResult(
         of command: BulbCommand, send: (CheckedContinuation<Void, Error>) -> Void
-    ) async -> TextResult {
+    ) async -> ConsoleReply {
         var hex: String?
         do {
             let packet = try BulbCoreBridge.encodeCommand(command)
             hex = BulbCoreBridge.dataToHex(packet)
             try validateCommand(packet)
             try await withCheckedThrowingContinuation(send)
-            return TextResult(
-                ok: true,
-                message: "Sent BLE GATT (\(packet.count) bytes): \(hex ?? "")",
-                gattHex: hex,
-                state: latestState,
-                telemetry: latestTelemetry
+            return ConsoleReply(
+                ok: true, message: "Sent BLE GATT (\(packet.count) bytes): \(hex ?? "")", gattHex: hex
             )
         } catch {
-            return TextResult(
-                ok: false,
-                message: error.localizedDescription,
-                gattHex: hex,
-                state: latestState,
-                telemetry: latestTelemetry
-            )
+            return ConsoleReply(ok: false, message: error.localizedDescription, gattHex: hex)
         }
     }
 
@@ -962,13 +864,8 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     private func syncLocalClockOnConnect() {
-        let now = Date()
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
-        let localMinute = UInt16((comps.hour ?? 0) * 60 + (comps.minute ?? 0))
-        let unixSecs = UInt64(max(0, now.timeIntervalSince1970))
-        if let bytes = try? BulbCoreBridge.encodeCommand(
-            .syncClock(localMinuteOfDay: localMinute, unixSecs: unixSecs)
-        ), let peripheral, bytes.count <= packetLimit(peripheral) {
+        if let bytes = try? BulbCoreBridge.encodeCommand(BulbViewModel.syncClockCommand()),
+           let peripheral, bytes.count <= packetLimit(peripheral) {
             send(Write(bytes: bytes, tag: nil, isUserWrite: false, expectsState: false))
         }
     }
@@ -1403,15 +1300,13 @@ enum WsServerMessageWire: Decodable {
 /// Lightweight `URLSessionWebSocketTask` client talking to `bulb sim-server` (`ws://127.0.0.1:9753/ws`),
 /// enabling live synchronization between iOS Simulator, CLI, and Web apps.
 @MainActor
-public final class WsSimTransport: BulbTransport {
-    public let kind: BulbDeviceKind = .wsHub
-
-    public nonisolated static let defaultURLString = "ws://127.0.0.1:9753/ws"
+final class WsSimTransport: BulbTransport {
+    nonisolated static let defaultURLString = "ws://127.0.0.1:9753/ws"
 
     private struct PendingTextRequest {
         let id: UUID
         let deviceId: String
-        let continuation: CheckedContinuation<TextResult, Never>
+        let continuation: CheckedContinuation<ConsoleReply, Never>
         let timeoutTask: Task<Void, Never>
     }
 
@@ -1425,20 +1320,20 @@ public final class WsSimTransport: BulbTransport {
     private var nextWriteReqId: UInt64 = 0
     private var pendingWriteReqIds: [String: UInt64] = [:]
 
-    public private(set) var urlString: String
-    public private(set) var activeDeviceId: String?
-    public private(set) var status: BulbConnectionStatus = .disconnected
-    public var isConnected: Bool { status == .connected && socketTask != nil }
-    public var hasPendingWrite: Bool {
+    private(set) var urlString: String
+    private(set) var activeDeviceId: String?
+    private(set) var status: BulbConnectionStatus = .disconnected
+    var isConnected: Bool { status == .connected && socketTask != nil }
+    var hasPendingWrite: Bool {
         activeDeviceId.flatMap { pendingWriteReqIds[$0] } != nil
     }
 
-    public var onStatusChanged: ((BulbConnectionStatus) -> Void)?
-    public var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
-    public var onStateUpdate: ((BulbState) -> Void)?
-    public var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
+    var onStatusChanged: ((BulbConnectionStatus) -> Void)?
+    var onDevicesChanged: (([BulbDeviceDescriptor]) -> Void)?
+    var onStateUpdate: ((BulbState) -> Void)?
+    var onTelemetryUpdate: ((DeviceTelemetry) -> Void)?
 
-    public init(urlString: String = WsSimTransport.defaultURLString) {
+    init(urlString: String = WsSimTransport.defaultURLString) {
         self.urlString = urlString
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
@@ -1450,14 +1345,14 @@ public final class WsSimTransport: BulbTransport {
         socketTask?.cancel(with: .goingAway, reason: nil)
     }
 
-    public var devices: [BulbDeviceDescriptor] {
+    var devices: [BulbDeviceDescriptor] {
         snapshotsById.values
             .sorted { $0.id < $1.id }
             .map { BulbDeviceDescriptor(id: $0.id, name: latestStates[$0.id]?.name ?? $0.name, kind: .wsHub) }
     }
 
     /// Open WebSocket connection to `bulb sim-server` and subscribe to live device broadcasts.
-    public func connectHub(urlString: String? = nil) async throws {
+    func connectHub(urlString: String? = nil) async throws {
         if let urlString {
             self.urlString = urlString
         }
@@ -1491,7 +1386,7 @@ public final class WsSimTransport: BulbTransport {
         startReceiveLoop(task: task)
     }
 
-    public func connect(deviceId: String) async throws {
+    func connect(deviceId: String) async throws {
         if !isConnected {
             try await connectHub()
         }
@@ -1507,7 +1402,7 @@ public final class WsSimTransport: BulbTransport {
         }
     }
 
-    public func disconnect() {
+    func disconnect() {
         receiveTask?.cancel()
         receiveTask = nil
         socketTask?.cancel(with: .goingAway, reason: nil)
@@ -1523,22 +1418,14 @@ public final class WsSimTransport: BulbTransport {
         updateStatus(.disconnected)
     }
 
-    public func cachedState(for deviceId: String? = nil) -> BulbState? {
-        let id = deviceId ?? activeDeviceId ?? devices.first?.id
-        return id.flatMap { latestStates[$0] }
-    }
+    func cachedState(for id: String) -> BulbState? { latestStates[id] }
 
-    public func cachedTelemetry(for deviceId: String? = nil) -> DeviceTelemetry? {
-        let id = deviceId ?? activeDeviceId ?? devices.first?.id
-        return id.flatMap { latestTelemetry[$0] }
-    }
+    func cachedTelemetry(for id: String) -> DeviceTelemetry? { latestTelemetry[id] }
 
-    public func writeGattCommand(_ bytes: Data) async throws {
-        guard isConnected, let socketTask else {
+    func writeGattCommand(_ bytes: Data) async throws {
+        guard isConnected, let socketTask, let deviceId = activeDeviceId else {
             throw BulbTransportError.notConnected
         }
-        let deviceId = activeDeviceId ?? devices.first?.id ?? "sim-1"
-        activeDeviceId = deviceId
         nextWriteReqId &+= 1
         let reqId = nextWriteReqId
         pendingWriteReqIds[deviceId] = reqId
@@ -1553,35 +1440,15 @@ public final class WsSimTransport: BulbTransport {
         socketTask.send(message) { _ in }
     }
 
-    public func readState() async throws -> BulbState {
-        let id = activeDeviceId ?? devices.first?.id ?? "sim-1"
-        if isConnected {
-            try? await sendJSON(["type": "gatt_read", "device_id": id, "char": "state"])
+    func execTextCommand(_ line: String, state: BulbState) async -> ConsoleReply {
+        guard isConnected, let deviceId = activeDeviceId else {
+            return ConsoleReply(ok: false, message: "Not connected to sim-server (\(urlString))")
         }
-        return latestStates[id] ?? BulbState()
-    }
-
-    public func readTelemetry() async throws -> DeviceTelemetry {
-        let id = activeDeviceId ?? devices.first?.id ?? "sim-1"
-        if isConnected {
-            try? await sendJSON(["type": "gatt_read", "device_id": id, "char": "telemetry"])
-        }
-        return latestTelemetry[id] ?? DeviceTelemetry()
-    }
-
-    public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
         // Text replies carry a device ID but no request ID. Never let a second
         // command take over the continuation waiting for the first reply.
-        guard isConnected, pendingTextRequest == nil else {
-            return TextResult(
-                ok: false,
-                message: isConnected ? "A console command is still pending" : "Not connected to sim-server (\(urlString))",
-                gattHex: nil,
-                state: currentState,
-                telemetry: DeviceTelemetry()
-            )
+        guard pendingTextRequest == nil else {
+            return ConsoleReply(ok: false, message: "A console command is still pending")
         }
-        let deviceId = activeDeviceId ?? devices.first?.id ?? "sim-1"
         let requestId = UUID()
         return await withCheckedContinuation { cont in
             let timeoutTask = Task { @MainActor [weak self] in
@@ -1592,11 +1459,7 @@ public final class WsSimTransport: BulbTransport {
                 else {
                     return
                 }
-                self.failPendingTextRequest(
-                    message: "Timed out waiting for sim-server response",
-                    deviceId: deviceId,
-                    fallbackState: currentState
-                )
+                self.failPendingTextRequest(message: "Timed out waiting for sim-server response")
                 // Discard the socket so a late reply cannot satisfy a future command.
                 self.disconnect()
             }
@@ -1616,37 +1479,22 @@ public final class WsSimTransport: BulbTransport {
                     ])
                 } catch {
                     guard self.pendingTextRequest?.id == requestId else { return }
-                    self.failPendingTextRequest(
-                        message: error.localizedDescription,
-                        deviceId: deviceId,
-                        fallbackState: currentState
-                    )
+                    self.failPendingTextRequest(message: error.localizedDescription)
                     self.disconnect()
                 }
             }
         }
     }
 
-    private func finishPendingTextRequest(with result: TextResult) {
+    private func finishPendingTextRequest(with reply: ConsoleReply) {
         guard let pending = pendingTextRequest else { return }
         pendingTextRequest = nil
         pending.timeoutTask.cancel()
-        pending.continuation.resume(returning: result)
+        pending.continuation.resume(returning: reply)
     }
 
-    private func failPendingTextRequest(
-        message: String,
-        deviceId: String? = nil,
-        fallbackState: BulbState? = nil
-    ) {
-        guard let id = pendingTextRequest?.deviceId, deviceId == nil || deviceId == id else { return }
-        finishPendingTextRequest(with: TextResult(
-            ok: false,
-            message: message,
-            gattHex: nil,
-            state: latestStates[id] ?? fallbackState ?? BulbState(),
-            telemetry: latestTelemetry[id] ?? DeviceTelemetry()
-        ))
+    private func failPendingTextRequest(message: String) {
+        finishPendingTextRequest(with: ConsoleReply(ok: false, message: message))
     }
 
     private func sendJSON(_ payload: [String: Any]) async throws {
@@ -1657,11 +1505,7 @@ public final class WsSimTransport: BulbTransport {
     }
 
     private static func message(_ payload: [String: Any]) throws -> URLSessionWebSocketTask.Message {
-        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw BulbTransportError.webSocketError("UTF-8 encoding failed")
-        }
-        return .string(text)
+        .string(String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
     }
 
     private func startReceiveLoop(task: URLSessionWebSocketTask) {
@@ -1750,7 +1594,7 @@ public final class WsSimTransport: BulbTransport {
                 onStateUpdate?(result.state)
                 onTelemetryUpdate?(result.telemetry)
             }
-            finishPendingTextRequest(with: result)
+            finishPendingTextRequest(with: result.reply)
 
         case .pong, .unknown:
             break
@@ -1758,8 +1602,8 @@ public final class WsSimTransport: BulbTransport {
         case let .error(deviceId, message, reqId):
             if let reqId {
                 pendingWriteReqIds = pendingWriteReqIds.filter { $0.value != reqId }
-            } else {
-                failPendingTextRequest(message: message, deviceId: deviceId)
+            } else if deviceId == nil || deviceId == pendingTextRequest?.deviceId {
+                failPendingTextRequest(message: message)
             }
         }
     }
