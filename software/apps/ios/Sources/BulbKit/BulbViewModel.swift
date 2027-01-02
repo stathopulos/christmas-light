@@ -18,28 +18,11 @@ public enum BuilderSubmode: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct ConsoleEntry: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let timestamp: Date
+    public let id = UUID()
     public let command: String
     public let ok: Bool
     public let message: String
     public let gattHex: String?
-
-    public init(
-        id: UUID = UUID(),
-        timestamp: Date = Date(),
-        command: String,
-        ok: Bool,
-        message: String,
-        gattHex: String?
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.command = command
-        self.ok = ok
-        self.message = message
-        self.gattHex = gattHex
-    }
 }
 
 // MARK: - BulbViewModel
@@ -91,8 +74,6 @@ public final class BulbViewModel: ObservableObject {
     // Independent drafts for color and white light.
     @Published public var solidDraft = Rgbw(r: 255, g: 30, b: 0)
     @Published public var whiteDraft = Rgbw.warmWhite
-    public var selectedKelvin: Double { Double(whiteDraft.whiteTemperature ?? 3000) }
-    public var whiteModeWhiteCh: UInt8 { whiteDraft.w }
     @Published public var paletteSwatches: [Rgbw]
 
     // Custom Pattern Builder draft state
@@ -262,17 +243,10 @@ public final class BulbViewModel: ObservableObject {
         }
         bleTransport.onWriteSucceeded = { [weak self] tag in
             guard let self, let tag, let entry = self.bleWriteCommands.removeValue(forKey: tag) else { return }
-            self.confirmedBle = self.apply(entry.command, to: self.confirmedBle, atMs: entry.atMs)
-            switch entry.command {
-            case let .recallPreset(slot) where self.confirmedBle.presets.indices.contains(Int(slot)):
-                self.bleAwaitsUnknownPreset = !self.confirmedBle.presets[Int(slot)].occupied
-            case let .savePreset(slot)
-                where (entry.unknownAtIssue || self.bleAwaitsUnknownPreset)
-                    && self.confirmedBle.presets.indices.contains(Int(slot)):
-                self.confirmedBle.presets[Int(slot)] = PresetSlot()
-            default:
-                break
-            }
+            self.perform(
+                entry.command, on: &self.confirmedBle, unknown: &self.bleAwaitsUnknownPreset,
+                unknownAtIssue: entry.unknownAtIssue, atMs: entry.atMs
+            )
         }
         bleTransport.onWriteFailed = { [weak self] error in
             guard let self, error as? BulbTransportError == .commandTimedOut,
@@ -426,6 +400,22 @@ public final class BulbViewModel: ObservableObject {
         (try? BulbCoreBridge.apply(command, to: bulb, nowMs: atMs ?? nowMs)) ?? bulb
     }
 
+    /// Apply `command`, and keep track of whether the bulb was told to recall a preset that the app
+    /// hasn't seen. Until it reports what that holds, a save stores something unknown too.
+    private func perform(
+        _ command: BulbCommand, on bulb: inout BulbSnapshot, unknown: inout Bool,
+        unknownAtIssue: Bool = false, atMs: UInt64
+    ) {
+        bulb = apply(command, to: bulb, atMs: atMs)
+        switch command {
+        case let .recallPreset(slot) where bulb.presets.indices.contains(Int(slot)):
+            unknown = !bulb.presets[Int(slot)].occupied
+        case let .savePreset(slot) where (unknown || unknownAtIssue) && bulb.presets.indices.contains(Int(slot)):
+            bulb.presets[Int(slot)] = PresetSlot()
+        default: break
+        }
+    }
+
     // A reconnect can select the same device before a queued send gets to run.
     private func resetPendingCommands() {
         cancelPendingWrites()
@@ -447,16 +437,10 @@ public final class BulbViewModel: ObservableObject {
         var unknown = bleAwaitsUnknownPreset
         for tag in bleWriteCommands.keys.sorted() {
             guard let entry = bleWriteCommands[tag] else { continue }
-            snapshot = apply(entry.command, to: snapshot, atMs: entry.atMs)
-            switch entry.command {
-            case let .recallPreset(slot) where snapshot.presets.indices.contains(Int(slot)):
-                unknown = !snapshot.presets[Int(slot)].occupied
-            case let .savePreset(slot)
-                where (unknown || entry.unknownAtIssue) && snapshot.presets.indices.contains(Int(slot)):
-                snapshot.presets[Int(slot)] = PresetSlot()
-            default:
-                break
-            }
+            perform(
+                entry.command, on: &snapshot, unknown: &unknown,
+                unknownAtIssue: entry.unknownAtIssue, atMs: entry.atMs
+            )
         }
         return (snapshot, unknown)
     }
@@ -623,15 +607,10 @@ public final class BulbViewModel: ObservableObject {
         for command in writes {
             let previous = sent
             let wasUnknown = awaitsUnknownPreset
-            sent = apply(command, to: sent, atMs: atMs)
-            if sent != previous { lastPrediction = now() }
-            switch command {
-            case let .recallPreset(slot) where sent.presets.indices.contains(Int(slot)):
-                awaitsUnknownPreset = !sent.presets[Int(slot)].occupied
-            case let .savePreset(slot) where wasUnknown && sent.presets.indices.contains(Int(slot)):
-                sent.presets[Int(slot)] = PresetSlot() // It saves what the app hasn't seen yet.
-            default: break
-            }
+            perform(command, on: &sent, unknown: &awaitsUnknownPreset, atMs: atMs)
+            var expected = sent
+            expected.presets = previous.presets // Telemetry says nothing about these.
+            if expected != previous { lastPrediction = now() }
             let expectsState: Bool
             switch command {
             case .recallPreset, .requestState:
@@ -732,17 +711,6 @@ public final class BulbViewModel: ObservableObject {
         if selectedTab != .white { solidDraft = color }
         if selectedTab == .white || color.whiteTemperature != nil { whiteDraft = color }
         sendCommand(.setSolidColor(color: color), debounceKey: debounced ? "color" : nil)
-    }
-
-    public func setKelvin(_ kelvin: UInt16, debounced: Bool = true) {
-        selectedTab = .white
-        setSolidColor(BulbCoreBridge.kelvinToRgbw(kelvin), debounced: debounced)
-    }
-
-    public func setWhiteChannel(_ white: UInt8, debounced: Bool = true) {
-        var color = selectedTab == .white ? whiteDraft : solidDraft
-        color.w = white
-        setSolidColor(color, debounced: debounced)
     }
 
     // MARK: Built-in Patterns
@@ -945,12 +913,6 @@ public final class BulbViewModel: ObservableObject {
             onMinute: onMinute % 1440,
             offMinute: offMinute % 1440
         )
-        sendCommand(.setSleepConfig(sleep: cfg))
-    }
-
-    public func setLowBatteryMv(_ mv: UInt16) {
-        var cfg = state.sleep
-        cfg.lowBatteryMv = mv
         sendCommand(.setSleepConfig(sleep: cfg))
     }
 
@@ -1222,7 +1184,7 @@ public final class BulbViewModel: ObservableObject {
                 await sendCommandNow(draft.command)
                 guard session == transportSession else {
                     return TextResult(ok: false, message: "Device changed", gattHex: nil,
-                                      state: state, telemetry: telemetry, frame: [])
+                                      state: state, telemetry: telemetry)
                 }
             }
             result = await activeTransport.execTextCommand(trimmed, currentState: state)

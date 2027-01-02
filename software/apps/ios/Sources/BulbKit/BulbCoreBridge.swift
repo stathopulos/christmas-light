@@ -89,11 +89,7 @@ public enum BulbCoreBridge {
     }
 
     static func decodeDiagnostics(_ data: Data) -> BulbDiagnostics? {
-        let ptr = data.withUnsafeBytes { bytes in
-            bulb_decode_diagnostics_json(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
-        }
-        guard let json = takeOwnedString(ptr) else { return nil }
-        return try? decodeJSON(BulbDiagnostics.self, from: json)
+        try? decodePacket(data, with: bulb_decode_diagnostics_json)
     }
 
     // MARK: Binary BLE GATT Codec
@@ -106,11 +102,7 @@ public enum BulbCoreBridge {
         }
 
         var buffer = [UInt8](repeating: 0, count: maxPacketLen)
-        let written: Int32 = jsonString.withCString { cStr in
-            buffer.withUnsafeMutableBufferPointer { outBuf in
-                bulb_encode_command_json(cStr, outBuf.baseAddress, outBuf.count)
-            }
-        }
+        let written = bulb_encode_command_json(jsonString, &buffer, maxPacketLen)
         guard written >= 0 else {
             throw BulbCoreError.fromFfiCode(written)
         }
@@ -119,63 +111,31 @@ public enum BulbCoreBridge {
 
     /// Decode raw BLE GATT State characteristic bytes into `BulbState`.
     public static func decodeState(_ data: Data) throws -> BulbState {
-        guard !data.isEmpty else {
-            throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)
-        }
-        let ptr: UnsafeMutablePointer<CChar>? = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
-                return nil
-            }
-            return bulb_decode_state_json(base, rawBuf.count)
-        }
-        guard let jsonString = takeOwnedString(ptr) else {
-            throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)
-        }
-        return try decodeJSON(BulbState.self, from: jsonString)
+        try decodePacket(data, with: bulb_decode_state_json)
     }
 
     /// Decode raw BLE GATT Telemetry characteristic bytes into `DeviceTelemetry`.
     public static func decodeTelemetry(_ data: Data) throws -> DeviceTelemetry {
-        guard !data.isEmpty else {
-            throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)
+        try decodePacket(data, with: bulb_decode_telemetry_json)
+    }
+
+    private static func decodePacket<T: Decodable>(
+        _ data: Data,
+        with decode: (UnsafePointer<UInt8>?, Int) -> UnsafeMutablePointer<CChar>?
+    ) throws -> T {
+        let json = data.withUnsafeBytes {
+            takeOwnedString(decode($0.bindMemory(to: UInt8.self).baseAddress, $0.count))
         }
-        let ptr: UnsafeMutablePointer<CChar>? = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
-                return nil
-            }
-            return bulb_decode_telemetry_json(base, rawBuf.count)
-        }
-        guard let jsonString = takeOwnedString(ptr) else {
-            throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)
-        }
-        return try decodeJSON(DeviceTelemetry.self, from: jsonString)
+        guard let json else { throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL) }
+        return try decodeJSON(T.self, from: json)
     }
 
     /// Parse a `bulb_core::text_cmd` line into raw BLE GATT command bytes, or `nil` if non-command / error.
     public static func parseTextCommandToGatt(_ line: String, state: BulbState? = nil) -> Data? {
-        let stateJson: String?
-        if let state {
-            if let data = try? JSONEncoder().encode(state) {
-                stateJson = String(data: data, encoding: .utf8)
-            } else {
-                stateJson = nil
-            }
-        } else {
-            stateJson = nil
-        }
-
+        let stateJson = state.flatMap { try? JSONEncoder().encode($0) }
+            .map { String(decoding: $0, as: UTF8.self) }
         var buffer = [UInt8](repeating: 0, count: maxPacketLen)
-        let written: Int32 = line.withCString { linePtr in
-            buffer.withUnsafeMutableBufferPointer { outBuf in
-                if let stateJson {
-                    return stateJson.withCString { statePtr in
-                        bulb_parse_text_cmd_to_gatt(linePtr, statePtr, outBuf.baseAddress, outBuf.count)
-                    }
-                } else {
-                    return bulb_parse_text_cmd_to_gatt(linePtr, nil, outBuf.baseAddress, outBuf.count)
-                }
-            }
-        }
+        let written = bulb_parse_text_cmd_to_gatt(line, stateJson, &buffer, maxPacketLen)
         guard written >= 0 else {
             return nil
         }
@@ -211,11 +171,7 @@ public enum BulbCoreBridge {
         }
 
         var raw = [UInt8](repeating: 0, count: frameByteCount)
-        let written: Int32 = jsonString.withCString { cStr in
-            raw.withUnsafeMutableBufferPointer { outBuf in
-                bulb_render_frame_json(cStr, timeMs, identify, fadeScale, outBuf.baseAddress)
-            }
-        }
+        let written = bulb_render_frame_json(jsonString, timeMs, identify, fadeScale, &raw)
         guard written == Int32(frameByteCount) else {
             if written < 0 {
                 throw BulbCoreError.fromFfiCode(written)
@@ -223,19 +179,6 @@ public enum BulbCoreBridge {
             throw BulbCoreError.unexpectedFrameSize(written)
         }
         return unpackFrameBytes(raw)
-    }
-
-    /// Blend an RGBW pixel into normalized sRGB `(0...1)` preview components via Rust.
-    public static func rgbwToPreviewColor(_ color: Rgbw) -> (r: Double, g: Double, b: Double) {
-        var rgb = [UInt8](repeating: 0, count: 3)
-        rgb.withUnsafeMutableBufferPointer { buf in
-            bulb_rgbw_to_srgb_preview(color.r, color.g, color.b, color.w, buf.baseAddress)
-        }
-        return (
-            r: Double(rgb[0]) / 255.0,
-            g: Double(rgb[1]) / 255.0,
-            b: Double(rgb[2]) / 255.0
-        )
     }
 
     static func pickerRGB(_ color: Rgbw) -> (r: Double, g: Double, b: Double) {
@@ -256,9 +199,7 @@ public enum BulbCoreBridge {
     /// Convert a color temperature in Kelvin (`1800...6500`) to `Rgbw` via Rust.
     public static func kelvinToRgbw(_ kelvin: UInt16) -> Rgbw {
         var raw = [UInt8](repeating: 0, count: 4)
-        raw.withUnsafeMutableBufferPointer { buf in
-            bulb_kelvin_to_rgbw(kelvin, buf.baseAddress)
-        }
+        bulb_kelvin_to_rgbw(kelvin, &raw)
         return Rgbw(r: raw[0], g: raw[1], b: raw[2], w: raw[3])
     }
 
@@ -378,16 +319,10 @@ public final class RustVirtualBulb: @unchecked Sendable {
     private let pointer: OpaquePointer
 
     public init(name: String? = nil) {
-        let rawPtr: OpaquePointer?
-        if let name, !name.isEmpty {
-            rawPtr = name.withCString { bulb_sim_new($0) }
-        } else {
-            rawPtr = bulb_sim_new(nil)
-        }
-        guard let rawPtr else {
+        guard let pointer = bulb_sim_new(name) else {
             fatalError("bulb_sim_new returned NULL")
         }
-        self.pointer = rawPtr
+        self.pointer = pointer
     }
 
     deinit {
@@ -396,14 +331,7 @@ public final class RustVirtualBulb: @unchecked Sendable {
 
     /// Write raw binary BLE GATT Command characteristic bytes to this virtual bulb.
     public func writeGatt(_ data: Data) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let code: Int32 = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
-                return BULB_ERR_NULL_OR_UTF8
-            }
-            return bulb_sim_write_gatt(pointer, base, rawBuf.count)
-        }
+        let code = lock.withLock { bulb_sim_write_gatt(pointer, [UInt8](data), data.count) }
         guard code == 0 else {
             throw BulbCoreError.fromFfiCode(code)
         }
@@ -411,26 +339,19 @@ public final class RustVirtualBulb: @unchecked Sendable {
 
     /// Read raw binary BLE GATT State characteristic bytes from this virtual bulb.
     public func readStateGatt() throws -> Data {
-        lock.lock()
-        defer { lock.unlock() }
-        var buffer = [UInt8](repeating: 0, count: Int(BULB_MAX_PACKET_LEN))
-        let written: Int32 = buffer.withUnsafeMutableBufferPointer { outBuf in
-            bulb_sim_read_state_gatt(pointer, outBuf.baseAddress, outBuf.count)
-        }
-        guard written >= 0 else {
-            throw BulbCoreError.fromFfiCode(written)
-        }
-        return Data(buffer.prefix(Int(written)))
+        try readGatt(bulb_sim_read_state_gatt)
     }
 
     /// Read raw binary BLE GATT Telemetry characteristic bytes from this virtual bulb.
     public func readTelemetryGatt() throws -> Data {
-        lock.lock()
-        defer { lock.unlock() }
+        try readGatt(bulb_sim_read_telemetry_gatt)
+    }
+
+    private func readGatt(
+        _ read: (OpaquePointer?, UnsafeMutablePointer<UInt8>?, Int) -> Int32
+    ) throws -> Data {
         var buffer = [UInt8](repeating: 0, count: Int(BULB_MAX_PACKET_LEN))
-        let written: Int32 = buffer.withUnsafeMutableBufferPointer { outBuf in
-            bulb_sim_read_telemetry_gatt(pointer, outBuf.baseAddress, outBuf.count)
-        }
+        let written = lock.withLock { read(pointer, &buffer, Int(BULB_MAX_PACKET_LEN)) }
         guard written >= 0 else {
             throw BulbCoreError.fromFfiCode(written)
         }
@@ -439,12 +360,8 @@ public final class RustVirtualBulb: @unchecked Sendable {
 
     /// Zero-allocation 60fps frame render directly from Rust simulator state at `timeMs`.
     public func renderFrame(timeMs: UInt64) -> [Rgbw] {
-        lock.lock()
-        defer { lock.unlock() }
         var raw = [UInt8](repeating: 0, count: Int(BULB_FRAME_BYTES))
-        let written: Int32 = raw.withUnsafeMutableBufferPointer { outBuf in
-            bulb_sim_render_frame(pointer, timeMs, outBuf.baseAddress)
-        }
+        let written = lock.withLock { bulb_sim_render_frame(pointer, timeMs, &raw) }
         guard written == Int32(BULB_FRAME_BYTES) else {
             return Array(repeating: .black, count: BulbHardware.ledCount)
         }
@@ -453,82 +370,45 @@ public final class RustVirtualBulb: @unchecked Sendable {
 
     /// Advance the simulator clock, sleep timers, fade-out, schedule, and battery model.
     public func tick(deltaMs: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        bulb_sim_tick(pointer, deltaMs)
-    }
-
-    /// Override simulated battery voltage in millivolts (`2400...4250`).
-    public func setBatteryMv(_ mv: UInt16) {
-        lock.lock()
-        defer { lock.unlock() }
-        bulb_sim_set_battery_mv(pointer, mv)
+        lock.withLock { bulb_sim_tick(pointer, deltaMs) }
     }
 
     /// Toggle simulated USB-C BQ25302 charging state.
     public func setCharging(_ charging: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        bulb_sim_set_charging(pointer, charging)
-    }
-
-    /// Simulate pressing physical button SW1 (IO9).
-    public func pressButton() {
-        lock.lock()
-        defer { lock.unlock() }
-        bulb_sim_press_button(pointer)
+        lock.withLock { bulb_sim_set_charging(pointer, charging) }
     }
 
     /// Read canonical `BulbState` JSON directly from the simulator.
     public func state() throws -> BulbState {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let json = BulbCoreBridge.takeOwnedString(bulb_sim_state_json(pointer)) else {
-            throw BulbCoreError.nullOrInvalidUtf8
-        }
-        return try BulbCoreBridge.decodeJSON(BulbState.self, from: json)
+        try json { bulb_sim_state_json($0) }
     }
 
     /// Read live `DeviceTelemetry` JSON directly from the simulator.
     public func telemetry() throws -> DeviceTelemetry {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let json = BulbCoreBridge.takeOwnedString(bulb_sim_telemetry_json(pointer)) else {
-            throw BulbCoreError.nullOrInvalidUtf8
-        }
-        return try BulbCoreBridge.decodeJSON(DeviceTelemetry.self, from: json)
+        try json { bulb_sim_telemetry_json($0) }
     }
 
     /// Read the 8 `PresetSlot` entries from the simulator.
     public func presets() throws -> [PresetSlot] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let json = BulbCoreBridge.takeOwnedString(bulb_sim_presets_json(pointer)) else {
-            throw BulbCoreError.nullOrInvalidUtf8
-        }
-        return try BulbCoreBridge.decodeJSON([PresetSlot].self, from: json)
+        try json { bulb_sim_presets_json($0) }
     }
 
     /// Everything about the simulator at once, with times relative to `nowMs`.
     func snapshot(nowMs: UInt64) throws -> BulbSnapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let json = BulbCoreBridge.takeOwnedString(bulb_sim_snapshot_json(pointer, nowMs)) else {
-            throw BulbCoreError.nullOrInvalidUtf8
-        }
-        return try BulbCoreBridge.decodeJSON(BulbSnapshot.self, from: json)
+        try json { bulb_sim_snapshot_json($0, nowMs) }
     }
 
     /// Execute any shared `bulb_core::text_cmd` line against this simulator.
     public func execTextCommand(_ line: String) throws -> TextResult {
-        lock.lock()
-        defer { lock.unlock() }
-        let ptr: UnsafeMutablePointer<CChar>? = line.withCString { cStr in
-            bulb_sim_exec_text_cmd(pointer, cStr)
-        }
-        guard let json = BulbCoreBridge.takeOwnedString(ptr) else {
+        try json { bulb_sim_exec_text_cmd($0, line) }
+    }
+
+    private func json<T: Decodable>(
+        _ read: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
+    ) throws -> T {
+        guard let text = lock.withLock({ BulbCoreBridge.takeOwnedString(read(pointer)) }) else {
             throw BulbCoreError.nullOrInvalidUtf8
         }
-        return try BulbCoreBridge.decodeJSON(TextResult.self, from: json)
+        return try BulbCoreBridge.decodeJSON(T.self, from: text)
     }
 }

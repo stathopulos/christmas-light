@@ -337,7 +337,7 @@ final class FirmwareUpdate: ObservableObject {
         cancelled = false
         reservationToken = nil
         do {
-            let (limit, token) = try transport.reserveUpdateSession(id)
+            let (limit, token) = try transport.reserveUpdate(id)
             link = transport
             reservationToken = token
             running = true

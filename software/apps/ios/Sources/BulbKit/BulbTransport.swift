@@ -93,7 +93,6 @@ public protocol BulbTransport: AnyObject {
     func writeGattCommand(_ bytes: Data) async throws
     func readState() async throws -> BulbState
     func readTelemetry() async throws -> DeviceTelemetry
-    func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw]
     func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult
 }
 
@@ -162,8 +161,7 @@ public final class SimBulbTransport: BulbTransport {
         return entries.first(where: { $0.id == targetId })?.bulb
     }
 
-    public func startBackgroundTicker() {
-        tickTask?.cancel()
+    private func startBackgroundTicker() {
         tickTask = Task { [weak self] in
             var tickCount: UInt64 = 0
             while !Task.isCancelled {
@@ -173,11 +171,6 @@ public final class SimBulbTransport: BulbTransport {
                 self.stepTick(deltaMs: 250, emitTelemetry: tickCount % 2 == 0)
             }
         }
-    }
-
-    public func stopBackgroundTicker() {
-        tickTask?.cancel()
-        tickTask = nil
     }
 
     /// Deterministically advance all simulated bulbs by `deltaMs` (useful for background loop & unit tests).
@@ -253,14 +246,6 @@ public final class SimBulbTransport: BulbTransport {
         return try BulbCoreBridge.decodeTelemetry(raw)
     }
 
-    public func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw] {
-        if let target = bulb() {
-            return target.renderFrame(timeMs: timeMs)
-        }
-        return (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
-            ?? Array(repeating: .black, count: BulbHardware.ledCount)
-    }
-
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
         guard let target = bulb() else {
             return TextResult(
@@ -268,8 +253,7 @@ public final class SimBulbTransport: BulbTransport {
                 message: "No virtual bulb active",
                 gattHex: nil,
                 state: currentState,
-                telemetry: DeviceTelemetry(),
-                frame: Array(repeating: .black, count: BulbHardware.ledCount)
+                telemetry: DeviceTelemetry()
             )
         }
         do {
@@ -286,8 +270,7 @@ public final class SimBulbTransport: BulbTransport {
                 message: error.localizedDescription,
                 gattHex: nil,
                 state: st,
-                telemetry: tel,
-                frame: target.renderFrame(timeMs: 0)
+                telemetry: tel
             )
         }
     }
@@ -342,11 +325,7 @@ public final class CoreBluetoothTransport: BulbTransport {
 
     private var pendingUpdate: (token: UInt64, writing: Bool, answer: CheckedContinuation<Data, Error>)?
 
-    func reserveUpdate(_ id: String) throws -> Int {
-        try reserveUpdateSession(id).limit
-    }
-
-    func reserveUpdateSession(_ id: String) throws -> (limit: Int, token: UInt64) {
+    func reserveUpdate(_ id: String) throws -> (limit: Int, token: UInt64) {
         guard updateID == nil, activeDeviceId == id, isConnected, let peripheral else {
             throw BulbTransportError.notConnected
         }
@@ -807,11 +786,6 @@ public final class CoreBluetoothTransport: BulbTransport {
         return latestTelemetry
     }
 
-    public func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw] {
-        (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
-            ?? Array(repeating: .black, count: BulbHardware.ledCount)
-    }
-
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
         guard let gattBytes = BulbCoreBridge.parseTextCommandToGatt(line, state: currentState) else {
             return TextResult(
@@ -821,8 +795,7 @@ public final class CoreBluetoothTransport: BulbTransport {
                     : "Bluetooth accepts control commands such as 'pattern fire', 'color warm' or 'sleep timer 30m'.",
                 gattHex: nil,
                 state: latestState,
-                telemetry: latestTelemetry,
-                frame: renderLiveFrame(state: latestState, timeMs: 0)
+                telemetry: latestTelemetry
             )
         }
         return await sendConsolePacket(gattBytes)
@@ -846,8 +819,7 @@ public final class CoreBluetoothTransport: BulbTransport {
                 message: "Sent BLE GATT (\(gattBytes.count) bytes): \(hex)",
                 gattHex: hex,
                 state: latestState,
-                telemetry: latestTelemetry,
-                frame: renderLiveFrame(state: latestState, timeMs: 0)
+                telemetry: latestTelemetry
             )
         } catch {
             return TextResult(
@@ -855,8 +827,7 @@ public final class CoreBluetoothTransport: BulbTransport {
                 message: error.localizedDescription,
                 gattHex: hex,
                 state: latestState,
-                telemetry: latestTelemetry,
-                frame: renderLiveFrame(state: latestState, timeMs: 0)
+                telemetry: latestTelemetry
             )
         }
     }
@@ -1358,14 +1329,6 @@ struct WsDeviceSnapshotWire: Decodable {
     let name: String
     let state: BulbState
     let telemetry: DeviceTelemetry
-    let stateHex: String?
-    let telemetryHex: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case id, name, state, telemetry
-        case stateHex = "state_hex"
-        case telemetryHex = "telemetry_hex"
-    }
 }
 
 enum WsServerMessageWire: Decodable {
@@ -1587,11 +1550,6 @@ public final class WsSimTransport: BulbTransport {
         return latestTelemetry[id] ?? DeviceTelemetry()
     }
 
-    public func renderLiveFrame(state: BulbState, timeMs: UInt64) -> [Rgbw] {
-        (try? BulbCoreBridge.renderFrame(state: state, timeMs: timeMs))
-            ?? Array(repeating: .black, count: BulbHardware.ledCount)
-    }
-
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
         // Text replies carry a device ID but no request ID. Never let a second
         // command take over the continuation waiting for the first reply.
@@ -1601,8 +1559,7 @@ public final class WsSimTransport: BulbTransport {
                 message: isConnected ? "A console command is still pending" : "Not connected to sim-server (\(urlString))",
                 gattHex: nil,
                 state: currentState,
-                telemetry: DeviceTelemetry(),
-                frame: renderLiveFrame(state: currentState, timeMs: 0)
+                telemetry: DeviceTelemetry()
             )
         }
         let deviceId = activeDeviceId ?? devices.first?.id ?? "sim-1"
@@ -1664,15 +1621,12 @@ public final class WsSimTransport: BulbTransport {
         fallbackState: BulbState? = nil
     ) {
         guard let id = pendingTextRequest?.deviceId, deviceId == nil || deviceId == id else { return }
-        let st = latestStates[id] ?? fallbackState ?? BulbState()
-        let tel = latestTelemetry[id] ?? DeviceTelemetry()
         finishPendingTextRequest(with: TextResult(
             ok: false,
             message: message,
             gattHex: nil,
-            state: st,
-            telemetry: tel,
-            frame: renderLiveFrame(state: st, timeMs: 0)
+            state: latestStates[id] ?? fallbackState ?? BulbState(),
+            telemetry: latestTelemetry[id] ?? DeviceTelemetry()
         ))
     }
 

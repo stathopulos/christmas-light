@@ -70,6 +70,13 @@ impl Sim {
         // SAFETY: a null name selects the default one.
         Self(unsafe { bulb_sim_new(ptr::null()) })
     }
+
+    fn exec(&self, line: &str) {
+        let text = CString::new(line).unwrap();
+        // SAFETY: both pointers are live, and `take` frees the reply.
+        let result = take::<TextResult>(unsafe { bulb_sim_exec_text_cmd(self.0, text.as_ptr()) });
+        assert!(result.unwrap().ok, "{line}");
+    }
 }
 
 impl Drop for Sim {
@@ -100,8 +107,8 @@ proptest! {
                     prop_assert_eq!(code, 0);
                 }
                 Op::Tick(ms) => unsafe { bulb_sim_tick(sim.0, ms) },
-                Op::Button => unsafe { bulb_sim_press_button(sim.0) },
-                Op::Battery(mv) => unsafe { bulb_sim_set_battery_mv(sim.0, mv) },
+                Op::Button => sim.exec("sim button"),
+                Op::Battery(mv) => sim.exec(&format!("sim battery {mv}")),
                 Op::Charging(on) => unsafe { bulb_sim_set_charging(sim.0, on) },
             }
             bulb_testkit::sim::apply(&mut native, op);
@@ -159,8 +166,8 @@ proptest! {
                     prop_assert_eq!(shown, Some(with_readings(after, &before)), "after {:?}", cmd);
                 }
                 Op::Tick(ms) => unsafe { bulb_sim_tick(sim.0, ms) },
-                Op::Button => unsafe { bulb_sim_press_button(sim.0) },
-                Op::Battery(mv) => unsafe { bulb_sim_set_battery_mv(sim.0, mv) },
+                Op::Button => sim.exec("sim button"),
+                Op::Battery(mv) => sim.exec(&format!("sim battery {mv}")),
                 Op::Charging(on) => unsafe { bulb_sim_set_charging(sim.0, on) },
             }
         }

@@ -14,28 +14,14 @@ final class BulbKitTests: XCTestCase {
     }
 
     func testSerpentineLedGeometryMatchesRevAPcb() {
-        XCTAssertEqual(BulbHardware.ledCoords.count, 9)
-        XCTAssertEqual(BulbHardware.xyToIndex(x: 2, y: 2), 0) // LED9
-        XCTAssertEqual(BulbHardware.xyToIndex(x: 1, y: 1), 4) // LED5 center
-        XCTAssertEqual(BulbHardware.xyToIndex(x: 0, y: 0), 8) // LED1
-        XCTAssertNil(BulbHardware.xyToIndex(x: 3, y: 0))
-
-        XCTAssertEqual(BulbHardware.indexToDesignator(0), "LED9")
-        XCTAssertEqual(BulbHardware.indexToDesignator(4), "LED5")
-        XCTAssertEqual(BulbHardware.indexToDesignator(8), "LED1")
-
-        // Bijection across all 9 grid positions
-        var seen = Set<Int>()
-        for y in 0..<3 {
-            for x in 0..<3 {
-                let idx = try! XCTUnwrap(BulbHardware.xyToIndex(x: x, y: y))
-                seen.insert(idx)
-                let back = try! XCTUnwrap(BulbHardware.indexToXY(idx))
-                XCTAssertEqual(back.x, x)
-                XCTAssertEqual(back.y, y)
-            }
+        // The grid the painter shows, row by row from the top left, and where each LED is drawn.
+        XCTAssertEqual(BulbHardware.rowMajorWireIndices, [8, 3, 2, 7, 4, 1, 6, 5, 0])
+        XCTAssertEqual(BulbHardware.rowMajorWireIndices.map { BulbHardware.ledDesignators[$0] },
+                       ["LED1", "LED6", "LED7", "LED2", "LED5", "LED8", "LED3", "LED4", "LED9"])
+        for (cell, led) in BulbHardware.rowMajorWireIndices.enumerated() {
+            XCTAssertEqual(BulbHardware.ledCoords[led].x, cell % 3)
+            XCTAssertEqual(BulbHardware.ledCoords[led].y, cell / 3)
         }
-        XCTAssertEqual(seen.count, 9)
     }
 
     // MARK: - Binary BLE GATT Encode / Write / Decode Roundtrips
@@ -219,10 +205,6 @@ final class BulbKitTests: XCTestCase {
         XCTAssertGreaterThan(warmK.r, coolK.r)
         XCTAssertGreaterThan(coolK.b, warmK.b)
 
-        let preview = BulbCoreBridge.rgbwToPreviewColor(.warmWhite)
-        XCTAssertGreaterThan(preview.r, 0.9)
-        XCTAssertGreaterThan(preview.g, 0.7)
-
         let gatt = BulbCoreBridge.parseTextCommandToGatt("pattern fire", state: solidState)
         XCTAssertNotNil(gatt)
         XCTAssertEqual(gatt?.first, 0x01)
@@ -233,11 +215,10 @@ final class BulbKitTests: XCTestCase {
     func testExecTextCommandDecodesSuccessAndErrorResults() throws {
         let bulb = RustVirtualBulb(name: "Test Bulb")
 
-        // Valid command decodes full TextResult (state, telemetry, frame, gatt_hex)
+        // Valid command decodes full TextResult (state, telemetry, gatt_hex)
         let fireRes = try bulb.execTextCommand("pattern fire speed=180 intensity=220")
         XCTAssertTrue(fireRes.ok)
         XCTAssertNotNil(fireRes.gattHex)
-        XCTAssertEqual(fireRes.frame.count, BulbHardware.ledCount)
         if case let .builtin(pattern, params) = fireRes.state.mode {
             XCTAssertEqual(pattern, .fire)
             XCTAssertEqual(params.speed, 180)
@@ -355,21 +336,6 @@ final class BulbKitTests: XCTestCase {
             XCTFail("Expected Paint3x3 mode after paintLed")
         }
 
-        // Kelvin & White channel updates
-        vm.setKelvin(2200, debounced: false)
-        if case let .solid(color) = vm.state.mode {
-            XCTAssertEqual(color, BulbCoreBridge.kelvinToRgbw(2200))
-        } else {
-            XCTFail("Expected solid mode after setKelvin")
-        }
-
-        vm.setWhiteChannel(180, debounced: false)
-        if case let .solid(color) = vm.state.mode {
-            XCTAssertEqual(color.w, 180)
-        } else {
-            XCTFail("Expected solid mode after setWhiteChannel")
-        }
-
         // Sequence stop add/remove + per-stop duration update + preset save/recall
         let beforeCount = vm.sequenceStops.count
         vm.selectedStopIndex = 1
@@ -475,8 +441,8 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(actual.mode, .solid(color: warm))
         XCTAssertEqual(actual.brightness, vm.presets[7].brightness)
         XCTAssertEqual(vm.selectedTab, .white)
-        XCTAssertEqual(vm.selectedKelvin, 2800)
-        XCTAssertEqual(vm.whiteModeWhiteCh, 37)
+        XCTAssertEqual(vm.whiteDraft, warm)
+        XCTAssertEqual(vm.whiteDraft.whiteTemperature, 2800)
     }
 
     @MainActor
@@ -767,5 +733,19 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(BulbCoreBridge.hexToData(hex), sample)
         XCTAssertNil(BulbCoreBridge.hexToData("abc"))
         XCTAssertNil(BulbCoreBridge.hexToData("zz"))
+    }
+}
+
+/// The sliders of `ColorTabView`.
+extension BulbViewModel {
+    func setKelvin(_ kelvin: UInt16, debounced: Bool = true) {
+        selectedTab = .white
+        setSolidColor(BulbCoreBridge.kelvinToRgbw(kelvin), debounced: debounced)
+    }
+
+    func setWhiteChannel(_ white: UInt8, debounced: Bool = true) {
+        var color = selectedTab == .white ? whiteDraft : solidDraft
+        color.w = white
+        setSolidColor(color, debounced: debounced)
     }
 }

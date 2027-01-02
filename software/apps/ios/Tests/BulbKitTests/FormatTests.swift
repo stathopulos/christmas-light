@@ -82,7 +82,12 @@ final class FormatTests: XCTestCase {
             XCTAssertEqual(.string(hex), message["hex"], name)
         case let .textResult(deviceId, result):
             XCTAssertEqual(.string(deviceId), message["device_id"], name)
-            try check(name, message["result"], result)
+            let old = message["result"] // The app doesn't read its frame.
+            XCTAssertEqual(.bool(result.ok), old["ok"], name)
+            XCTAssertEqual(.string(result.message), old["message"], name)
+            XCTAssertEqual(result.gattHex.map(JSON.string) ?? .null, old["gatt_hex"], name)
+            try check(name, old["state"], result.state)
+            try check(name, old["telemetry"], result.telemetry)
         case .pong:
             XCTAssertEqual(message["type"], .string("pong"), name)
         case let .error(deviceId, text, _):

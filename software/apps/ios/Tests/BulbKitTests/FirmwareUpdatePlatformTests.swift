@@ -666,7 +666,7 @@ final class FirmwareUpdatePlatformTests: XCTestCase {
         // Now connect again and reserve a brand-new update session; update1 must not touch it.
         mantel.onUpdateRead = nil
         try await connectMantel()
-        let (_, token2) = try link.reserveUpdateSession(id)
+        let (_, token2) = try link.reserveUpdate(id)
         mantel.updateStatus = Data([0xCC])
         let status = try await link.updateRequest(nil)
         XCTAssertEqual(status, Data([0xCC]))

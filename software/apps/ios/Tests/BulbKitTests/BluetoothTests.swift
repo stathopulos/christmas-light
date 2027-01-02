@@ -552,7 +552,7 @@ final class BluetoothTests: XCTestCase {
         try await connected(to: mantel)
         let link = vm.bleTransport
         let id = mantel.identifier.uuidString
-        XCTAssertEqual(try link.reserveUpdate(id), 128)
+        XCTAssertEqual(try link.reserveUpdate(id).limit, 128)
         XCTAssertThrowsError(try link.enqueueCommand(Data(), tag: nil, expectsState: false))
         mantel.fail("write update")
         do {
