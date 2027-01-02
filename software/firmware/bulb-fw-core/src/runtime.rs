@@ -182,8 +182,8 @@ pub struct FirmwareApp<H: BoardHal> {
     clock_noted: Option<(u64, (bool, bool))>,
     reboot_requested: bool,
     force_frame_tx: bool,
-    /// Battery level in the last flash record. `None` right after a save, until the next sample.
-    saved_battery_pct: Option<u8>,
+    /// Battery level in the last flash record.
+    saved_battery_pct: u8,
     /// The charger had finished at the last sample, so that is already on its way to flash.
     charge_finished: bool,
     /// Light mode whose mean LED current the battery monitor has.
@@ -347,7 +347,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             storage.mark_dirty(now_ms);
         }
 
-        let saved_battery_pct = Some(battery.reading(usb).battery_pct);
+        let saved_battery_pct = battery.gauge().percent();
         let update = Updater::boot(hal.update_hal(), now_ms);
         let mut app = Self {
             hal,
@@ -777,9 +777,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                 self.bulb.set_charging(reading.charging_detected);
                 // A finished charge also tells the gauge what "full" is, which a reset must not undo.
                 let finished = self.battery.gauge().charge_finished();
-                let pct = reading.battery_pct;
-                let saved_pct = *self.saved_battery_pct.get_or_insert(pct);
-                if pct.abs_diff(saved_pct) >= BATTERY_SAVE_STEP_PCT
+                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT
                     || (finished && !self.charge_finished)
                 {
                     // A save that is already pending includes the gauge. Don't postpone it.
@@ -828,7 +826,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         let cfg = self.build_persisted_config(clean_shutdown);
         match self.storage.save(self.hal.flash(), &cfg) {
             Ok(seq) => {
-                self.saved_battery_pct = None;
+                self.saved_battery_pct = self.battery.gauge().percent();
                 Ok(seq)
             }
             Err(err) => {

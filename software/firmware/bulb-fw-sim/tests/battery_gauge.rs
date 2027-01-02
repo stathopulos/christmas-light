@@ -598,7 +598,7 @@ fn a_level_change_does_not_postpone_saving_settings() {
     assert_eq!(board.app.state().sleep, sleep);
 }
 
-/// Every save stores the level. What flash says must not be further off than the next ten points.
+/// Every save stores the level, so the next ten points count from there.
 #[test]
 fn the_level_is_saved_ten_points_from_the_last_save() {
     let mut board = lit_board(3_900);
@@ -607,21 +607,22 @@ fn the_level_is_saved_ten_points_from_the_last_save() {
     board.send_ble_command(&small).unwrap();
     board.advance(SAVE_DEBOUNCE_MS + 1_000, 100);
     let level = |board: &VirtualBoard| board.app.telemetry().battery_pct;
-    let first = level(&board);
-    while level(&board) > first - 6 {
-        board.advance(1_000, 1_000);
-    }
+    let until = |board: &mut VirtualBoard, pct: u8| {
+        for _ in 0..4 * 3_600 {
+            if level(board) == pct {
+                return;
+            }
+            assert!(!board.app.storage_stats().dirty, "{}%", level(board));
+            board.advance(1_000, 1_000);
+        }
+        panic!("still at {}%", level(board));
+    };
+    let lower = level(&board) - 6;
+    until(&mut board, lower);
     board.app.flush_storage_now(true).unwrap();
-    let (saved, writes) = (level(&board), board.app.hal().flash_ref().write_ops());
     board.app.hal_mut().usb_vbus_present = true;
-    while level(&board) < saved + 9 {
-        board.advance(1_000, 1_000);
-    }
-    assert_eq!(board.app.hal().flash_ref().write_ops(), writes);
-    while level(&board) < saved + 11 {
-        board.advance(1_000, 1_000);
-    }
-    assert_eq!(board.app.hal().flash_ref().write_ops(), writes + 1);
+    until(&mut board, lower + 10);
+    assert!(board.app.storage_stats().dirty);
 }
 
 fn enter_timed_deep_sleep(board: &mut VirtualBoard) {
