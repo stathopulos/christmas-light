@@ -987,9 +987,10 @@ fn simulated_24_hour_schedule_and_flash_wear() {
     board
         .send_ble_command(&Command::SyncClock {
             local_minute_of_day: 16 * 60 + 50,
-            unix_secs: 1_766_200_000,
+            unix_secs: 1_766_200_000, // 40 s into a minute.
         })
         .unwrap();
+    let set_ms = board.now_ms();
     board
         .send_ble_command(&Command::SetSleepConfig {
             sleep: SleepConfig {
@@ -1020,9 +1021,9 @@ fn simulated_24_hour_schedule_and_flash_wear() {
 
     for _ in 0..5_760 {
         board.advance(15_000, 15_000);
-        let minute = board.app.clock_ms_of_day().unwrap() / 60_000;
+        let minute = 16 * 60 + 50 + (40_000 + board.now_ms() - set_ms) / 60_000;
         let lit = board.app.state().power && !board.app.is_sleeping();
-        let (hour, min) = (minute / 60, minute % 60);
+        let (hour, min) = (minute / 60 % 24, minute % 60);
         assert_eq!(lit, (17..23).contains(&hour), "{hour}:{min:02}");
     }
 

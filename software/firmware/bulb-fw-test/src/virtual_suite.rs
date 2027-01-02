@@ -454,9 +454,10 @@ pub fn run_virtual_tests() -> TestReport {
                 board
                     .send_ble_command(&Command::SyncClock {
                         local_minute_of_day: 16 * 60 + 55,
-                        unix_secs: 1_766_200_000,
+                        unix_secs: 1_766_200_000, // 40 s into a minute.
                     })
                     .map_err(|e| e.to_string())?;
+                let set_ms = board.now_ms();
                 board
                     .send_ble_command(&Command::SetSleepConfig {
                         sleep: SleepConfig {
@@ -481,7 +482,7 @@ pub fn run_virtual_tests() -> TestReport {
                 // 6 hours in 30-second steps
                 for _ in 0..720 {
                     board.advance(30_000, 30_000);
-                    let minute = board.app.clock_ms_of_day().ok_or("lost the clock")? / 60_000;
+                    let minute = 16 * 60 + 55 + (40_000 + board.now_ms() - set_ms) / 60_000;
                     let lit = board.app.state().power && !board.app.is_sleeping();
                     if lit != (17 * 60..22 * 60).contains(&minute) {
                         let (hour, minute) = (minute / 60, minute % 60);

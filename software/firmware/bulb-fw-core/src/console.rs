@@ -277,12 +277,14 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
 
     if sub.eq_ignore_ascii_case("boost") {
         let arg = parts.next();
-        let (name, mode) = match arg {
-            None => ("", app.boost_override()),
-            Some(s) if s.eq_ignore_ascii_case("on") => ("force_on", BoostOverride::ForceOn),
-            Some(s) if s.eq_ignore_ascii_case("off") => ("force_off", BoostOverride::ForceOff),
-            Some(s) if s.eq_ignore_ascii_case("auto") => ("auto", BoostOverride::Auto),
-            Some(_) => {
+        let (name, mode) = match (arg, parts.next()) {
+            (None, _) => ("", app.boost_override()),
+            (Some(s), None) if s.eq_ignore_ascii_case("on") => ("force_on", BoostOverride::ForceOn),
+            (Some(s), None) if s.eq_ignore_ascii_case("off") => {
+                ("force_off", BoostOverride::ForceOff)
+            }
+            (Some(s), None) if s.eq_ignore_ascii_case("auto") => ("auto", BoostOverride::Auto),
+            _ => {
                 let _ = writeln!(out, "ERR usage: hw boost [on|off|auto]");
                 return false;
             }
@@ -307,7 +309,8 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
                 .next()
                 .and_then(|s| s.parse().ok())
                 .filter(|permille| (850..=1150).contains(permille));
-            let Some(permille) = permille.filter(|_| arg.eq_ignore_ascii_case("cal")) else {
+            let valid = arg.eq_ignore_ascii_case("cal") && parts.next().is_none();
+            let Some(permille) = permille.filter(|_| valid) else {
                 let _ = writeln!(out, "ERR usage: hw adc [cal <850..1150>]");
                 return false;
             };
@@ -415,7 +418,10 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
     now_ms: u64,
     out: &mut W,
 ) -> bool {
-    let mode = parts.next().unwrap_or("status");
+    let mut mode = parts.next().unwrap_or("status");
+    if !mode.eq_ignore_ascii_case("raw") && parts.next().is_some() {
+        mode = ""; // Not a mode, so this prints the usage.
+    }
     let parsed = if mode.eq_ignore_ascii_case("status") {
         let frame = app.last_rendered_frame();
         let ma = estimate_led_current_ma(&frame);
@@ -449,8 +455,11 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
         let index = parts.next().and_then(|s| s.parse().ok());
         let mut channel = || parts.next().map(str::parse::<u8>);
         let color = (channel(), channel(), channel(), channel().unwrap_or(Ok(0)));
+        let valid = parts.next().is_none();
         match (index, color) {
-            (Some(index), (Some(Ok(r)), Some(Ok(g)), Some(Ok(b)), Ok(w))) if index < LED_COUNT => {
+            (Some(index), (Some(Ok(r)), Some(Ok(g)), Some(Ok(b)), Ok(w)))
+                if valid && index < LED_COUNT =>
+            {
                 let des = index_to_designator(index).unwrap_or("?");
                 let (x, y) = index_to_xy(index).unwrap_or((0, 0));
                 let _ = writeln!(
@@ -569,7 +578,8 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     let sub = parts.next().unwrap_or("status");
-    if sub.eq_ignore_ascii_case("status") {
+    let (arg, extra) = (parts.next(), parts.next());
+    if sub.eq_ignore_ascii_case("status") && arg.is_none() {
         let mode = app.planned_sleep_mode();
         let (light_sleeps, light_sleep_ms) = app.light_sleep_stats();
         let _ = writeln!(
@@ -586,17 +596,17 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
         return true;
     }
     let light = sub.eq_ignore_ascii_case("light");
-    let secs = match parts.next().map(str::parse::<u64>) {
+    let secs = match arg.map(str::parse::<u64>) {
         None => Some(if light { 60 } else { 5 }),
         Some(secs) => secs.ok(),
     };
-    match secs.map(|secs| secs.clamp(1, 86_400)) {
-        Some(secs) if light => {
+    match (secs.map(|secs| secs.clamp(1, 86_400)), extra) {
+        (Some(secs), None) if light => {
             app.test_light_sleep(secs * 1000, now_ms);
             let _ = writeln!(out, "OK sleep_scheduled=light ignore_usb_s={secs}");
             true
         }
-        Some(secs) if sub.eq_ignore_ascii_case("deep") => {
+        (Some(secs), None) if sub.eq_ignore_ascii_case("deep") => {
             app.test_deep_sleep(secs * 1000, now_ms);
             let _ = writeln!(out, "OK sleep_scheduled=deep wake_s={secs}");
             true
@@ -621,16 +631,18 @@ fn handle_hw_crash<'a, H: BoardHal, W: core::fmt::Write>(
             };
             true
         }
-        Some(arg) if arg.eq_ignore_ascii_case("clear") => match app.clear_last_crash() {
-            Ok(()) => {
-                let _ = writeln!(out, "OK crash_cleared");
-                true
+        Some(arg) if arg.eq_ignore_ascii_case("clear") && parts.next().is_none() => {
+            match app.clear_last_crash() {
+                Ok(()) => {
+                    let _ = writeln!(out, "OK crash_cleared");
+                    true
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "ERR crash_clear={e:?}");
+                    false
+                }
             }
-            Err(e) => {
-                let _ = writeln!(out, "ERR crash_clear={e:?}");
-                false
-            }
-        },
+        }
         Some(_) => {
             let _ = writeln!(out, "ERR usage: hw crash [clear]");
             false
