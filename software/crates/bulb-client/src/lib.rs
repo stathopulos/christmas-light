@@ -49,7 +49,7 @@ mod tests {
         let open = |id| SimTransport::open(Some(path.clone()), Some(id)).unwrap();
         let watch = open("sim-1");
         let other = BulbController::from_transport(Box::new(open("sim-1")));
-        other.set_power(false).await.unwrap();
+        other.exec_text("off").await.unwrap();
         other.exec_text("name sim-2").await.unwrap();
         watch.exec_sim_text("sim tick 150ms").await.unwrap();
         assert!(
@@ -117,10 +117,8 @@ mod tests {
             let transport =
                 SimTransport::open(Some(state_path.clone()), Some("Porch Left")).unwrap();
             let ctrl = BulbController::connect(Box::new(transport)).await.unwrap();
-            ctrl.set_solid_color(Rgbw::new(255, 64, 16, 8))
-                .await
-                .unwrap();
-            ctrl.set_brightness(140).await.unwrap();
+            ctrl.exec_text("color 255 64 16 8").await.unwrap();
+            ctrl.exec_text("brightness 140").await.unwrap();
         }
 
         // Open second bulb "Tree Top" in the same JSON store and set pattern.
@@ -258,10 +256,7 @@ mod tests {
         let writer = BulbController::from_transport(Box::new(
             SimTransport::open(Some(path.clone()), Some("sim-1")).unwrap(),
         ));
-        writer
-            .set_solid_color(Rgbw::new(12, 34, 56, 78))
-            .await
-            .unwrap();
+        writer.exec_text("color 12 34 56 78").await.unwrap();
         writer.exec_text("name Window Bulb").await.unwrap();
 
         assert_eq!(
@@ -443,7 +438,10 @@ mod tests {
                 BulbError::Protocol(bulb_core::ProtocolError::UnexpectedEof)
             ));
         }
-        ble_ctrl.set_power(false).await.unwrap();
+        ble_ctrl
+            .send_command(&Command::SetPower { on: false })
+            .await
+            .unwrap();
         read_limit.store(MAX_PACKET_LEN, Ordering::SeqCst);
         assert!(!ble_ctrl.read_state().await.unwrap().power);
         ble_ctrl.read_telemetry().await.unwrap();

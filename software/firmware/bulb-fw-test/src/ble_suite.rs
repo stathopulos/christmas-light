@@ -262,8 +262,10 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
     let t0 = Instant::now();
     let test_color = Rgbw::new(180, 40, 20, 60);
     let res = async {
-        ctrl.set_brightness(215).await?;
-        ctrl.set_solid_color(test_color).await?;
+        ctrl.send_command(&Command::SetBrightness { brightness: 215 })
+            .await?;
+        ctrl.send_command(&Command::SetSolidColor { color: test_color })
+            .await?;
         ctrl.read_state().await
     }
     .await;
@@ -295,8 +297,11 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
     // 3. Builtin pattern roundtrip + Frame readback
     let t0 = Instant::now();
     let res = async {
-        ctrl.set_builtin_pattern(BuiltinPattern::Fire, BuiltinPattern::Fire.default_params())
-            .await?;
+        ctrl.send_command(&Command::SetBuiltinPattern {
+            pattern: BuiltinPattern::Fire,
+            params: BuiltinPattern::Fire.default_params(),
+        })
+        .await?;
         let st = ctrl.read_state().await?;
         let frame = ctrl.read_frame().await?;
         Ok::<_, bulb_client::BulbError>((st, frame))
@@ -340,7 +345,7 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
             .await?;
         let st = ctrl.read_state().await?;
         if st.power_limit_ma == limit_ma {
-            let identify = ctrl.identify().await;
+            let identify = ctrl.send_command(&Command::Identify).await;
             // The six pulses take 1.68 s. Even a lost acknowledgement can
             // mean they started. Keep the test limit until they finish.
             tokio::time::sleep(Duration::from_secs(2)).await;
