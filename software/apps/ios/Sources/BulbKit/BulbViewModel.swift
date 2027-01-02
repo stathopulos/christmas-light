@@ -639,8 +639,13 @@ public final class BulbViewModel: ObservableObject {
         return nextBleWriteTag
     }
 
-    private func dispatchGatt(_ items: [TaggedWrite], kind: BulbDeviceKind, id: String, session: UInt64) async {
+    /// `answer` hears what became of the last command. Otherwise `lastError` shows a failure.
+    private func dispatchGatt(
+        _ items: [TaggedWrite], kind: BulbDeviceKind, id: String, session: UInt64,
+        answer: CheckedContinuation<Void, Error>? = nil
+    ) async {
         var decremented = false
+        var failure: Error = BulbTransportError.notConnected
         var enqueuedCount = 0
         func finishSending() {
             guard !decremented else { return }
@@ -651,6 +656,7 @@ public final class BulbViewModel: ObservableObject {
         }
         defer {
             finishSending()
+            if enqueuedCount < items.count { answer?.resume(throwing: failure) }
             for item in items.dropFirst(enqueuedCount) {
                 if let tag = item.tag {
                     bleWriteCommands.removeValue(forKey: tag)
@@ -675,7 +681,10 @@ public final class BulbViewModel: ObservableObject {
                     finishSending()
                 }
                 if kind == .ble {
-                    try bleTransport.enqueueCommand(bytes, tag: item.tag, expectsState: item.expectsState)
+                    try bleTransport.enqueueCommand(
+                        bytes, tag: item.tag, expectsState: item.expectsState,
+                        answer: index == items.count - 1 ? answer : nil
+                    )
                 } else {
                     try await activeTransport.writeGattCommand(bytes)
                 }
@@ -683,7 +692,8 @@ public final class BulbViewModel: ObservableObject {
             }
             if transportSession == session { lastError = nil }
         } catch {
-            if transportSession == session { lastError = error.localizedDescription }
+            failure = error
+            if transportSession == session, answer == nil { lastError = error.localizedDescription }
         }
     }
 
@@ -1208,16 +1218,19 @@ public final class BulbViewModel: ObservableObject {
     /// Over Bluetooth, a console command is an edit like one from the controls. Only its answer goes
     /// to the console.
     private func sendConsoleCommand(_ command: BulbCommand) async -> TextResult {
-        let mode = state.mode
+        let id = activeDeviceId
+        let session = transportSession
+        let previous = state.mode
         let items = markSent(orderedWrites(for: command))
         showPendingEdits()
-        if state.mode != mode { openActiveMode() }
         let expected = state
-        await dispatchGatt(items.dropLast(), kind: .ble, id: activeDeviceId, session: transportSession)
-        var result = await bleTransport.sendConsoleCommand(
-            command, tag: items.last?.tag, expectsState: items.last?.expectsState == true
-        )
-        if result.ok { result.state = expected }
+        var result = await bleTransport.consoleResult(of: command) { answer in
+            // Like `sendCommand`, so that commands go out in the order in which they were given.
+            Task { await dispatchGatt(items, kind: .ble, id: id, session: session, answer: answer) }
+        }
+        guard result.ok else { return result }
+        result.state = expected
+        if transportSession == session, expected.mode != previous, state.mode == expected.mode { openActiveMode() }
         return result
     }
 }

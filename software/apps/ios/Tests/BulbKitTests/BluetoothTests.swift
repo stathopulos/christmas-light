@@ -341,6 +341,30 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(link.cachedState()?.name, fitting)
     }
 
+    func testConsoleCommandThatDoesNotFitChangesNothing() async throws {
+        try await connectSmallMTU()
+        _ = try await type("preset save 1")
+        let preset = vm.presets[0]
+        XCTAssertTrue(preset.occupied)
+        vm.selectedTab = .custom
+        vm.paintLeds[0] = Rgbw(r: 255, g: 0, b: 0, w: 0)
+        let (tab, leds, accepted) = (vm.selectedTab, vm.paintLeds, mantel.accepted)
+
+        let tooLong = try await type("custom paint static all:blue")
+        XCTAssertFalse(tooLong.ok)
+        // The save belongs to the drawing before it, which doesn't fit either.
+        vm.applyCustomPaint(debounced: true)
+        let save = try await type("preset save 1")
+        XCTAssertFalse(save.ok)
+        XCTAssertEqual(mantel.accepted, accepted)
+        XCTAssertEqual(vm.selectedTab, tab)
+        XCTAssertEqual(vm.paintLeds, leds)
+
+        _ = try await type("preset save 1")
+        XCTAssertEqual(vm.presets[0], preset, "The app still knows what the bulb saved")
+        try await shows(mantel)
+    }
+
     func testSmallMTUClippedReadIsBounded() async throws {
         try await connectSmallMTU()
         let link = vm.bleTransport

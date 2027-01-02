@@ -666,17 +666,16 @@ public final class CoreBluetoothTransport: BulbTransport {
         try enqueueCommand(bytes, tag: nil, expectsState: true)
     }
 
-    func enqueueCommand(_ bytes: Data, tag: UInt64?, expectsState: Bool) throws {
-        try validateCommand(bytes)
-        send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState))
-    }
-
-    private func validateCommand(_ bytes: Data) throws {
+    /// If this throws, nobody has answered `answer`.
+    func enqueueCommand(
+        _ bytes: Data, tag: UInt64?, expectsState: Bool, answer: CheckedContinuation<Void, Error>? = nil
+    ) throws {
         guard updateID == nil, isConnected, let peripheral else { throw BulbTransportError.notConnected }
         let limit = packetLimit(peripheral)
         guard bytes.count <= limit else {
             throw BulbTransportError.commandTooLarge(size: bytes.count, limit: limit)
         }
+        send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState, answer: answer))
     }
 
     private func send(_ write: Write) {
@@ -803,25 +802,27 @@ public final class CoreBluetoothTransport: BulbTransport {
                 telemetry: latestTelemetry
             )
         }
-        return await sendConsoleCommand(command)
+        return await consoleResult(of: command) { answer in
+            do {
+                try self.enqueueCommand(
+                    BulbCoreBridge.encodeCommand(command), tag: nil, expectsState: true, answer: answer
+                )
+            } catch {
+                answer.resume(throwing: error)
+            }
+        }
     }
 
-    func sendConsoleCommand(_ command: BulbCommand, tag: UInt64? = nil, expectsState: Bool = true) async -> TextResult {
+    /// What the console says about a command, once the bulb has answered it. `send` has to see to it
+    /// that the continuation is resumed.
+    func consoleResult(
+        of command: BulbCommand, send: (CheckedContinuation<Void, Error>) -> Void
+    ) async -> TextResult {
         var hex: String?
         do {
-            let packet: Data
-            do {
-                packet = try BulbCoreBridge.encodeCommand(command)
-                hex = BulbCoreBridge.dataToHex(packet)
-                try validateCommand(packet)
-            } catch {
-                // An edit that never entered the queue cannot get a peripheral callback.
-                if let tag { onWriteRejected?(tag, error, false) }
-                throw error
-            }
-            try await withCheckedThrowingContinuation {
-                send(Write(bytes: packet, tag: tag, isUserWrite: true, expectsState: expectsState, answer: $0))
-            }
+            let packet = try BulbCoreBridge.encodeCommand(command)
+            hex = BulbCoreBridge.dataToHex(packet)
+            try await withCheckedThrowingContinuation(send)
             return TextResult(
                 ok: true,
                 message: "Sent BLE GATT (\(packet.count) bytes): \(hex ?? "")",
@@ -1239,8 +1240,8 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
             if connectionPhase == .ready, data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
                 readAgain = true
             }
-            // This can be from before those commands, and would undo them on the screen. The bulb
-            // reports again after each one.
+            // This can be from before those commands, and would undo them on the screen. It can also be
+            // the last report, so the state is read once they are done.
             if characteristic === stateChar { reportedEarly = true }
             return
         }
