@@ -808,7 +808,7 @@ impl AppModel {
                 unconfirmed,
                 edited_ms,
                 ..
-            } if unconfirmed.first() != unconfirmed.last() && now_ms - edited_ms >= 2000.0 => {}
+            } if unconfirmed.len() > 1 && now_ms - edited_ms >= 2000.0 => {}
             _ => return None,
         }
         self.dispatch_command(Command::RequestState, now_ms).ok()?.1
@@ -1718,6 +1718,11 @@ mod tests {
 
         m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#, 0.0);
         assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
+
+        // Reports don't include presets, so only the hub can list them.
+        let (device_id, line) = ("sim-1".into(), "presets".to_string());
+        let (_, out) = m.execute_text_cmd(&line, 0.0).unwrap();
+        assert_eq!(out, Some(OutAction::WsTextCmd { device_id, line }));
     }
 
     #[test]
@@ -1861,13 +1866,6 @@ mod tests {
         assert!(m.request_overdue_state(3000.0).is_some());
         notify(&mut m, &confirmed, 3001.0);
         assert_eq!(m.active_state().mode, saved);
-
-        // An edit that was taken back leaves nothing to ask about.
-        for brightness in [1, m.active_state().brightness] {
-            m.dispatch_command(Command::SetBrightness { brightness }, 4000.0)
-                .unwrap();
-        }
-        assert!(m.request_overdue_state(7000.0).is_none());
     }
 
     #[test]

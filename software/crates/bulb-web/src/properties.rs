@@ -155,11 +155,6 @@ proptest! {
         app.on_ws_text_result_json(&serde_json::to_string(&reply).unwrap(), 0.0);
         prop_assert_eq!(app.active_state(), bulb.state);
         prop_assert_eq!(app.active_telemetry(), bulb.telemetry());
-
-        // Presets aren't in any of these messages, so only the hub can list them.
-        let (device_id, line) = ("sim-9".into(), "presets".to_string());
-        let (_, out) = app.execute_text_cmd(&line, 0.0).unwrap();
-        prop_assert_eq!(out, Some(OutAction::WsTextCmd { device_id, line }));
     }
 
     #[test]

@@ -463,14 +463,14 @@
         button.click();
       };
       before.set("choose", () => { throw new Error("Reconnect should skip the chooser"); });
-      const inRange = hold("connect");
+      const finishCancelled = hold("connect");
       reconnect();
       const cancel = document.querySelector("[data-disconnect]");
       check(cancel?.textContent === "Cancel", "A reconnection that takes long should be possible to cancel");
       cancel.click();
       await said("Bluetooth disconnected");
       reconnect();
-      inRange();
+      finishCancelled(); // It must not take the link from the new attempt.
       await showsBulb("Indigo");
       await said("Connected to Mantel");
       before.delete("choose");

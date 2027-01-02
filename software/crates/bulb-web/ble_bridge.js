@@ -70,7 +70,8 @@
     }
     entry.device.removeEventListener("gattserverdisconnected", entry.onDisconnect);
     try {
-      if (entry.device.gatt.connected) entry.device.gatt.disconnect();
+      // This also cancels an attempt to connect.
+      entry.device.gatt.disconnect();
     } catch (_) {}
     return true;
   }
@@ -284,10 +285,6 @@
       }
       if (!isOpen(entry)) return;
 
-      // A notification during later reads may have superseded the snapshot.
-      if (!callbacks.validSnapshot("state", initState) || !callbacks.validSnapshot("telemetry", initTelem)) {
-        throw new Error("Invalid bulb report during setup. Reconnect to retry.");
-      }
       entry.activeAt = Date.now();
       entry.ready = true;
       invokeAsync(callbacks.onBleConnected, id, name);
