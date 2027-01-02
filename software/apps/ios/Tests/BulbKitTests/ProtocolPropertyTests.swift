@@ -92,14 +92,14 @@ final class ProtocolPropertyTests: XCTestCase {
         forAll { g in
             var state = BulbState(power: .random(using: &g), sleep: g.sleepConfig())
             XCTAssertEqual(
-                BulbCoreBridge.parseTextCommandToGatt("toggle", state: state),
-                try BulbCoreBridge.encodeCommand(.setPower(on: !state.power))
+                BulbCoreBridge.parseTextCommand("toggle", state: state),
+                .setPower(on: !state.power)
             )
             var sleep = state.sleep
             sleep.lowBatteryMv = .random(in: 0...4200, using: &g)
             XCTAssertEqual(
-                BulbCoreBridge.parseTextCommandToGatt("sleep lowbatt \(sleep.lowBatteryMv)", state: state),
-                try BulbCoreBridge.encodeCommand(.setSleepConfig(sleep: sleep))
+                BulbCoreBridge.parseTextCommand("sleep lowbatt \(sleep.lowBatteryMv)", state: state),
+                .setSleepConfig(sleep: sleep)
             )
 
             var params = g.patternParams()
@@ -107,8 +107,8 @@ final class ProtocolPropertyTests: XCTestCase {
             state.mode = .builtin(pattern: pattern, params: params)
             params.speed = g.byte()
             XCTAssertEqual(
-                BulbCoreBridge.parseTextCommandToGatt("pattern \(pattern.rawValue) speed=\(params.speed)", state: state),
-                try BulbCoreBridge.encodeCommand(.setBuiltinPattern(pattern: pattern, params: params))
+                BulbCoreBridge.parseTextCommand("pattern \(pattern.rawValue) speed=\(params.speed)", state: state),
+                .setBuiltinPattern(pattern: pattern, params: params)
             )
         }
     }

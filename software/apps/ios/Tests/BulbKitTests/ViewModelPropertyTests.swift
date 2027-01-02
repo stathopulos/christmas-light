@@ -59,6 +59,22 @@ final class ViewModelPropertyTests: XCTestCase {
         XCTAssertEqual(hub.writes, 0)
     }
 
+    func testCancellingASwitchKeepsControlOfTheCurrentBulb() async throws {
+        let hub = try Hub()
+        let url = await hub.start()
+        let vm = BulbViewModel(startBackgroundTick: false)
+        vm.connectWSHub(url: url)
+        for _ in 0..<2000 where vm.activeDeviceId != "bulb" { try await Task.sleep(for: .milliseconds(1)) }
+        vm.selectWSDevice("other")
+        await Task.yield()
+        vm.cancelConnection(for: .wsHub)
+        vm.setBrightness(vm.state.brightness ^ 1, debounced: false)
+        for _ in 0..<2000 where hub.writes == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(hub.writes, 1)
+        XCTAssertEqual(vm.activeDeviceId, "bulb")
+        vm.disconnectWSHub()
+    }
+
     func testHubConsoleCannotMisattributeAnUntaggedReply() async throws {
         let hub = try Hub()
         let url = await hub.start()
@@ -490,7 +506,8 @@ final class Hub {
                 let inner = String(line.dropFirst(4))
                 let state = try bulb.state()
                 let telemetry = try bulb.telemetry()
-                let gatt = BulbCoreBridge.parseTextCommandToGatt(inner, state: state)
+                let gatt = BulbCoreBridge.parseTextCommand(inner, state: state)
+                    .flatMap { try? BulbCoreBridge.encodeCommand($0) }
                 let result = TextResult(
                     ok: gatt != nil,
                     message: "inspect",

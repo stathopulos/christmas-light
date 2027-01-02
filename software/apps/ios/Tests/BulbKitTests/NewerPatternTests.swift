@@ -89,8 +89,8 @@ final class NewerPatternTests: XCTestCase {
             var state = BulbState(power: true)
             state.mode = try JSONDecoder().decode(LightMode.self, from: Data(json.utf8))
             XCTAssertEqual(
-                BulbCoreBridge.parseTextCommandToGatt("toggle", state: state),
-                try BulbCoreBridge.encodeCommand(.setPower(on: false)), name
+                BulbCoreBridge.parseTextCommand("toggle", state: state),
+                .setPower(on: false), name
             )
         }
     }

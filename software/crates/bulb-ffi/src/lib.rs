@@ -28,7 +28,6 @@ const FRAME_BYTES: usize = LED_COUNT * 4;
 const BULB_ERR_NULL_OR_UTF8: i32 = -1;
 const BULB_ERR_INVALID_JSON: i32 = -2;
 const BULB_ERR_PROTOCOL: i32 = -3;
-const BULB_ERR_NOT_A_COMMAND: i32 = -4;
 const BULB_ERR_PANIC: i32 = -99;
 
 const SERVICE_UUID_CSTR: &CStr = c"c1050001-b01b-4c48-9a54-786d61730001";
@@ -317,54 +316,31 @@ pub unsafe extern "C" fn bulb_decode_diagnostics_json(data: *const u8, len: usiz
     })
 }
 
-/// Parse a `bulb_core::text_cmd` line into raw BLE GATT command bytes.
-///
-/// `state_json` may be `NULL` to use `BulbState::default()`.
-/// Returns encoded byte length (`>= 0`), or negative on error / non-command.
+/// Parse a `bulb_core::text_cmd` line, starting from `state_json`, into a newly allocated JSON
+/// `Command`. Returns `NULL` if the line is invalid or doesn't change the bulb, like `status`.
 ///
 /// # Safety
 /// `line` and `state_json` must be `NULL` or valid NUL-terminated C strings.
-/// `out_buf` must be `NULL` or valid for writes of `out_cap` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn bulb_parse_text_cmd_to_gatt(
+pub unsafe extern "C" fn bulb_parse_text_cmd_json(
     line: *const c_char,
     state_json: *const c_char,
-    out_buf: *mut u8,
-    out_cap: usize,
-) -> i32 {
-    ffi_guard_i32(|| {
-        if line.is_null() || out_buf.is_null() {
-            return BULB_ERR_NULL_OR_UTF8;
-        }
-        let line_str = match unsafe { cstr_to_str(line) } {
-            Ok(s) => s,
-            Err(code) => return code,
+) -> *mut c_char {
+    ffi_guard_ptr(|| {
+        let (Ok(line), Ok(state)) = (unsafe { cstr_to_str(line) }, unsafe {
+            cstr_to_str(state_json)
+        }) else {
+            return ptr::null_mut();
         };
-        let state = if state_json.is_null() {
-            BulbState::default()
-        } else {
-            let state_str = match unsafe { cstr_to_str(state_json) } {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
-            match serde_json::from_str::<BulbState>(state_str) {
-                Ok(st) => st,
-                Err(_) => return BULB_ERR_INVALID_JSON,
-            }
+        let Ok(state) = serde_json::from_str::<BulbState>(state) else {
+            return ptr::null_mut();
         };
-
-        let cmd = match parse_text_command(line_str, &state) {
-            Ok(TextAction::Command(c)) => c,
+        let command = match parse_text_command(line, &state) {
+            Ok(TextAction::Command(command)) => command,
             Ok(TextAction::TogglePower) => Command::SetPower { on: !state.power },
-            Ok(_) | Err(_) => return BULB_ERR_NOT_A_COMMAND,
+            Ok(_) | Err(_) => return ptr::null_mut(),
         };
-
-        let mut tmp = [0u8; MAX_PACKET_LEN];
-        let n = match encode_command(&cmd, &mut tmp) {
-            Ok(n) => n,
-            Err(_) => return BULB_ERR_PROTOCOL,
-        };
-        unsafe { copy_to_out_buf(&tmp[..n], out_buf, out_cap) }
+        json_to_c_ptr!(&command)
     })
 }
 
@@ -927,56 +903,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_text_cmd_to_gatt_covers_commands_toggle_and_non_commands() {
-        let state = BulbState {
-            power: true,
-            ..BulbState::default()
+    fn only_lines_that_change_the_bulb_become_commands() {
+        let parse = |line: &str, state: &str| {
+            let (line, state) = (CString::new(line).unwrap(), CString::new(state).unwrap());
+            let json = unsafe { bulb_parse_text_cmd_json(line.as_ptr(), state.as_ptr()) };
+            (!json.is_null()).then(|| unsafe { take_owned_c_string(json) })
         };
-        let state_json = CString::new(serde_json::to_string(&state).unwrap()).unwrap();
-        let mut buf = [0u8; MAX_PACKET_LEN];
-
-        // Standard command with state context
-        let line = CString::new("color warm").unwrap();
-        let n = unsafe {
-            bulb_parse_text_cmd_to_gatt(
-                line.as_ptr(),
-                state_json.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        };
-        assert_eq!(n, 6);
+        let on = serde_json::to_string(&BulbState::default()).unwrap();
         assert_eq!(
-            decode_command(&buf[..n as usize]).unwrap(),
-            Command::SetSolidColor {
-                color: Rgbw::WARM_WHITE
-            }
+            parse("toggle", &on).as_deref(),
+            Some(r#"{"cmd":"set_power","on":false}"#)
         );
-
-        // Toggle power respects state_json.power
-        let toggle = CString::new("toggle").unwrap();
-        let n = unsafe {
-            bulb_parse_text_cmd_to_gatt(
-                toggle.as_ptr(),
-                state_json.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        };
-        assert!(n > 0);
-        assert_eq!(
-            decode_command(&buf[..n as usize]).unwrap(),
-            Command::SetPower { on: false }
-        );
-
-        // NULL state_json falls back to default BulbState
-        let n = unsafe {
-            bulb_parse_text_cmd_to_gatt(line.as_ptr(), ptr::null(), buf.as_mut_ptr(), buf.len())
-        };
-        assert_eq!(n, 6);
-
-        // Non-GATT queries return negative (-4)
-        for non_cmd in [
+        for line in [
             "status",
             "help",
             "frame",
@@ -986,39 +924,9 @@ mod tests {
             "ble on",
             "bogus_cmd",
         ] {
-            let c = CString::new(non_cmd).unwrap();
-            let rc = unsafe {
-                bulb_parse_text_cmd_to_gatt(
-                    c.as_ptr(),
-                    state_json.as_ptr(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            };
-            assert_eq!(rc, BULB_ERR_NOT_A_COMMAND, "expected -4 for '{non_cmd}'");
+            assert_eq!(parse(line, &on), None, "{line}");
         }
-
-        // Bad state JSON returns -2
-        let bad_state = CString::new("not-json").unwrap();
-        assert_eq!(
-            unsafe {
-                bulb_parse_text_cmd_to_gatt(
-                    line.as_ptr(),
-                    bad_state.as_ptr(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            },
-            BULB_ERR_INVALID_JSON
-        );
-
-        // Too-small buffer returns -3
-        assert_eq!(
-            unsafe {
-                bulb_parse_text_cmd_to_gatt(line.as_ptr(), state_json.as_ptr(), buf.as_mut_ptr(), 2)
-            },
-            BULB_ERR_PROTOCOL
-        );
+        assert_eq!(parse("toggle", "not-json"), None);
     }
 
     #[test]
@@ -1249,28 +1157,8 @@ mod tests {
             assert!(bulb_decode_telemetry_json(ptr::null(), 10).is_null());
             assert!(bulb_decode_telemetry_json(buf.as_ptr(), 0).is_null());
 
-            assert_eq!(
-                bulb_parse_text_cmd_to_gatt(ptr::null(), ptr::null(), buf.as_mut_ptr(), buf.len()),
-                BULB_ERR_NULL_OR_UTF8
-            );
-            assert_eq!(
-                bulb_parse_text_cmd_to_gatt(
-                    valid_line.as_ptr(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    buf.len()
-                ),
-                BULB_ERR_NULL_OR_UTF8
-            );
-            assert_eq!(
-                bulb_parse_text_cmd_to_gatt(
-                    invalid_utf8.as_ptr() as *const c_char,
-                    ptr::null(),
-                    buf.as_mut_ptr(),
-                    buf.len()
-                ),
-                BULB_ERR_NULL_OR_UTF8
-            );
+            assert!(bulb_parse_text_cmd_json(ptr::null(), valid_cmd.as_ptr()).is_null());
+            assert!(bulb_parse_text_cmd_json(valid_line.as_ptr(), ptr::null()).is_null());
 
             // Renderer & color null checks
             assert_eq!(

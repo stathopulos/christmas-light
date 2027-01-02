@@ -461,6 +461,9 @@ public final class CoreBluetoothTransport: BulbTransport {
     /// Whether a state-changing write was acknowledged and its post-write state notification has
     /// not yet arrived.
     private var awaitingPostWriteState = false
+    /// A report arrived after the last command was sent and before its acknowledgement. It may or may
+    /// not include what the command did.
+    private var reportedEarly = false
     private var recoveryTimeouts: [CBUUID: Task<Void, Never>] = [:]
     private var clippedDuringRecovery: Set<CBUUID> = []
     private var recoveringState: Bool { recoveryTimeouts[stateCBUUID] != nil }
@@ -663,9 +666,12 @@ public final class CoreBluetoothTransport: BulbTransport {
         try enqueueCommand(bytes, tag: nil, expectsState: true)
     }
 
-    func enqueueCommand(_ bytes: Data, tag: UInt64?, expectsState: Bool) throws {
+    /// If this throws, nobody has answered `answer`.
+    func enqueueCommand(
+        _ bytes: Data, tag: UInt64?, expectsState: Bool, answer: CheckedContinuation<Void, Error>? = nil
+    ) throws {
         try validateCommand(bytes)
-        send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState))
+        send(Write(bytes: bytes, tag: tag, isUserWrite: true, expectsState: expectsState, answer: answer))
     }
 
     private func validateCommand(_ bytes: Data) throws {
@@ -714,14 +720,17 @@ public final class CoreBluetoothTransport: BulbTransport {
                 if self.connectContinuation == nil { self.onWriteFailed?(error) }
                 self.failConnecting(error)
             }
+            reportedEarly = false
             peripheral.writeValue(next.bytes, for: commandChar, type: .withResponse)
         } else if readAgain {
             readAgain = false
             if let stateChar { recover(peripheral, stateChar) }
             if let telemetryChar { recover(peripheral, telemetryChar) }
+        } else if reportedEarly, let stateChar {
+            reportedEarly = false
+            recover(peripheral, stateChar)
         } else if awaitingPostWriteState {
-            // The report may have arrived before the acknowledgement or gone missing.
-            // Give notifications time to arrive, then use the bounded read path.
+            // The report may have gone missing. Give it time to arrive, then use the bounded read path.
             commandTask = Task { [weak self, commandTimeout] in
                 do { try await Task.sleep(for: commandTimeout) } catch { return }
                 guard !Task.isCancelled, let self, self.awaitingPostWriteState,
@@ -787,7 +796,7 @@ public final class CoreBluetoothTransport: BulbTransport {
     }
 
     public func execTextCommand(_ line: String, currentState: BulbState) async -> TextResult {
-        guard let gattBytes = BulbCoreBridge.parseTextCommandToGatt(line, state: currentState) else {
+        guard let command = BulbCoreBridge.parseTextCommand(line, state: currentState) else {
             return TextResult(
                 ok: false,
                 message: line.lowercased().hasPrefix("sleep")
@@ -798,25 +807,31 @@ public final class CoreBluetoothTransport: BulbTransport {
                 telemetry: latestTelemetry
             )
         }
-        return await sendConsolePacket(gattBytes)
+        return await consoleResult(of: command) { answer in
+            do {
+                try self.enqueueCommand(
+                    BulbCoreBridge.encodeCommand(command), tag: nil, expectsState: true, answer: answer
+                )
+            } catch {
+                answer.resume(throwing: error)
+            }
+        }
     }
 
-    func sendConsolePacket(_ gattBytes: Data, tag: UInt64? = nil, expectsState: Bool = true) async -> TextResult {
-        let hex = BulbCoreBridge.dataToHex(gattBytes)
+    /// What the console says about a command, once the bulb has answered it. Calls `send` only if the
+    /// connection can carry the command. `send` has to see to it that the continuation is resumed.
+    func consoleResult(
+        of command: BulbCommand, send: (CheckedContinuation<Void, Error>) -> Void
+    ) async -> TextResult {
+        var hex: String?
         do {
-            do {
-                try validateCommand(gattBytes)
-            } catch {
-                // An edit that never entered the queue cannot get a peripheral callback.
-                if let tag { onWriteRejected?(tag, error, false) }
-                throw error
-            }
-            try await withCheckedThrowingContinuation {
-                send(Write(bytes: gattBytes, tag: tag, isUserWrite: true, expectsState: expectsState, answer: $0))
-            }
+            let packet = try BulbCoreBridge.encodeCommand(command)
+            hex = BulbCoreBridge.dataToHex(packet)
+            try validateCommand(packet)
+            try await withCheckedThrowingContinuation(send)
             return TextResult(
                 ok: true,
-                message: "Sent BLE GATT (\(gattBytes.count) bytes): \(hex)",
+                message: "Sent BLE GATT (\(packet.count) bytes): \(hex ?? "")",
                 gattHex: hex,
                 state: latestState,
                 telemetry: latestTelemetry
@@ -923,6 +938,8 @@ public final class CoreBluetoothTransport: BulbTransport {
         if case .unavailable = status {
             return
         }
+        // The search hides that the connection is gone.
+        if status == .scanning { onServicesInvalidated?() }
         updateStatus(status == .scanning ? .scanning : .disconnected)
     }
 
@@ -1228,11 +1245,11 @@ extension CoreBluetoothTransport: BluetoothCentralDelegate {
         }
         if !writes.isEmpty, received {
             // During clock sync the initial reads and their deadline still own setup.
-            if connectionPhase == .ready, data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) {
-                readAgain = true
-            }
-            // This can be from before those commands, and would undo them on the screen. The bulb
-            // reports again after each one.
+            guard connectionPhase == .ready else { return }
+            if data.count == peripheral.maximumWriteValueLength(for: .withoutResponse) { readAgain = true }
+            // This can be from before those commands, and would undo them on the screen. It can also be
+            // the last report, so the state is read once they are done.
+            if characteristic === stateChar { reportedEarly = true }
             return
         }
         let wasSetupComplete = isSetupComplete
@@ -1478,8 +1495,10 @@ public final class WsSimTransport: BulbTransport {
         if !isConnected {
             try await connectHub()
         }
-        activeDeviceId = deviceId
         try await sendJSON(["type": "select", "device_id": deviceId])
+        // The user may have cancelled while that was sent, and stays with the previous bulb.
+        try Task.checkCancellation()
+        activeDeviceId = deviceId
         if let st = latestStates[deviceId] {
             onStateUpdate?(st)
         }

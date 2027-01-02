@@ -341,6 +341,32 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(link.cachedState()?.name, fitting)
     }
 
+    func testConsoleCommandThatDoesNotFitChangesNothing() async throws {
+        try await connectSmallMTU()
+        vm.selectedTab = .custom
+        vm.paintLeds[0] = Rgbw(r: 255, g: 0, b: 0, w: 0)
+        let (tab, leds) = (vm.selectedTab, vm.paintLeds)
+
+        vm.setSolidColor(.coolWhite, debounced: true)
+        let tooLong = try await type("custom paint static all:blue")
+        XCTAssertFalse(tooLong.ok)
+        try await until("The edit before it should still be sent") { try mantel.bulb.state().mode == .solid(color: .coolWhite) }
+        try await settled()
+        let accepted = mantel.accepted
+
+        // The save belongs to the drawing before it, which doesn't fit either.
+        vm.applyCustomPaint(debounced: true)
+        let save = try await type("preset save 1")
+        XCTAssertFalse(save.ok)
+        XCTAssertEqual(mantel.accepted, accepted)
+        XCTAssertEqual(vm.selectedTab, tab)
+        XCTAssertEqual(vm.paintLeds, leds)
+
+        _ = try await type("preset save 1")
+        XCTAssertEqual(vm.presets[0].mode, .solid(color: .coolWhite), "The app still knows what the bulb saves")
+        try await shows(mantel)
+    }
+
     func testSmallMTUClippedReadIsBounded() async throws {
         try await connectSmallMTU()
         let link = vm.bleTransport
@@ -1660,6 +1686,24 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(try mantel.bulb.state().sleep, expected)
     }
 
+    /// Each command starts from what the previous one does, although the bulb hasn't answered yet.
+    func testTextConsoleCommandsInARow() async throws {
+        try await find()
+        try await connected(to: mantel)
+        let written = mantel.hold("write")
+        async let first = type("toggle")
+        try await isBusy(mantel)
+        XCTAssertFalse(vm.state.power)
+        async let second = type("toggle")
+        try await isBusy(mantel)
+        XCTAssertTrue(vm.state.power)
+        written()
+        let results = try await [first, second]
+        XCTAssertEqual(results.map(\.state.power), [false, true])
+        XCTAssertTrue(try mantel.bulb.state().power)
+        try await shows(mantel)
+    }
+
     func testTextConsoleRightBeforeASlider() async throws {
         try await find()
         try await connected(to: mantel)
@@ -1720,6 +1764,42 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(mantel.accepted.count, before + 1)
     }
 
+    /// The bulb can report a change before it confirms the command.
+    func testReportBeforeTheAcknowledgementIsNotMissed() async throws {
+        try await find()
+        try await connected(to: mantel)
+        vm.bleTransport.commandTimeout = .seconds(60) // This would wait that long for another report.
+        // The second command changes nothing that the bulb reports, but something else does.
+        for (command, change) in [(BulbCommand.setBrightness(brightness: 165), "brightness 165"), (.identify, "off")] {
+            var acknowledge: ((Error?) -> Void)?
+            mantel.before["write"] = { acknowledge = $0 }
+            vm.sendCommand(command)
+            try await until("The command is on its way") { acknowledge != nil }
+            try mantel.change(change)
+            try await until("The report arrived") { radio.waitingEvents == 0 }
+            mantel.before["notify state"] = { _ in }
+            acknowledge?(nil)
+            try await until("The app is done") { !vm.bleTransport.hasPendingWrites }
+            try await shows(mantel)
+        }
+    }
+
+    func testLostConnectionTakesBackWhatWasNotSent() async throws {
+        for searching in [false, true] {
+            try await find()
+            try await connected(to: mantel)
+            _ = mantel.hold("write")
+            async let typed = type("name Fireplace")
+            try await isBusy(mantel)
+            XCTAssertEqual(vm.state.name, "Fireplace")
+            if searching { vm.startBLEScan() }
+            mantel.drop()
+            let result = try await typed
+            XCTAssertFalse(result.ok)
+            XCTAssertEqual(vm.state.name, "Mantel")
+        }
+    }
+
     func testFailedRecoveryReadRetriesOnceThenDisconnects() async throws {
         try await find()
         try await connected(to: mantel)
@@ -1765,7 +1845,7 @@ final class BluetoothTests: XCTestCase {
         try await showsNothing(of: mantel)
     }
 
-    func testReselectWithPendingWriteAndRemoteConsoleSaveDoNotCacheStalePreset() async throws {
+    func testReselectWithPendingWriteDoesNotCacheStalePreset() async throws {
         try await find()
         try await connected(to: mantel)
 
@@ -1830,10 +1910,9 @@ final class BluetoothTests: XCTestCase {
         XCTAssertTrue(vm.presets[0].occupied, "Completed known save must stay cached across re-selection")
         XCTAssertEqual(vm.presets[0].brightness, 160)
 
-        // Overwrite via remote console while switching away: confirmedBle must still be invalidated
-        // when returning to the still-connected bulb.
+        // A save from the console counts like one from the controls, also while switching away.
         let holdConsoleSave = mantel.hold("write")
-        let consoleTask = Task { await vm.runTextCommand("preset save 1") }
+        let consoleTask = Task { await vm.runTextCommand("preset save 2") }
         try await isBusy(mantel)
         vm.selectSimDevice("sim-1")
         holdConsoleSave()
@@ -1841,7 +1920,7 @@ final class BluetoothTests: XCTestCase {
         XCTAssertTrue(res.ok)
         pick(mantel)
         try await until("Back on Bluetooth after inactive console save") { vm.transportLabel == "Bluetooth" }
-        XCTAssertFalse(vm.presets[0].occupied, "Console save completed while inactive must invalidate confirmed preset")
+        XCTAssertEqual(vm.presets[1], vm.presets[0])
         try await shows(mantel)
     }
 

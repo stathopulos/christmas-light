@@ -18,7 +18,6 @@ extern "C" {
 #define BULB_ERR_NULL_OR_UTF8 (-1)
 #define BULB_ERR_INVALID_JSON (-2)
 #define BULB_ERR_PROTOCOL (-3)
-#define BULB_ERR_NOT_A_COMMAND (-4)
 #define BULB_ERR_PANIC (-99)
 
 /* =========================================================================
@@ -63,19 +62,10 @@ char *bulb_decode_telemetry_json(const uint8_t *data, size_t len);
  * Free with bulb_string_free. Returns NULL on error. */
 char *bulb_decode_diagnostics_json(const uint8_t *data, size_t len);
 
-/* Parse a `bulb_core::text_cmd` command line into raw BLE GATT command bytes.
- * `state_json` provides current BulbState context (may be NULL for default state).
- * Returns encoded byte length (>= 0), or negative error code:
- *   -1: NULL `line`/`out_buf` or invalid UTF-8
- *   -2: invalid `state_json`
- *   -3: protocol encode error or `out_cap` too small
- *   -4: parse error or action is not a BLE GATT write command */
-int32_t bulb_parse_text_cmd_to_gatt(
-    const char *line,
-    const char *state_json,
-    uint8_t *out_buf,
-    size_t out_cap
-);
+/* Parse a `bulb_core::text_cmd` line, starting from `state_json`, into a newly allocated JSON
+ * `Command` (free with `bulb_string_free`). Returns NULL if the line is invalid or doesn't change
+ * the bulb, like `status`. */
+char *bulb_parse_text_cmd_json(const char *line, const char *state_json);
 
 /* =========================================================================
  * 60fps Pattern Renderer & Color Utilities

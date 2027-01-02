@@ -204,11 +204,10 @@ proptest! {
         let text = CString::new(line.text.replace('\0', "")).unwrap();
         prop_assume!(text.as_bytes().len() == line.text.len());
         let state = json(&line.state);
-        let (n, packet) = output(MAX_PACKET_LEN, |buf, cap| unsafe {
-            bulb_parse_text_cmd_to_gatt(text.as_ptr(), state.as_ptr(), buf, cap)
+        let command = take::<Command>(unsafe {
+            bulb_parse_text_cmd_json(text.as_ptr(), state.as_ptr())
         });
-        prop_assert!(n > 0, "{} gave {n}", line.text);
-        prop_assert_eq!(decode_command(&packet), Ok(line.command));
+        prop_assert_eq!(command, Some(line.command), "{}", line.text);
 
         let sim = Sim::new();
         let mut native = VirtualBulb::default();
@@ -256,9 +255,8 @@ proptest! {
         codes.push(output(MAX_PACKET_LEN, |buf, cap| unsafe {
             bulb_encode_command_json(text.as_ptr(), buf, cap)
         }).0);
-        codes.push(output(MAX_PACKET_LEN, |buf, cap| unsafe {
-            bulb_parse_text_cmd_to_gatt(text.as_ptr(), ptr::null(), buf, cap)
-        }).0);
+        let state = json(&BulbState::default());
+        take::<Command>(unsafe { bulb_parse_text_cmd_json(text.as_ptr(), state.as_ptr()) });
         codes.push(output(36, |buf, _| unsafe {
             bulb_render_frame_json(text.as_ptr(), 0, false, 255, buf)
         }).0);
