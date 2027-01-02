@@ -52,7 +52,11 @@ pub fn characteristic() -> String {
 /// The status of a bulb that can take an update.
 fn ready(bytes: &[u8]) -> Result<UpdateStatus, String> {
     let status = UpdateStatus::decode(bytes).ok_or("Unsupported update status. Use USB.")?;
-    bulb_update::check_ready(&Link, &status).map_err(|e| e.to_string())?;
+    bulb_update::check_ready(&Link, &status).map_err(|e| match e {
+        // Nobody asked for an update yet, so nothing was refused.
+        Error::Update(reason) => reason.to_string(),
+        other => other.to_string(),
+    })?;
     Ok(status)
 }
 

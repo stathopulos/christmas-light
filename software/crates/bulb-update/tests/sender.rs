@@ -402,23 +402,32 @@ fn lost_confirm_reply_requires_kept_in_the_new_slot() {
 }
 
 #[test]
-fn a_rollback_is_reported_as_one() {
+fn an_unknown_slot_is_never_signed_and_a_rollback_is_reported_as_one() {
     let image = image();
-    let status = UpdateStatus {
+    let in_slot = |slot| UpdateStatus {
+        slot,
+        ..trial(&image)
+    };
+    let rolled_back = UpdateStatus {
         outcome: UpdateOutcome::RolledBack,
         image_id: image.info().id(),
         ..idle(&image)
     };
-    let link = Link::new([status], []);
-    let err = block_on(confirm(
-        &link,
-        &image,
-        &idle(&image),
-        |_| ready(()),
-        |_| panic!("unexpected signature"),
-    ))
-    .unwrap_err();
-    assert!(matches!(err, Error::Command(reason) if reason.contains("went back")));
+    for (before, status, message) in [
+        (in_slot(2), in_slot(3), "slot"),
+        (idle(&image), rolled_back, "went back"),
+    ] {
+        let link = Link::new([status], []);
+        let err = block_on(confirm(
+            &link,
+            &image,
+            &before,
+            |_| ready(()),
+            |_| panic!("unexpected signature"),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, Error::Command(reason) if reason.contains(message)));
+    }
 }
 
 #[test]

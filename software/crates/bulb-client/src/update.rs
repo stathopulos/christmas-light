@@ -85,6 +85,14 @@ pub async fn read_status(transport: &dyn UpdateTransport) -> Result<UpdateStatus
         .map_err(unwrap_error)
 }
 
+/// See [`bulb_update::check_ready`].
+pub fn check_ready(
+    transport: &dyn UpdateTransport,
+    status: &UpdateStatus,
+) -> Result<(), BulbError> {
+    bulb_update::check_ready(&Native(transport), status).map_err(unwrap_error)
+}
+
 /// See [`bulb_update::send`].
 pub async fn send(
     transport: &dyn UpdateTransport,

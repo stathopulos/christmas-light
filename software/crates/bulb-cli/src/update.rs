@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bulb_client::update::{confirm, read_status, send};
+use bulb_client::update::{check_ready, confirm, read_status, send};
 #[cfg(feature = "ble")]
 use bulb_client::BulbTransport;
 use bulb_client::{BulbError, FirmwareImage, UpdateTransport};
@@ -196,6 +196,7 @@ async fn send_image(
     allow_older: bool,
 ) -> Result<(UpdateStatus, String), BulbError> {
     let before = read_status(transport).await?;
+    check_ready(transport, &before)?;
     let change = check_version(before.fw_version, image.version(), allow_older)?;
     eprintln!("Updating firmware {change}.");
     let total = image.bytes().len();
@@ -334,11 +335,17 @@ mod tests {
                 write_status: idle,
             })
         };
-        let link = port([idle].into(), false);
-        let err = send_image(&link, &image, |_| panic!("unexpected signature"), false)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("--allow-older"), "{err}");
+        let busy = UpdateStatus {
+            phase: UpdatePhase::Trial,
+            ..idle
+        };
+        for (status, reason) in [(idle, "--allow-older"), (busy, "busy")] {
+            let link = port([status].into(), false);
+            let err = send_image(&link, &image, |_| panic!("unexpected signature"), false)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
 
         let challenge = UpdateStatus {
             nonce: [1; NONCE_LEN],

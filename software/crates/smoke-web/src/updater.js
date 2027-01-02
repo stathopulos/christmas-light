@@ -138,7 +138,7 @@
     else if (scenario === "pagehide") {
       check(links === 2 && writes === install && $("status").textContent.includes("five minutes"));
     } else if (changedChallenge) {
-      check(links === 1 && writes === 1 && /changed|already in progress/.test($("status").textContent));
+      check(links === 1 && writes === 1 && $("status").textContent.includes("changed"));
     } else if (scenario === "small") {
       check(links === 4 && writes === install && $("status").textContent.includes("packets are too small"));
     } else if (["stale", "wrong", "prior", "rollback"].includes(scenario)) {

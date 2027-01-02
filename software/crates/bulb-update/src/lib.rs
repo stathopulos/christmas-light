@@ -189,7 +189,7 @@ pub fn check_ready<T: UpdateTransport>(
     }
     if status.slot > 1 {
         return Err(Error::Command(
-            "the bulb reported an unknown firmware slot".into(),
+            "the bulb reported an unknown firmware slot. Update it over USB".into(),
         ));
     }
     data_step(transport, status).map(drop)
@@ -328,7 +328,6 @@ pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
     mut sleep: impl FnMut(Duration) -> F,
     mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
 ) -> Result<(), Error<T::Error>> {
-    let new_slot = before.slot ^ 1;
     let image_id = image.info().id();
     let rollback = || {
         Error::Command(
@@ -340,7 +339,7 @@ pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
         if matches!(
             (status.phase, status.outcome),
             (UpdatePhase::Trial, _) | (UpdatePhase::Idle, UpdateOutcome::Kept)
-        ) && status.slot != new_slot
+        ) && (before.slot > 1 || status.slot != 1 - before.slot)
         {
             return Err(Error::Command(
                 "the bulb didn't switch to the expected firmware slot".into(),

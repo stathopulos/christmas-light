@@ -318,6 +318,8 @@ async fn cut_during_update(bulb: &mut Bulb, image: &FirmwareImage, cut: Cut) -> 
     bulb.chip = None;
     match result {
         Err(BulbError::Transport(reason)) if reason == Link::POWER_FAILS => Ok(()),
+        // `send` leaves it to the confirmation to find out whether a lost `Install` arrived.
+        Ok(()) if message == Message::Install => Ok(()),
         other => Err(format!("{cut:?} didn't happen: {other:?}")),
     }
 }
