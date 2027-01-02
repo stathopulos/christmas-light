@@ -1,6 +1,7 @@
 //! Checks the `hw perf` response of a running board or emulator.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use bulb_fw_core::LED_FRAME_INTERVAL_MS;
 use serde_json::json;
@@ -76,18 +77,15 @@ pub fn case(
     id: &str,
     response: Result<String, String>,
     limits: &Limits,
-    duration_ms: u64,
+    start: Instant,
 ) -> TestCaseResult {
+    // Values over a limit belong in the report too.
     let metrics = response.as_deref().map(parse).unwrap_or_default();
-    let metrics = json!(metrics);
+    let metrics = Some(json!(metrics));
     let result = response.and_then(|response| check(&response, limits));
     TestCaseResult {
-        id: id.into(),
-        name: "Runtime memory and frame time".into(),
-        passed: result.is_ok(),
-        duration_ms,
-        detail: result.unwrap_or_else(|err| err),
-        metrics: Some(metrics),
+        metrics,
+        ..TestCaseResult::new(id, "Runtime memory and frame time", start, result)
     }
 }
 

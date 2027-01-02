@@ -6,8 +6,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::qemu_suite::{parse_diag_json_line, QemuSession, BOOT_BANNER};
-use crate::report::TestCaseResult;
+use crate::qemu_suite::{QemuSession, BOOT_BANNER};
+use crate::report::{diag_json, TestCaseResult};
 
 const REPLY: Duration = Duration::from_secs(4);
 /// The watchdog resets the chip 10 seconds after it hangs.
@@ -36,7 +36,7 @@ impl Bulb {
 
     fn clock_ms(&mut self) -> Result<Option<i64>, String> {
         let reply = self.session.exec_until("diag state", "DIAG_JSON ", REPLY)?;
-        Ok(parse_diag_json_line(&reply)?["clock_ms"].as_i64())
+        Ok(diag_json(&reply)?["clock_ms"].as_i64())
     }
 
     fn run(&mut self, commands: &[&str]) -> Result<(), String> {
@@ -130,17 +130,6 @@ pub fn run_reboot_tests(qemu: &Path, image: &Path) -> Vec<TestCaseResult> {
     ];
     cases
         .into_iter()
-        .map(|(id, name, case)| {
-            let start = Instant::now();
-            let result = case(qemu, image);
-            TestCaseResult {
-                id: id.into(),
-                name: name.into(),
-                passed: result.is_ok(),
-                duration_ms: start.elapsed().as_millis() as u64,
-                detail: result.unwrap_or_else(|err| err),
-                metrics: None,
-            }
-        })
+        .map(|(id, name, case)| TestCaseResult::new(id, name, Instant::now(), case(qemu, image)))
         .collect()
 }

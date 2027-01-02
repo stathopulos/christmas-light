@@ -14,31 +14,13 @@ use bulb_fw_core::{
 use bulb_fw_sim::{FlashFault, VirtualBoard};
 use serde_json::json;
 
-use crate::report::{TestCaseResult, TestReport};
+use crate::report::{diag_json, TestCaseResult, TestReport};
 
 fn run_case<F>(id: &str, name: &str, f: F) -> TestCaseResult
 where
     F: FnOnce() -> Result<(String, Option<serde_json::Value>), String>,
 {
-    let t0 = Instant::now();
-    match f() {
-        Ok((detail, metrics)) => TestCaseResult {
-            id: id.into(),
-            name: name.into(),
-            passed: true,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail,
-            metrics,
-        },
-        Err(detail) => TestCaseResult {
-            id: id.into(),
-            name: name.into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail,
-            metrics: None,
-        },
-    }
+    TestCaseResult::measured(id, name, Instant::now(), f())
 }
 
 /// Run the full 12-case automated virtual PCB test suite against `VirtualBoard`.
@@ -51,13 +33,7 @@ pub fn run_virtual_tests() -> TestReport {
             if !ok {
                 return Err(format!("diag selfcheck returned error: {out}"));
             }
-            let line = out
-                .lines()
-                .find(|l| l.starts_with("DIAG_JSON "))
-                .ok_or("missing DIAG_JSON line")?;
-            let val: serde_json::Value =
-                serde_json::from_str(line.trim_start_matches("DIAG_JSON "))
-                    .map_err(|e| e.to_string())?;
+            let val = diag_json(&out)?;
             if val["pass"] != true {
                 return Err(format!("selfcheck failed: {val}"));
             }

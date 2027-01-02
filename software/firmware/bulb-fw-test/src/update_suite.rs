@@ -391,14 +391,8 @@ struct Suite {
 
 impl Suite {
     fn record(&mut self, name: &str, start: Instant, result: Result<String>) {
-        let case = TestCaseResult {
-            id: format!("UPDATE-{:02}", self.cases.len() + 1),
-            name: name.into(),
-            passed: result.is_ok(),
-            duration_ms: start.elapsed().as_millis() as u64,
-            detail: result.unwrap_or_else(|err| err),
-            metrics: None,
-        };
+        let id = format!("UPDATE-{:02}", self.cases.len() + 1);
+        let case = TestCaseResult::new(id, name, start, result);
         // The report comes at the end, which is too late to see where a slow run is.
         let verdict = if case.passed { "passed" } else { "FAILED" };
         let took = start.elapsed().as_secs_f32();

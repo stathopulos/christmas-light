@@ -8,8 +8,8 @@ use std::{
 
 use crate::{
     crash_report::{decode, is_idle, Crash, Frame},
-    qemu_suite::{parse_diag_json_line, QemuSession, BOOT_BANNER},
-    report::{TestCaseResult, TestReport},
+    qemu_suite::{QemuSession, BOOT_BANNER},
+    report::{diag_json, TestCaseResult, TestReport},
 };
 
 /// Covers the 10 s until the watchdog acts and the wait after repeated crashes.
@@ -46,7 +46,7 @@ impl Images<'_> {
             return Err(format!("expected {kind}, got {crash:?}"));
         }
         let selfcheck = session.exec_until("diag selfcheck", "DIAG_JSON ", REPLY)?;
-        if parse_diag_json_line(&selfcheck)?["last_crash"] != kind {
+        if diag_json(&selfcheck)?["last_crash"] != kind {
             return Err(format!("the self-check does not report it: {selfcheck}"));
         }
         let info = session.exec_until("hw info", "PINS ", REPLY)?;
@@ -288,15 +288,7 @@ pub fn run_crash_tests(qemu: &Path, image: &Path, elf: &Path) -> TestReport {
     ];
     let results = cases.iter().enumerate().map(|(i, (name, run))| {
         let started = Instant::now();
-        let outcome = run(&images);
-        TestCaseResult {
-            id: format!("CRASH-{:02}", i + 1),
-            name: (*name).into(),
-            passed: outcome.is_ok(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            detail: outcome.unwrap_or_else(|err| err),
-            metrics: None,
-        }
+        TestCaseResult::new(format!("CRASH-{:02}", i + 1), name, started, run(&images))
     });
     TestReport::from_cases(
         "Crash Records",
