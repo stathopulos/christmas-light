@@ -41,7 +41,7 @@ fn diagnostics_fixtures_decode_with_matching_tokens_and_extensions() {
     }
 }
 
-/// The app has its own types for hub messages, all of whose fields are optional.
+/// The app has its own types for hub messages.
 #[test]
 fn the_app_understands_an_earlier_hub() {
     let mut report = Report::default();
@@ -58,31 +58,29 @@ fn the_app_understands_an_earlier_hub() {
     };
     for (name, message) in values("hub.json", "from_hub") {
         for text in [message.to_string(), with_new_fields(&message)] {
+            app.console_lines.clear();
+            let id = &message["device_id"];
+            if message["type"] == "text_result" {
+                let key = format!("ws:{}", id.as_str().unwrap());
+                assert!(app.select_device(&key, 0.0), "{name}: {key} isn't listed");
+            }
+            app.on_ws_message(&text, 0.0)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let shown = app.console_lines.join("\n");
             match message["type"].as_str() {
                 Some("devices") => {
-                    app.on_ws_devices_json(&text, 0.0).unwrap();
                     for bulb in message["devices"].as_array().unwrap() {
                         check(&app, &name, &bulb["id"], bulb);
                     }
                 }
                 Some("text_result") => {
-                    let key = format!("ws:{}", message["device_id"].as_str().unwrap());
-                    assert!(app.select_device(&key), "{name}: {key} isn't listed");
-                    app.console_lines.clear();
-                    app.on_ws_text_result_json(&text, 0.0);
-                    assert_eq!(
-                        app.console_lines.join("\n"),
-                        message["result"]["message"].as_str().unwrap(),
-                        "{name}"
-                    );
-                    check(&app, &name, &message["device_id"], &message["result"]);
+                    let result = &message["result"];
+                    assert_eq!(shown, result["message"].as_str().unwrap(), "{name}");
+                    check(&app, &name, id, result);
                 }
                 Some("error") => {
-                    app.on_ws_text_result_json(&text, 0.0);
-                    let shown = app.console_lines.last().unwrap();
-                    assert_eq!(*shown, message["message"].as_str().unwrap(), "{name}");
+                    assert_eq!(shown, message["message"].as_str().unwrap(), "{name}")
                 }
-                // `ble_bridge.js` reads the rest.
                 _ => {}
             }
         }

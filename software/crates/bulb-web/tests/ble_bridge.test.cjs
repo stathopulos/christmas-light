@@ -37,7 +37,7 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   const window = {};
   const bluetooth = { async requestDevice() { choices++; return device; } };
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-    window, navigator: { bluetooth }, queueMicrotask, setTimeout, clearTimeout,
+    window, navigator: { bluetooth }, performance, queueMicrotask, setTimeout, clearTimeout,
   });
   const bridge = window.BulbBridge;
   const errors = [];
@@ -145,7 +145,7 @@ test("diagnostics is read after state and telemetry, before clock sync, on conne
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
     window,
     navigator: { bluetooth },
-    setTimeout, clearTimeout,
+    performance, setTimeout, clearTimeout,
     queueMicrotask,
   });
   const bridge = window.BulbBridge;
@@ -233,7 +233,7 @@ test("missing or failing optional diagnostics emits no warning and disconnect du
     runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
       window,
       navigator: { bluetooth: { async requestDevice() { return device; } } },
-      setTimeout, clearTimeout,
+      performance, setTimeout, clearTimeout,
       queueMicrotask,
     });
     const events = { connected: [], notifies: [], errors: [] };
@@ -267,117 +267,19 @@ test("missing or failing optional diagnostics emits no warning and disconnect du
   assert.deepEqual(events.errors, ["Bluetooth disconnected"]);
 });
 
-test("copyText uses Clipboard API and falls back to textarea inside an open modal dialog", async () => {
-  const runCopyCase = async ({ clipboardImpl, execResult, hasDialog }) => {
-    const results = [];
-    let copiedByClipboard = null;
-    let mountedParent = null;
-    let removed = false;
-    let restoredFocus = false;
-    let selectedText = null;
-
-    const activeElement = {
-      focus() {
-        restoredFocus = true;
-      },
-    };
-    const mkHost = name => ({
-      name,
-      appendChild(node) {
-        mountedParent = name;
-        node._parent = name;
-      },
-    });
-    const dialogHost = mkHost("dialog");
-    const bodyHost = mkHost("body");
-    const document = {
-      body: bodyHost,
-      activeElement,
-      querySelector(sel) {
-        return sel === "dialog[open]" && hasDialog ? dialogHost : null;
-      },
-      createElement(tag) {
-        assert.equal(tag, "textarea");
-        return {
-          value: "",
-          style: {},
-          setAttribute() {},
-          focus() {},
-          select() {
-            selectedText = this.value;
-          },
-          setSelectionRange() {},
-          remove() {
-            removed = true;
-          },
-        };
-      },
-      execCommand(cmd) {
-        assert.equal(cmd, "copy");
-        return execResult;
-      },
-    };
-    const navigator = clipboardImpl
-      ? {
-          clipboard: {
-            async writeText(text) {
-              copiedByClipboard = text;
-              return clipboardImpl(text);
-            },
-          },
-        }
-      : {};
+test("copyText reports whether the browser allowed it", async () => {
+  const denied = async () => { throw new Error("denied"); };
+  for (const [clipboard, ok] of [[{ async writeText() {} }, true], [{ writeText: denied }, false], [undefined, false]]) {
     const window = {};
     runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-      window,
-      navigator,
-      document,
-      queueMicrotask,
+      window, navigator: { clipboard }, queueMicrotask,
     });
-    window.BulbBridge.registerCallbacks({
-      onCopyResult: (dev, tok, ok) => results.push({ dev, tok, ok }),
-    });
-    const ok = await window.BulbBridge.copyText("crash=panic\nCRASH text withheld\nCRASH pc", "bulb-1", "tok-1");
-    await Promise.resolve();
-    return { ok, results, copiedByClipboard, mountedParent, removed, restoredFocus, selectedText };
-  };
-
-  // Primary Clipboard API path.
-  const primary = await runCopyCase({
-    clipboardImpl: async () => {},
-    execResult: false,
-    hasDialog: true,
-  });
-  assert.equal(primary.ok, true);
-  assert.equal(primary.copiedByClipboard, "crash=panic\nCRASH text withheld\nCRASH pc");
-  assert.equal(primary.mountedParent, null);
-  assert.deepEqual(primary.results, [{ dev: "bulb-1", tok: "tok-1", ok: true }]);
-
-  // Fallback path when Clipboard API rejects inside an open <dialog>.
-  const fallback = await runCopyCase({
-    clipboardImpl: async () => {
-      throw new Error("denied");
-    },
-    execResult: true,
-    hasDialog: true,
-  });
-  assert.equal(fallback.ok, true);
-  assert.equal(fallback.mountedParent, "dialog");
-  assert.equal(fallback.selectedText, "crash=panic\nCRASH text withheld\nCRASH pc");
-  assert.equal(fallback.removed, true);
-  assert.equal(fallback.restoredFocus, true);
-  assert.deepEqual(fallback.results, [{ dev: "bulb-1", tok: "tok-1", ok: true }]);
-
-  // Failure path when both clipboard and execCommand fail.
-  const failed = await runCopyCase({
-    clipboardImpl: null,
-    execResult: false,
-    hasDialog: false,
-  });
-  assert.equal(failed.ok, false);
-  assert.equal(failed.mountedParent, "body");
-  assert.equal(failed.removed, true);
-  assert.deepEqual(failed.results, [{ dev: "bulb-1", tok: "tok-1", ok: false }]);
+    const results = [];
+    window.BulbBridge.registerCallbacks({ onCopyResult: (...result) => results.push(result) });
+    await window.BulbBridge.copyText("report", "bulb-1", "tok-1");
+    await settle();
+    assert.deepEqual(results, [["bulb-1", "tok-1", ok]]);
+  }
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -387,7 +289,7 @@ function fakeTimers() {
   return {
     pending,
     setTimeout(fn, ms) {
-      assert.ok(ms === 5000 || ms === 620_000);
+      assert.ok([5000, 620_000].includes(ms));
       fn.delay = ms;
       pending.add(fn);
       return fn;
@@ -437,7 +339,7 @@ async function snapshotLink(now = Date.now, timers = { setTimeout, clearTimeout 
   };
   const window = {};
   runInNewContext(readFileSync(require.resolve("../ble_bridge.js"), "utf8"), {
-    ...timers, window, Date: { now }, navigator: { bluetooth: { async requestDevice() { return device; } } }, queueMicrotask,
+    ...timers, window, Date: { now }, navigator: { bluetooth: { async requestDevice() { return device; } } }, performance, queueMicrotask,
   });
   const bridge = window.BulbBridge;
   bridge.registerCallbacks({
@@ -775,7 +677,25 @@ test("a clipped update after a read event invalidates the old snapshot", async (
   assert.deepEqual(reports, [["state", 27, 90]]);
 });
 
-test("even repeated clipped events from full reads have a bounded follow-up", async () => {
+test("the last of many clipped changes arrives", async () => {
+  const { ops, reports, state } = await snapshotLink();
+  const change = () => { state.bytes[2]++; state.notify(20); };
+  state.readValue = async () => {
+    ops.push("read");
+    const before = state.bytes.slice();
+    if (ops.length < 5) change();
+    // Some browsers report the read itself too, here after the change.
+    state.value = new DataView(before.buffer, 0, 20);
+    state.dispatchEvent(new Event("characteristicvaluechanged"));
+    return new DataView(before.buffer);
+  };
+  change();
+  await settle();
+  assert.equal(ops.length, 5);
+  assert.deepEqual(reports.at(-1), ["state", 27, 5]);
+});
+
+test("clipped events from the reads themselves have a bounded follow-up", async () => {
   const { ops, reports, state } = await snapshotLink();
   state.readValue = async () => {
     ops.push("read");
