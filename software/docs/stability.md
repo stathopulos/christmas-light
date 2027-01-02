@@ -19,7 +19,7 @@ the look of the light or a real iPhone.
 | 0.1.6, `a23f0c4` | Rollback after the browser updater was closed while it reconnected | [Updates](https://github.com/stathopulos/christmas-light/issues/111#issuecomment-8194512670) |
 | 0.1.7, `167c43b` | Update from 0.1.6, refused downgrade, malformed console input, the clock across ten restarts, and a schedule that starts during a restart | [Updates](https://github.com/stathopulos/christmas-light/issues/111#issuecomment-8201514753), [console and clock](https://github.com/stathopulos/christmas-light/issues/111#issuecomment-8303600664) |
 | 0.1.8, CLI from `8cd52ce` | Settings changed during a trial come back after rollback and stay after confirmation. Presets and the sleep countdown after a restart | [Updates](https://github.com/stathopulos/christmas-light/issues/111#issuecomment-8303600664) |
-| 0.1.10, build `83046c72f504` | Update from 0.1.8 over USB, mistyped console commands, a restart, and Bluetooth reads and writes awake and in light sleep. The light stayed off | [#138](https://github.com/stathopulos/christmas-light/pull/138) |
+| 0.1.10, builds `83046c72f504` and `4552eb445056` | Update from 0.1.8 over USB, mistyped console commands, a restart, and Bluetooth reads and writes awake and in light sleep. The light stayed off | [#138](https://github.com/stathopulos/christmas-light/pull/138) |
 
 Add a row for each new run. Put the steps, times and build IDs in the issue that
 it belongs to. Leave out peripheral IDs, keys and local paths.
