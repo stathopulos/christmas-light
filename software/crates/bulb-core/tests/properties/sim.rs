@@ -61,9 +61,11 @@ proptest! {
     #[test]
     fn a_clock_correction_keeps_the_schedule(
         mut bulb in bulb(), schedule in schedule(), on in any::<bool>(),
-        from in 0..86_400u32, ahead in prop_oneof![0..=1_200u32, 0..86_400u32],
+        before in prop_oneof![0..=1_200u32, 0..86_400u32],
+        ahead in prop_oneof![0..=1_200u32, 0..86_400u32],
     ) {
         prop_assume!(schedule.on_minute != schedule.off_minute);
+        let from = (u32::from(schedule.on_minute) * 60 + 86_400 - before) % 86_400;
         let set = |secs: u32| Command::SyncClock {
             local_minute_of_day: (secs / 60 % 1440) as u16,
             unix_secs: secs.into(),

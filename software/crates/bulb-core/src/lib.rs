@@ -299,6 +299,7 @@ mod tests {
         sim.apply_command(Command::SetPower { on: false });
         sim.apply_command(Command::Identify);
         assert_ne!(sim.render_frame(), [Rgbw::BLACK; LED_COUNT]);
+        assert!(sim.telemetry().estimated_ma > CONTROLLER_ACTIVE_MA);
         sim.set_battery_mv(3100);
         sim.tick(1);
         assert!(sim.is_sleeping);
