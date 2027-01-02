@@ -574,6 +574,7 @@ impl AppModel {
     fn leave_removed_device(&mut self) {
         if !self.devices.iter().any(|d| d.id == self.active_id) {
             self.active_id = self.devices[0].id.clone();
+            self.chosen_ms = 0.0;
             self.open_active_mode();
         }
     }
@@ -1516,6 +1517,9 @@ mod tests {
         assert_eq!(m.active_id, "local-2");
         assert!(m.on_ble_connected("newer", "Newer", 30.0));
         assert_eq!(m.active_id, "ble:newer");
+        m.on_ble_disconnected("newer");
+        m.on_ble_connected("slow", "Slow", 10.0);
+        assert_eq!(m.active_id, "ble:slow", "nothing newer is connected");
         m.on_ws_status(WsStatus::Disconnected, 35.0);
         m.on_ws_status(WsStatus::Connecting, 40.0);
         assert!(m.on_ble_connected("older", "Older", 35.0));

@@ -201,19 +201,13 @@
               // 23. The rest is cut off. A full one supersedes a pending read.
               const clipped = !callbacks.validSnapshot(kind, bytes);
               if (entry.reading?.kind === kind) {
-                // The read's own value event can arrive after a clipped change
-                // from the bulb. Remember the change across the whole read.
-                if (clipped) {
-                  entry.reading.clipped.push(bytes);
-                  entry.reading.full = [];
-                } else {
-                  entry.reading.full.push(val);
-                }
+                // This can be the read's own event. Its result will tell.
+                entry.reading.reports.push({ val, bytes, clipped });
                 return;
               }
               if (clipped) {
                 if (!entry.snapshots.has(kind)) {
-                  entry.snapshots.set(kind, ch);
+                  entry.snapshots.set(kind, { ch });
                   if (entry.ready) queueMicrotask(() => flushBle(entry));
                 }
                 return;
@@ -296,37 +290,38 @@
     }
   }
 
-  // readValue() can itself fire characteristicvaluechanged. Keep full reports, and read again
-  // after a clipped one. In some browsers that is only the start of the value just read, so
-  // from the second read on (`again`) one has to differ from it.
+  // readValue() can itself fire characteristicvaluechanged, in some browsers with only the start
+  // of the value. That looks like a clipped change from the bulb, which needs another read. So
+  // from the second read on (`again`) a clipped report has to differ from the value.
   async function readSnapshot(entry, kind, ch, again = false) {
     entry.snapshots.delete(kind);
-    const read = { kind, clipped: [], full: [] };
+    const read = { kind, reports: [] };
     entry.reading = read;
-    let value;
+    let value, bytes;
     try {
       value = await runGatt(entry, () => ch.readValue());
-      const bytes = dataViewToBytes(value);
-      const differs = (report) => report.some((byte, i) => byte !== bytes[i]);
-      const changed = again ? read.clipped.some(differs) : read.clipped.length > 0;
-      if (changed && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
-        entry.snapshots.set(kind, ch);
-      }
+      bytes = dataViewToBytes(value);
     } catch (err) {
-      if (!read.full.length) throw err;
+      if (read.reports.at(-1)?.clipped !== false) throw err;
     } finally {
       entry.reading = null;
     }
+    const isOwn = (report) => report.val === value
+      || (again && report.clipped && report.bytes.every((byte, i) => byte === bytes?.[i]));
+    const reports = read.reports.filter((report) => !isOwn(report));
+    const changed = bytes && reports.some(({ clipped }) => clipped);
+    if (changed && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
+      entry.snapshots.set(kind, { ch, again: true });
+    }
     // The bulb answers a long read with what it had at the start, so a report from during the read
-    // is newer. The read's own event has the same object as its result.
-    return dataViewToBytes(read.full.filter((report) => report !== value).pop() || value);
+    // is newer.
+    return reports.filter(({ clipped }) => !clipped).at(-1)?.bytes || bytes;
   }
 
   async function flushBle(entry) {
     if (entry.busy) return;
     entry.busy = true;
     let failed = false;
-    const followedUp = new Set();
     // Disconnecting empties the queue.
     while (entry.writeQueue.length || entry.snapshots.size) {
       if (!entry.writeQueue.length) {
@@ -338,26 +333,21 @@
           entry.onDisconnect();
           break;
         }
-        const [kind, ch] = entry.snapshots.entries().next().value;
+        const [kind, { ch, again }] = entry.snapshots.entries().next().value;
         let bytes;
         try {
-          bytes = await readSnapshot(entry, kind, ch, followedUp.has(kind));
+          bytes = await readSnapshot(entry, kind, ch, again);
         } catch (_) {
           // Wait for another notification instead of retrying a failed read.
         }
         if (!isOpen(entry)) break;
         if (kind === "state" && entry.writeQueue.length) {
           // A newer optimistic edit arrived during the read.
-          entry.snapshots.set(kind, ch);
+          entry.snapshots.set(kind, { ch });
           continue;
         }
-        if (entry.snapshots.has(kind) && !followedUp.has(kind)) {
-          // Skip this value, because a newer one follows. Show the next even if it keeps changing.
-          followedUp.add(kind);
-          continue;
-        }
-        // The next clipped report starts over.
-        if (!entry.snapshots.has(kind)) followedUp.delete(kind);
+        // Skip this value if a newer one follows. Show the next even if it keeps changing.
+        if (!again && entry.snapshots.has(kind)) continue;
         if (bytes && callbacks.validSnapshot(kind, bytes)) {
           invokeAsync(callbacks.onBleNotify, entry.id, kind, bytes);
         }
