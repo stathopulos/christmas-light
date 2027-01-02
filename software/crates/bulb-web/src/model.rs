@@ -801,7 +801,7 @@ impl AppModel {
         }
     }
 
-    /// The bulb only reports changes. Ask again when an edit's echo never came.
+    /// Ask for the state when an edit's echo never came.
     pub fn request_overdue_state(&mut self, now_ms: f64) -> Option<OutAction> {
         match &self.active_device().backend {
             BulbBackend::Remote {

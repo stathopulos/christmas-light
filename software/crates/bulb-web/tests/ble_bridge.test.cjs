@@ -568,6 +568,44 @@ test("full reports supersede pending and in-flight reads, including legacy telem
   assert.deepEqual(reports, [["telemetry", 23, 0], ["state", 27, 80]]);
 });
 
+test("a full report during a long read is newer than what the read returns", async () => {
+  for (const fails of [false, true]) {
+    const { ops, state, reports } = await snapshotLink();
+    state.bytes[2] = 60;
+    let finish;
+    state.readValue = async () => {
+      ops.push("state");
+      const original = new DataView(state.bytes.slice().buffer);
+      await new Promise(resolve => { finish = resolve; });
+      if (fails) throw new Error("read failed");
+      state.value = original;
+      state.dispatchEvent(new Event("characteristicvaluechanged"));
+      return original;
+    };
+    state.notify(20);
+    await Promise.resolve();
+    state.bytes[2] = 90;
+    state.notify();
+    finish();
+    await settle();
+    assert.deepEqual(ops, ["state"]);
+    assert.deepEqual(reports, [["state", 27, 90]]);
+  }
+});
+
+test("asking for the state does not restart a read that brings it", async () => {
+  const { bridge, ops, reports, state } = await snapshotLink();
+  state.notify(20);
+  await Promise.resolve();
+  assert.ok(bridge.writeBle("bulb", [1, 0x10]));
+  await settle();
+  assert.deepEqual(ops, ["state"]);
+  assert.equal(reports.length, 1);
+  bridge.writeBle("bulb", [1, 0x10]);
+  await settle();
+  assert.deepEqual(ops, ["state", "write"]);
+});
+
 test("a write arriving during recovery takes priority over the stale snapshot", async () => {
   const { bridge, ops, reports, state } = await snapshotLink();
   state.notify(20);
@@ -740,6 +778,7 @@ test("a stalled OS connection releases the ID and late completion respects a ret
   bridge.registerCallbacks({ onBleError: msg => errors.push(msg) });
   const gatt = device.gatt;
   const original = gatt.connect;
+  const hangUp = gatt.disconnect;
   const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
   for (const [cancel, retry] of [[false, false], [false, true], [true, false], [true, true]]) {
     bridge.disconnectBle(device.id);
@@ -750,9 +789,13 @@ test("a stalled OS connection releases the ID and late completion respects a ret
     const opening = connect();
     await settle();
     assert.equal(bridge.connectingBle().length, 1);
+    let hungUp = false;
+    gatt.disconnect = () => { hungUp = true; };
     if (cancel) bridge.disconnectBle(device.id);
     else timers.current()();
     await opening;
+    assert.ok(hungUp, "The browser should stop trying too");
+    gatt.disconnect = hangUp;
     assert.equal(bridge.connectingBle().length, 0);
     if (!cancel) assert.match(errors.shift(), /setup timed out.*retry/i);
     gatt.connect = original;

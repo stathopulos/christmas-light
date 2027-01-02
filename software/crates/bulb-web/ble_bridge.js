@@ -23,6 +23,7 @@
   // 0x02 = SetBrightness, 0x03 = SetSolidColor, 0x04 = SetBuiltinPattern, 0x05 = SetCustomPattern,
   // 0x06 = SetSleepConfig, 0x0E = SetPowerLimit
   const COALESCE_OPCODES = new Set([0x02, 0x03, 0x04, 0x05, 0x06, 0x0e]);
+  const REQUEST_STATE = 0x10;
 
   function isBleSupported() {
     return typeof navigator !== "undefined" && !!navigator.bluetooth;
@@ -225,14 +226,14 @@
             if (!val) return;
             const bytes = dataViewToBytes(val);
             if (kind === "state" || kind === "telemetry") {
-              // A notification is cut off at the ATT MTU, which is as low as 23. A full one
-              // supersedes a pending read.
+              // A notification holds three bytes less than the ATT MTU, which can be as low as
+              // 23. The rest is cut off. A full one supersedes a pending read.
               const clipped = !callbacks.validSnapshot(kind, bytes);
               if (entry.reading?.kind === kind) {
                 // The read's own value event can arrive after a clipped change
                 // from the bulb. Remember the change across the whole read.
                 if (clipped) entry.reading.clipped = true;
-                else entry.reading.latest = bytes;
+                else entry.reading.full.push(val);
                 return;
               }
               if (clipped) {
@@ -324,17 +325,22 @@
   // and coalesce any clipped ones into at most one follow-up per queue drain.
   async function readSnapshot(entry, kind, ch, followUp = true) {
     entry.snapshots.delete(kind);
-    const read = { kind, clipped: false, latest: null };
+    const read = { kind, clipped: false, full: [] };
     entry.reading = read;
+    let value;
     try {
-      const bytes = dataViewToBytes(await runGatt(entry, () => ch.readValue()));
-      if (read.clipped && followUp && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
+      value = await runGatt(entry, () => ch.readValue());
+      if (read.clipped && followUp && callbacks.validSnapshot(kind, dataViewToBytes(value)) && isOpen(entry)) {
         entry.snapshots.set(kind, ch);
       }
-      return read.latest || bytes;
+    } catch (err) {
+      if (!read.full.length) throw err;
     } finally {
       entry.reading = null;
     }
+    // The bulb answers a long read with what it had at the start, so a report from during the read
+    // is newer. The read's own event has the same object as its result.
+    return dataViewToBytes(read.full.filter((report) => report !== value).pop() || value);
   }
 
   async function flushBle(entry) {
@@ -432,6 +438,8 @@
     entry.activeAt = Date.now();
     const payload = new Uint8Array(bytes);
     const opcode = payload[1];
+    // A read that is pending brings the state too. Another command would make it start over.
+    if (opcode === REQUEST_STATE && (entry.reading?.kind === "state" || entry.snapshots.has("state"))) return true;
     const lastIdx = entry.writeQueue.length - 1;
     // Zero brightness doesn't wake a sleeping bulb, but the step before it does.
     const dimToZero = opcode === 0x02 && payload[2] === 0;
