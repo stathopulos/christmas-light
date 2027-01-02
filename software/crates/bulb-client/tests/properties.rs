@@ -7,8 +7,7 @@ use bulb_client::controller::{execute_text_on_sim_ext, parse_client_text_command
 use bulb_client::*;
 use bulb_core::text_cmd::{execute_text_on_sim, parse_text_command, TextResult};
 use bulb_core::{
-    decode_state, decode_telemetry, BuiltinPattern, Command, LightMode, ProtocolError, VirtualBulb,
-    MAX_PACKET_LEN,
+    decode_state, decode_telemetry, Command, ProtocolError, VirtualBulb, MAX_PACKET_LEN,
 };
 use bulb_testkit::sim::{apply, bulb, ops, Op};
 use bulb_testkit::strategies::unchecked_command;
@@ -192,20 +191,10 @@ fn the_bulb_gets_the_local_time() {
 }
 
 #[test]
-fn each_shortcut_reaches_the_bulb() {
+fn previewing_a_toggle_does_not_send_it() {
     let shared = Arc::new(Mutex::new(VirtualBulb::default()));
     let ctrl = BulbController::from_transport(Box::new(GattOnly(shared.clone())));
     let bulb = || shared.lock().unwrap().clone();
-    let pattern = BuiltinPattern::Aurora;
-    let params = pattern.default_params();
-    block_on(ctrl.set_builtin_pattern(pattern, params)).unwrap();
-    assert_eq!(bulb().state.mode, LightMode::Builtin { pattern, params });
-    block_on(ctrl.identify()).unwrap();
-    assert!(bulb().identify_remaining_ms > 0);
-    block_on(ctrl.sleep_now(0)).unwrap();
-    assert!(bulb().is_sleeping);
-    block_on(ctrl.wake()).unwrap();
-    assert!(bulb().state.power);
     // Previewing a toggle shows the packet that would switch it off, without sending it.
     let preview = block_on(ctrl.exec_text("ble toggle")).unwrap();
     assert_eq!(preview.gatt_hex.as_deref(), Some("010100"));

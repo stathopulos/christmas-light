@@ -82,7 +82,9 @@ fn hub_command(c: &mut Criterion) {
         c.bench_function(&format!("hub/command/{listeners}_listeners"), |b| {
             b.iter(|| {
                 brightness = brightness.wrapping_add(1);
-                let reply = runtime.block_on(controller.set_brightness(brightness));
+                let reply = runtime.block_on(
+                    controller.send_command(&bulb_core::Command::SetBrightness { brightness }),
+                );
                 black_box(reply.expect("the hub acknowledges the command"));
             })
         });

@@ -9,8 +9,10 @@ use bulb_core::text_cmd::TextResult;
 use bulb_core::{BulbState, DeviceTelemetry, Rgbw, LED_COUNT, MAX_PACKET_LEN};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::error::BulbError;
 use crate::hex::{decode_hex, encode_hex};
@@ -151,8 +153,10 @@ pub fn normalize_ws_url(raw: &str) -> String {
     converted
 }
 
-/// Query all virtual bulbs currently hosted by a running `bulb sim-server`.
-pub async fn list_ws_devices(ws_url: &str) -> Result<Vec<BulbDeviceInfo>, BulbError> {
+type HubStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Connect to a hub and read the device list that it sends first.
+async fn open_hub(ws_url: &str) -> Result<(HubStream, Vec<WsDeviceSnapshot>), BulbError> {
     let url = normalize_ws_url(ws_url);
     let (mut ws_stream, _) =
         tokio::time::timeout(WS_REQUEST_TIMEOUT, tokio_tungstenite::connect_async(&url))
@@ -177,7 +181,12 @@ pub async fn list_ws_devices(ws_url: &str) -> Result<Vec<BulbDeviceInfo>, BulbEr
     })
     .await
     .map_err(|_| BulbError::WebSocket("timed out waiting for device list".into()))??;
+    Ok((ws_stream, devices))
+}
 
+/// Query all virtual bulbs currently hosted by a running `bulb sim-server`.
+pub async fn list_ws_devices(ws_url: &str) -> Result<Vec<BulbDeviceInfo>, BulbError> {
+    let (mut ws_stream, devices) = open_hub(ws_url).await?;
     let _ = tokio::time::timeout(WS_REQUEST_TIMEOUT, ws_stream.close(None)).await;
 
     Ok(devices
@@ -227,33 +236,8 @@ impl WsSimTransport {
         if device_selector.is_some_and(|s| s.trim().is_empty()) {
             return Err(BulbError::DeviceNotFound("empty WS device selector".into()));
         }
-        let url = normalize_ws_url(ws_url);
-        let (ws_stream, _) =
-            tokio::time::timeout(WS_REQUEST_TIMEOUT, tokio_tungstenite::connect_async(&url))
-                .await
-                .map_err(|_| BulbError::WebSocket(format!("timed out connecting to {url}")))?
-                .map_err(|e| BulbError::WebSocket(format!("failed to connect to {url}: {e}")))?;
-
+        let (ws_stream, devices) = open_hub(ws_url).await?;
         let (mut write, mut read) = ws_stream.split();
-
-        // Wait for the server's initial `devices` snapshot.
-        let devices = tokio::time::timeout(WS_REQUEST_TIMEOUT, async {
-            while let Some(msg) = read.next().await {
-                let msg = msg.map_err(|e| BulbError::WebSocket(format!("ws read error: {e}")))?;
-                if let Message::Text(text) = msg {
-                    if let Ok(WsServerMessage::Devices { devices }) =
-                        serde_json::from_str::<WsServerMessage>(text.as_str())
-                    {
-                        return Ok(devices);
-                    }
-                }
-            }
-            Err(BulbError::WebSocket(
-                "websocket closed before receiving initial devices list".into(),
-            ))
-        })
-        .await
-        .map_err(|_| BulbError::WebSocket("timed out waiting for hub handshake".into()))??;
 
         let selected = match device_selector.map(str::trim) {
             Some(needle) => devices

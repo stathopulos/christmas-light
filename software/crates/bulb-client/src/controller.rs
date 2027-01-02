@@ -6,8 +6,7 @@ use bulb_core::text_cmd::{
 };
 use bulb_core::{
     decode_frame, decode_state, decode_telemetry, encode_command, BuiltinPattern, BulbState,
-    Command, DeviceTelemetry, PatternEngine, PatternParams, Rgbw, VirtualBulb, LED_COUNT,
-    MAX_PACKET_LEN,
+    Command, DeviceTelemetry, PatternEngine, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN,
 };
 use jiff::ZonedDateTime;
 
@@ -96,48 +95,6 @@ impl BulbController {
         Ok(decode_frame(&raw)?)
     }
 
-    /// Convenience helper: set power state.
-    pub async fn set_power(&self, on: bool) -> Result<String, BulbError> {
-        self.send_command(&Command::SetPower { on }).await
-    }
-
-    /// Convenience helper: set brightness (`0..=255`).
-    pub async fn set_brightness(&self, brightness: u8) -> Result<String, BulbError> {
-        self.send_command(&Command::SetBrightness { brightness })
-            .await
-    }
-
-    /// Convenience helper: set solid RGBW color.
-    pub async fn set_solid_color(&self, color: Rgbw) -> Result<String, BulbError> {
-        self.send_command(&Command::SetSolidColor { color }).await
-    }
-
-    /// Convenience helper: activate a built-in pattern.
-    pub async fn set_builtin_pattern(
-        &self,
-        pattern: BuiltinPattern,
-        params: PatternParams,
-    ) -> Result<String, BulbError> {
-        self.send_command(&Command::SetBuiltinPattern { pattern, params })
-            .await
-    }
-
-    /// Convenience helper: trigger the locate/identify flash.
-    pub async fn identify(&self) -> Result<String, BulbError> {
-        self.send_command(&Command::Identify).await
-    }
-
-    /// Convenience helper: fade out and sleep immediately.
-    pub async fn sleep_now(&self, fade_out_secs: u16) -> Result<String, BulbError> {
-        self.send_command(&Command::SleepNow { fade_out_secs })
-            .await
-    }
-
-    /// Convenience helper: wake from sleep.
-    pub async fn wake(&self) -> Result<String, BulbError> {
-        self.send_command(&Command::Wake).await
-    }
-
     /// Parse and execute any command from the shared `bulb_core::text_cmd` grammar across
     /// any transport (Sim, BLE, or WebSocket).
     pub async fn exec_text(&self, line: &str) -> Result<TextResult, BulbError> {
@@ -147,153 +104,98 @@ impl BulbController {
                 return Ok(result);
             }
         }
-        let current_state = self.read_state().await?;
-        let action = parse_client_text_command(line, &current_state).map_err(BulbError::Command)?;
+        let mut state = self.read_state().await?;
+        let action = parse_client_text_command(line, &state).map_err(BulbError::Command)?;
 
-        match action {
-            TextAction::Help => {
-                let telemetry = self.read_telemetry().await?;
-                let frame = self
-                    .read_frame_or_render(&current_state, &telemetry)
-                    .await?;
-                Ok(TextResult {
-                    ok: true,
-                    message: format!("{HELP_TEXT}\n{CLIENT_HELP_EXTRA}"),
-                    gatt_hex: None,
-                    state: current_state,
-                    telemetry,
-                    frame,
-                })
+        // A hub knows the contents of its presets and can move its simulated hardware.
+        if matches!(
+            action,
+            TextAction::Presets
+                | TextAction::SimTickMs(_)
+                | TextAction::SimBatteryMv(_)
+                | TextAction::SimCharging(_)
+                | TextAction::SimButton
+        ) {
+            if let Some(result) = self.transport.exec_sim_text(line).await? {
+                return Ok(result);
             }
-            TextAction::Status => {
-                let telemetry = self.read_telemetry().await?;
-                let frame = self
-                    .read_frame_or_render(&current_state, &telemetry)
-                    .await?;
-                Ok(TextResult {
-                    ok: true,
-                    message: format_status(&current_state, &telemetry),
-                    gatt_hex: None,
-                    state: current_state,
-                    telemetry,
-                    frame,
-                })
+        }
+
+        let command = match action {
+            TextAction::Command(cmd) => Some(cmd),
+            TextAction::TogglePower => Some(Command::SetPower { on: !state.power }),
+            _ => None,
+        };
+        let mut gatt_hex = None;
+        let (telemetry, frame) = if let Some(cmd) = command {
+            gatt_hex = Some(self.send_command(&cmd).await?);
+            // The write was acknowledged. Retrying a toggle after a failed read
+            // could undo it, so distinguish this from a failed command.
+            let refreshed = async {
+                state = self.read_state().await?;
+                self.read_telemetry_and_frame(&state).await
+            };
+            refreshed.await.map_err(|err| {
+                BulbError::Transport(format!(
+                    "command sent, but refresh failed ({err}). Check status before retrying"
+                ))
+            })?
+        } else {
+            self.read_telemetry_and_frame(&state).await?
+        };
+
+        let message = match action {
+            TextAction::Help => format!("{HELP_TEXT}\n{CLIENT_HELP_EXTRA}"),
+            TextAction::Status | TextAction::Command(_) => format_status(&state, &telemetry),
+            TextAction::TogglePower => {
+                format!("power -> {}", if state.power { "ON" } else { "OFF" })
             }
-            TextAction::Frame => {
-                let telemetry = self.read_telemetry().await?;
-                let frame = self
-                    .read_frame_or_render(&current_state, &telemetry)
-                    .await?;
-                Ok(TextResult {
-                    ok: true,
-                    message: format_frame_grid(&frame),
-                    gatt_hex: None,
-                    state: current_state,
-                    telemetry,
-                    frame,
-                })
-            }
+            TextAction::Frame => format_frame_grid(&frame),
             TextAction::Patterns => {
-                let telemetry = self.read_telemetry().await?;
-                let frame = self
-                    .read_frame_or_render(&current_state, &telemetry)
-                    .await?;
                 let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
-                Ok(TextResult {
-                    ok: true,
-                    message: format!("patterns: {}", list.join(", ")),
-                    gatt_hex: None,
-                    state: current_state,
-                    telemetry,
-                    frame,
-                })
+                format!("patterns: {}", list.join(", "))
             }
             TextAction::Presets => {
-                if let Some(res) = self.transport.exec_sim_text(line).await? {
-                    return Ok(res);
-                }
-                let telemetry = self.read_telemetry().await?;
-                let frame = self
-                    .read_frame_or_render(&current_state, &telemetry)
-                    .await?;
-                let active = current_state
+                let active = state
                     .active_preset
                     .map(|slot| format!("slot {}", slot + 1))
                     .unwrap_or_else(|| "none".to_string());
-                Ok(TextResult {
-                    ok: true,
-                    message: format!(
-                        "presets: active={active} (use 'preset load <1-8>' or 'preset save <1-8>')"
-                    ),
-                    gatt_hex: None,
-                    state: current_state,
-                    telemetry,
-                    frame,
-                })
-            }
-            TextAction::TogglePower | TextAction::Command(_) => {
-                let cmd = match action {
-                    TextAction::Command(cmd) => cmd,
-                    _ => Command::SetPower {
-                        on: !current_state.power,
-                    },
-                };
-                let hex = self.send_command(&cmd).await?;
-                // The write was acknowledged. Retrying a toggle after a failed read
-                // could undo it, so distinguish this from a failed command.
-                let (state, telemetry, frame) = async {
-                    let state = self.read_state().await?;
-                    let telemetry = self.read_telemetry().await?;
-                    let frame = self.read_frame_or_render(&state, &telemetry).await?;
-                    Ok::<_, BulbError>((state, telemetry, frame))
-                }
-                .await
-                .map_err(|err| {
-                    BulbError::Transport(format!(
-                        "command sent, but refresh failed ({err}). Check status before retrying"
-                    ))
-                })?;
-                let message = if action == TextAction::TogglePower {
-                    format!("power -> {}", if state.power { "ON" } else { "OFF" })
-                } else {
-                    format_status(&state, &telemetry)
-                };
-                Ok(TextResult {
-                    ok: true,
-                    message,
-                    gatt_hex: Some(hex),
-                    state,
-                    telemetry,
-                    frame,
-                })
+                format!("presets: active={active} (use 'preset load <1-8>' or 'preset save <1-8>')")
             }
             TextAction::BleInspect(cmd) => {
                 let mut buf = [0u8; MAX_PACKET_LEN];
                 let n = encode_command(&cmd, &mut buf)?;
                 let hex = bytes_to_hex(&buf[..n]);
-                let telemetry = self.read_telemetry().await?;
-                let frame = self
-                    .read_frame_or_render(&current_state, &telemetry)
-                    .await?;
-                Ok(TextResult {
-                    ok: true,
-                    message: format!("gatt ({n} bytes): {hex}"),
-                    gatt_hex: Some(hex),
-                    state: current_state,
-                    telemetry,
-                    frame,
-                })
+                let message = format!("gatt ({n} bytes): {hex}");
+                gatt_hex = Some(hex);
+                message
             }
             TextAction::SimTickMs(_)
             | TextAction::SimBatteryMv(_)
             | TextAction::SimCharging(_)
-            | TextAction::SimButton => match self.transport.exec_sim_text(line).await? {
-                Some(res) => Ok(res),
-                None => Err(BulbError::Command(
+            | TextAction::SimButton => {
+                return Err(BulbError::Command(
                     "simulator controls ('sim ...') are not supported on real BLE hardware".into(),
-                )),
-            },
-        }
+                ))
+            }
+        };
+        Ok(TextResult {
+            ok: true,
+            message,
+            gatt_hex,
+            state,
+            telemetry,
+            frame,
+        })
+    }
+
+    async fn read_telemetry_and_frame(
+        &self,
+        state: &BulbState,
+    ) -> Result<(DeviceTelemetry, [Rgbw; LED_COUNT]), BulbError> {
+        let telemetry = self.read_telemetry().await?;
+        let frame = self.read_frame_or_render(state, &telemetry).await?;
+        Ok((telemetry, frame))
     }
 
     /// Read the 9-LED frame from `CHAR_FRAME_UUID`, falling back to local `PatternEngine`
