@@ -593,6 +593,23 @@ test("a full report during a long read is newer than what the read returns", asy
   }
 });
 
+test("a full report that a clipped one followed does not replace a failed read", async () => {
+  const { bridge, reports, cmd, state } = await snapshotLink();
+  cmd.writeValueWithResponse = async () => { throw new Error("lost write"); };
+  const { readValue } = state;
+  state.readValue = async () => {
+    state.readValue = readValue;
+    state.bytes[2] = 60;
+    state.notify();
+    state.bytes[2] = 90;
+    state.notify(20);
+    throw new Error("read failed");
+  };
+  bridge.writeBle("bulb", [1, 2, 80]);
+  await settle();
+  assert.deepEqual(reports, [["reread", 27, 90]]);
+});
+
 test("asking for the state does not restart a read that brings it", async () => {
   const { bridge, ops, reports, state } = await snapshotLink();
   state.notify(20);

@@ -232,8 +232,12 @@
               if (entry.reading?.kind === kind) {
                 // The read's own value event can arrive after a clipped change
                 // from the bulb. Remember the change across the whole read.
-                if (clipped) entry.reading.clipped = true;
-                else entry.reading.full.push(val);
+                if (clipped) {
+                  entry.reading.clipped = true;
+                  entry.reading.full = [];
+                } else {
+                  entry.reading.full.push(val);
+                }
                 return;
               }
               if (clipped) {
