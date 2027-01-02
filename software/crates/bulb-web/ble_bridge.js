@@ -204,7 +204,7 @@
                 // The read's own value event can arrive after a clipped change
                 // from the bulb. Remember the change across the whole read.
                 if (clipped) {
-                  entry.reading.clipped = bytes;
+                  entry.reading.clipped.push(bytes);
                   entry.reading.full = [];
                 } else {
                   entry.reading.full.push(val);
@@ -298,16 +298,17 @@
 
   // readValue() can itself fire characteristicvaluechanged. Keep full reports, and read again
   // after a clipped one. In some browsers that is only the start of the value just read, so
-  // from the second read on (`again`) it has to differ from it.
+  // from the second read on (`again`) one has to differ from it.
   async function readSnapshot(entry, kind, ch, again = false) {
     entry.snapshots.delete(kind);
-    const read = { kind, clipped: null, full: [] };
+    const read = { kind, clipped: [], full: [] };
     entry.reading = read;
     let value;
     try {
       value = await runGatt(entry, () => ch.readValue());
       const bytes = dataViewToBytes(value);
-      const changed = read.clipped && !(again && read.clipped.every((byte, i) => byte === bytes[i]));
+      const differs = (report) => report.some((byte, i) => byte !== bytes[i]);
+      const changed = again ? read.clipped.some(differs) : read.clipped.length > 0;
       if (changed && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
         entry.snapshots.set(kind, ch);
       }

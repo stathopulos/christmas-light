@@ -884,7 +884,8 @@ impl AppModel {
             self.devices
                 .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
         }
-        if chosen_ms >= self.chosen_ms {
+        let hub_ms = self.hub_chosen_ms.unwrap_or(0.0);
+        if chosen_ms >= self.chosen_ms.max(hub_ms) {
             self.chosen_ms = chosen_ms;
             let key = format!("ble:{remote_id}");
             if self.active_id != key {
@@ -1516,6 +1517,10 @@ mod tests {
         assert_eq!(m.active_id, "local-2");
         assert!(m.on_ble_connected("newer", "Newer", 30.0));
         assert_eq!(m.active_id, "ble:newer");
+        m.on_ws_status(WsStatus::Disconnected, 35.0);
+        m.on_ws_status(WsStatus::Connecting, 40.0);
+        assert!(m.on_ble_connected("older", "Older", 35.0));
+        assert_eq!(m.active_id, "ble:newer", "the hub was chosen later");
     }
 
     #[test]

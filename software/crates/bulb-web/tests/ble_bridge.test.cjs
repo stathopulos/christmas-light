@@ -682,9 +682,14 @@ test("the last of many clipped changes arrives", async () => {
   const change = () => { state.bytes[2]++; state.notify(20); };
   state.readValue = async () => {
     ops.push("read");
-    const before = new DataView(state.bytes.slice().buffer);
+    const before = state.bytes.slice();
     if (ops.length < 5) change();
-    return before;
+    // Some browsers report the read itself too, here after the change.
+    const after = state.bytes;
+    state.bytes = before;
+    state.notify(20);
+    state.bytes = after;
+    return new DataView(before.buffer);
   };
   change();
   await settle();
