@@ -264,6 +264,8 @@ impl StorageManager {
     }
 
     /// Atomically append `cfg` to NOR flash with wear-leveling across sectors 0 and 1.
+    // Inlined into its only caller, a save takes 3% more instructions.
+    #[inline(never)]
     pub fn save<F: NorFlash>(
         &mut self,
         flash: &mut F,
