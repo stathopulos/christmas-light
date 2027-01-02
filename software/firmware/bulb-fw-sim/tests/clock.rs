@@ -162,6 +162,57 @@ fn the_light_comes_back_as_the_schedule_left_it() {
     }
 }
 
+/// Otherwise a forgotten bulb stays lit until the battery is flat.
+#[test]
+fn a_restart_keeps_the_sleep_timer_running() {
+    let sleep = SleepConfig {
+        timer_mins: 1,
+        fade_out_secs: 0,
+        ..SleepConfig::default()
+    };
+    for reason in [ResetReason::Software, ResetReason::PowerOn] {
+        let mut board = board(at(12, 0, 0), sleep).reboot(reason);
+        assert!(is_lit(&mut board));
+        board.advance(60_000, 16);
+        assert!(!is_lit(&mut board), "{reason:?}");
+    }
+}
+
+/// Switched off means that the bulb still listens. Asleep, the settings decide.
+#[test]
+fn a_restart_does_not_bring_back_ways_to_wake_that_are_switched_off() {
+    let sleep = SleepConfig {
+        wake_on_button: false,
+        ble_wake_interval_secs: 0,
+        ..SleepConfig::default()
+    };
+    for asleep in [false, true] {
+        let mut board = board(at(12, 0, 0), sleep);
+        let command = if asleep {
+            Command::SleepNow { fade_out_secs: 0 }
+        } else {
+            Command::SetPower { on: false }
+        };
+        board.send_ble_command(&command).unwrap();
+        board.advance(5_000, 16);
+        let board = board.reboot(ResetReason::Watchdog);
+        assert_eq!(board.app.is_sleeping(), asleep);
+        assert_eq!(board.app.should_ble_advertise(), !asleep);
+    }
+}
+
+/// A fade ends with the light off, so that is what the settings have to say by then.
+#[test]
+fn a_faded_bulb_stays_dark_after_losing_power() {
+    let mut board = board(at(12, 0, 0), SleepConfig::default());
+    board
+        .send_ble_command(&Command::SleepNow { fade_out_secs: 30 })
+        .unwrap();
+    board.advance(31_000, 16);
+    assert!(board.app.is_sleeping());
+    assert!(!is_lit(&mut board.reboot(ResetReason::PowerOn)));
+}
+
 #[test]
 fn an_inaccurate_rtc_timer_hardly_moves_the_clock() {
     for drift_pct in [-5.0, 5.0] {
@@ -185,9 +236,9 @@ fn a_crash_right_after_deep_sleep_keeps_the_time() {
         board.advance(16, 16);
     }
     let clock = board.app.clock_ms_of_day().unwrap();
-    let board = board
-        .reboot_for(ResetReason::DeepSleepWakeTimer, 3_600_000)
-        .reboot_for(ResetReason::Watchdog, 11_000);
+    let board = board.reboot_for(ResetReason::DeepSleepWakeTimer, 3_600_000);
+    assert_eq!(board.app.telemetry().uptime_secs, 0);
+    let board = board.reboot_for(ResetReason::Watchdog, 11_000);
     assert_clock(&board, clock + 3_611_000, 2);
 }
 
@@ -246,6 +297,7 @@ fn a_new_measurement_only_applies_to_the_restart() {
     let clock = KeptClock {
         ms_of_day: at(12, 0, 0),
         lit: true,
+        asleep: false,
     };
     let ten_days = 136_000 * 60 * 60 * 24 * 10;
     let note = ClockNote::new(clock, ten_days);
@@ -260,6 +312,7 @@ fn invalid_period_or_time_of_day_is_rejected() {
         KeptClock {
             ms_of_day: at(12, 0, 0),
             lit: true,
+            asleep: false,
         },
         1_000,
     );
@@ -269,6 +322,7 @@ fn invalid_period_or_time_of_day_is_rejected() {
         KeptClock {
             ms_of_day: at(24, 0, 0),
             lit: false,
+            asleep: false,
         },
         1_000,
     );
@@ -280,10 +334,10 @@ proptest! {
 
     #[test]
     fn a_note_is_exact_or_absent(
-        ms_of_day in 0..at(24, 0, 0), lit: bool, ticks in 0..1u64 << 48, later in 0..400_000_000u64,
+        ms_of_day in 0..at(24, 0, 0), lit: bool, asleep: bool, ticks in 0..1u64 << 48, later in 0..400_000_000u64,
         bit in 0..128usize, old_ms in 0..at(24, 0, 0),
     ) {
-        let clock = KeptClock { ms_of_day, lit };
+        let clock = KeptClock { ms_of_day, lit, asleep };
         let note = ClockNote::new(clock, ticks);
         let since_ms = ((later * u64::from(PERIOD)) >> 19) / 1000;
         prop_assert_eq!(note.read(ticks + later, PERIOD), Some((clock, since_ms)));
@@ -297,7 +351,7 @@ proptest! {
 
         // Memory from an older note, which another firmware version may have left behind.
         prop_assume!(old_ms != ms_of_day);
-        let old = ClockNote::new(KeptClock { ms_of_day: old_ms, lit }, ticks);
+        let old = ClockNote::new(KeptClock { ms_of_day: old_ms, lit, asleep }, ticks);
         let mixed = ClockNote { memory: old.memory, checksum: note.checksum };
         prop_assert_eq!(mixed.read(ticks + later, PERIOD), None);
 

@@ -77,6 +77,8 @@ proptest! {
         ],
     ) {
         put(&mut bulb, before);
+        // A new time can also be one that the schedule has something for.
+        bulb.state.sleep.schedule.enabled &= !matches!(cmd, Command::SyncClock { .. });
         let running = (bulb.sleep_remaining_ms, bulb.fade_remaining_ms);
         let expected = match cmd {
             Command::Wake | Command::SetPower { on: true } => Lit::On,
@@ -149,6 +151,9 @@ proptest! {
         prop_assert!((moved_mv - expected_mv).abs() < 0.01, "{moved_mv} mV, not {expected_mv}");
         prop_assert_eq!(bulb.battery_uv > 3_700_000, charging);
 
+        // Also if the light goes out in between.
+        stepped.sleep_remaining_ms = steps * step_ms / 2;
+        stepped.state.sleep.fade_out_secs = 0;
         let mut at_once = stepped.clone();
         at_once.tick(steps * step_ms);
         for _ in 0..steps {

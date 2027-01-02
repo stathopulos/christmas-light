@@ -172,12 +172,17 @@ pub fn last_update(hal: &mut dyn UpdateHal) -> Result<LastUpdate, FlashError> {
 
 /// Make sure that the bootloader has a reason to start the running slot, before the other slot is
 /// touched. It can be running without one, after the selected image was damaged.
+///
+/// Fails while the running image is on trial, because the other slot then holds the way back.
 pub fn keep_running_slot(hal: &mut dyn UpdateHal) -> Result<(), FlashError> {
     let running = hal.running_slot();
     let mut table = Table::read(hal)?;
     let selected = table.newest(Entry::can_start);
-    if selected.is_some_and(|(_, entry)| entry.slot() == running) {
-        return Ok(());
+    if let Some((_, entry)) = selected.filter(|(_, entry)| entry.slot() == running) {
+        return match entry.state {
+            ImageState::New | ImageState::Pending => Err(FlashError::FirmwareOnTrial),
+            _ => Ok(()),
+        };
     }
     let sector = selected.map_or(0, |(sector, _)| 1 - sector);
     table.select(hal, sector, running, NO_ID, ImageState::Valid)

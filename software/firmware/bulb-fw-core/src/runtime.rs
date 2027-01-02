@@ -178,9 +178,8 @@ pub struct FirmwareApp<H: BoardHal> {
     radio_silent_ms: u64,
     light_sleeps: u32,
     light_sleep_ms: u64,
-    clock_sub_minute_ms: u16,
-    /// When the clock was last saved for after a restart, and whether the bulb was lit.
-    clock_noted: Option<(u64, bool)>,
+    /// When the clock was last saved for after a restart, and whether the bulb was lit or asleep.
+    clock_noted: Option<(u64, (bool, bool))>,
     reboot_requested: bool,
     force_frame_tx: bool,
     /// Battery level in the last flash record.
@@ -245,6 +244,9 @@ impl<H: BoardHal> FirmwareApp<H> {
                     .power_limit_ma
                     .clamp(MIN_POWER_LIMIT_MA, MAX_POWER_LIMIT_MA);
                 bulb.presets = cfg.presets;
+                // Starts the sleep timer if the light comes back on.
+                let on = bulb.state.power;
+                bulb.apply_command(Command::SetPower { on });
                 (
                     cfg.boot_count.saturating_add(1),
                     cfg.adc_gain_permille,
@@ -294,8 +296,6 @@ impl<H: BoardHal> FirmwareApp<H> {
             }
         };
 
-        let mut clock_sub_minute_ms = 0u16;
-
         if reset_reason == ResetReason::DeepSleepWakeTimer {
             if let Some(ret) = retained {
                 let low_mv = bulb.state.sleep.low_battery_mv;
@@ -313,40 +313,17 @@ impl<H: BoardHal> FirmwareApp<H> {
                     });
                 }
 
+                if still_low_batt || ret.is_sleeping {
+                    bulb.apply_command(Command::SleepNow { fade_out_secs: 0 });
+                    bulb.tick_without_battery(
+                        u64::from(ret.sub_minute_ms) + u64::from(ret.sleep_duration_ms),
+                    );
+                }
                 if still_low_batt {
-                    // Cell is still below recovery hysteresis: keep low-batt cutoff latched,
-                    // advance clock only (never wake LEDs or arm BLE wake window), and return
-                    // directly to low-battery deep sleep on the first step().
+                    // Ignore what the schedule had for that time. The first step goes straight back
+                    // to deep sleep, without the LEDs or the radio.
                     battery.latch_low_cutoff();
                     bulb.apply_command(Command::SleepNow { fade_out_secs: 0 });
-                    if ret.clock_synced {
-                        let total_ms =
-                            (ret.sub_minute_ms as u64).saturating_add(ret.sleep_duration_ms as u64);
-                        let mins = (total_ms / 60_000) % 1440;
-                        bulb.local_minute_of_day = (bulb.local_minute_of_day + mins as u16) % 1440;
-                        clock_sub_minute_ms = (total_ms % 60_000) as u16;
-                        // Keep VirtualBulb's internal sub-minute accumulator in sync (cannot cross
-                        // a minute/schedule boundary and is_sleeping is true so battery is untouched).
-                        bulb.tick(clock_sub_minute_ms as u64);
-                    }
-                } else if ret.is_sleeping {
-                    bulb.apply_command(Command::SleepNow { fade_out_secs: 0 });
-                    let total_ms =
-                        (ret.sub_minute_ms as u64).saturating_add(ret.sleep_duration_ms as u64);
-                    if total_ms > 0 {
-                        // Suppress VirtualBulb's synthetic discharge & low-batt cutoff while
-                        // advancing schedule across long sleep intervals; BatteryMonitor is authoritative.
-                        let saved_mv = boot_reading.map(|r| r.battery_mv).unwrap_or(4050);
-                        let saved_charging =
-                            boot_reading.map(|r| r.charging_detected).unwrap_or(usb);
-                        bulb.set_charging(true);
-                        bulb.tick(total_ms);
-                        bulb.set_battery_mv(saved_mv);
-                        bulb.set_charging(saved_charging);
-                        if ret.clock_synced {
-                            clock_sub_minute_ms = (total_ms % 60_000) as u16;
-                        }
-                    }
                 }
             }
         } else {
@@ -357,8 +334,10 @@ impl<H: BoardHal> FirmwareApp<H> {
         if let Some((clock, away_ms)) =
             kept_clock.filter(|_| !recovery && reset_reason != ResetReason::DeepSleepWakeTimer)
         {
-            clock_sub_minute_ms = clock.resume(&mut bulb, away_ms);
+            clock.resume(&mut bulb, away_ms);
         }
+        // Catching up with the clock is not uptime.
+        bulb.uptime_ms = 0;
 
         // Persist incremented boot_count lazily on normal boots only when boot scan succeeded
         // (never burn flash wear on periodic deep-sleep timer wakes, and never write after a failed scan).
@@ -403,7 +382,6 @@ impl<H: BoardHal> FirmwareApp<H> {
             radio_silent_ms: 0,
             light_sleeps: 0,
             light_sleep_ms: 0,
-            clock_sub_minute_ms,
             clock_noted: None,
             reboot_requested: false,
             force_frame_tx: true,
@@ -739,8 +717,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             self.test_led_override = None;
         }
 
-        if let Command::SyncClock { unix_secs, .. } = cmd {
-            self.clock_sub_minute_ms = ((unix_secs % 60) * 1000) as u16;
+        if matches!(cmd, Command::SyncClock { .. }) {
             self.clock_noted = None;
         }
         // Clear low-voltage cutoff only on USB attachment or explicit threshold reconfiguration,
@@ -803,7 +780,6 @@ impl<H: BoardHal> FirmwareApp<H> {
                 if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT
                     || (finished && !self.charge_finished)
                 {
-                    self.saved_battery_pct = reading.battery_pct;
                     // A save that is already pending includes the gauge. Don't postpone it.
                     if !self.storage.stats().dirty {
                         self.storage.mark_dirty(now_ms);
@@ -849,7 +825,10 @@ impl<H: BoardHal> FirmwareApp<H> {
         }
         let cfg = self.build_persisted_config(clean_shutdown);
         match self.storage.save(self.hal.flash(), &cfg) {
-            Ok(seq) => Ok(seq),
+            Ok(seq) => {
+                self.saved_battery_pct = self.battery_reading().battery_pct;
+                Ok(seq)
+            }
             Err(err) => {
                 self.flash_errors = self.flash_errors.saturating_add(1);
                 Err(err)
@@ -868,12 +847,9 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Verify flash persistence roundtrip by saving and reloading the latest record.
     pub fn verify_storage_roundtrip(&mut self) -> Result<u32, FlashError> {
-        self.require_stable_settings()?;
-        let expected = self.build_persisted_config(true);
-        let seq = self.storage.save(self.hal.flash(), &expected)?;
-        let mut verifier = StorageManager::new();
-        let loaded = verifier.load(self.hal.flash())?;
-        if loaded.as_ref() == Some(&expected) {
+        let seq = self.flush_storage_now(true)?;
+        let loaded = StorageManager::new().load(self.hal.flash())?;
+        if loaded == Some(self.build_persisted_config(true)) {
             Ok(seq)
         } else {
             self.flash_errors = self.flash_errors.saturating_add(1);
@@ -962,7 +938,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             &self.bulb.state.sleep,
             self.bulb.clock_synced,
             self.bulb.local_minute_of_day,
-            self.clock_sub_minute_ms,
+            self.bulb.sub_minute_ms(),
             low_batt,
         )
     }
@@ -1059,13 +1035,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         //    real BatteryMonitor authoritative for battery voltage and low-batt cutoff.
         let batt = self.battery_reading();
         if delta_ms > 0 {
-            // Suppress VirtualBulb's synthetic discharge & low-batt cutoff; BatteryMonitor is authoritative.
-            self.bulb.set_charging(true);
-            self.bulb.tick(delta_ms);
-            if self.bulb.clock_synced {
-                self.clock_sub_minute_ms =
-                    (((self.clock_sub_minute_ms as u64).saturating_add(delta_ms)) % 60_000) as u16;
-            }
+            self.bulb.tick_without_battery(delta_ms);
             self.bulb.set_battery_mv(batt.battery_mv);
             self.bulb.set_charging(batt.charging_detected);
         }
@@ -1191,7 +1161,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                     &self.bulb.state.sleep,
                     self.bulb.clock_synced,
                     self.bulb.local_minute_of_day,
-                    self.clock_sub_minute_ms,
+                    self.bulb.sub_minute_ms(),
                 );
                 let sleep_ms =
                     self.standby
@@ -1250,7 +1220,7 @@ impl<H: BoardHal> FirmwareApp<H> {
                     low_battery_cutoff,
                     clock_synced: !self.recovery && self.bulb.clock_synced,
                     local_minute_of_day: self.bulb.local_minute_of_day,
-                    sub_minute_ms: self.clock_sub_minute_ms,
+                    sub_minute_ms: self.bulb.sub_minute_ms(),
                     sleep_duration_ms: wake_after_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
                     stop_timer: if self.recovery {
                         0
@@ -1272,8 +1242,6 @@ impl<H: BoardHal> FirmwareApp<H> {
         outcome
     }
 
-    /// Nobody can reach a bulb whose radio should advertise and doesn't. This runs before the rest of
-    /// a step, so `delta_ms` is not time spent asleep.
     /// Save any dirty settings and request a controlled chip reset when the BLE controller is
     /// wedged (for example if an HCI shutdown command never completes so dropping `BleConnector`
     /// would leave `esp-radio`'s `PACKET_IN_FLIGHT` stuck).
@@ -1285,6 +1253,8 @@ impl<H: BoardHal> FirmwareApp<H> {
         self.hal.request_reboot();
     }
 
+    /// Nobody can reach a bulb whose radio should advertise and doesn't. This runs before the rest of
+    /// a step, so `delta_ms` is not time spent asleep.
     fn restart_if_radio_is_silent(&mut self, delta_ms: u64) {
         let silent = self.radio_seen
             && self.should_ble_advertise()
@@ -1469,9 +1439,12 @@ impl<H: BoardHal> FirmwareApp<H> {
 
     /// Local time in milliseconds since midnight, if the bulb knows it.
     pub fn clock_ms_of_day(&self) -> Option<u32> {
-        self.bulb.clock_synced.then(|| {
-            u32::from(self.bulb.local_minute_of_day) * 60_000 + u32::from(self.clock_sub_minute_ms)
-        })
+        self.bulb.clock_ms_of_day()
+    }
+
+    /// Whether the light should be on after a restart. That ends a fade-out, so then it shouldn't.
+    fn lit_after_restart(&self) -> bool {
+        self.bulb.state.power && self.bulb.fade_remaining_ms == 0
     }
 
     /// Save the clock for after a restart, if it is time to or the light was switched.
@@ -1483,19 +1456,26 @@ impl<H: BoardHal> FirmwareApp<H> {
         let Some(ms_of_day) = self.clock_ms_of_day() else {
             return;
         };
-        // A restart ends a fade-out, so the bulb must come back dark.
-        let lit = self.bulb.state.power && self.bulb.fade_remaining_ms == 0;
-        if self.clock_noted.is_none_or(|(at_ms, was_lit)| {
-            lit != was_lit || now_ms.saturating_sub(at_ms) >= CLOCK_NOTE_INTERVAL_MS
+        let lit = self.lit_after_restart();
+        let asleep = self.bulb.is_sleeping;
+        if self.clock_noted.is_none_or(|(at_ms, light)| {
+            light != (lit, asleep) || now_ms.saturating_sub(at_ms) >= CLOCK_NOTE_INTERVAL_MS
         }) {
-            self.hal.save_clock(Some(KeptClock { ms_of_day, lit }));
-            self.clock_noted = Some((now_ms, lit));
+            self.hal.save_clock(Some(KeptClock {
+                ms_of_day,
+                lit,
+                asleep,
+            }));
+            self.clock_noted = Some((now_ms, (lit, asleep)));
         }
     }
 
     fn build_persisted_config(&self, clean_shutdown: bool) -> PersistedConfig {
         PersistedConfig {
-            state: self.bulb.state,
+            state: BulbState {
+                power: self.lit_after_restart(),
+                ..self.bulb.state
+            },
             presets: self.bulb.presets,
             boot_count: self.boot_count,
             adc_gain_permille: self.battery.gain_permille(),

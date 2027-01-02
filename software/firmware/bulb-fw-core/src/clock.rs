@@ -26,6 +26,9 @@ const MS_PER_DAY: u32 = 24 * 60 * 60 * 1_000;
 /// The next firmware version reads what this one wrote, so change this with the format.
 const FORMAT: u16 = 0xC10C;
 const LIT: u32 = 1 << 31;
+/// Firmware before 0.1.9 never sets this bit. It takes a note that has it for a time that it
+/// doesn't know.
+const ASLEEP: u32 = 1 << 30;
 
 /// What the bulb needs to go on after a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,25 +38,24 @@ pub struct KeptClock {
     /// The schedule and the sleep timer switch the light without a save to flash, so flash may not
     /// know that it was on.
     pub lit: bool,
+    /// Sleeping is more than being off: the settings decide what may wake the bulb.
+    pub asleep: bool,
 }
 
 impl KeptClock {
     /// Let `bulb` go on after a restart that took `away_ms`, including what the schedule had for
-    /// that time. Returns the milliseconds since the last full minute.
-    pub fn resume(self, bulb: &mut VirtualBulb, away_ms: u64) -> u16 {
-        bulb.state.power = self.lit;
+    /// that time.
+    pub fn resume(self, bulb: &mut VirtualBulb, away_ms: u64) {
+        bulb.apply_command(if self.asleep {
+            Command::SleepNow { fade_out_secs: 0 }
+        } else {
+            Command::SetPower { on: self.lit }
+        });
         bulb.apply_command(Command::SyncClock {
             local_minute_of_day: (self.ms_of_day / 60_000) as u16,
             unix_secs: u64::from(self.ms_of_day / 1000),
         });
-        let (battery_uv, charging) = (bulb.battery_uv, bulb.charging);
-        // `tick` also drains a simulated battery, which could switch the light off.
-        bulb.set_charging(true);
-        bulb.tick(u64::from(self.ms_of_day % 1000) + away_ms);
-        bulb.set_charging(charging);
-        bulb.battery_uv = battery_uv;
-        bulb.uptime_ms = 0;
-        ((u64::from(self.ms_of_day) + away_ms) % 60_000) as u16
+        bulb.tick_without_battery(u64::from(self.ms_of_day % 1000) + away_ms);
     }
 }
 
@@ -68,8 +70,9 @@ pub struct ClockNote {
 impl ClockNote {
     /// `ticks` is the count of the RTC timer at that time.
     pub fn new(clock: KeptClock, ticks: u64) -> Self {
+        let flag = |set: bool, bit: u32| if set { bit } else { 0 };
         let memory = [
-            clock.ms_of_day | if clock.lit { LIT } else { 0 },
+            clock.ms_of_day | flag(clock.lit, LIT) | flag(clock.asleep, ASLEEP),
             ticks as u32,
             (u32::from(FORMAT) << 16) | (ticks >> 32) as u32,
         ];
@@ -89,8 +92,9 @@ impl ClockNote {
             return None;
         }
         let clock = KeptClock {
-            ms_of_day: time & !LIT,
+            ms_of_day: time & !(LIT | ASLEEP),
             lit: time & LIT != 0,
+            asleep: time & ASLEEP != 0,
         };
         if period == 0 || clock.ms_of_day >= MS_PER_DAY {
             return None;

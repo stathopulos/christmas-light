@@ -106,14 +106,17 @@ impl Updater {
             return updater;
         };
         updater.owner = owner::load(hal);
-        match boot_select::last_update(hal) {
-            Ok(LastUpdate::Trial(id)) => {
+        // Missing a trial would let it change settings and outlast its time limit, so one failed
+        // read must not hide it.
+        let last = (0..3).find_map(|_| boot_select::last_update(hal).ok());
+        match last.unwrap_or(LastUpdate::None) {
+            LastUpdate::Trial(id) => {
                 updater.image_id = id;
                 updater.trial = Some(Trial { started_ms: now_ms });
             }
-            Ok(LastUpdate::Kept(id)) => updater.finished(UpdateOutcome::Kept, id),
-            Ok(LastUpdate::RolledBack(id)) => updater.finished(UpdateOutcome::RolledBack, id),
-            Ok(LastUpdate::None) | Err(_) => {}
+            LastUpdate::Kept(id) => updater.finished(UpdateOutcome::Kept, id),
+            LastUpdate::RolledBack(id) => updater.finished(UpdateOutcome::RolledBack, id),
+            LastUpdate::None => {}
         }
         updater
     }
