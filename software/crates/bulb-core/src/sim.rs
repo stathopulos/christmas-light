@@ -29,7 +29,7 @@ const MS_PER_MINUTE: u64 = 60_000;
 const MINUTES_PER_DAY: u16 = 24 * 60;
 /// The longest jump of the clock that still counts as a correction. A bulb's own clock drifts by
 /// less than this between two visits from an app, and a new time zone is further away.
-const MAX_CLOCK_CORRECTION_MS: u64 = 10 * MS_PER_MINUTE;
+const MAX_CLOCK_CORRECTION_MINUTES: u16 = 10;
 
 /// Simulated / firmware-equivalent Christmas Bulb runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,10 +176,9 @@ impl VirtualBulb {
                 unix_secs,
             } => {
                 let minute = local_minute_of_day % MINUTES_PER_DAY;
-                let ms = (unix_secs % 60) * 1000;
-                self.catch_up_with_clock(u64::from(minute) * MS_PER_MINUTE + ms);
+                self.catch_up_with_clock(minute);
                 self.local_minute_of_day = minute;
-                self.clock_ms_acc = ms;
+                self.clock_ms_acc = (unix_secs % 60) * 1000;
                 self.clock_synced = true;
             }
             Command::SetName { name } => {
@@ -496,14 +495,11 @@ impl VirtualBulb {
 
     /// Catch up with the schedule if the clock is about to be corrected to a time slightly ahead, so
     /// that a switching time in between isn't lost.
-    fn catch_up_with_clock(&mut self, next_ms: u64) {
-        let Some(now_ms) = self.clock_ms_of_day().map(u64::from) else {
-            return;
-        };
-        let day_ms = u64::from(MINUTES_PER_DAY) * MS_PER_MINUTE;
-        let ahead_ms = (next_ms + day_ms - now_ms) % day_ms;
-        if ahead_ms <= MAX_CLOCK_CORRECTION_MS {
-            for _ in 0..(self.clock_ms_acc + ahead_ms) / MS_PER_MINUTE {
+    fn catch_up_with_clock(&mut self, next_minute: u16) {
+        // Whole minutes are all that an app knows of the bulb's clock, so both decide the same.
+        let ahead = (next_minute + MINUTES_PER_DAY - self.local_minute_of_day) % MINUTES_PER_DAY;
+        if self.clock_synced && ahead <= MAX_CLOCK_CORRECTION_MINUTES {
+            for _ in 0..ahead {
                 if self.next_minute_is_scheduled() {
                     self.apply_schedule();
                 }

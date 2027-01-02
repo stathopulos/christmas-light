@@ -80,7 +80,7 @@ proptest! {
         bulb.apply_command(Command::SetSleepConfig { sleep });
 
         let mut expected = bulb.clone();
-        if ahead <= 10 * 60 {
+        if (from + ahead) / 60 - from / 60 <= 10 {
             expected.tick(u64::from(ahead) * 1000);
         }
         bulb.apply_command(set(from + ahead));

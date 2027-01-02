@@ -182,8 +182,8 @@ pub struct FirmwareApp<H: BoardHal> {
     clock_noted: Option<(u64, (bool, bool))>,
     reboot_requested: bool,
     force_frame_tx: bool,
-    /// Battery level in the last flash record.
-    saved_battery_pct: u8,
+    /// Battery level in the last flash record. `None` right after a save, until the next sample.
+    saved_battery_pct: Option<u8>,
     /// The charger had finished at the last sample, so that is already on its way to flash.
     charge_finished: bool,
     /// Light mode whose mean LED current the battery monitor has.
@@ -347,7 +347,7 @@ impl<H: BoardHal> FirmwareApp<H> {
             storage.mark_dirty(now_ms);
         }
 
-        let saved_battery_pct = battery.reading(usb).battery_pct;
+        let saved_battery_pct = Some(battery.reading(usb).battery_pct);
         let update = Updater::boot(hal.update_hal(), now_ms);
         let mut app = Self {
             hal,
@@ -777,7 +777,9 @@ impl<H: BoardHal> FirmwareApp<H> {
                 self.bulb.set_charging(reading.charging_detected);
                 // A finished charge also tells the gauge what "full" is, which a reset must not undo.
                 let finished = self.battery.gauge().charge_finished();
-                if reading.battery_pct.abs_diff(self.saved_battery_pct) >= BATTERY_SAVE_STEP_PCT
+                let pct = reading.battery_pct;
+                let saved_pct = *self.saved_battery_pct.get_or_insert(pct);
+                if pct.abs_diff(saved_pct) >= BATTERY_SAVE_STEP_PCT
                     || (finished && !self.charge_finished)
                 {
                     // A save that is already pending includes the gauge. Don't postpone it.
@@ -826,7 +828,7 @@ impl<H: BoardHal> FirmwareApp<H> {
         let cfg = self.build_persisted_config(clean_shutdown);
         match self.storage.save(self.hal.flash(), &cfg) {
             Ok(seq) => {
-                self.saved_battery_pct = self.battery_reading().battery_pct;
+                self.saved_battery_pct = None;
                 Ok(seq)
             }
             Err(err) => {
@@ -1457,7 +1459,8 @@ impl<H: BoardHal> FirmwareApp<H> {
             return;
         };
         let lit = self.lit_after_restart();
-        let asleep = self.bulb.is_sleeping;
+        // A fade-out always ends asleep.
+        let asleep = self.bulb.is_sleeping || self.bulb.fade_remaining_ms > 0;
         if self.clock_noted.is_none_or(|(at_ms, light)| {
             light != (lit, asleep) || now_ms.saturating_sub(at_ms) >= CLOCK_NOTE_INTERVAL_MS
         }) {

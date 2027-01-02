@@ -186,13 +186,13 @@ fn a_restart_does_not_bring_back_ways_to_wake_that_are_switched_off() {
         ble_wake_interval_secs: 0,
         ..SleepConfig::default()
     };
-    for asleep in [false, true] {
+    for (command, asleep) in [
+        (Command::SetPower { on: false }, false),
+        (Command::SleepNow { fade_out_secs: 0 }, true),
+        // Restarts before the fade is over.
+        (Command::SleepNow { fade_out_secs: 30 }, true),
+    ] {
         let mut board = board(at(12, 0, 0), sleep);
-        let command = if asleep {
-            Command::SleepNow { fade_out_secs: 0 }
-        } else {
-            Command::SetPower { on: false }
-        };
         board.send_ble_command(&command).unwrap();
         board.advance(5_000, 16);
         let board = board.reboot(ResetReason::Watchdog);

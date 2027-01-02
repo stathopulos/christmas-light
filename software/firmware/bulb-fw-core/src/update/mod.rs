@@ -421,6 +421,9 @@ impl Transfer {
     }
 }
 
-fn flash_error(_: FlashError) -> UpdateError {
-    UpdateError::Flash
+fn flash_error(err: FlashError) -> UpdateError {
+    match err {
+        FlashError::FirmwareOnTrial => UpdateError::Busy,
+        _ => UpdateError::Flash,
+    }
 }

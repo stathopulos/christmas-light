@@ -409,7 +409,7 @@ async fn a_failed_read_cannot_cost_the_way_back() {
         });
         assert_eq!(bulb.status().phase, phase);
         // Another update would replace the only image that is known to work.
-        assert!(bulb.offer(image.info(), &owner).is_err());
+        assert_eq!(bulb.offer(image.info(), &owner), Err(UpdateError::Busy));
         bulb.restart(ResetReason::Watchdog);
         assert_eq!(bulb.running().bytes(), old.bytes());
     }
