@@ -64,31 +64,11 @@ pub const fn encode_byte_to_spi(byte: u8) -> [u8; 4] {
 
 /// Encode a full 9-LED frame (`0..9` = LED9..LED1) in GRBW wire order into a 272-byte SPI DMA buffer.
 pub fn encode_frame_spi(frame: &[Rgbw; LED_COUNT], out: &mut [u8; SK6812_SPI_BUF_LEN]) {
-    let mut pos = 0usize;
-    while pos < LEAD_ZERO_BYTES {
-        out[pos] = 0x00;
-        pos += 1;
-    }
-
-    let mut led = 0usize;
-    while led < LED_COUNT {
-        let grbw = frame[led].to_grbw_wire();
-        let mut ch = 0usize;
-        while ch < 4 {
-            let encoded = encode_byte_to_spi(grbw[ch]);
-            out[pos] = encoded[0];
-            out[pos + 1] = encoded[1];
-            out[pos + 2] = encoded[2];
-            out[pos + 3] = encoded[3];
-            pos += 4;
-            ch += 1;
-        }
-        led += 1;
-    }
-
-    while pos < SK6812_SPI_BUF_LEN {
-        out[pos] = 0x00;
-        pos += 1;
+    out.fill(0);
+    let (data, _) = out[LEAD_ZERO_BYTES..].as_chunks_mut::<4>();
+    let bytes = frame.iter().flat_map(|led| led.to_grbw_wire());
+    for (spi, byte) in data.iter_mut().zip(bytes) {
+        *spi = encode_byte_to_spi(byte);
     }
 }
 
@@ -279,19 +259,11 @@ pub fn decode_and_verify_spi_waveform(
         });
     }
 
-    let mut leds = [Rgbw::BLACK; LED_COUNT];
-    let mut led = 0usize;
-    while led < LED_COUNT {
-        let base = led * 4;
-        // Wire order is GRBW
-        leds[led] = Rgbw::new(
-            grbw_bytes[base + 1],
-            grbw_bytes[base],
-            grbw_bytes[base + 2],
-            grbw_bytes[base + 3],
-        );
-        led += 1;
-    }
+    let (wire, _) = grbw_bytes.as_chunks::<4>();
+    let leds = core::array::from_fn(|i| {
+        let [g, r, b, w] = wire[i];
+        Rgbw::new(r, g, b, w)
+    });
 
     Ok(DecodedWaveform {
         leds,

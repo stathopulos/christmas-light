@@ -8,8 +8,8 @@ use bulb_core::{
     diagnostics::Diagnostics,
     encode_command,
     text_cmd::{
-        bytes_to_hex, execute_text_on_sim, format_frame_grid, format_mode_brief, format_status,
-        parse_text_command, TextAction, TextResult, HELP_TEXT,
+        bytes_to_hex, execute_text_on_sim, format_frame_grid, format_patterns, format_presets,
+        format_status, parse_text_command, preview_command, TextAction, TextResult, HELP_TEXT,
     },
     BuiltinPattern, BulbName, BulbState, Command, CustomPattern, CustomStop, DeviceTelemetry,
     LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw, SleepConfig,
@@ -1167,40 +1167,12 @@ impl AppModel {
             TextAction::Help => HELP_TEXT.to_string(),
             TextAction::Status => format_status(&state, &telemetry),
             TextAction::Frame => format_frame_grid(&frame),
-            TextAction::Patterns => {
-                let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
-                format!("patterns: {}", list.join(", "))
-            }
-            TextAction::Presets if transport == TransportKind::Ble => {
-                let mut lines = Vec::new();
-                for (i, slot) in self.active_device().presets().iter().enumerate() {
-                    if slot.occupied {
-                        lines.push(format!(
-                            "  [{}] {} (bri={})",
-                            i + 1,
-                            format_mode_brief(&slot.mode),
-                            slot.brightness
-                        ));
-                    } else {
-                        lines.push(format!("  [{}] <on bulb>", i + 1));
-                    }
-                }
-                format!("presets:\n{}", lines.join("\n"))
-            }
-            TextAction::TogglePower => {
-                let cmd = Command::SetPower { on: !state.power };
-                let (hex, out) = self.dispatch_command(cmd, now_ms)?;
-                gatt_hex = Some(hex);
-                out_action = out;
-                format!(
-                    "power -> {}",
-                    if self.active_state().power {
-                        "ON"
-                    } else {
-                        "OFF"
-                    }
-                )
-            }
+            TextAction::Patterns => format_patterns(),
+            TextAction::Presets if transport == TransportKind::Ble => format_presets(
+                self.active_device().presets(),
+                state.active_preset,
+                "<on bulb>",
+            ),
             TextAction::Command(cmd) => {
                 let (hex, out) = self.dispatch_command(cmd, now_ms)?;
                 if matches!(
@@ -1216,12 +1188,10 @@ impl AppModel {
                 format_status(&self.active_state(), &self.active_telemetry())
             }
             TextAction::BleInspect(cmd) => {
-                let mut buf = [0u8; MAX_PACKET_LEN];
-                let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
-                let hex = bytes_to_hex(&buf[..n]);
+                let (message, hex) = preview_command(&cmd)?;
                 self.last_gatt_hex = hex.clone();
-                gatt_hex = Some(hex.clone());
-                format!("gatt ({n} bytes): {hex}")
+                gatt_hex = Some(hex);
+                message
             }
             // A hub can look up its bulb's presets. Over Bluetooth, bulbs don't report them.
             TextAction::Presets

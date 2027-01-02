@@ -691,7 +691,9 @@ impl<H: BoardHal> FirmwareApp<H> {
     ) -> Result<Command, ProtocolError> {
         match decode_command(bytes) {
             Ok(cmd) => {
-                self.ble_stats.record_command(&cmd);
+                self.ble_stats.commands_received =
+                    self.ble_stats.commands_received.saturating_add(1);
+                self.ble_stats.last_command = bytes.get(1).copied();
                 self.apply_command(cmd, now_ms);
                 Ok(cmd)
             }

@@ -8,9 +8,9 @@ use bulb_core::{Command, DailySchedule, Rgbw, SleepConfig, LED_COUNT};
 use bulb_fw_core::adc::LOW_BATT_HYSTERESIS_MV;
 use bulb_fw_core::{
     compute_next_wake_ms, decode_and_verify_spi_waveform, encode_frame_spi, BatteryMonitor,
-    BoardHal, FixedResponse, LineBuffer, PersistedConfig, ResetReason, SleepMode, StorageManager,
-    ADC_SAMPLE_INTERVAL_MS, BLE_WAKE_WINDOW_MS, SAVE_DEBOUNCE_MS, SK6812_SPI_BUF_LEN,
-    SK6812_SPI_HZ,
+    BoardHal, BoostOverride, FixedResponse, LineBuffer, PersistedConfig, ResetReason, SleepMode,
+    StorageManager, ADC_SAMPLE_INTERVAL_MS, BLE_WAKE_WINDOW_MS, SAVE_DEBOUNCE_MS,
+    SK6812_SPI_BUF_LEN, SK6812_SPI_HZ,
 };
 use bulb_fw_sim::{FlashFault, VirtualBoard, VirtualNorFlash};
 use bulb_testkit::strategies::*;
@@ -939,6 +939,9 @@ fn malformed_usb_lines_cannot_run_a_partial_command() {
     for command in [
         "hw flash factory-reset later",
         "hw flash erase now",
+        "hw boost of",
+        "hw led raw 4 9 9 9 white",
+        "hw sleep deep 1h",
         "reboot later",
         "update 0101 extra",
         "sleep now fdae=1",
@@ -948,6 +951,8 @@ fn malformed_usb_lines_cannot_run_a_partial_command() {
         assert!(!ok && reply.starts_with("ERR"), "{command}: {reply}");
         assert_eq!(board.app.state(), &before);
         assert!(!board.app.reboot_requested());
+        assert!(board.app.test_led_override().is_none());
+        assert_eq!(board.app.boost_override(), BoostOverride::Auto);
     }
     assert!(board.console_cmd("hw flash verify").0);
 }

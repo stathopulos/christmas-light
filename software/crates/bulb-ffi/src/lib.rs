@@ -337,7 +337,6 @@ pub unsafe extern "C" fn bulb_parse_text_cmd_json(
         };
         let command = match parse_text_command(line, &state) {
             Ok(TextAction::Command(command)) => command,
-            Ok(TextAction::TogglePower) => Command::SetPower { on: !state.power },
             Ok(_) | Err(_) => return ptr::null_mut(),
         };
         json_to_c_ptr!(&command)

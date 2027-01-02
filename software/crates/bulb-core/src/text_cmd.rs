@@ -1,13 +1,12 @@
-//! Shared line-oriented text command interface for tight human & AI dev loops.
-//!
-//! Usable from the USB console, CLI (`bulb` / `bulb repl`), Web BLE (`window.bulbTextCmd` + terminal drawer),
-//! and iOS FFI (`bulb_sim_exec_text_cmd`) with identical grammar and structured output.
+//! Text commands, such as `color warm`, shared by the USB console, the CLI, the web app's console
+//! and the iOS bindings.
 
 extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use crate::color::{Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 use crate::hardware::{
@@ -18,25 +17,24 @@ use crate::protocol::{encode_command, Command, MAX_PACKET_LEN};
 use crate::sim::VirtualBulb;
 use crate::state::{
     BuiltinPattern, BulbName, BulbState, CustomPattern, CustomStop, DeviceTelemetry, LightMode,
-    PaintMotion, SleepConfig, TransitionMode, MAX_CUSTOM_STOPS, PRESET_COUNT,
+    PaintMotion, PresetSlot, SleepConfig, TransitionMode, MAX_CUSTOM_STOPS, PRESET_COUNT,
 };
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 /// Parsed action from a single text command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAction {
     Help,
     Status,
     Frame,
     Patterns,
     Presets,
-    TogglePower,
     Command(Command),
     /// Show the raw BLE GATT hex payload that would be transmitted for a command.
     BleInspect(Command),
-    /// Simulator-only controls for deterministic AI/automated testing.
+    /// Simulator-only controls.
     SimTickMs(u64),
     SimBatteryMv(u16),
     SimCharging(bool),
@@ -72,19 +70,17 @@ fn parse_command<const ALLOW_SIM: bool>(
     allow_preview: bool,
 ) -> Result<TextAction, String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("empty command (try 'help')".to_string());
-    }
-
     let tokens = tokenize(trimmed)?;
-    if tokens.is_empty() {
-        return Err("empty command".to_string());
-    }
-    let head = tokens[0].to_ascii_lowercase();
-    let rest = &tokens[1..];
+    let Some((head, rest)) = tokens.split_first() else {
+        return Err("empty command (try 'help')".to_string());
+    };
+    let head = head.to_ascii_lowercase();
 
     match head.as_str() {
-        "on" | "off" | "toggle" | "wake" | "identify" | "blink" | "flash" if !rest.is_empty() => {
+        "status" | "st" | "info" | "frame" | "leds" | "grid" | "preview" | "patterns"
+        | "presets" | "on" | "off" | "toggle" | "wake" | "identify" | "blink" | "flash"
+            if !rest.is_empty() =>
+        {
             Err(format!("{head} takes no arguments"))
         }
         "brightness" | "bri" | "b" | "clock" if rest.len() > 1 => {
@@ -97,7 +93,9 @@ fn parse_command<const ALLOW_SIM: bool>(
         "presets" => Ok(TextAction::Presets),
         "on" => Ok(TextAction::Command(Command::SetPower { on: true })),
         "off" => Ok(TextAction::Command(Command::SetPower { on: false })),
-        "toggle" => Ok(TextAction::TogglePower),
+        "toggle" => Ok(TextAction::Command(Command::SetPower {
+            on: !current.power,
+        })),
         "wake" => Ok(TextAction::Command(Command::Wake)),
         "identify" | "blink" | "flash" => Ok(TextAction::Command(Command::Identify)),
         "brightness" | "bri" | "b" => {
@@ -177,9 +175,6 @@ fn parse_command<const ALLOW_SIM: bool>(
             };
             match parse_command::<ALLOW_SIM>(inner, current, false)? {
                 TextAction::Command(c) => Ok(TextAction::BleInspect(c)),
-                TextAction::TogglePower => Ok(TextAction::BleInspect(Command::SetPower {
-                    on: !current.power,
-                })),
                 _ => Err("ble inspect requires a control command".to_string()),
             }
         }
@@ -189,54 +184,37 @@ fn parse_command<const ALLOW_SIM: bool>(
     }
 }
 
-/// Execute a text command directly against a `VirtualBulb`, encoding through real BLE GATT bytes!
+/// Run a text command on a simulated bulb. Commands reach it as GATT packets.
 pub fn execute_text_on_sim(sim: &mut VirtualBulb, input: &str) -> Result<TextResult, String> {
     let action = parse_text_command(input, &sim.state)?;
+    execute_action_on_sim(sim, action)
+}
+
+/// Run a parsed text command on a simulated bulb.
+pub fn execute_action_on_sim(
+    sim: &mut VirtualBulb,
+    action: TextAction,
+) -> Result<TextResult, String> {
     let mut gatt_hex = None;
 
     let message = match action {
         TextAction::Help => HELP_TEXT.to_string(),
         TextAction::Status => format_status(&sim.state, &sim.telemetry()),
         TextAction::Frame => format_frame_grid(&sim.render_frame()),
-        TextAction::Patterns => {
-            let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
-            format!("patterns: {}", list.join(", "))
-        }
-        TextAction::Presets => {
-            let mut lines = Vec::new();
-            for (i, slot) in sim.presets.iter().enumerate() {
-                if slot.occupied {
-                    lines.push(format!(
-                        "  [{}] {} (bri={})",
-                        i + 1,
-                        format_mode_brief(&slot.mode),
-                        slot.brightness
-                    ));
-                } else {
-                    lines.push(format!("  [{}] <empty>", i + 1));
-                }
-            }
-            format!("presets:\n{}", lines.join("\n"))
-        }
-        TextAction::TogglePower => {
-            let cmd = Command::SetPower {
-                on: !sim.state.power,
-            };
-            let hex = send_cmd_via_gatt(sim, &cmd)?;
-            gatt_hex = Some(hex);
-            format!("power -> {}", if sim.state.power { "ON" } else { "OFF" })
-        }
+        TextAction::Patterns => format_patterns(),
+        TextAction::Presets => format_presets(&sim.presets, sim.state.active_preset, "<empty>"),
         TextAction::Command(cmd) => {
-            let hex = send_cmd_via_gatt(sim, &cmd)?;
-            gatt_hex = Some(hex);
+            let mut buf = [0u8; MAX_PACKET_LEN];
+            let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
+            sim.handle_gatt_write(&buf[..n])
+                .map_err(|e| format!("gatt write error: {e}"))?;
+            gatt_hex = Some(bytes_to_hex(&buf[..n]));
             format_status(&sim.state, &sim.telemetry())
         }
         TextAction::BleInspect(cmd) => {
-            let mut buf = [0u8; MAX_PACKET_LEN];
-            let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
-            let hex = bytes_to_hex(&buf[..n]);
-            gatt_hex = Some(hex.clone());
-            format!("gatt ({n} bytes): {hex}")
+            let (message, hex) = preview_command(&cmd)?;
+            gatt_hex = Some(hex);
+            message
         }
         TextAction::SimTickMs(ms) => {
             sim.tick(ms);
@@ -273,12 +251,40 @@ pub fn execute_text_on_sim(sim: &mut VirtualBulb, input: &str) -> Result<TextRes
     })
 }
 
-fn send_cmd_via_gatt(sim: &mut VirtualBulb, cmd: &Command) -> Result<String, String> {
+/// What `ble <command>` prints, and the packet in hex.
+pub fn preview_command(cmd: &Command) -> Result<(String, String), String> {
     let mut buf = [0u8; MAX_PACKET_LEN];
     let n = encode_command(cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
-    sim.handle_gatt_write(&buf[..n])
-        .map_err(|e| format!("gatt write error: {e}"))?;
-    Ok(bytes_to_hex(&buf[..n]))
+    let hex = bytes_to_hex(&buf[..n]);
+    Ok((format!("gatt ({n} bytes): {hex}"), hex))
+}
+
+/// List the built-in patterns.
+pub fn format_patterns() -> String {
+    format!(
+        "patterns: {}",
+        BuiltinPattern::ALL.map(|p| p.slug()).join(", ")
+    )
+}
+
+/// List the presets and mark the active one. `empty` describes a slot without a known preset.
+pub fn format_presets(
+    presets: &[PresetSlot; PRESET_COUNT],
+    active: Option<u8>,
+    empty: &str,
+) -> String {
+    let mut out = "presets:".to_string();
+    for (i, slot) in presets.iter().enumerate() {
+        let mark = if active == Some(i as u8) { '*' } else { ' ' };
+        let _ = write!(out, "\n{mark} [{}] ", i + 1);
+        let _ = if slot.occupied {
+            let mode = format_mode_brief(&slot.mode);
+            write!(out, "{mode} (bri={})", slot.brightness)
+        } else {
+            out.write_str(empty)
+        };
+    }
+    out
 }
 
 /// Render a concise, single-block summary of bulb state + telemetry.
@@ -440,7 +446,7 @@ pub fn format_frame_grid(frame: &[Rgbw; LED_COUNT]) -> String {
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+        let _ = write!(s, "{b:02x}");
     }
     s
 }
@@ -493,20 +499,17 @@ fn parse_pattern_cmd(args: &[String], current: &BulbState) -> Result<TextAction,
     }))
 }
 
+const SEQUENCE_USAGE: &str = "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color[@ms]> [color[@ms]..8] [speed=N]";
+const PAINT_USAGE: &str = "usage: custom paint <static|breathe|shimmer|rotate> [speed=N] <all:COLOR | x,y:COLOR | idx:COLOR ...>";
+
 fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, String> {
     if args.is_empty() {
-        return Err(
-            "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color[@ms]> [color[@ms]..8] [speed=N]\n       custom paint <static|breathe|shimmer|rotate> [speed=N] <all:COLOR | x,y:COLOR | idx:COLOR ...>"
-                .to_string(),
-        );
+        return Err(format!("{SEQUENCE_USAGE}\n{PAINT_USAGE}"));
     }
     match args[0].to_ascii_lowercase().as_str() {
         "sequence" | "seq" => {
             if args.len() < 3 {
-                return Err(
-                    "usage: custom sequence <snap|fade|ripple|sparkle> <duration_ms> <color[@ms]> [color[@ms]..8] [speed=N]"
-                        .to_string(),
-                );
+                return Err(SEQUENCE_USAGE.to_string());
             }
             let transition = TransitionMode::from_slug(&args[1].to_ascii_lowercase())
                 .ok_or_else(|| format!("invalid transition '{}'", args[1]))?;
@@ -546,20 +549,17 @@ fn parse_custom_cmd(args: &[String], current: &BulbState) -> Result<TextAction, 
         }
         "paint" | "grid" | "paint3x3" => {
             if args.len() < 3 {
-                return Err(
-                    "usage: custom paint <static|breathe|shimmer|rotate> [speed=N] <all:COLOR | x,y:COLOR | idx:COLOR ...>"
-                        .to_string(),
-                );
+                return Err(PAINT_USAGE.to_string());
             }
             let motion = PaintMotion::from_slug(&args[1].to_ascii_lowercase())
                 .ok_or_else(|| format!("invalid motion '{}'", args[1]))?;
-            let mut leds = match current.mode {
+            // Paint over the current painting.
+            let (mut leds, mut speed) = match current.mode {
                 LightMode::Custom {
-                    custom: CustomPattern::Paint3x3 { leds, .. },
-                } => leds,
-                _ => [Rgbw::BLACK; LED_COUNT],
+                    custom: CustomPattern::Paint3x3 { leds, speed, .. },
+                } => (leds, speed),
+                _ => ([Rgbw::BLACK; LED_COUNT], 128),
             };
-            let mut speed = 128u8;
             for tok in &args[2..] {
                 if let Some((k, v)) = tok.split_once('=') {
                     if k.eq_ignore_ascii_case("speed") || k.eq_ignore_ascii_case("spd") {
@@ -618,6 +618,14 @@ fn parse_measurement(args: &[String], unit: &str, lowercase: &str) -> Result<u16
         .map_err(|_| format!("invalid {unit} value '{digits}'"))
 }
 
+fn parse_on_off(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Some(true),
+        "off" | "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_fade(value: &str) -> Result<u16, String> {
     value
         .strip_suffix(['s', 'S'])
@@ -650,64 +658,49 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
     }
     let mut cfg = *current;
     match args[0].to_ascii_lowercase().as_str() {
-        "off" | "cancel" if args.len() != 1 => Err("usage: sleep off".to_string()),
+        "off" | "cancel" if args.len() != 1 => return Err("usage: sleep off".to_string()),
         "off" | "cancel" => {
             cfg.timer_mins = 0;
             cfg.schedule.enabled = false;
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
-        "now" => Ok(TextAction::Command(Command::SleepNow {
-            fade_out_secs: sleep_fade_option(&args[1..], cfg.fade_out_secs)?,
-        })),
+        "now" => {
+            return Ok(TextAction::Command(Command::SleepNow {
+                fade_out_secs: sleep_fade_option(&args[1..], cfg.fade_out_secs)?,
+            }))
+        }
         "timer" => {
             let mins_s = args
                 .get(1)
                 .ok_or_else(|| "usage: sleep timer <mins> [fade=secs]".to_string())?;
             cfg.timer_mins = parse_minutes(mins_s)?;
             cfg.fade_out_secs = sleep_fade_option(&args[2..], cfg.fade_out_secs)?;
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
-        "schedule" | "sched" => {
-            let first = args
-                .get(1)
-                .ok_or_else(|| "usage: sleep schedule <HH:MM> <HH:MM> | off".to_string())?;
-            if first.eq_ignore_ascii_case("off") {
-                if args.len() != 2 {
-                    return Err("usage: sleep schedule off".to_string());
-                }
-                cfg.schedule.enabled = false;
-                return Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }));
+        "schedule" | "sched" => match args {
+            [_, off] if off.eq_ignore_ascii_case("off") => cfg.schedule.enabled = false,
+            [_, on, off] => {
+                cfg.schedule.enabled = true;
+                cfg.schedule.on_minute = parse_hhmm(on)?;
+                cfg.schedule.off_minute = parse_hhmm(off)?;
             }
-            let [_, _, second] = args else {
-                return Err("usage: sleep schedule <on HH:MM> <off HH:MM>".to_string());
-            };
-            cfg.schedule.enabled = true;
-            cfg.schedule.on_minute = parse_hhmm(first)?;
-            cfg.schedule.off_minute = parse_hhmm(second)?;
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
-        }
+            _ => {
+                return Err("usage: sleep schedule <on HH:MM> <off HH:MM> | off".to_string());
+            }
+        },
         "lowbatt" | "cutoff" => {
             cfg.low_battery_mv = parse_measurement(&args[1..], "mV", "mv")?;
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "fade" => {
             let [_, value] = args else {
                 return Err("usage: sleep fade <0-600s>".to_string());
             };
             cfg.fade_out_secs = parse_fade(value)?;
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         "button" | "wakebutton" => {
             const USAGE: &str = "usage: sleep button <on|off>";
             let [_, value] = args else {
                 return Err(USAGE.to_string());
             };
-            cfg.wake_on_button = match value.to_ascii_lowercase().as_str() {
-                "on" | "1" | "true" | "yes" => true,
-                "off" | "0" | "false" | "no" => false,
-                _ => return Err(USAGE.to_string()),
-            };
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
+            cfg.wake_on_button = parse_on_off(value).ok_or(USAGE)?;
         }
         "blewake" | "ble-wake" | "wakeinterval" => {
             let [_, value] = args else {
@@ -721,15 +714,14 @@ fn parse_sleep_cmd(args: &[String], current: &SleepConfig) -> Result<TextAction,
                     format!("invalid BLE wake interval '{value}' (use seconds or 'off')")
                 })?
             };
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
         // Shorthand: `sleep 30m` or `sleep 45`
         shorthand if args.len() == 1 => {
             cfg.timer_mins = parse_minutes(shorthand)?;
-            Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
         }
-        _ => Err("usage: sleep timer <mins> [fade=secs]".to_string()),
+        _ => return Err("usage: sleep timer <mins> [fade=secs]".to_string()),
     }
+    Ok(TextAction::Command(Command::SetSleepConfig { sleep: cfg }))
 }
 
 fn parse_preset_cmd(args: &[String]) -> Result<TextAction, String> {
@@ -775,11 +767,7 @@ fn parse_sim_cmd(args: &[String]) -> Result<TextAction, String> {
             let v = args
                 .get(1)
                 .ok_or_else(|| "usage: sim charge <on|off>".to_string())?;
-            let on = match v.to_ascii_lowercase().as_str() {
-                "on" | "1" | "true" | "yes" => true,
-                "off" | "0" | "false" | "no" => false,
-                _ => return Err("usage: sim charge <on|off>".to_string()),
-            };
+            let on = parse_on_off(v).ok_or("usage: sim charge <on|off>")?;
             Ok(TextAction::SimCharging(on))
         }
         "button" | "btn" | "sw1" => Ok(TextAction::SimButton),
@@ -1104,11 +1092,7 @@ mod tests {
             let bare = format!("{command} {value}");
             let expected = parse_text_command(&bare, &state).unwrap();
             for line in [format!("{bare}{unit}"), format!("{bare} {unit}")] {
-                assert_eq!(
-                    parse_text_command(&line, &state),
-                    Ok(expected.clone()),
-                    "{line}"
-                );
+                assert_eq!(parse_text_command(&line, &state), Ok(expected), "{line}");
             }
         }
     }

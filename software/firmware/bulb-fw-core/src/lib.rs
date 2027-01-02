@@ -29,9 +29,8 @@ pub mod update;
 
 pub use adc::{BatteryMonitor, BatteryReading, ADC_SAMPLE_INTERVAL_MS};
 pub use ble::{
-    build_adv_data, build_scan_response, command_opcode, parse_advertising_packets, uuid_be_to_le,
-    BleGattSnapshot, BleStats, DecodedAdvertising, ADV_DATA_LEN, ADV_FLAGS_LE_ONLY,
-    MAX_LEGACY_ADV_LEN,
+    build_adv_data, build_scan_response, parse_advertising_packets, uuid_be_to_le, BleGattSnapshot,
+    BleStats, DecodedAdvertising, ADV_DATA_LEN, ADV_FLAGS_LE_ONLY, MAX_LEGACY_ADV_LEN,
 };
 pub use button::{ButtonEvent, ButtonStateMachine};
 pub use console::{execute_console_line, FixedResponse, LineBuffer, CONSOLE_RESPONSE_BYTES};

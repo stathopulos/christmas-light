@@ -4,10 +4,12 @@
 //! The shell mixes all nine LEDs. Built-ins need changes in the combined light,
 //! even when the individual pixels show distinct colors or motion.
 
+use core::array::from_fn;
+
 use crate::color::{gamma8, Rgbw};
 use crate::hardware::{
-    apply_power_limit, estimate_led_current_ma, index_to_xy, CENTER_LED_INDEX, LED_COORDS,
-    LED_COUNT, PERIMETER_CW,
+    apply_power_limit, estimate_led_current_ma, CENTER_LED_INDEX, LED_COORDS, LED_COUNT,
+    PERIMETER_CW,
 };
 use crate::state::{
     BuiltinPattern, BulbState, CustomPattern, CustomStop, LightMode, PaintMotion, PatternParams,
@@ -106,7 +108,7 @@ impl PatternEngine {
             return [Rgbw::BLACK; LED_COUNT];
         }
 
-        let mut frame = match state.mode {
+        let frame = match state.mode {
             LightMode::Solid { color } => [color; LED_COUNT],
             LightMode::Builtin { pattern, params } => render_builtin(pattern, &params, time_ms),
             LightMode::Custom { custom } => render_custom(&custom, time_ms),
@@ -121,12 +123,7 @@ impl PatternEngine {
             eff_bri
         };
 
-        let mut i = 0;
-        while i < LED_COUNT {
-            frame[i] = frame[i].scale(eff_bri);
-            i += 1;
-        }
-
+        let mut frame = frame.map(|led| led.scale(eff_bri));
         apply_power_limit(&mut frame, state.power_limit_ma);
         frame
     }
@@ -170,10 +167,11 @@ impl PatternEngine {
 
 /// Length of one loop of a custom sequence, before speed scaling.
 fn sequence_ms(stops: &[CustomStop]) -> u64 {
-    stops
-        .iter()
-        .map(|stop| u64::from(stop.duration_ds.max(1)) * 100)
-        .sum()
+    stops.iter().map(stop_ms).sum()
+}
+
+fn stop_ms(stop: &CustomStop) -> u64 {
+    u64::from(stop.duration_ds.max(1)) * 100
 }
 
 fn render_builtin(
@@ -216,11 +214,8 @@ fn render_candle(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
     let global_flicker = smooth_noise8((t * 2) as u32, 0xCA4D_1E01);
     let draft = smooth_noise8(((t * 5) / 2) as u32, 0xCA4D_1E99);
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
+    from_fn(|i| {
+        let (x, y) = LED_COORDS[i];
         let local = smooth_noise8(((t * 3) / 2) as u32, 0x1234_0000 ^ (i as u32 * 97));
         let combined = ((global_flicker as u16 * 5 + local as u16 * 2 + draft as u16) / 8) as u8;
 
@@ -239,21 +234,15 @@ fn render_candle(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
             params.secondary,
             ((combined as u16 * wick_bonus) / 255) as u8,
         );
-        frame[i] = color.scale(level);
-        i += 1;
-    }
-    frame
+        color.scale(level)
+    })
 }
 
 /// Smooth perceptual breathing pulse across the bulb with subtle radial glow from center.
 fn render_breathe(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
     let base_phase = ((t / 18) & 0xFF) as u8;
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
+    LED_COORDS.map(|(x, y)| {
         let dist = x.abs_diff(1) + y.abs_diff(1); // 0 center, 1 edge, 2 corner
         let phase = base_phase.wrapping_sub(dist * 14);
         let wave = sin8(phase);
@@ -261,19 +250,14 @@ fn render_breathe(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
         let floor = 255u8.saturating_sub(params.intensity);
         let level = floor.saturating_add(((wave as u16 * params.intensity as u16) / 255) as u8);
         let c = params.secondary.lerp(params.primary, level);
-        frame[i] = c.scale(level.max(12));
-        i += 1;
-    }
-    frame
+        c.scale(level.max(12))
+    })
 }
 
 /// Festive starry twinkle: calm primary bed with independent glittering stars across all 9 LEDs.
 fn render_twinkle(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
+    from_fn(|i| {
         // Each LED has its own prime-ish period so stars sparkle asynchronously
         let period_ms = 1100u64 + (i as u64) * 233;
         let offset = (hash32(0x7A1C_0000 ^ i as u32) as u64) % period_ms;
@@ -293,10 +277,8 @@ fn render_twinkle(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
         };
 
         let base = params.primary.scale(150);
-        frame[i] = base.lerp(params.secondary, sparkle);
-        i += 1;
-    }
-    frame
+        base.lerp(params.secondary, sparkle)
+    })
 }
 
 /// 2D diagonal rainbow hue wave across the 3×3 grid.
@@ -304,17 +286,11 @@ fn render_rainbow(params: &PatternParams, time_ms: u64) -> [Rgbw; LED_COUNT] {
     let t = scaled_time(time_ms, params.speed);
     let base_hue = ((t / 16) % 360) as u16;
     let spread = (params.intensity as u16 * 34) / 255; // 0..34 deg per grid step
-    let mut frame = [Rgbw::BLACK; LED_COUNT];
-
-    let mut i = 0;
-    while i < LED_COUNT {
-        let (x, y) = index_to_xy(i).unwrap_or((1, 1));
+    LED_COORDS.map(|(x, y)| {
         let h = (base_hue + (x as u16 + y as u16) * spread) % 360;
         // Keep the mixed light saturated near each primary, especially red.
-        frame[i] = Rgbw::from_hsv(h, 255, 255).with_gamma();
-        i += 1;
-    }
-    frame
+        Rgbw::from_hsv(h, 255, 255).with_gamma()
+    })
 }
 
 /// Drift through blue between the two aurora colors so green and violet never mix to grey.
@@ -388,52 +364,38 @@ fn render_custom(custom: &CustomPattern, time_ms: u64) -> [Rgbw; LED_COUNT] {
             transition,
             speed,
         } => {
-            let count = (len as usize).clamp(1, stops.len());
-            let total_ms = sequence_ms(&stops[..count]);
-
+            let stops = &stops[..(len as usize).clamp(1, stops.len())];
+            let total_ms = sequence_ms(stops);
             let t = scaled_time(time_ms, speed);
-            let mut frame = [Rgbw::BLACK; LED_COUNT];
 
-            let mut led = 0;
-            while led < LED_COUNT {
-                let (x, y) = index_to_xy(led).unwrap_or((1, 1));
+            from_fn(|led| {
                 let phase_shift: u64 = match transition {
                     TransitionMode::Snap | TransitionMode::Fade => 0,
                     TransitionMode::Ripple => {
+                        let (x, y) = LED_COORDS[led];
                         let dist = (x.abs_diff(1) + y.abs_diff(1)) as u64;
-                        (dist * total_ms) / (count as u64 * 5).max(6)
+                        (dist * total_ms) / (stops.len() as u64 * 5).max(6)
                     }
                     TransitionMode::Sparkle => {
                         let h = (hash32(0xC057_0000 ^ led as u32) as u64) % 100;
                         (h * total_ms) / 300
                     }
                 };
-                let pos = (t + phase_shift) % total_ms;
-                let mut acc = 0u64;
-                let mut idx = 0usize;
-                while idx < count {
-                    let dur = (stops[idx].duration_ds.max(1) as u64) * 100;
-                    if pos < acc + dur || idx + 1 == count {
-                        let next_idx = (idx + 1) % count;
-                        let local = pos.saturating_sub(acc);
-                        let frac = ((local * 255) / dur.max(1)).min(255) as u8;
-                        let c = match transition {
-                            TransitionMode::Snap => stops[idx].color,
-                            TransitionMode::Fade
-                            | TransitionMode::Ripple
-                            | TransitionMode::Sparkle => {
-                                stops[idx].color.lerp(stops[next_idx].color, frac)
-                            }
-                        };
-                        frame[led] = c;
-                        break;
-                    }
-                    acc += dur;
+                let mut pos = (t + phase_shift) % total_ms;
+                let mut idx = 0;
+                while pos >= stop_ms(&stops[idx]) {
+                    pos -= stop_ms(&stops[idx]);
                     idx += 1;
                 }
-                led += 1;
-            }
-            frame
+                let color = stops[idx].color;
+                match transition {
+                    TransitionMode::Snap => color,
+                    TransitionMode::Fade | TransitionMode::Ripple | TransitionMode::Sparkle => {
+                        let next = stops[(idx + 1) % stops.len()].color;
+                        color.lerp(next, ((pos * 255) / stop_ms(&stops[idx])) as u8)
+                    }
+                }
+            })
         }
         CustomPattern::Paint3x3 {
             leds,
@@ -441,42 +403,28 @@ fn render_custom(custom: &CustomPattern, time_ms: u64) -> [Rgbw; LED_COUNT] {
             speed,
         } => {
             let t = scaled_time(time_ms, speed);
-            let mut frame = leds;
             match motion {
-                PaintMotion::Static => frame,
+                PaintMotion::Static => leds,
                 PaintMotion::Breathe => {
                     let wave = sin8(((t / 16) & 0xFF) as u8);
                     let scale = 65u8.saturating_add(((wave as u16 * 190) / 255) as u8);
-                    let mut i = 0;
-                    while i < LED_COUNT {
-                        frame[i] = frame[i].scale(scale);
-                        i += 1;
-                    }
-                    frame
+                    leds.map(|led| led.scale(scale))
                 }
-                PaintMotion::Shimmer => {
-                    let mut i = 0;
-                    while i < LED_COUNT {
-                        let n = smooth_noise8((t * 2) as u32, 0x541A_0000 ^ (i as u32 * 41));
-                        let scale = 135u8.saturating_add(((n as u16 * 120) / 255) as u8);
-                        frame[i] = frame[i].scale(scale);
-                        i += 1;
-                    }
-                    frame
-                }
+                PaintMotion::Shimmer => from_fn(|i| {
+                    let n = smooth_noise8((t * 2) as u32, 0x541A_0000 ^ (i as u32 * 41));
+                    let scale = 135u8.saturating_add(((n as u16 * 120) / 255) as u8);
+                    leds[i].scale(scale)
+                }),
                 PaintMotion::Rotate => {
                     // Smoothly rotate the 8 outer ring LEDs clockwise around center LED5
                     let step_ms = 500u64;
                     let step = ((t / step_ms) as usize) % 8;
                     let frac = (((t % step_ms) * 255) / step_ms) as u8;
                     let mut out = leds;
-                    let mut p = 0usize;
-                    while p < 8 {
-                        let dst = PERIMETER_CW[p];
+                    for (p, dst) in PERIMETER_CW.into_iter().enumerate() {
                         let src_a = PERIMETER_CW[(p + 8 - step) % 8];
                         let src_b = PERIMETER_CW[(p + 7 - step) % 8];
                         out[dst] = leds[src_a].lerp(leds[src_b], frac);
-                        p += 1;
                     }
                     out
                 }

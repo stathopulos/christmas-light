@@ -211,11 +211,9 @@ impl<'a> Writer<'a> {
                 self.push_u8(transition as u8)?;
                 self.push_u8(speed)?;
                 self.push_u8(count as u8)?;
-                let mut i = 0;
-                while i < count {
-                    self.push_rgbw(stops[i].color)?;
-                    self.push_u16(stops[i].duration_ds)?;
-                    i += 1;
+                for stop in &stops[..count] {
+                    self.push_rgbw(stop.color)?;
+                    self.push_u16(stop.duration_ds)?;
                 }
                 Ok(())
             }
@@ -227,12 +225,7 @@ impl<'a> Writer<'a> {
                 self.push_u8(1)?;
                 self.push_u8(motion as u8)?;
                 self.push_u8(speed)?;
-                let mut i = 0;
-                while i < LED_COUNT {
-                    self.push_rgbw(leds[i])?;
-                    i += 1;
-                }
-                Ok(())
+                leds.iter().try_for_each(|&led| self.push_rgbw(led))
             }
         }
     }
@@ -341,13 +334,11 @@ impl<'a> Reader<'a> {
                     return Err(ProtocolError::InvalidValue);
                 }
                 let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
-                let mut i = 0usize;
-                while i < len as usize {
-                    stops[i] = CustomStop {
+                for stop in &mut stops[..len as usize] {
+                    *stop = CustomStop {
                         color: self.take_rgbw()?,
                         duration_ds: self.take_u16()?,
                     };
-                    i += 1;
                 }
                 Ok(CustomPattern::Sequence {
                     stops,
@@ -361,10 +352,8 @@ impl<'a> Reader<'a> {
                     PaintMotion::from_u8(self.take_u8()?).ok_or(ProtocolError::InvalidValue)?;
                 let speed = self.take_u8()?;
                 let mut leds = [Rgbw::BLACK; LED_COUNT];
-                let mut i = 0;
-                while i < LED_COUNT {
-                    leds[i] = self.take_rgbw()?;
-                    i += 1;
+                for led in &mut leds {
+                    *led = self.take_rgbw()?;
                 }
                 Ok(CustomPattern::Paint3x3 {
                     leds,
@@ -802,10 +791,8 @@ pub fn decode_telemetry(input: &[u8]) -> Result<DeviceTelemetry, ProtocolError> 
 /// Encode a 9-LED frame into 36 bytes (`[R, G, B, W] * 9`).
 pub fn encode_frame(frame: &[Rgbw; LED_COUNT], out: &mut [u8]) -> Result<usize, ProtocolError> {
     let mut w = Writer::new(out);
-    let mut i = 0;
-    while i < LED_COUNT {
-        w.push_rgbw(frame[i])?;
-        i += 1;
+    for &led in frame {
+        w.push_rgbw(led)?;
     }
     Ok(w.pos)
 }
@@ -814,10 +801,8 @@ pub fn encode_frame(frame: &[Rgbw; LED_COUNT], out: &mut [u8]) -> Result<usize, 
 pub fn decode_frame(input: &[u8]) -> Result<[Rgbw; LED_COUNT], ProtocolError> {
     let mut r = Reader::new(input);
     let mut out = [Rgbw::BLACK; LED_COUNT];
-    let mut i = 0;
-    while i < LED_COUNT {
-        out[i] = r.take_rgbw()?;
-        i += 1;
+    for led in &mut out {
+        *led = r.take_rgbw()?;
     }
     Ok(out)
 }

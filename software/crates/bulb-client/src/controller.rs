@@ -1,12 +1,12 @@
 //! High-level typed controller wrapping any `Box<dyn BulbTransport>`.
 
 use bulb_core::text_cmd::{
-    bytes_to_hex, execute_text_on_sim, format_frame_grid, format_status, parse_text_command,
-    TextAction, TextResult, HELP_TEXT,
+    bytes_to_hex, execute_action_on_sim, format_frame_grid, format_patterns, format_status,
+    parse_text_command, preview_command, TextAction, TextResult, HELP_TEXT,
 };
 use bulb_core::{
-    decode_frame, decode_state, decode_telemetry, encode_command, BuiltinPattern, BulbState,
-    Command, DeviceTelemetry, PatternEngine, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN,
+    decode_frame, decode_state, decode_telemetry, encode_command, BulbState, Command,
+    DeviceTelemetry, PatternEngine, Rgbw, VirtualBulb, LED_COUNT, MAX_PACKET_LEN,
 };
 use jiff::ZonedDateTime;
 
@@ -121,13 +121,8 @@ impl BulbController {
             }
         }
 
-        let command = match action {
-            TextAction::Command(cmd) => Some(cmd),
-            TextAction::TogglePower => Some(Command::SetPower { on: !state.power }),
-            _ => None,
-        };
         let mut gatt_hex = None;
-        let (telemetry, frame) = if let Some(cmd) = command {
+        let (telemetry, frame) = if let TextAction::Command(cmd) = action {
             gatt_hex = Some(self.send_command(&cmd).await?);
             // The write was acknowledged. Retrying a toggle after a failed read
             // could undo it, so distinguish this from a failed command.
@@ -145,16 +140,10 @@ impl BulbController {
         };
 
         let message = match action {
-            TextAction::Help => format!("{HELP_TEXT}\n{CLIENT_HELP_EXTRA}"),
+            TextAction::Help => client_help(),
             TextAction::Status | TextAction::Command(_) => format_status(&state, &telemetry),
-            TextAction::TogglePower => {
-                format!("power -> {}", if state.power { "ON" } else { "OFF" })
-            }
             TextAction::Frame => format_frame_grid(&frame),
-            TextAction::Patterns => {
-                let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
-                format!("patterns: {}", list.join(", "))
-            }
+            TextAction::Patterns => format_patterns(),
             TextAction::Presets => {
                 let active = state
                     .active_preset
@@ -163,10 +152,7 @@ impl BulbController {
                 format!("presets: active={active} (use 'preset load <1-8>' or 'preset save <1-8>')")
             }
             TextAction::BleInspect(cmd) => {
-                let mut buf = [0u8; MAX_PACKET_LEN];
-                let n = encode_command(&cmd, &mut buf)?;
-                let hex = bytes_to_hex(&buf[..n]);
-                let message = format!("gatt ({n} bytes): {hex}");
+                let (message, hex) = preview_command(&cmd).map_err(BulbError::Command)?;
                 gatt_hex = Some(hex);
                 message
             }
@@ -260,47 +246,16 @@ pub fn parse_client_text_command(input: &str, current: &BulbState) -> Result<Tex
     parse_text_command(input, current)
 }
 
+fn client_help() -> String {
+    format!("{HELP_TEXT}\n{CLIENT_HELP_EXTRA}")
+}
+
 /// Execute a text command (including client extensions) against a `VirtualBulb` via GATT bytes.
 pub fn execute_text_on_sim_ext(sim: &mut VirtualBulb, input: &str) -> Result<TextResult, String> {
     let action = parse_client_text_command(input, &sim.state)?;
-    match action {
-        TextAction::Help => Ok(TextResult {
-            ok: true,
-            message: format!("{HELP_TEXT}\n{CLIENT_HELP_EXTRA}"),
-            gatt_hex: None,
-            state: sim.state,
-            telemetry: sim.telemetry(),
-            frame: sim.render_frame(),
-        }),
-        TextAction::Command(cmd) => {
-            let mut buf = [0u8; MAX_PACKET_LEN];
-            let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
-            sim.handle_gatt_write(&buf[..n])
-                .map_err(|e| format!("gatt write error: {e}"))?;
-            let hex = bytes_to_hex(&buf[..n]);
-            let telemetry = sim.telemetry();
-            Ok(TextResult {
-                ok: true,
-                message: format_status(&sim.state, &telemetry),
-                gatt_hex: Some(hex),
-                state: sim.state,
-                telemetry,
-                frame: sim.render_frame(),
-            })
-        }
-        TextAction::BleInspect(cmd) => {
-            let mut buf = [0u8; MAX_PACKET_LEN];
-            let n = encode_command(&cmd, &mut buf).map_err(|e| format!("encode error: {e}"))?;
-            let hex = bytes_to_hex(&buf[..n]);
-            Ok(TextResult {
-                ok: true,
-                message: format!("gatt ({n} bytes): {hex}"),
-                gatt_hex: Some(hex),
-                state: sim.state,
-                telemetry: sim.telemetry(),
-                frame: sim.render_frame(),
-            })
-        }
-        _ => execute_text_on_sim(sim, input),
+    let mut result = execute_action_on_sim(sim, action)?;
+    if action == TextAction::Help {
+        result.message = client_help();
     }
+    Ok(result)
 }

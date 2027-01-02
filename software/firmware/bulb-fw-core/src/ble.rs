@@ -1,9 +1,4 @@
-//! BLE GATT Protocol Adapter & Legacy Advertising Packet Builder (`no_std`, zero alloc).
-//!
-//! Ensures 100% wire compatibility with:
-//! - `bulb-client::ble` (`btleplug` on macOS/Linux/Windows)
-//! - `bulb-web` (Web Bluetooth)
-//! - `apps/ios` (CoreBluetooth)
+//! Advertising packets, and the values and counters of the GATT service (`no_std`, zero alloc).
 //!
 //! ## Advertising Packet Layout (<= 31 bytes per Bluetooth Core Spec Vol 3 Part C)
 //! - **Adv Data (21 bytes)**:
@@ -12,12 +7,11 @@
 //! - **Scan Response (2 + name_len <= 26 bytes)**:
 //!   - `[1 + len, 0x09, <UTF-8 BulbName bytes (<= 24 bytes)>]` — Complete Local Name
 //!
-//! Putting the 128-bit Service UUID in Primary Advertising Data guarantees `btleplug`,
-//! CoreBluetooth, and Web Bluetooth find the bulb immediately with `ScanFilter { services: [SERVICE_UUID] }`,
-//! while Scan Response carries the full up-to-24-byte user-editable `BulbName` without truncation!
+//! The service UUID is in the first packet because clients filter on it. The name only fits whole in
+//! the scan response.
 
 use bulb_core::protocol::SERVICE_UUID_BYTES;
-use bulb_core::{BulbName, Command, MAX_NAME_LEN, MAX_PACKET_LEN, TELEMETRY_LEN};
+use bulb_core::{BulbName, MAX_NAME_LEN, MAX_PACKET_LEN, TELEMETRY_LEN};
 
 /// Maximum length of a Bluetooth Legacy Advertising or Scan Response payload.
 pub const MAX_LEGACY_ADV_LEN: usize = 31;
@@ -195,35 +189,6 @@ pub struct BleStats {
     pub telemetry_notifications: u32,
     pub frame_notifications: u32,
     pub last_command: Option<u8>,
-}
-
-impl BleStats {
-    pub fn record_command(&mut self, cmd: &Command) {
-        self.commands_received = self.commands_received.saturating_add(1);
-        self.last_command = Some(command_opcode(cmd));
-    }
-}
-
-/// Map a decoded [`Command`] back to its protocol opcode byte for diagnostics.
-pub const fn command_opcode(cmd: &Command) -> u8 {
-    match cmd {
-        Command::SetPower { .. } => 0x01,
-        Command::SetBrightness { .. } => 0x02,
-        Command::SetSolidColor { .. } => 0x03,
-        Command::SetBuiltinPattern { .. } => 0x04,
-        Command::SetCustomPattern { .. } => 0x05,
-        Command::SetSleepConfig { .. } => 0x06,
-        Command::SleepNow { .. } => 0x07,
-        Command::Wake => 0x08,
-        Command::SyncClock { .. } => 0x09,
-        Command::SetName { .. } => 0x0A,
-        Command::SavePreset { .. } => 0x0B,
-        Command::RecallPreset { .. } => 0x0C,
-        Command::Identify => 0x0D,
-        Command::SetPowerLimit { .. } => 0x0E,
-        Command::SetBatteryCapacity { .. } => 0x0F,
-        Command::RequestState => 0x10,
-    }
 }
 
 #[cfg(test)]
