@@ -343,15 +343,17 @@ final class BluetoothTests: XCTestCase {
 
     func testConsoleCommandThatDoesNotFitChangesNothing() async throws {
         try await connectSmallMTU()
-        _ = try await type("preset save 1")
-        let preset = vm.presets[0]
-        XCTAssertTrue(preset.occupied)
         vm.selectedTab = .custom
         vm.paintLeds[0] = Rgbw(r: 255, g: 0, b: 0, w: 0)
-        let (tab, leds, accepted) = (vm.selectedTab, vm.paintLeds, mantel.accepted)
+        let (tab, leds) = (vm.selectedTab, vm.paintLeds)
 
+        vm.setSolidColor(.coolWhite, debounced: true)
         let tooLong = try await type("custom paint static all:blue")
         XCTAssertFalse(tooLong.ok)
+        try await until("The edit before it should still be sent") { try mantel.bulb.state().mode == .solid(color: .coolWhite) }
+        try await settled()
+        let accepted = mantel.accepted
+
         // The save belongs to the drawing before it, which doesn't fit either.
         vm.applyCustomPaint(debounced: true)
         let save = try await type("preset save 1")
@@ -361,7 +363,7 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(vm.paintLeds, leds)
 
         _ = try await type("preset save 1")
-        XCTAssertEqual(vm.presets[0], preset, "The app still knows what the bulb saved")
+        XCTAssertEqual(vm.presets[0].mode, .solid(color: .coolWhite), "The app still knows what the bulb saves")
         try await shows(mantel)
     }
 
@@ -1767,16 +1769,32 @@ final class BluetoothTests: XCTestCase {
         try await find()
         try await connected(to: mantel)
         vm.bleTransport.commandTimeout = .seconds(60) // This would wait that long for another report.
-        var acknowledge: ((Error?) -> Void)?
-        mantel.before["write"] = { acknowledge = $0 }
-        vm.setBrightness(165, debounced: false)
-        try await until("The command is on its way") { acknowledge != nil }
-        try mantel.change("brightness 165")
-        try await until("The report arrived") { radio.waitingEvents == 0 }
-        mantel.before["notify state"] = { _ in }
-        acknowledge?(nil)
-        try await until("The app is done") { !vm.bleTransport.hasPendingWrites }
-        try await shows(mantel)
+        // The second command changes nothing that the bulb reports, but something else does.
+        for (command, change) in [(BulbCommand.setBrightness(brightness: 165), "brightness 165"), (.identify, "off")] {
+            var acknowledge: ((Error?) -> Void)?
+            mantel.before["write"] = { acknowledge = $0 }
+            vm.sendCommand(command)
+            try await until("The command is on its way") { acknowledge != nil }
+            try mantel.change(change)
+            try await until("The report arrived") { radio.waitingEvents == 0 }
+            mantel.before["notify state"] = { _ in }
+            acknowledge?(nil)
+            try await until("The app is done") { !vm.bleTransport.hasPendingWrites }
+            try await shows(mantel)
+        }
+    }
+
+    func testLostConnectionTakesBackWhatWasNotSent() async throws {
+        try await find()
+        try await connected(to: mantel)
+        _ = mantel.hold("write")
+        async let typed = type("name Fireplace")
+        try await isBusy(mantel)
+        XCTAssertEqual(vm.state.name, "Fireplace")
+        mantel.drop()
+        let result = try await typed
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(vm.state.name, "Mantel")
     }
 
     func testFailedRecoveryReadRetriesOnceThenDisconnects() async throws {

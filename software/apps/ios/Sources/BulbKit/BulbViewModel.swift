@@ -253,11 +253,6 @@ public final class BulbViewModel: ObservableObject {
                   let id = self.bleTransport.activeDeviceId else { return }
             let displayed = self.activeTransportKind == .ble && self.activeDeviceId == id
             guard displayed || self.connectingKind == .ble else { return }
-            // Clock sync can time out between setup and activation. Only roll back a
-            // session whose confirmed snapshot we actually have.
-            if displayed && self.bleSessionDeviceId == id {
-                self.sent = self.confirmedBle
-            }
             self.resetBleSession()
             self.lastError = error.localizedDescription
         }
@@ -425,7 +420,11 @@ public final class BulbViewModel: ObservableObject {
     }
 
     private func resetBleSession() {
-        if activeTransportKind == .ble { resetPendingCommands() }
+        if activeTransportKind == .ble {
+            // What the bulb hasn't confirmed is lost. Without a session, nothing was confirmed.
+            if bleSessionDeviceId == activeDeviceId { sent = confirmedBle }
+            resetPendingCommands()
+        }
         bleSessionDeviceId = nil
         confirmedBle = BulbSnapshot()
         bleAwaitsUnknownPreset = false
@@ -1221,10 +1220,11 @@ public final class BulbViewModel: ObservableObject {
         let id = activeDeviceId
         let session = transportSession
         let previous = state.mode
-        let items = markSent(orderedWrites(for: command))
-        showPendingEdits()
-        let expected = state
+        var expected = state
         var result = await bleTransport.consoleResult(of: command) { answer in
+            let items = markSent(orderedWrites(for: command))
+            showPendingEdits()
+            expected = state
             // Like `sendCommand`, so that commands go out in the order in which they were given.
             Task { await dispatchGatt(items, kind: .ble, id: id, session: session, answer: answer) }
         }
