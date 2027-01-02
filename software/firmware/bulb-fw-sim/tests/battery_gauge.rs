@@ -753,7 +753,7 @@ fn cutoff_hides_active_runtime_even_after_voltage_rebounds() {
         assert!((3200..3320).contains(&reading.battery_mv));
         assert!(reading.low_battery_cutoff);
         assert_unknown_runtime(&mut board);
-        board.step_now();
+        assert!(board.console_cmd("hw adc").0);
     }
     assert!(board.app.battery_reading().runtime_mins > 0);
 }

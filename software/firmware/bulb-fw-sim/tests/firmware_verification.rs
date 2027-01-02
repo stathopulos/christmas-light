@@ -760,7 +760,8 @@ fn wake_and_set_power_do_not_clear_low_battery_latch_while_depleted() {
     board.advance(10_000, 250);
     assert!(board.app.battery_reading().low_battery_cutoff);
     board.app.hal_mut().set_battery_ocv_mv(3_600);
-    board.advance(10_000, 250);
+    // It looks again every 30 minutes.
+    board.advance(31 * 60_000, 250);
     assert!(!board.app.battery_reading().low_battery_cutoff);
     board.send_ble_command(&Command::Wake).unwrap();
     assert!(!board.app.is_sleeping());

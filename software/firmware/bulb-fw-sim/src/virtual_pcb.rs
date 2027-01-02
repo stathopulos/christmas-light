@@ -128,7 +128,7 @@ pub struct VirtualPcbHal {
     /// Slow voltage offset left by recent charging or discharging, in mV.
     polarization_mv: f64,
     charge_finished: bool,
-    /// When the wake timer restarts the chip from deep sleep, which it is in now.
+    /// When the wake timer restarts the chip from the deep sleep that it is in now.
     deep_sleep_until_ms: Option<u64>,
     /// When the wake timer ends the light sleep that stops the firmware now.
     light_sleep_until_ms: Option<u64>,
@@ -270,16 +270,16 @@ impl VirtualPcbHal {
             .map(|until| until.saturating_sub(self.now_ms))
     }
 
-    /// Time until the wake timer restarts the chip from deep sleep. `None` while it isn't in one.
-    pub fn deep_sleep_remaining_ms(&self) -> Option<u64> {
-        self.deep_sleep_until_ms
-            .map(|until| until.saturating_sub(self.now_ms))
-    }
-
-    /// The firmware runs again. Tests can also go on after deep sleep this way, without the restart.
+    /// The firmware runs on. Only a model of the chip can do that after deep sleep.
     pub fn end_sleep(&mut self) {
         self.light_sleep_until_ms = None;
         self.deep_sleep_until_ms = None;
+    }
+
+    /// Time until the wake timer restarts the chip from deep sleep. `None` outside of it.
+    pub fn deep_sleep_remaining_ms(&self) -> Option<u64> {
+        self.deep_sleep_until_ms
+            .map(|until| until.saturating_sub(self.now_ms))
     }
 
     /// Physical LEDs currently latched on the 3×3 LED board (black if 5 V boost is off).
@@ -632,7 +632,8 @@ impl BoardHal for VirtualPcbHal {
                 WakeEvent::Timer
             }
             SleepMode::Deep { wake_after_ms, .. } => {
-                let sleep_ms = wake_after_ms.unwrap_or(u64::MAX);
+                // The board sleeps for a day if it gets no time.
+                let sleep_ms = wake_after_ms.unwrap_or(24 * 3_600_000).max(100);
                 self.deep_sleep_until_ms = Some(self.now_ms.saturating_add(sleep_ms));
                 WakeEvent::DeepSleepEntered
             }
