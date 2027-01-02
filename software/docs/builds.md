@@ -315,43 +315,10 @@ On a pull request, the [mutation tests](../../.github/workflows/mutants.yml) try
 only the changed lines and stop after eight minutes. They point out survivors in
 the diff and never fail.
 
-#### Color and pattern audit (#50)
-
 The [render tests](../crates/bulb-core/tests/pattern_color/) check what changes
-on the grid and in the mixed light. For example, a single red palette isolates
-brightness. Averaging opposite sides measures shared flicker, while subtracting
-them reveals local motion. Compare changes over 60 ms for flicker and 200 ms
-for gusts. Count peaks over minutes of simulated time so the tests can tolerate
-different noise samples. These are software proxies for appearance.
-
-Focused host runs with cargo-mutants 27.1.0 against the sources at `14a8a9f`
-and the revised tests included mutations normally filtered out by CI.
-
-| Source | Total | Caught | Missed | Timeout | Unviable |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| color.rs | 404 | 382 | 12 | 0 | 10 |
-| pattern.rs | 473 | 441 | 22 | 10 | 0 |
-
-From `software/`, run once per file. Use `-C --tests` in place of
-`-C --test=pattern_color` for `color.rs`.
-
-```sh
-CARGO_BUILD_JOBS=1 CARGO_PROFILE_MUTANTS_INCREMENTAL=true cargo mutants \
-  --no-config --profile mutants --jobs 3 --timeout 12 -p bulb-core \
-  -C --config=profile.mutants.package.bulb-core.opt-level=0 \
-  -C --lib -C --test=pattern_color -f crates/bulb-core/src/pattern.rs
-```
-
-- All 12 color misses preserve output at tied channels, clamp boundaries or
-  disjoint hex nibbles. Eight non-const defaults and two overflows failed to compile.
-- Eight pattern misses preserve output at the power and fade guards, Twinkle
-  endpoint, Rainbow hue wrap, Christmas fade boundaries and sequence bounds.
-  Five more exchange XOR for OR on disjoint seed bits.
-- Nine changes can alter individual frames. Five change hash mixing, one reverses
-  Fire noise and three change Twinkle offsets or rolls. They passed the checks for
-  cadence, contrast and coordination. Exact random samples are deliberately free
-  to vary. No hardware visibility threshold was measured.
-- All ten timeouts changed a loop increment to multiplication by one.
+on the grid and in the mixed light, and leave the exact random samples free to
+vary. [#65](https://github.com/stathopulos/christmas-light/pull/65) explains the
+changes to `color.rs` and `pattern.rs` that they don't catch.
 
 ## Native builds
 
