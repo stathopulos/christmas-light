@@ -236,8 +236,7 @@
       const initialRead = async (kind, ch) => {
         for (let attempt = 0; attempt < 2 && isOpen(entry); attempt++) {
           try {
-            const bytes = await readSnapshot(entry, kind, ch);
-            if (callbacks.validSnapshot(kind, bytes)) return bytes;
+            return await readSnapshot(entry, kind, ch);
           } catch (_) {
             // A transient read failure gets a single retry on the same link.
           }
@@ -290,9 +289,10 @@
     }
   }
 
+  // Read a whole state or telemetry value, and plan another read if it changed meanwhile.
   // readValue() can itself fire characteristicvaluechanged, in some browsers with only the start
-  // of the value. That looks like a clipped change from the bulb, which needs another read. So
-  // from the second read on (`again`) a clipped report has to differ from the value.
+  // of the value. That looks like a clipped change from the bulb. So from the second read on
+  // (`again`), reports that only repeat the value don't count.
   async function readSnapshot(entry, kind, ch, again = false) {
     entry.snapshots.delete(kind);
     const read = { kind, reports: [] };
@@ -301,20 +301,20 @@
     try {
       value = await runGatt(entry, () => ch.readValue());
       bytes = dataViewToBytes(value);
+      if (!callbacks.validSnapshot(kind, bytes)) throw new Error("The bulb's answer was cut off");
     } catch (err) {
-      if (read.reports.at(-1)?.clipped !== false) throw err;
+      const last = read.reports.at(-1);
+      if (!last || last.clipped) throw err;
+      return last.bytes;
     } finally {
       entry.reading = null;
     }
-    const isOwn = (report) => report.val === value
-      || (again && report.clipped && report.bytes.every((byte, i) => byte === bytes?.[i]));
-    const reports = read.reports.filter((report) => !isOwn(report));
-    const changed = bytes && reports.some(({ clipped }) => clipped);
-    if (changed && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
-      entry.snapshots.set(kind, { ch, again: true });
-    }
-    // The bulb answers a long read with what it had at the start, so a report from during the read
-    // is newer.
+    const reports = read.reports.filter((report) => report.val !== value);
+    const repeats = ({ clipped, bytes: part }) => clipped && part.every((byte, i) => byte === bytes[i]);
+    const changed = reports.some(({ clipped }) => clipped) && !(again && reports.every(repeats));
+    if (changed && isOpen(entry)) entry.snapshots.set(kind, { ch, again: true });
+    // The bulb answers a long read with what it had at the start, so a full report from during the
+    // read is newer.
     return reports.filter(({ clipped }) => !clipped).at(-1)?.bytes || bytes;
   }
 
@@ -348,9 +348,7 @@
         }
         // Skip this value if a newer one follows. Show the next even if it keeps changing.
         if (!again && entry.snapshots.has(kind)) continue;
-        if (bytes && callbacks.validSnapshot(kind, bytes)) {
-          invokeAsync(callbacks.onBleNotify, entry.id, kind, bytes);
-        }
+        if (bytes) invokeAsync(callbacks.onBleNotify, entry.id, kind, bytes);
         continue;
       }
       const payload = entry.writeQueue.shift();
@@ -382,8 +380,6 @@
               rereadOk = true;
               break;
             }
-            // A clipped response cannot undo the optimistic edit in the UI.
-            if (!callbacks.validSnapshot("state", state)) continue;
             invokeAsync(callbacks.onBleNotify, entry.id, "reread", state);
             failed = false;
             rereadOk = true;
