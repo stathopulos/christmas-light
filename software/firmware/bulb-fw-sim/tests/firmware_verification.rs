@@ -1018,23 +1018,14 @@ fn simulated_24_hour_schedule_and_flash_wear() {
     board.advance(20, 4);
     assert!(board.app.is_sleeping());
 
-    let mut saw_active = false;
-    let mut saw_sleep_after_23 = false;
-    for step in 0..5_760u64 {
+    for _ in 0..5_760 {
         board.advance(15_000, 15_000);
-        if !board.app.is_sleeping() && board.app.state().power {
-            saw_active = true;
-        }
-        if step > 1_800 && board.app.is_sleeping() {
-            saw_sleep_after_23 = true;
-        }
+        let minute = board.app.clock_ms_of_day().unwrap() / 60_000;
+        let lit = board.app.state().power && !board.app.is_sleeping();
+        let (hour, min) = (minute / 60, minute % 60);
+        assert_eq!(lit, (17..23).contains(&hour), "{hour}:{min:02}");
     }
 
-    assert!(saw_active, "daily schedule 17:00 ON never woke the bulb");
-    assert!(
-        saw_sleep_after_23,
-        "daily schedule 23:00 OFF never slept the bulb"
-    );
     assert!(board.app.hal().violations.is_empty());
     assert_eq!(board.app.hal().flash_ref().nor_violations(), 0);
     assert!(board.app.hal().flash_ref().total_erases() <= 2);

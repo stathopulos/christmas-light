@@ -479,21 +479,14 @@ pub fn run_virtual_tests() -> TestReport {
                 board.advance(20, 4);
 
                 // 6 hours in 30-second steps
-                let mut woke_at_17 = false;
-                let mut slept_after_22 = false;
-                for step in 0..720u64 {
+                for _ in 0..720 {
                     board.advance(30_000, 30_000);
-                    if !board.app.is_sleeping() && board.app.state().power {
-                        woke_at_17 = true;
+                    let minute = board.app.clock_ms_of_day().ok_or("lost the clock")? / 60_000;
+                    let lit = board.app.state().power && !board.app.is_sleeping();
+                    if lit != (17 * 60..22 * 60).contains(&minute) {
+                        let (hour, minute) = (minute / 60, minute % 60);
+                        return Err(format!("lit={lit} at {hour}:{minute:02}"));
                     }
-                    if step > 620 && board.app.is_sleeping() {
-                        slept_after_22 = true;
-                    }
-                }
-                if !woke_at_17 || !slept_after_22 {
-                    return Err(format!(
-                    "schedule mismatch: woke_at_17={woke_at_17}, slept_after_22={slept_after_22}"
-                ));
                 }
                 if !board.app.hal().violations.is_empty() {
                     return Err(format!("violations: {:?}", board.app.hal().violations));

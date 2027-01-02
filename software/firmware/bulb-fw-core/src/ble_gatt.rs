@@ -8,6 +8,7 @@
 //! - Telemetry (Read, Notify, `27 B`)
 //! - Frame (Read, Notify, `36 B`)
 //! - Update (Read, Write, `<= 244 B`)
+//! - Diagnostics (Read)
 //!
 //! Legacy Advertising carries AD Flags + 128-bit Service UUID (`build_adv_data`),
 //! and Scan Response carries the live `BulbName` (`build_scan_response`).
@@ -1401,64 +1402,43 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
                         };
                         let att_mtu = conn.raw().att_mtu();
                         let part_len = att_mtu - 1;
-                        if offset == 0 {
-                            let len = sync_single_attribute(
-                                server,
-                                device_name_char,
-                                handle,
-                                att_mtu,
-                                app,
-                            )
-                            .await;
-                            notified.borrow_mut().clear_continuation(server, handle);
-                            read_cont.record(server, device_name_char, handle, 0, part_len, len);
+                        let continued = if offset == 0 {
+                            None
                         } else if let Some(len) =
                             read_cont.take_if(server, device_name_char, handle, offset)
                         {
-                            read_cont.record(
-                                server,
-                                device_name_char,
-                                handle,
-                                offset,
-                                part_len,
-                                len,
-                            );
+                            Some(len)
                         } else if notified
                             .borrow_mut()
                             .take_continuation_if(server, handle, offset)
                         {
-                            // Genuine continuation of a notification that was cut to `ATT_MTU - 3`.
-                            let len = set_single_value(server, handle, &notified.borrow().snapshot);
-                            read_cont.record(
+                            // The rest of a notification that was cut to `ATT_MTU - 3`.
+                            Some(set_single_value(
                                 server,
-                                device_name_char,
                                 handle,
-                                offset,
-                                part_len,
-                                len,
-                            );
+                                &notified.borrow().snapshot,
+                            ))
                         } else {
-                            // Unmatched ReadBlob: refresh this characteristic from live state so
-                            // notifications sent with `store = false` or prior writes cannot leave
-                            // stale bytes.
-                            let len = sync_single_attribute(
-                                server,
-                                device_name_char,
-                                handle,
-                                att_mtu,
-                                app,
-                            )
-                            .await;
-                            notified.borrow_mut().clear_continuation(server, handle);
-                            read_cont.record(
-                                server,
-                                device_name_char,
-                                handle,
-                                offset,
-                                part_len,
-                                len,
-                            );
-                        }
+                            None
+                        };
+                        let len = match continued {
+                            Some(len) => len,
+                            // A new read, or a part that follows nothing we sent. The stored value
+                            // can be old, because notifications don't update it.
+                            None => {
+                                let len = sync_single_attribute(
+                                    server,
+                                    device_name_char,
+                                    handle,
+                                    att_mtu,
+                                    app,
+                                )
+                                .await;
+                                notified.borrow_mut().clear_continuation(server, handle);
+                                len
+                            }
+                        };
+                        read_cont.record(server, device_name_char, handle, offset, part_len, len);
                         if let Ok(reply) = read_ev.accept() {
                             replies.send(reply).await;
                         }
@@ -1603,7 +1583,7 @@ async fn handle_connection<P: PacketPool, H: BoardHal>(
 
     let outbound_fut = async {
         let mut notify_at = Instant::now() + NOTIFY_INTERVAL;
-        let mut next_notify: u8 = 0;
+        let mut next_notify = 0;
         loop {
             // ATT replies always take priority over notifications.
             if let Ok(reply) = replies.try_receive() {
@@ -1645,108 +1625,66 @@ async fn push_one_dirty_notification<P: PacketPool, H: BoardHal>(
     conn: &GattConnection<'_, '_, P>,
     app: &SharedApp<H>,
     notified: &RefCell<NotifiedState>,
-    next_notify: &mut u8,
+    next_notify: &mut usize,
 ) -> bool {
-    let (state_opt, telem_opt, frame_opt) = {
+    let bulb = &server.bulb;
+    let (turn, characteristic, value, seq, more) = {
         let guard = app.lock().await;
         let g = guard.gatt_snapshot();
-        let s = if g.state_dirty {
-            let mut v = Vec::<u8, MAX_PACKET_LEN>::new();
-            let _ = v.extend_from_slice(g.state_bytes());
-            Some((v, g.state_seq))
-        } else {
-            None
+        let dirty = [g.state_dirty, g.telemetry_dirty, g.frame_dirty];
+        let Some(turn) = (*next_notify..*next_notify + 3)
+            .map(|turn| turn % 3)
+            .find(|&turn| dirty[turn])
+        else {
+            return false;
         };
-        let t = if g.telemetry_dirty {
-            Some((g.telemetry_buf, g.telemetry_seq))
-        } else {
-            None
+        let (characteristic, value, seq) = match turn {
+            0 => (bulb.state.clone().to_raw(), g.state_bytes(), g.state_seq),
+            1 => (
+                bulb.telemetry.to_raw(),
+                &g.telemetry_buf[..],
+                g.telemetry_seq,
+            ),
+            _ => (bulb.frame.clone().to_raw(), &g.frame_buf[..], g.frame_seq),
         };
-        let f = if g.frame_dirty {
-            let mut fv = Vec::<u8, 36>::new();
-            let _ = fv.extend_from_slice(&g.frame_buf);
-            Some((fv, g.frame_seq))
-        } else {
-            None
-        };
-        (s, t, f)
+        let mut copy = Vec::<u8, MAX_PACKET_LEN>::new();
+        let _ = copy.extend_from_slice(value);
+        let more = dirty.iter().filter(|&&dirty| dirty).count() > 1;
+        (turn, characteristic, copy, seq, more)
     };
 
-    let dirty_count = usize::from(state_opt.is_some())
-        + usize::from(telem_opt.is_some())
-        + usize::from(frame_opt.is_some());
-    if dirty_count == 0 {
+    let subscribed = characteristic.should_notify(conn);
+    if characteristic.notify(conn, &value, false).await.is_err() {
         return false;
     }
-
-    let max_inline = usize::from(conn.raw().att_mtu().saturating_sub(3));
-    for step in 0..3u8 {
-        let idx = (*next_notify + step) % 3;
-        match idx {
+    if subscribed {
+        let max_inline = usize::from(conn.raw().att_mtu().saturating_sub(3));
+        let cont = (value.len() > max_inline).then_some(max_inline as u16);
+        let n = &mut *notified.borrow_mut();
+        match turn {
             0 => {
-                if let Some((sv, seq)) = state_opt {
-                    let subscribed = server.bulb.state.should_notify(conn);
-                    if server.bulb.state.notify(conn, &sv, false).await.is_ok() {
-                        if subscribed {
-                            let mut n = notified.borrow_mut();
-                            n.snapshot.state_len = sv.len();
-                            n.snapshot.state_buf[..sv.len()].copy_from_slice(&sv);
-                            n.state_cont = (sv.len() > max_inline).then_some(max_inline as u16);
-                        }
-                        app.lock().await.acknowledge_gatt_notifications(
-                            Some((seq, subscribed)),
-                            None,
-                            None,
-                        );
-                        *next_notify = 1;
-                        return dirty_count > 1;
-                    }
-                    return false;
-                }
+                n.snapshot.state_len = value.len();
+                n.snapshot.state_buf[..value.len()].copy_from_slice(&value);
+                n.state_cont = cont;
             }
             1 => {
-                if let Some((tb, seq)) = telem_opt {
-                    let subscribed = server.bulb.telemetry.should_notify(conn);
-                    if server.bulb.telemetry.notify(conn, &tb, false).await.is_ok() {
-                        if subscribed {
-                            let mut n = notified.borrow_mut();
-                            n.snapshot.telemetry_buf = tb;
-                            n.telemetry_cont = (tb.len() > max_inline).then_some(max_inline as u16);
-                        }
-                        app.lock().await.acknowledge_gatt_notifications(
-                            None,
-                            Some((seq, subscribed)),
-                            None,
-                        );
-                        *next_notify = 2;
-                        return dirty_count > 1;
-                    }
-                    return false;
-                }
+                n.snapshot.telemetry_buf.copy_from_slice(&value);
+                n.telemetry_cont = cont;
             }
             _ => {
-                if let Some((fb, seq)) = frame_opt {
-                    let subscribed = server.bulb.frame.should_notify(conn);
-                    if server.bulb.frame.notify(conn, &fb, false).await.is_ok() {
-                        if subscribed {
-                            let mut n = notified.borrow_mut();
-                            n.snapshot.frame_buf.copy_from_slice(&fb);
-                            n.frame_cont = (fb.len() > max_inline).then_some(max_inline as u16);
-                        }
-                        app.lock().await.acknowledge_gatt_notifications(
-                            None,
-                            None,
-                            Some((seq, subscribed)),
-                        );
-                        *next_notify = 0;
-                        return dirty_count > 1;
-                    }
-                    return false;
-                }
+                n.snapshot.frame_buf.copy_from_slice(&value);
+                n.frame_cont = cont;
             }
         }
     }
-    false
+    let mut sent = [None; 3];
+    sent[turn] = Some((seq, subscribed));
+    let [state, telemetry, frame] = sent;
+    app.lock()
+        .await
+        .acknowledge_gatt_notifications(state, telemetry, frame);
+    *next_notify = (turn + 1) % 3;
+    more
 }
 
 #[cfg(test)]

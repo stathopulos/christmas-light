@@ -5,7 +5,7 @@
 //! - `R14` (100 kΩ) pulls `/BOOST_EN` LOW whenever `IO6` is tri-stated (reset / deep sleep).
 //! - Safe turn-on: keep `IO7` (`LED_DATA`) LOW -> assert `BOOST_EN = HIGH` -> wait `BOOST_SETTLE_MS` (8 ms)
 //!   for `TPS61023` soft-start and `SKC6812RGBW-WS` power-on reset -> start transmitting frames.
-//! - Safe turn-off: flush an all-black frame -> drive `IO7` LOW -> wait `BOOST_SHUTDOWN_SETTLE_MS` (2 ms)
+//! - Safe turn-off: flush an all-black frame -> drive `IO7` LOW -> wait `BOOST_SHUTDOWN_DWELL_MS` (2 ms)
 //!   -> deassert `BOOST_EN = LOW`.
 //!
 //! ## ESP32-C3 Rev A Sleep Hardware Constraint

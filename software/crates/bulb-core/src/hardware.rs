@@ -115,20 +115,8 @@ pub const PERIMETER_CW: [usize; 8] = [
 pub const CENTER_LED_INDEX: usize = 4;
 
 /// Map `(x, y)` coordinates (`x in 0..3`, `y in 0..3`) to daisy-chain wire index (`0..9`).
-#[inline]
-pub const fn xy_to_index(x: u8, y: u8) -> Option<usize> {
-    match (x, y) {
-        (0, 0) => Some(8), // LED1
-        (1, 0) => Some(3), // LED6
-        (2, 0) => Some(2), // LED7
-        (0, 1) => Some(7), // LED2
-        (1, 1) => Some(4), // LED5
-        (2, 1) => Some(1), // LED8
-        (0, 2) => Some(6), // LED3
-        (1, 2) => Some(5), // LED4
-        (2, 2) => Some(0), // LED9
-        _ => None,
-    }
+pub fn xy_to_index(x: u8, y: u8) -> Option<usize> {
+    LED_COORDS.iter().position(|&led| led == (x, y))
 }
 
 /// Map daisy-chain wire index (`0..9`) to physical `(x, y)` grid coordinates.
