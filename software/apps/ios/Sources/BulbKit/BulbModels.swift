@@ -4,20 +4,20 @@ import SwiftUI
 // MARK: - Hardware Geometry (Rev A LED PCB: 9x SKC6812RGBW-WS Serpentine)
 
 /// Hardware constants and physical 3x3 serpentine LED mapping matching `crates/bulb-core/src/hardware.rs`.
-public enum BulbHardware {
-    public static let ledCount: Int = 9
-    public static let maxCustomStops: Int = 8
-    public static let presetCount: Int = 8
-    public static let defaultPowerLimitMa: UInt16 = 370
-    public static let minPowerLimitMa: UInt16 = 50
-    public static let maxPowerLimitMa: UInt16 = 370
-    public static let defaultBatteryCapacityMah: UInt16 = 5000
-    public static let defaultLowBatteryMv: UInt16 = 3200
-    public static let centerLedIndex: Int = 4
+enum BulbHardware {
+    static let ledCount: Int = 9
+    static let maxCustomStops: Int = 8
+    static let presetCount: Int = 8
+    static let defaultPowerLimitMa: UInt16 = 370
+    static let minPowerLimitMa: UInt16 = 50
+    static let maxPowerLimitMa: UInt16 = 370
+    static let defaultBatteryCapacityMah: UInt16 = 5000
+    static let defaultLowBatteryMv: UInt16 = 3200
+    static let centerLedIndex: Int = 4
 
     /// Physical `(x, y)` grid coordinates for each LED in daisy-chain wire order (`0..9` = LED9..LED1).
     /// `x`: 0 = left, 1 = middle, 2 = right; `y`: 0 = top, 1 = middle, 2 = bottom.
-    public static let ledCoords: [(x: Int, y: Int)] = [
+    static let ledCoords: [(x: Int, y: Int)] = [
         (2, 2), // idx 0: LED9 (bottom-right)
         (2, 1), // idx 1: LED8 (mid-right)
         (2, 0), // idx 2: LED7 (top-right)
@@ -30,12 +30,12 @@ public enum BulbHardware {
     ]
 
     /// PCB silkscreen designators indexed by daisy-chain wire index (`0..9`).
-    public static let ledDesignators: [String] = [
+    static let ledDesignators: [String] = [
         "LED9", "LED8", "LED7", "LED6", "LED5", "LED4", "LED3", "LED2", "LED1",
     ]
 
     /// Wire indices ordered left-to-right, top-to-bottom for 3x3 visual grid layout.
-    public static let rowMajorWireIndices: [Int] = [
+    static let rowMajorWireIndices: [Int] = [
         8, 3, 2, // y = 0: LED1, LED6, LED7
         7, 4, 1, // y = 1: LED2, LED5, LED8
         6, 5, 0, // y = 2: LED3, LED4, LED9
@@ -45,58 +45,35 @@ public enum BulbHardware {
 // MARK: - Color Model
 
 /// 4-channel RGBW pixel matching `bulb_core::Rgbw`.
-public struct Rgbw: Codable, Equatable, Hashable, Sendable {
-    public var r: UInt8
-    public var g: UInt8
-    public var b: UInt8
-    public var w: UInt8
+struct Rgbw: Codable, Equatable, Hashable, Sendable {
+    var r: UInt8
+    var g: UInt8
+    var b: UInt8
+    var w: UInt8 = 0
 
-    public init(r: UInt8, g: UInt8, b: UInt8, w: UInt8 = 0) {
-        self.r = r
-        self.g = g
-        self.b = b
-        self.w = w
-    }
+    static let black = Rgbw(r: 0, g: 0, b: 0, w: 0)
+    static let warmWhite = Rgbw(r: 24, g: 8, b: 0, w: 255)
+    static let coolWhite = Rgbw(r: 120, g: 165, b: 255, w: 190)
 
-    public static let black = Rgbw(r: 0, g: 0, b: 0, w: 0)
-    public static let warmWhite = Rgbw(r: 24, g: 8, b: 0, w: 255)
-    public static let coolWhite = Rgbw(r: 120, g: 165, b: 255, w: 190)
-
-    // The board reports RGBW. Match the RGB tints emitted by the
-    // temperature control, even when the white LED level has changed.
-    private static let temperatures: [Rgbw: UInt16] = {
-        var lookup: [Rgbw: UInt16] = [
-            Rgbw(r: warmWhite.r, g: warmWhite.g, b: warmWhite.b): 2800,
-            Rgbw(r: coolWhite.r, g: coolWhite.g, b: coolWhite.b): 6500,
-            Rgbw(r: 40, g: 12, b: 0): 2400,
-            Rgbw(r: 140, g: 170, b: 255): 6000,
-        ]
-        for k in stride(from: UInt16(1800), through: 6500, by: 50) {
-            var tint = BulbCoreBridge.kelvinToRgbw(k)
-            tint.w = 0
-            lookup[tint] = k
-        }
-        return lookup
-    }()
-
-    var whiteTemperature: UInt16? {
-        self == .black ? nil : Self.temperatures[Rgbw(r: r, g: g, b: b)]
-    }
+    /// The color temperature that the sliders show for a white, or `nil` for any other color.
+    var whiteTemperature: UInt16? { BulbCoreBridge.whiteTemperature(self) }
 
     /// SwiftUI preview color computed via Rust `bulb_picker_preview`.
-    public var previewColor: Color {
+    var previewColor: Color {
         let rgb = BulbCoreBridge.pickerRGB(self)
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     /// Approximate brightness luminance (0.0...1.0) for ambient background tinting.
-    public var previewLuminance: Double {
+    var previewLuminance: Double {
         let rgb = BulbCoreBridge.pickerRGB(self)
         return 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b
     }
 
     var driveHex: String { String(format: "#%02X%02X%02X%02X", r, g, b, w) }
+}
 
+extension Rgbw {
     init?(driveHex: String) {
         let digits = driveHex.hasPrefix("#") ? String(driveHex.dropFirst()) : driveHex
         guard [6, 8].contains(digits.count), digits.allSatisfy(\.isHexDigit),
@@ -114,7 +91,7 @@ struct PickerHSV: Equatable {
 // MARK: - Patterns & Custom Modes
 
 /// Built-in animated lighting patterns matching `bulb_core::BuiltinPattern`.
-public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
+enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
     case solid
     case fire
     case candle
@@ -125,10 +102,10 @@ public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, 
     case christmas
     case snowfall
 
-    public var id: String { rawValue }
+    var id: String { rawValue }
 
     /// Numeric pattern ID matching `BuiltinPattern::id()` in Rust (`0..=8`).
-    public var patternID: UInt8 {
+    var patternID: UInt8 {
         switch self {
         case .solid: return 0
         case .fire: return 1
@@ -143,12 +120,12 @@ public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, 
     }
 
     /// The 8 animated patterns displayed in the 2x4 Patterns grid.
-    public static let animatedCases: [BuiltinPattern] = [
+    static let animatedCases: [BuiltinPattern] = [
         .fire, .candle, .breathe, .twinkle,
         .rainbow, .aurora, .christmas, .snowfall,
     ]
 
-    public var displayName: String {
+    var displayName: String {
         switch self {
         case .solid: return "Solid"
         case .fire: return "Fire"
@@ -162,7 +139,7 @@ public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, 
         }
     }
 
-    public var symbolName: String {
+    var symbolName: String {
         switch self {
         case .solid: return "circle.fill"
         case .fire: return "flame.fill"
@@ -176,7 +153,7 @@ public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, 
         }
     }
 
-    public var tileGradient: [Color] {
+    var tileGradient: [Color] {
         switch self {
         case .solid:
             return [Color(red: 1.0, green: 0.85, blue: 0.65), Color(red: 0.9, green: 0.65, blue: 0.35)]
@@ -206,67 +183,35 @@ public enum BuiltinPattern: String, CaseIterable, Codable, Equatable, Hashable, 
 }
 
 /// Adjustable parameters for built-in patterns matching `bulb_core::PatternParams`.
-public struct PatternParams: Codable, Equatable, Hashable, Sendable {
-    public var speed: UInt8
-    public var intensity: UInt8
-    public var primary: Rgbw
-    public var secondary: Rgbw
-
-    public init(speed: UInt8, intensity: UInt8, primary: Rgbw, secondary: Rgbw) {
-        self.speed = speed
-        self.intensity = intensity
-        self.primary = primary
-        self.secondary = secondary
-    }
+struct PatternParams: Codable, Equatable, Hashable, Sendable {
+    var speed: UInt8
+    var intensity: UInt8
+    var primary: Rgbw
+    var secondary: Rgbw
 }
 
 /// Transition behavior between consecutive stops of a custom color sequence.
-public enum TransitionMode: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
+enum TransitionMode: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
     case snap
     case fade
     case ripple
     case sparkle
 
-    public var id: String { rawValue }
+    var id: String { rawValue }
 
-    public var symbolName: String {
-        switch self {
-        case .snap: return "bolt.fill"
-        case .fade: return "circle.lefthalf.filled"
-        case .ripple: return "dot.radiowaves.left.and.right"
-        case .sparkle: return "sparkles"
-        }
-    }
-
-    public var shortLabel: String {
-        switch self {
-        case .snap: return "Snap"
-        case .fade: return "Fade"
-        case .ripple: return "Ripple"
-        case .sparkle: return "Sparkle"
-        }
-    }
+    var shortLabel: String { rawValue.capitalized }
 }
 
 /// Motion overlay for a custom 3x3 per-LED painted pattern.
-public enum PaintMotion: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
+enum PaintMotion: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
     case `static` = "static"
     case breathe
     case shimmer
     case rotate
 
-    public var id: String { rawValue }
+    var id: String { rawValue }
 
-    public var symbolName: String {
-        switch self {
-        case .static: return "stop.circle.fill"
-        case .breathe: return "wind"
-        case .shimmer: return "sparkles"
-        case .rotate: return "arrow.2.circlepath"
-        }
-    }
-
-    public var shortLabel: String {
+    var shortLabel: String {
         switch self {
         case .static: return "Still"
         case .breathe: return "Breathe"
@@ -277,15 +222,10 @@ public enum PaintMotion: String, CaseIterable, Codable, Equatable, Hashable, Sen
 }
 
 /// One stop in a custom color sequence matching `bulb_core::CustomStop`.
-public struct CustomStop: Codable, Equatable, Hashable, Sendable {
-    public var color: Rgbw
+struct CustomStop: Codable, Equatable, Hashable, Sendable {
+    var color: Rgbw = .warmWhite
     /// Duration of this stop in deciseconds (`1...6000`, e.g. `15` = 1.5s).
-    public var durationDs: UInt16
-
-    public init(color: Rgbw = .warmWhite, durationDs: UInt16 = 15) {
-        self.color = color
-        self.durationDs = durationDs
-    }
+    var durationDs: UInt16 = 15
 
     private enum CodingKeys: String, CodingKey {
         case color
@@ -294,11 +234,11 @@ public struct CustomStop: Codable, Equatable, Hashable, Sendable {
 }
 
 /// User-authored pattern matching `bulb_core::CustomPattern` (`#[serde(tag = "kind", rename_all = "snake_case")]`).
-public enum CustomPattern: Equatable, Hashable, Sendable {
+enum CustomPattern: Equatable, Hashable, Sendable {
     case sequence(stops: [CustomStop], len: UInt8, transition: TransitionMode, speed: UInt8)
     case paint3x3(leds: [Rgbw], motion: PaintMotion, speed: UInt8)
 
-    public static func defaultSequence() -> CustomPattern {
+    static func defaultSequence() -> CustomPattern {
         var stops = Array(repeating: CustomStop(), count: BulbHardware.maxCustomStops)
         let colors = BulbCoreBridge.paletteSwatches()
         for (index, swatch) in [3, 4, 13, 17].enumerated() {
@@ -307,7 +247,7 @@ public enum CustomPattern: Equatable, Hashable, Sendable {
         return .sequence(stops: stops, len: 4, transition: .fade, speed: 116)
     }
 
-    public static func defaultPaint3x3() -> CustomPattern {
+    static func defaultPaint3x3() -> CustomPattern {
         let colors = BulbCoreBridge.paletteSwatches()
         let leds = (0..<BulbHardware.ledCount).map { i in
             colors[i == BulbHardware.centerLedIndex ? 5 : (i.isMultiple(of: 2) ? 3 : 6)]
@@ -316,21 +256,17 @@ public enum CustomPattern: Equatable, Hashable, Sendable {
     }
 
     /// Normalize a stop array to exact fixed length 8 expected by Rust `[CustomStop; 8]`.
-    public static func normalizedStops(_ input: [CustomStop]) -> [CustomStop] {
-        var out = Array(input.prefix(BulbHardware.maxCustomStops))
-        while out.count < BulbHardware.maxCustomStops {
-            out.append(CustomStop())
-        }
-        return out
+    static func normalizedStops(_ input: [CustomStop]) -> [CustomStop] {
+        padded(input, with: CustomStop(), to: BulbHardware.maxCustomStops)
     }
 
     /// Normalize an LED array to exact fixed length 9 expected by Rust `[Rgbw; 9]`.
-    public static func normalizedLeds(_ input: [Rgbw]) -> [Rgbw] {
-        var out = Array(input.prefix(BulbHardware.ledCount))
-        while out.count < BulbHardware.ledCount {
-            out.append(.black)
-        }
-        return out
+    static func normalizedLeds(_ input: [Rgbw]) -> [Rgbw] {
+        padded(input, with: .black, to: BulbHardware.ledCount)
+    }
+
+    private static func padded<T>(_ input: [T], with filler: T, to count: Int) -> [T] {
+        Array((input + Array(repeating: filler, count: count)).prefix(count))
     }
 }
 
@@ -345,7 +281,7 @@ extension CustomPattern: Codable {
         case motion
     }
 
-    public init(from decoder: Decoder) throws {
+    init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let kind = try container.decode(String.self, forKey: .kind)
         switch kind {
@@ -374,7 +310,7 @@ extension CustomPattern: Codable {
         }
     }
 
-    public func encode(to encoder: Encoder) throws {
+    func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case let .sequence(stops, len, transition, speed):
@@ -394,7 +330,7 @@ extension CustomPattern: Codable {
 }
 
 /// Active illumination mode matching `bulb_core::LightMode` (`#[serde(tag = "kind", rename_all = "snake_case")]`).
-public enum LightMode: Equatable, Hashable, Sendable {
+enum LightMode: Equatable, Hashable, Sendable {
     case solid(color: Rgbw)
     case builtin(pattern: BuiltinPattern, params: PatternParams)
     case custom(custom: CustomPattern)
@@ -411,7 +347,7 @@ extension LightMode: Codable {
         case custom
     }
 
-    public init(from decoder: Decoder) throws {
+    init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let kind = try container.decode(String.self, forKey: .kind)
         // As in Rust, anything this version can't read is a newer mode.
@@ -434,7 +370,7 @@ extension LightMode: Codable {
         }
     }
 
-    public func encode(to encoder: Encoder) throws {
+    func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case let .solid(color):
@@ -456,16 +392,10 @@ extension LightMode: Codable {
 // MARK: - Sleep, Presets, State, Telemetry
 
 /// Daily auto-on / auto-sleep schedule matching `bulb_core::DailySchedule`.
-public struct DailySchedule: Codable, Equatable, Hashable, Sendable {
-    public var enabled: Bool
-    public var onMinute: UInt16
-    public var offMinute: UInt16
-
-    public init(enabled: Bool = false, onMinute: UInt16 = 17 * 60, offMinute: UInt16 = 23 * 60) {
-        self.enabled = enabled
-        self.onMinute = onMinute
-        self.offMinute = offMinute
-    }
+struct DailySchedule: Codable, Equatable, Hashable, Sendable {
+    var enabled: Bool = false
+    var onMinute: UInt16 = 17 * 60
+    var offMinute: UInt16 = 23 * 60
 
     private enum CodingKeys: String, CodingKey {
         case enabled
@@ -475,29 +405,13 @@ public struct DailySchedule: Codable, Equatable, Hashable, Sendable {
 }
 
 /// Configurable sleep, fade-out, schedule, and battery-protection settings matching `bulb_core::SleepConfig`.
-public struct SleepConfig: Codable, Equatable, Hashable, Sendable {
-    public var timerMins: UInt16
-    public var fadeOutSecs: UInt16
-    public var schedule: DailySchedule
-    public var lowBatteryMv: UInt16
-    public var wakeOnButton: Bool
-    public var bleWakeIntervalSecs: UInt16
-
-    public init(
-        timerMins: UInt16 = 0,
-        fadeOutSecs: UInt16 = 30,
-        schedule: DailySchedule = DailySchedule(),
-        lowBatteryMv: UInt16 = BulbHardware.defaultLowBatteryMv,
-        wakeOnButton: Bool = true,
-        bleWakeIntervalSecs: UInt16 = 30
-    ) {
-        self.timerMins = timerMins
-        self.fadeOutSecs = fadeOutSecs
-        self.schedule = schedule
-        self.lowBatteryMv = lowBatteryMv
-        self.wakeOnButton = wakeOnButton
-        self.bleWakeIntervalSecs = bleWakeIntervalSecs
-    }
+struct SleepConfig: Codable, Equatable, Hashable, Sendable {
+    var timerMins: UInt16 = 0
+    var fadeOutSecs: UInt16 = 30
+    var schedule: DailySchedule = DailySchedule()
+    var lowBatteryMv: UInt16 = BulbHardware.defaultLowBatteryMv
+    var wakeOnButton: Bool = true
+    var bleWakeIntervalSecs: UInt16 = 30
 
     private enum CodingKeys: String, CodingKey {
         case timerMins = "timer_mins"
@@ -510,48 +424,22 @@ public struct SleepConfig: Codable, Equatable, Hashable, Sendable {
 }
 
 /// One storable favorite preset slot (`0..7`) matching `bulb_core::PresetSlot`.
-public struct PresetSlot: Codable, Equatable, Hashable, Sendable {
-    public var occupied: Bool
-    public var mode: LightMode
-    public var brightness: UInt8
-
-    public init(occupied: Bool = false, mode: LightMode = .solid(color: .warmWhite), brightness: UInt8 = 200) {
-        self.occupied = occupied
-        self.mode = mode
-        self.brightness = brightness
-    }
+struct PresetSlot: Codable, Equatable, Hashable, Sendable {
+    var occupied: Bool = false
+    var mode: LightMode = .solid(color: .warmWhite)
+    var brightness: UInt8 = 200
 }
 
 /// Full canonical bulb state matching `bulb_core::BulbState`.
-public struct BulbState: Codable, Equatable, Hashable, Sendable {
-    public var power: Bool
-    public var brightness: UInt8
-    public var mode: LightMode
-    public var sleep: SleepConfig
-    public var activePreset: UInt8?
-    public var powerLimitMa: UInt16
-    public var batteryCapacityMah: UInt16
-    public var name: String
-
-    public init(
-        power: Bool = true,
-        brightness: UInt8 = 200,
-        mode: LightMode = .solid(color: .warmWhite),
-        sleep: SleepConfig = SleepConfig(),
-        activePreset: UInt8? = nil,
-        powerLimitMa: UInt16 = BulbHardware.defaultPowerLimitMa,
-        batteryCapacityMah: UInt16 = BulbHardware.defaultBatteryCapacityMah,
-        name: String = "Christmas Bulb"
-    ) {
-        self.power = power
-        self.brightness = brightness
-        self.mode = mode
-        self.sleep = sleep
-        self.activePreset = activePreset
-        self.powerLimitMa = powerLimitMa
-        self.batteryCapacityMah = batteryCapacityMah
-        self.name = name
-    }
+struct BulbState: Codable, Equatable, Hashable, Sendable {
+    var power: Bool = true
+    var brightness: UInt8 = 200
+    var mode: LightMode = .solid(color: .warmWhite)
+    var sleep: SleepConfig = SleepConfig()
+    var activePreset: UInt8?
+    var powerLimitMa: UInt16 = BulbHardware.defaultPowerLimitMa
+    var batteryCapacityMah: UInt16 = BulbHardware.defaultBatteryCapacityMah
+    var name: String = "Christmas Bulb"
 
     private enum CodingKeys: String, CodingKey {
         case power
@@ -566,64 +454,26 @@ public struct BulbState: Codable, Equatable, Hashable, Sendable {
 }
 
 /// Live device telemetry matching `bulb_core::DeviceTelemetry`.
-public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
-    public var batteryMv: UInt16
-    public var batteryPct: UInt8
-    public var charging: Bool
-    public var estimatedMa: UInt16
-    public var estimatedRuntimeMins: UInt16
-    public var standbyRuntime: Bool?
-    public var uptimeSecs: UInt32
-    public var sleepRemainingSecs: UInt32
-    public var isSleeping: Bool
-    public var clockSynced: Bool
-    public var localMinuteOfDay: UInt16
-    public var fwMajor: UInt8
-    public var fwMinor: UInt8
-    public var fwPatch: UInt8
-    public var hwRev: UInt8
+struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
+    var batteryMv: UInt16 = 4050
+    var batteryPct: UInt8 = 91
+    var charging: Bool = false
+    var estimatedMa: UInt16 = 165
+    var estimatedRuntimeMins: UInt16 = 1650
+    var standbyRuntime: Bool?
+    var uptimeSecs: UInt32 = 0
+    var sleepRemainingSecs: UInt32 = 0
+    var isSleeping: Bool = false
+    var clockSynced: Bool = false
+    var localMinuteOfDay: UInt16 = 0
+    var fwMajor: UInt8 = 0
+    var fwMinor: UInt8 = 1
+    var fwPatch: UInt8 = 0
+    var hwRev: UInt8 = 1
     /// Current into the battery while on USB power. `nil` on battery, or if not reported.
-    public var chargeMa: UInt16?
+    var chargeMa: UInt16?
     /// Minutes until the battery is full, `0` once it is. `nil` on battery, or if not known.
-    public var fullInMins: UInt16?
-
-    public init(
-        batteryMv: UInt16 = 4050,
-        batteryPct: UInt8 = 91,
-        charging: Bool = false,
-        estimatedMa: UInt16 = 165,
-        estimatedRuntimeMins: UInt16 = 1650,
-        uptimeSecs: UInt32 = 0,
-        sleepRemainingSecs: UInt32 = 0,
-        isSleeping: Bool = false,
-        clockSynced: Bool = false,
-        localMinuteOfDay: UInt16 = 0,
-        fwMajor: UInt8 = 0,
-        fwMinor: UInt8 = 1,
-        fwPatch: UInt8 = 0,
-        hwRev: UInt8 = 1,
-        chargeMa: UInt16? = nil,
-        fullInMins: UInt16? = nil,
-        standbyRuntime: Bool? = nil
-    ) {
-        self.batteryMv = batteryMv
-        self.batteryPct = batteryPct
-        self.charging = charging
-        self.estimatedMa = estimatedMa
-        self.estimatedRuntimeMins = estimatedRuntimeMins
-        self.uptimeSecs = uptimeSecs
-        self.sleepRemainingSecs = sleepRemainingSecs
-        self.isSleeping = isSleeping
-        self.clockSynced = clockSynced
-        self.localMinuteOfDay = localMinuteOfDay
-        self.fwMajor = fwMajor
-        self.fwMinor = fwMinor
-        self.fwPatch = fwPatch
-        self.hwRev = hwRev
-        self.chargeMa = chargeMa
-        self.fullInMins = fullInMins
-        self.standbyRuntime = standbyRuntime
-    }
+    var fullInMins: UInt16?
 
     private enum CodingKeys: String, CodingKey {
         case batteryMv = "battery_mv"
@@ -646,34 +496,10 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
     }
 
     /// Label and value for how long the battery lasts, or takes to fill up while on USB power.
-    /// Matches `bulb_core::text_cmd::battery_time`.
-    public var batteryTime: (label: String, value: String) {
-        if charging {
-            guard let fullInMins else { return ("Time to full", "—") }
-            if fullInMins == 0 { return ("Time to full", "Full") }
-            let current = chargeMa.map { " (\($0) mA)" } ?? ""
-            return ("Time to full", "~\(Self.format(minutes: fullInMins))\(current)")
-        }
-        if standbyRuntime == true {
-            let time = estimatedRuntimeMins >= 45 * 1440 ? "45+ days" : "~\(Self.format(minutes: estimatedRuntimeMins))"
-            return ("Standby after disconnect", time)
-        }
-        if isSleeping || estimatedRuntimeMins == .max { return ("Estimated runtime", "—") }
-        return ("Estimated runtime", "~\(Self.format(minutes: estimatedRuntimeMins))")
-    }
-
-    /// Format an estimated time without more precision than it has: `45m`, `1h 40m`, `17h`, `7 days`.
-    static func format(minutes: UInt16) -> String {
-        let minutes = Int(minutes)
-        let tens = (minutes + 5) / 10
-        let hours = (minutes + 30) / 60
-        if minutes < 60 { return "\(minutes)m" }
-        if tens < 60 { return tens % 6 == 0 ? "\(tens / 6)h" : "\(tens / 6)h \(tens % 6)0m" }
-        return hours < 48 ? "\(hours)h" : "\((hours + 12) / 24) days"
-    }
+    var batteryTime: (label: String, value: String) { BulbCoreBridge.batteryTime(self) }
 
     /// SF Symbol matching battery charge level & charging status.
-    public var batterySymbolName: String {
+    var batterySymbolName: String {
         if charging {
             return "battery.100.bolt"
         }
@@ -690,7 +516,7 @@ public struct DeviceTelemetry: Codable, Equatable, Hashable, Sendable {
 // MARK: - BLE GATT Control Commands
 
 /// Control commands matching `bulb_core::Command` (`#[serde(tag = "cmd", rename_all = "snake_case")]`).
-public enum BulbCommand: Equatable, Hashable, Sendable {
+enum BulbCommand: Equatable, Hashable, Sendable {
     case setPower(on: Bool)
     case setBrightness(brightness: UInt8)
     case setSolidColor(color: Rgbw)
@@ -728,7 +554,7 @@ extension BulbCommand: Codable {
         case capacityMah = "capacity_mah"
     }
 
-    public init(from decoder: Decoder) throws {
+    init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let cmd = try c.decode(String.self, forKey: .cmd)
         switch cmd {
@@ -779,7 +605,7 @@ extension BulbCommand: Codable {
         }
     }
 
-    public func encode(to encoder: Encoder) throws {
+    func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case let .setPower(on):
@@ -835,13 +661,15 @@ extension BulbCommand: Codable {
 
 // MARK: - Text Command Result
 
-/// Result returned by Rust `bulb_core::text_cmd::execute_text_on_sim` / `bulb_sim_exec_text_cmd`.
-public struct TextResult: Codable, Equatable, Sendable {
-    public var ok: Bool
-    public var message: String
-    public var gattHex: String?
-    public var state: BulbState
-    public var telemetry: DeviceTelemetry
+/// What a simulated bulb answers to a `bulb_core::text_cmd` line.
+struct TextResult: Codable, Equatable, Sendable {
+    var ok: Bool
+    var message: String
+    var gattHex: String?
+    var state: BulbState
+    var telemetry: DeviceTelemetry
+
+    var reply: ConsoleReply { ConsoleReply(ok: ok, message: message, gattHex: gattHex) }
 
     private enum CodingKeys: String, CodingKey {
         case ok
@@ -850,4 +678,11 @@ public struct TextResult: Codable, Equatable, Sendable {
         case state
         case telemetry
     }
+}
+
+/// What the console shows for a command.
+struct ConsoleReply: Equatable, Sendable {
+    let ok: Bool
+    let message: String
+    var gattHex: String?
 }

@@ -90,6 +90,15 @@ uint32_t bulb_picker_preview(uint8_t r, uint8_t g, uint8_t b, uint8_t w);
 /* Convert a color temperature in Kelvin (1800..6500 K) into `[r, g, b, w]`. */
 void bulb_kelvin_to_rgbw(uint16_t kelvin, uint8_t out_rgbw_4[4]);
 
+/* The color temperature that the sliders show for a white, or 0 for any other
+ * color. */
+uint16_t bulb_white_temperature(uint8_t r, uint8_t g, uint8_t b, uint8_t w);
+
+/* Return a newly allocated JSON array `[label, value]` for how long the battery
+ * of a JSON `DeviceTelemetry` lasts, or takes to fill up while on USB power
+ * (free with `bulb_string_free`), or NULL on invalid input. */
+char *bulb_battery_time_json(const char *telemetry_json);
+
 /* Return a newly allocated JSON array of the curated `PALETTE_SWATCHES`
  * `Rgbw` structs (free with `bulb_string_free`), or NULL on error. */
 char *bulb_palette_swatches_json(void);

@@ -285,9 +285,10 @@ final class BulbKitTests: XCTestCase {
         vm.setFadeOutSecs(45)
         let result = await vm.runTextCommand("sleep blewake off")
         XCTAssertTrue(result.ok)
-        XCTAssertEqual(result.state.sleep.fadeOutSecs, 45)
-        XCTAssertEqual(result.state.sleep.bleWakeIntervalSecs, 0)
-        XCTAssertEqual(vm.state.sleep, result.state.sleep)
+        let sleep = try XCTUnwrap(vm.simTransport.bulb()).state().sleep
+        XCTAssertEqual(sleep.fadeOutSecs, 45)
+        XCTAssertEqual(sleep.bleWakeIntervalSecs, 0)
+        XCTAssertEqual(vm.state.sleep, sleep)
     }
 
     @MainActor
@@ -438,7 +439,7 @@ final class BulbKitTests: XCTestCase {
         vm.setBrightness(3)
         vm.recallPreset(7)
         try await Task.sleep(for: .milliseconds(150))
-        let actual = try await vm.simTransport.readState()
+        let actual = try XCTUnwrap(vm.simTransport.bulb()).state()
         XCTAssertEqual(actual.mode, .solid(color: warm))
         XCTAssertEqual(actual.brightness, vm.presets[7].brightness)
         XCTAssertEqual(vm.selectedTab, .white)
@@ -457,7 +458,7 @@ final class BulbKitTests: XCTestCase {
 
         vm.setKelvin(2200)
         await vm.sendCommandNow(.setPower(on: false))
-        let actual = try await vm.simTransport.readState()
+        let actual = try XCTUnwrap(vm.simTransport.bulb()).state()
         XCTAssertEqual(actual.mode, .solid(color: BulbCoreBridge.kelvinToRgbw(2200)))
         XCTAssertFalse(actual.power)
     }
@@ -501,7 +502,7 @@ final class BulbKitTests: XCTestCase {
         vm.setFadeOutSecs(12)
         vm.setSleepTimer(minutes: 15)
         try await Task.sleep(for: .milliseconds(150))
-        let sleep = try await vm.simTransport.readState().sleep
+        let sleep = try XCTUnwrap(vm.simTransport.bulb()).state().sleep
         XCTAssertEqual(sleep.timerMins, 15)
         XCTAssertEqual(sleep.fadeOutSecs, 12)
     }

@@ -73,26 +73,18 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(Array(mantel.reads.dropFirst(afterReconnect)), ["telemetry"])
     }
 
-    func testIdleClippedTelemetryCountsCommandsAndExplicitReads() async throws {
+    func testIdleClippedTelemetryCountsCommands() async throws {
         let link = vm.bleTransport
         var time = ContinuousClock.now
         link.now = { time }
         try await connectSmallMTU()
-        func checkStillActive() async throws {
-            try await settled()
-            time += .seconds(599)
-            mantel.reportTelemetry()
-            try await settled()
-            XCTAssertTrue(link.isConnected)
-        }
-
         time += .seconds(599)
         try await link.writeGattCommand(Data([1, 2, 77]))
-        try await checkStillActive()
-        _ = try await link.readState()
-        try await checkStillActive()
-        _ = try await link.readTelemetry()
-        try await checkStillActive()
+        try await settled()
+        time += .seconds(599)
+        mantel.reportTelemetry()
+        try await settled()
+        XCTAssertTrue(link.isConnected)
 
         time += .seconds(1)
         mantel.reportTelemetry()
@@ -326,7 +318,7 @@ final class BluetoothTests: XCTestCase {
         XCTAssertFalse(link.hasPendingWrites)
         try await settled()
         let name = "123456789012345678"
-        let result = await link.execTextCommand("name " + name, currentState: vm.state)
+        let result = await link.execTextCommand("name " + name, state: vm.state)
         XCTAssertFalse(result.ok)
         XCTAssertTrue(result.message.contains("20"))
         await vm.sendCommandNow(.setName(name: name))
@@ -443,8 +435,8 @@ final class BluetoothTests: XCTestCase {
         let old = try XCTUnwrap(mantel.services?.first)
         let accepted = mantel.accepted
         let finish = mantel.hold("write")
-        var result: TextResult?
-        Task { result = await link.execTextCommand("color warm", currentState: vm.state) }
+        var result: ConsoleReply?
+        Task { result = await link.execTextCommand("color warm", state: vm.state) }
         try await until("Text write started") { self.mantel.before.isEmpty }
         try link.enqueueCommand(Data([1, 2, 77]), tag: nil, expectsState: true)
         radio.delegate?.didModifyServices(mantel, invalidatedServices: [CBMutableService(type: CBUUID(string: "180F"), primary: true)])
@@ -687,6 +679,11 @@ final class BluetoothTests: XCTestCase {
         try await shows(bulb, file: file, line: line)
     }
 
+    private func reconnect(to bulb: FakeBulb) async throws {
+        vm.disconnectBLEDevice()
+        try await connected(to: bulb)
+    }
+
     /// The bulb accepts one connection at a time. One left open by accident keeps everyone else out.
     private func isFree(_ bulb: FakeBulb, file: StaticString = #filePath, line: UInt = #line) async throws {
         try await settled(file: file, line: line)
@@ -701,8 +698,8 @@ final class BluetoothTests: XCTestCase {
     }
 
     /// Types into the text console.
-    private func type(_ line: String, file: StaticString = #filePath, at: UInt = #line) async throws -> TextResult {
-        var result: TextResult?
+    private func type(_ line: String, file: StaticString = #filePath, at: UInt = #line) async throws -> ConsoleReply {
+        var result: ConsoleReply?
         Task { result = await vm.runTextCommand(line) }
         try await until("The console should answer", file: file, line: at) { result != nil }
         return result!
@@ -880,8 +877,7 @@ final class BluetoothTests: XCTestCase {
         XCTAssertNotNil(vm.diagnostics?.record)
         packet[4] = 2
         mantel.diagnostics = packet
-        _ = try await vm.bleTransport.readState()
-        try await settled()
+        try await reconnect(to: mantel)
         XCTAssertTrue(vm.hasNewCrash)
         vm.reportShown(deviceId: id, token: token)
         XCTAssertTrue(vm.hasNewCrash)
@@ -900,23 +896,19 @@ final class BluetoothTests: XCTestCase {
         mantel.fail("read diagnostics")
         for bytes in [packet, Data([2, 0, 0]), packet.dropLast()] {
             mantel.diagnostics = bytes
-            _ = try await vm.bleTransport.readState()
-            try await settled()
+            try await reconnect(to: mantel)
             XCTAssertNil(vm.diagnostics)
             XCTAssertTrue(vm.readyForCommands)
         }
         mantel.diagnostics = packet + Data([123])
-        _ = try await vm.bleTransport.readState()
-        try await settled()
+        try await reconnect(to: mantel)
         XCTAssertEqual(vm.diagnostics?.token, token)
         XCTAssertFalse(vm.hasNewCrash)
         mantel.diagnostics = Data([1, 1, 0])
-        _ = try await vm.bleTransport.readState()
-        try await settled()
+        try await reconnect(to: mantel)
         XCTAssertEqual(vm.diagnostics, BulbDiagnostics(recovery: true, token: nil, record: nil))
         mantel.diagnostics = packet
-        _ = try await vm.bleTransport.readState()
-        try await settled()
+        try await reconnect(to: mantel)
         XCTAssertTrue(vm.hasNewCrash)
     }
 
@@ -985,7 +977,7 @@ final class BluetoothTests: XCTestCase {
         let count = mantel.accepted.count
         link.commandTimeout = .milliseconds(150)
         let late = mantel.hold("acknowledge write")
-        var first: TextResult?
+        var first: ConsoleReply?
         Task { first = await vm.runTextCommand("sleep fade 45s") }
         try await until("Bulb applied command") { mantel.before.isEmpty }
         XCTAssertNotEqual(vm.state, prior)
@@ -1659,7 +1651,6 @@ final class BluetoothTests: XCTestCase {
         let release = mantel.hold("notify state")
         let first = try await type("sleep button off")
         XCTAssertTrue(first.ok)
-        XCTAssertEqual(first.state.sleep, expected)
         XCTAssertEqual(vm.state.sleep, expected)
         let written = mantel.hold("write")
         async let queued = type("sleep blewake 65s")
@@ -1699,7 +1690,7 @@ final class BluetoothTests: XCTestCase {
         XCTAssertTrue(vm.state.power)
         written()
         let results = try await [first, second]
-        XCTAssertEqual(results.map(\.state.power), [false, true])
+        XCTAssertTrue(results.allSatisfy(\.ok))
         XCTAssertTrue(try mantel.bulb.state().power)
         try await shows(mantel)
     }

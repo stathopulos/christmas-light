@@ -14,12 +14,14 @@ use std::ptr;
 use std::slice;
 
 use bulb_core::diagnostics::{Diagnostics, CHAR_DIAGNOSTICS_UUID};
-use bulb_core::text_cmd::{execute_text_on_sim, parse_text_command, TextAction, TextResult};
+use bulb_core::text_cmd::{
+    battery_time, execute_text_on_sim, parse_text_command, TextAction, TextResult,
+};
 use bulb_core::{
-    decode_state, decode_telemetry, encode_command, encode_frame, BuiltinPattern, BulbState,
-    Command, DeviceTelemetry, PatternEngine, PresetSlot, Rgbw, VirtualBulb, CHAR_COMMAND_UUID,
-    CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT, MAX_PACKET_LEN,
-    PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
+    decode_state, decode_telemetry, encode_command, encode_frame, white_temperature,
+    BuiltinPattern, BulbState, Command, DeviceTelemetry, PatternEngine, PresetSlot, Rgbw,
+    VirtualBulb, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID,
+    LED_COUNT, MAX_PACKET_LEN, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
 use serde::{Deserialize, Serialize};
 
@@ -417,6 +419,30 @@ pub unsafe extern "C" fn bulb_kelvin_to_rgbw(kelvin: u16, out_rgbw_4: *mut u8) {
             ptr::copy_nonoverlapping(raw.as_ptr(), out_rgbw_4, 4);
         }
     });
+}
+
+/// The color temperature that the sliders show for a white, or 0 for any other color.
+#[no_mangle]
+pub extern "C" fn bulb_white_temperature(r: u8, g: u8, b: u8, w: u8) -> u16 {
+    white_temperature(Rgbw::new(r, g, b, w)).unwrap_or(0)
+}
+
+/// Return a newly allocated JSON array `[label, value]` for how long the battery lasts, or takes to
+/// fill up while on USB power. Returns `NULL` on invalid input.
+///
+/// # Safety
+/// `telemetry_json` must be `NULL` or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn bulb_battery_time_json(telemetry_json: *const c_char) -> *mut c_char {
+    ffi_guard_ptr(|| {
+        let Ok(json) = (unsafe { cstr_to_str(telemetry_json) }) else {
+            return ptr::null_mut();
+        };
+        match serde_json::from_str(json) {
+            Ok(telemetry) => json_to_c_ptr!(&battery_time(&telemetry)),
+            Err(_) => ptr::null_mut(),
+        }
+    })
 }
 
 /// Return a newly allocated JSON array of the curated `PALETTE_SWATCHES` `Rgbw` structs.
@@ -967,6 +993,21 @@ mod tests {
         let ek = Rgbw::from_kelvin(2700);
         assert_eq!(rgbw, [ek.r, ek.g, ek.b, ek.w]);
 
+        // White temperature, which ignores the white LED level, and 0 for other colors
+        assert_eq!(bulb_white_temperature(ek.r, ek.g, ek.b, 9), 2700);
+        assert_eq!(bulb_white_temperature(0, 0, 0, 0), 0);
+
+        // Battery time
+        let telemetry = DeviceTelemetry {
+            charging: true,
+            full_in_mins: Some(100),
+            charge_ma: Some(1500),
+            ..DeviceTelemetry::default()
+        };
+        let telemetry_json = CString::new(serde_json::to_string(&telemetry).unwrap()).unwrap();
+        let time = unsafe { take_owned_c_string(bulb_battery_time_json(telemetry_json.as_ptr())) };
+        assert_eq!(time, r#"["Time to full","~1h 40m (1500 mA)"]"#);
+
         // Palette swatches JSON
         let swatches_json = unsafe { take_owned_c_string(bulb_palette_swatches_json()) };
         let swatches: Vec<Rgbw> = serde_json::from_str(&swatches_json).unwrap();
@@ -1183,6 +1224,8 @@ mod tests {
                 BULB_ERR_INVALID_JSON
             );
             bulb_kelvin_to_rgbw(3000, ptr::null_mut());
+            assert!(bulb_battery_time_json(ptr::null()).is_null());
+            assert!(bulb_battery_time_json(valid_cmd.as_ptr()).is_null());
 
             // Simulator null checks
             assert_eq!(
