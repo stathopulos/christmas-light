@@ -205,9 +205,10 @@ final class BulbKitTests: XCTestCase {
         XCTAssertGreaterThan(warmK.r, coolK.r)
         XCTAssertGreaterThan(coolK.b, warmK.b)
 
-        let gatt = BulbCoreBridge.parseTextCommandToGatt("pattern fire", state: solidState)
-        XCTAssertNotNil(gatt)
-        XCTAssertEqual(gatt?.first, 0x01)
+        XCTAssertEqual(
+            BulbCoreBridge.parseTextCommand("pattern fire", state: solidState),
+            .setBuiltinPattern(pattern: .fire, params: BulbCoreBridge.defaultPatternParams(for: .fire))
+        )
     }
 
     // MARK: - Shared Text Command Engine via Rust FFI
@@ -724,8 +725,8 @@ final class BulbKitTests: XCTestCase {
     func testFfiErrorHandlingAndHexCodec() {
         XCTAssertThrowsError(try BulbCoreBridge.decodeState(Data([0xFF, 0x00])))
         XCTAssertThrowsError(try BulbCoreBridge.decodeTelemetry(Data([0x01, 0x02])))
-        XCTAssertNil(BulbCoreBridge.parseTextCommandToGatt("status"))
-        XCTAssertNil(BulbCoreBridge.parseTextCommandToGatt("totally_invalid_command"))
+        XCTAssertNil(BulbCoreBridge.parseTextCommand("status", state: BulbState()))
+        XCTAssertNil(BulbCoreBridge.parseTextCommand("totally_invalid_command", state: BulbState()))
 
         let sample = Data([0x01, 0x0a, 0xff, 0x00])
         let hex = BulbCoreBridge.dataToHex(sample)

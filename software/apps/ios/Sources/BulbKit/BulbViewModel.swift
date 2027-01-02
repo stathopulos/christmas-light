@@ -1161,25 +1161,16 @@ public final class BulbViewModel: ObservableObject {
         let kind = activeTransportKind
         let id = activeDeviceId
         let generation = connectionGeneration
-        let gattBefore = kind != .simulator || pendingWrites["sleep_cfg"] != nil
-            ? BulbCoreBridge.parseTextCommandToGatt(trimmed, state: state)
+        let command = kind != .simulator || pendingWrites["sleep_cfg"] != nil
+            ? BulbCoreBridge.parseTextCommand(trimmed, state: state)
             : nil
-        var result: TextResult
-        let editsSleep = gattBefore?.starts(with: [0x01, 0x06]) == true
-        // SetSleepConfig replaces every field. Merge the slider draft before another
-        // edit can overtake it, even if Bluetooth hasn't echoed the last write yet.
-        if kind == .ble, readyForCommands, editsSleep, let packet = gattBefore,
-           let next = try? BulbCoreBridge.apply(packet: packet, to: sent, nowMs: nowMs) {
-            pendingWrites.removeValue(forKey: "sleep_cfg")?.task.cancel()
-            let changed = next.state != sent.state
-            let tag = trackBleWrite(.setSleepConfig(sleep: next.state.sleep), atMs: nowMs, wasUnknown: awaitsUnknownPreset)
-            sent = next
-            showPendingEdits()
-            result = await bleTransport.sendConsolePacket(packet, tag: tag, expectsState: changed)
-            if result.ok { result.state.sleep = next.state.sleep }
+        let result: TextResult
+        if kind == .ble, readyForCommands, let command {
+            result = await sendConsoleCommand(command)
         } else {
-            // Simulators parse the line against their own state.
-            if kind != .ble, editsSleep, let draft = pendingWrites["sleep_cfg"] {
+            // Simulators parse the line against their own state. SetSleepConfig replaces every
+            // field, so send the slider draft before another edit can overtake it.
+            if case .setSleepConfig = command, let draft = pendingWrites["sleep_cfg"] {
                 let session = transportSession
                 await sendCommandNow(draft.command)
                 guard session == transportSession else {
@@ -1192,22 +1183,11 @@ public final class BulbViewModel: ObservableObject {
         // Show a disconnect error on the original console, never on a reconnected hub
         // that happens to use the same bulb ID.
         if kind == .wsHub, generation != connectionGeneration { return result }
-        let savedSlot: Int? = if result.ok, kind != .simulator, let bytes = gattBefore,
-                                 bytes.count == 3, bytes[0] == 0x01, bytes[1] == 0x0B {
-            Int(bytes[2])
-        } else {
-            nil
-        }
-        if let slot = savedSlot, kind == .ble, bleSessionDeviceId == id,
-           confirmedBle.presets.indices.contains(slot) {
-            confirmedBle.presets[slot] = PresetSlot()
-        }
         guard activeTransportKind == kind, activeDeviceId == id else { return result }
 
-        if let slot = savedSlot, sent.presets.indices.contains(slot) {
-            // Protocol v1 opcode 0x0B = SavePreset { slot }; only invalidate when the command
-            // actually executed (not inspect-only `ble preset save ...` where `gattBefore == nil`).
-            sent.presets[slot] = PresetSlot()
+        if kind == .wsHub, result.ok, case let .savePreset(slot) = command, sent.presets.indices.contains(Int(slot)) {
+            // The hub's bulb saved its own state, which can be newer than this app's.
+            sent.presets[Int(slot)] = PresetSlot()
             showPendingEdits()
         }
 
@@ -1222,6 +1202,22 @@ public final class BulbViewModel: ObservableObject {
         if consoleHistory.count > 60 {
             consoleHistory.removeFirst(consoleHistory.count - 60)
         }
+        return result
+    }
+
+    /// Over Bluetooth, a console command is an edit like one from the controls. Only its answer goes
+    /// to the console.
+    private func sendConsoleCommand(_ command: BulbCommand) async -> TextResult {
+        let mode = state.mode
+        let items = markSent(orderedWrites(for: command))
+        showPendingEdits()
+        if state.mode != mode { openActiveMode() }
+        let expected = state
+        await dispatchGatt(items.dropLast(), kind: .ble, id: activeDeviceId, session: transportSession)
+        var result = await bleTransport.sendConsoleCommand(
+            command, tag: items.last?.tag, expectsState: items.last?.expectsState == true
+        )
+        if result.ok { result.state = expected }
         return result
     }
 }

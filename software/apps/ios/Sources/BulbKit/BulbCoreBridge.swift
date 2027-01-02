@@ -7,7 +7,6 @@ public enum BulbCoreError: Error, LocalizedError, Equatable, Sendable {
     case nullOrInvalidUtf8
     case invalidJson(String)
     case protocolError(Int32)
-    case notACommand
     case simulatorAllocationFailed
     case unexpectedFrameSize(Int32)
     case rustPanic
@@ -20,8 +19,6 @@ public enum BulbCoreError: Error, LocalizedError, Equatable, Sendable {
             return "Invalid JSON payload: \(detail)"
         case let .protocolError(code):
             return "BLE GATT protocol error (code \(code))"
-        case .notACommand:
-            return "Text input is not a BLE GATT write command"
         case .simulatorAllocationFailed:
             return "Failed to allocate Rust VirtualBulb simulator"
         case let .unexpectedFrameSize(n):
@@ -39,8 +36,6 @@ public enum BulbCoreError: Error, LocalizedError, Equatable, Sendable {
             return .invalidJson("Rust rejected JSON payload")
         case BULB_ERR_PROTOCOL:
             return .protocolError(code)
-        case BULB_ERR_NOT_A_COMMAND:
-            return .notACommand
         case BULB_ERR_PANIC:
             return .rustPanic
         default:
@@ -130,25 +125,18 @@ public enum BulbCoreBridge {
         return try decodeJSON(T.self, from: json)
     }
 
-    /// Parse a `bulb_core::text_cmd` line into raw BLE GATT command bytes, or `nil` if non-command / error.
-    public static func parseTextCommandToGatt(_ line: String, state: BulbState? = nil) -> Data? {
-        let stateJson = state.flatMap { try? JSONEncoder().encode($0) }
-            .map { String(decoding: $0, as: UTF8.self) }
-        var buffer = [UInt8](repeating: 0, count: maxPacketLen)
-        let written = bulb_parse_text_cmd_to_gatt(line, stateJson, &buffer, maxPacketLen)
-        guard written >= 0 else {
-            return nil
-        }
-        return Data(buffer.prefix(Int(written)))
+    /// The command that a `bulb_core::text_cmd` line stands for, or `nil` if it is invalid or doesn't
+    /// change the bulb, like `status`. Rust fills in from `state` what the line leaves out.
+    static func parseTextCommand(_ line: String, state: BulbState) -> BulbCommand? {
+        guard let json = try? JSONEncoder().encode(state),
+              let command = takeOwnedString(bulb_parse_text_cmd_json(line, String(decoding: json, as: UTF8.self)))
+        else { return nil }
+        return try? decodeJSON(BulbCommand.self, from: command)
     }
 
     /// What `snapshot` becomes once the bulb has handled `command`, according to Rust.
     static func apply(_ command: BulbCommand, to snapshot: BulbSnapshot, nowMs: UInt64) throws -> BulbSnapshot {
-        try apply(packet: encodeCommand(command), to: snapshot, nowMs: nowMs)
-    }
-
-    static func apply(packet data: Data, to snapshot: BulbSnapshot, nowMs: UInt64) throws -> BulbSnapshot {
-        let packet = [UInt8](data)
+        let packet = [UInt8](try encodeCommand(command))
         let json = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
         guard let result = takeOwnedString(bulb_snapshot_apply_json(json, nowMs, packet, packet.count)) else {
             throw BulbCoreError.protocolError(BULB_ERR_PROTOCOL)
