@@ -317,8 +317,10 @@ the diff and never fail.
 
 The [render tests](../crates/bulb-core/tests/pattern_color/) check what changes
 on the grid and in the mixed light, and leave the exact random samples free to
-vary. [#65](https://github.com/stathopulos/christmas-light/pull/65) explains the
-changes to `color.rs` and `pattern.rs` that they don't catch.
+vary. An [earlier version of this page][color audit] lists the changes to `color.rs`
+and `pattern.rs` that they don't catch, and how to try them again.
+
+[color audit]: https://github.com/stathopulos/christmas-light/blob/d01e9a2/software/docs/builds.md#color-and-pattern-audit-50
 
 ## Native builds
 
