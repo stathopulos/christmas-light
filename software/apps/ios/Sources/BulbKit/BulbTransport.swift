@@ -938,6 +938,8 @@ public final class CoreBluetoothTransport: BulbTransport {
         if case .unavailable = status {
             return
         }
+        // The search hides that the connection is gone.
+        if status == .scanning { onServicesInvalidated?() }
         updateStatus(status == .scanning ? .scanning : .disconnected)
     }
 

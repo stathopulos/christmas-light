@@ -1785,16 +1785,19 @@ final class BluetoothTests: XCTestCase {
     }
 
     func testLostConnectionTakesBackWhatWasNotSent() async throws {
-        try await find()
-        try await connected(to: mantel)
-        _ = mantel.hold("write")
-        async let typed = type("name Fireplace")
-        try await isBusy(mantel)
-        XCTAssertEqual(vm.state.name, "Fireplace")
-        mantel.drop()
-        let result = try await typed
-        XCTAssertFalse(result.ok)
-        XCTAssertEqual(vm.state.name, "Mantel")
+        for searching in [false, true] {
+            try await find()
+            try await connected(to: mantel)
+            _ = mantel.hold("write")
+            async let typed = type("name Fireplace")
+            try await isBusy(mantel)
+            XCTAssertEqual(vm.state.name, "Fireplace")
+            if searching { vm.startBLEScan() }
+            mantel.drop()
+            let result = try await typed
+            XCTAssertFalse(result.ok)
+            XCTAssertEqual(vm.state.name, "Mantel")
+        }
     }
 
     func testFailedRecoveryReadRetriesOnceThenDisconnects() async throws {
