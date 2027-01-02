@@ -8,8 +8,8 @@
 //! - On boot, both sectors are scanned; the valid CRC32 record with the highest `sequence` wins.
 //! - On save, the next erased (`0xFF`) slot in the active sector is programmed. When the active
 //!   sector fills up, the peer sector is erased first (leaving the previous valid record intact
-//!   until the new record commits!) and the new record is written to slot 0 of the peer sector.
-//! - A power loss at ANY point during write or erase preserves the previous valid record!
+//!   until the new record commits) and the new record is written to slot 0 of the peer sector.
+//! - A power loss at any point during a write or erase keeps the previous valid record.
 
 use bulb_core::protocol::{decode_mode, encode_mode};
 use bulb_core::{
@@ -234,7 +234,7 @@ impl StorageManager {
             self.last_sequence = seq;
             self.stats.active_sector = sector;
             self.newest = Some(sector * F::SECTOR_SIZE + slot * RECORD_SIZE);
-            // Find the first truly erased slot AFTER `slot` in `active_sector` so a torn tail slot is skipped!
+            // Find the first truly erased slot AFTER `slot` in `active_sector` so that a torn slot is skipped.
             let mut next = SLOTS_PER_SECTOR;
             for candidate in (slot + 1)..SLOTS_PER_SECTOR {
                 let offset = sector * F::SECTOR_SIZE + candidate * RECORD_SIZE;
@@ -439,7 +439,6 @@ pub const fn crc32(data: &[u8]) -> u32 {
 // [1020..1024] crc32 over bytes [0..1020] (written last!)
 const HEADER_LEN: usize = 20;
 const CRC_OFFSET: usize = RECORD_SIZE - 4;
-const MAX_PAYLOAD_LEN: usize = CRC_OFFSET - HEADER_LEN;
 
 fn encode_record(
     sequence: u32,
@@ -529,52 +528,43 @@ fn encode_presets_with_newer(
     Ok(pos)
 }
 
+/// Check a record. Returns its sequence number, encoded state, and what follows the state.
+fn open_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, &[u8], &[u8])> {
+    let u16_at = |at: usize| u16::from_le_bytes([raw[at], raw[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+    if raw[0..4] != RECORD_MAGIC
+        || u32_at(CRC_OFFSET) != crc32(&raw[..CRC_OFFSET])
+        || u16_at(4) != SCHEMA_VERSION
+    {
+        return None;
+    }
+    let payload = raw[HEADER_LEN..CRC_OFFSET].get(..u16_at(6).into())?;
+    let (&state_len, payload) = payload.split_first()?;
+    let (state, rest) = payload.split_at_checked(state_len.into())?;
+    Some((u32_at(8), state, rest))
+}
+
 fn decode_record(raw: &[u8; RECORD_SIZE]) -> Option<(u32, PersistedConfig)> {
-    if raw[0..4] != RECORD_MAGIC {
-        return None;
-    }
-    let expected_crc = u32::from_le_bytes([
-        raw[CRC_OFFSET],
-        raw[CRC_OFFSET + 1],
-        raw[CRC_OFFSET + 2],
-        raw[CRC_OFFSET + 3],
-    ]);
-    if crc32(&raw[..CRC_OFFSET]) != expected_crc {
-        return None;
-    }
-    let version = u16::from_le_bytes([raw[4], raw[5]]);
-    if version != SCHEMA_VERSION {
-        return None;
-    }
-    let payload_len = u16::from_le_bytes([raw[6], raw[7]]) as usize;
-    if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
-        return None;
-    }
-    let sequence = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let (sequence, state, rest) = open_record(raw)?;
     let boot_count = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
     let adc_gain_permille = u16::from_le_bytes([raw[16], raw[17]]).clamp(850, 1150);
     let clean_shutdown = (raw[18] & 0x01) != 0;
 
-    let payload = &raw[HEADER_LEN..HEADER_LEN + payload_len];
-    let state_len = *payload.first()? as usize;
-    if 1 + state_len > payload.len() {
-        return None;
-    }
-    let mut state = decode_state(&payload[1..1 + state_len]).ok()?;
+    let mut state = decode_state(state).ok()?;
     if state.mode == LightMode::Unknown {
         // Saved by newer firmware. This one can't play it, but the other settings still apply.
         state.mode = LightMode::default();
         state.active_preset = None;
     }
-    let mut pos = 1 + state_len;
 
+    let mut pos = 0;
     let mut presets = [PresetSlot::default(); PRESET_COUNT];
     for slot in &mut presets {
-        let (decoded, next_pos) = decode_preset_slot(payload, pos)?;
+        let (decoded, next_pos) = decode_preset_slot(rest, pos)?;
         *slot = decoded;
         pos = next_pos;
     }
-    let battery = payload[pos..].try_into().ok().map(GaugeCheckpoint);
+    let battery = rest[pos..].try_into().ok().map(GaugeCheckpoint);
 
     Some((
         sequence,
@@ -644,41 +634,15 @@ fn newer_presets(
     record: &[u8; RECORD_SIZE],
     expected_seq: u32,
 ) -> Result<[&[u8]; PRESET_COUNT], FlashError> {
-    if record[0..4] != RECORD_MAGIC {
-        return Err(FlashError::IoError);
-    }
-    let expected_crc = u32::from_le_bytes([
-        record[CRC_OFFSET],
-        record[CRC_OFFSET + 1],
-        record[CRC_OFFSET + 2],
-        record[CRC_OFFSET + 3],
-    ]);
-    if crc32(&record[..CRC_OFFSET]) != expected_crc {
-        return Err(FlashError::IoError);
-    }
-    if u16::from_le_bytes([record[4], record[5]]) != SCHEMA_VERSION {
-        return Err(FlashError::IoError);
-    }
-    let payload_len = u16::from_le_bytes([record[6], record[7]]) as usize;
-    if payload_len == 0 || payload_len > MAX_PAYLOAD_LEN {
-        return Err(FlashError::IoError);
-    }
-    let seq = u32::from_le_bytes([record[8], record[9], record[10], record[11]]);
-    if seq != expected_seq {
-        return Err(FlashError::IoError);
-    }
-    let payload = &record[HEADER_LEN..HEADER_LEN + payload_len];
-    let state_len = usize::from(*payload.first().ok_or(FlashError::IoError)?);
-    let mut pos = 1 + state_len;
-    if pos > payload.len() {
-        return Err(FlashError::IoError);
-    }
-
-    let mut found = [&payload[..0]; PRESET_COUNT];
+    let (_, _, rest) = open_record(record)
+        .filter(|&(sequence, ..)| sequence == expected_seq)
+        .ok_or(FlashError::IoError)?;
+    let mut pos = 0;
+    let mut found = [&rest[..0]; PRESET_COUNT];
     for bytes in &mut found {
-        let (slot, end) = decode_preset_slot(payload, pos).ok_or(FlashError::IoError)?;
+        let (slot, end) = decode_preset_slot(rest, pos).ok_or(FlashError::IoError)?;
         if is_newer(&slot) {
-            *bytes = &payload[pos..end];
+            *bytes = &rest[pos..end];
         }
         pos = end;
     }

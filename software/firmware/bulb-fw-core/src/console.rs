@@ -1,14 +1,10 @@
 //! USB Serial/JTAG console (`no_std`).
 //!
-//! Runs identically on:
-//! - ESP32-C3 USB Serial/JTAG (`IO18`/`IO19`)
-//! - Virtual Rev A Board simulator (`bulb-fw-sim`)
-//! - USB test runner (`bulb-fw-test usb`)
-//!
-//! Supports:
-//! - `hw ...` hardware direct peripheral diagnostics
-//! - `diag ...` machine-readable self-checks and bench automation
-//! - All shared `bulb_core::text_cmd` commands (when `alloc` is enabled)
+//! The board, its simulator and the USB test runner use the same commands:
+//! - `hw ...` for the hardware
+//! - `diag ...` for reports in JSON
+//! - `owner`, `update` and `reboot`
+//! - the text commands of `bulb_core::text_cmd` (with the `alloc` feature)
 
 use bulb_core::hardware::{pins, MAX_POWER_LIMIT_MA};
 use bulb_core::{estimate_led_current_ma, index_to_designator, index_to_xy, Rgbw, LED_COUNT};
@@ -183,7 +179,7 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
         return update::console::update(app, parts, now_ms, out);
     }
     if head.eq_ignore_ascii_case("fwhelp") {
-        write_hw_help(out);
+        let _ = writeln!(out, "{HW_HELP}");
         return true;
     }
 
@@ -202,69 +198,26 @@ pub fn execute_console_line<H: BoardHal, W: core::fmt::Write>(
     }
 }
 
-fn write_hw_help<W: core::fmt::Write>(out: &mut W) {
-    let _ = writeln!(out, "Firmware Check Commands:");
-    let _ = writeln!(
-        out,
-        "  hw info                         - Firmware build, HW rev, boot count, reset reason, pinout"
-    );
-    let _ = writeln!(
-        out,
-        "  hw pins                         - Live IO4/IO6/IO7/IO9 pin and rail snapshot"
-    );
-    let _ = writeln!(
-        out,
-        "  hw boost <on|off|auto>          - Override TPS61023 5V boost enable (IO6)"
-    );
-    let _ = writeln!(out, "  hw adc [cal <permille>]         - Read IO4 VBATT_ADC or set calibration trim (850..1150)");
-    let _ = writeln!(
-        out,
-        "  hw batt                         - Battery level, runtime and learned pack values"
-    );
-    let _ = writeln!(
-        out,
-        "  hw led <off|red|green|blue|white|walk|serpentine|resume|raw idx r g b w>"
-    );
-    let _ = writeln!(
-        out,
-        "  hw button                       - Live SW1 (IO9) state & press count"
-    );
-    let _ = writeln!(out, "  hw flash <info|save|verify|erase|factory-reset>");
-    let _ = writeln!(
-        out,
-        "  hw ble                          - BLE advertising/connection/GATT counters"
-    );
-    let _ = writeln!(out, "  hw sleep <status|light [s]|deep [s]>");
-    let _ = writeln!(
-        out,
-        "  hw perf                         - Heap and stack use, frame times since the last call"
-    );
-    let _ = writeln!(
-        out,
-        "  hw crash [clear]                - What stopped the firmware last time, or forget it"
-    );
-    let _ = writeln!(
-        out,
-        "  diag selfcheck                   - Machine-readable JSON firmware/HW self-check"
-    );
-    let _ = writeln!(out, "  diag state                       - Machine-readable JSON state + telemetry + pin snapshot");
-    let _ = writeln!(
-        out,
-        "  owner [claim <key> [replace]|release] - Who may update this bulb over Bluetooth"
-    );
-    let _ = writeln!(
-        out,
-        "  update [hex]                    - Firmware update status, or one update message"
-    );
-    let _ = writeln!(
-        out,
-        "  reboot                          - Flush flash cleanly and reset ESP32-C3"
-    );
-    let _ = writeln!(
-        out,
-        "  help / status / color / pattern / ... - Shared bulb_core::text_cmd grammar"
-    );
-}
+const HW_HELP: &str = "\
+Firmware Check Commands:
+  hw info                         - Firmware build, HW rev, boot count, reset reason, pinout
+  hw pins                         - Live IO4/IO6/IO7/IO9 pin and rail snapshot
+  hw boost [on|off|auto]          - Show or override TPS61023 5V boost enable (IO6)
+  hw adc [cal <permille>]         - Read IO4 VBATT_ADC or set calibration trim (850..1150)
+  hw batt                         - Battery level, runtime and learned pack values
+  hw led [off|red|green|blue|white|walk|resume|raw idx r g b [w]]
+  hw button                       - Live SW1 (IO9) state & press count
+  hw flash <info|save|verify|erase|factory-reset>
+  hw ble                          - BLE advertising/connection/GATT counters
+  hw sleep [light [s]|deep [s]]   - Sleep totals since boot and manual sleep test
+  hw perf                         - Heap and stack use, frame times since the last call
+  hw crash [clear]                - What stopped the firmware last time, or forget it
+  diag selfcheck                  - Machine-readable JSON firmware/HW self-check
+  diag state                      - Machine-readable JSON state + telemetry + pin snapshot
+  owner [claim <key> [replace]|release] - Who may update this bulb over Bluetooth
+  update [hex]                    - Firmware update status, or one update message
+  reboot                          - Flush flash cleanly and reset ESP32-C3
+  help / status / color / pattern / ... - Shared bulb_core::text_cmd grammar";
 
 fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
     app: &mut FirmwareApp<H>,
@@ -274,7 +227,7 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
 ) -> bool {
     let sub = parts.next().unwrap_or("help");
     if sub.eq_ignore_ascii_case("help") {
-        write_hw_help(out);
+        let _ = writeln!(out, "{HW_HELP}");
         return true;
     }
 
@@ -323,66 +276,47 @@ fn handle_hw_cmd<'a, H: BoardHal, W: core::fmt::Write>(
     }
 
     if sub.eq_ignore_ascii_case("boost") {
-        match parts.next() {
-            Some(s) if s.eq_ignore_ascii_case("on") => {
-                app.set_boost_override(BoostOverride::ForceOn);
-                app.step(now_ms);
-                let _ = writeln!(
-                    out,
-                    "OK boost=force_on io6={} rail={:?}",
-                    u8::from(app.boost_enabled()),
-                    app.boost_rail_state()
-                );
-                true
+        let arg = parts.next();
+        let (name, mode) = match (arg, parts.next()) {
+            (None, _) => ("", app.boost_override()),
+            (Some(s), None) if s.eq_ignore_ascii_case("on") => ("force_on", BoostOverride::ForceOn),
+            (Some(s), None) if s.eq_ignore_ascii_case("off") => {
+                ("force_off", BoostOverride::ForceOff)
             }
-            Some(s) if s.eq_ignore_ascii_case("off") => {
-                app.set_boost_override(BoostOverride::ForceOff);
-                app.step(now_ms);
-                let _ = writeln!(
-                    out,
-                    "OK boost=force_off io6={} rail={:?}",
-                    u8::from(app.boost_enabled()),
-                    app.boost_rail_state()
-                );
-                true
-            }
-            Some(s) if s.eq_ignore_ascii_case("auto") => {
-                app.set_boost_override(BoostOverride::Auto);
-                app.step(now_ms);
-                let _ = writeln!(
-                    out,
-                    "OK boost=auto io6={} rail={:?}",
-                    u8::from(app.boost_enabled()),
-                    app.boost_rail_state()
-                );
-                true
-            }
+            (Some(s), None) if s.eq_ignore_ascii_case("auto") => ("auto", BoostOverride::Auto),
             _ => {
-                let _ = writeln!(
-                    out,
-                    "OK boost_override={:?} io6={} rail={:?}",
-                    app.boost_override(),
-                    u8::from(app.boost_enabled()),
-                    app.boost_rail_state()
-                );
-                true
-            }
-        }
-    } else if sub.eq_ignore_ascii_case("adc") {
-        if let Some(arg) = parts.next() {
-            if arg.eq_ignore_ascii_case("cal") {
-                if let Some(val_str) = parts.next() {
-                    if let Ok(permille) = val_str.parse::<u16>() {
-                        if (850..=1150).contains(&permille) {
-                            app.set_adc_gain_permille(permille, now_ms);
-                            let _ = writeln!(out, "OK adc_gain_permille={permille}");
-                            return true;
-                        }
-                    }
-                }
-                let _ = writeln!(out, "ERR usage: hw adc cal <850..1150>");
+                let _ = writeln!(out, "ERR usage: hw boost [on|off|auto]");
                 return false;
             }
+        };
+        if arg.is_some() {
+            app.set_boost_override(mode);
+            app.step(now_ms);
+            let _ = write!(out, "OK boost={name}");
+        } else {
+            let _ = write!(out, "OK boost_override={mode:?}");
+        }
+        let _ = writeln!(
+            out,
+            " io6={} rail={:?}",
+            u8::from(app.boost_enabled()),
+            app.boost_rail_state()
+        );
+        true
+    } else if sub.eq_ignore_ascii_case("adc") {
+        if let Some(arg) = parts.next() {
+            let permille = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .filter(|permille| (850..=1150).contains(permille));
+            let valid = arg.eq_ignore_ascii_case("cal") && parts.next().is_none();
+            let Some(permille) = permille.filter(|_| valid) else {
+                let _ = writeln!(out, "ERR usage: hw adc [cal <850..1150>]");
+                return false;
+            };
+            app.set_adc_gain_permille(permille, now_ms);
+            let _ = writeln!(out, "OK adc_gain_permille={permille}");
+            return true;
         }
         let reading = app.sample_adc_now(now_ms);
         if !reading.last_sample_ok {
@@ -484,7 +418,10 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
     now_ms: u64,
     out: &mut W,
 ) -> bool {
-    let mode = parts.next().unwrap_or("status");
+    let mut mode = parts.next().unwrap_or("status");
+    if !mode.eq_ignore_ascii_case("raw") && parts.next().is_some() {
+        mode = ""; // Not a mode, so this prints the usage.
+    }
     let parsed = if mode.eq_ignore_ascii_case("status") {
         let frame = app.last_rendered_frame();
         let ma = estimate_led_current_ma(&frame);
@@ -515,21 +452,22 @@ fn handle_hw_led<'a, H: BoardHal, W: core::fmt::Write>(
     } else if mode.eq_ignore_ascii_case("walk") || mode.eq_ignore_ascii_case("serpentine") {
         TestLedMode::SerpentineWalk { started_ms: now_ms }
     } else if mode.eq_ignore_ascii_case("raw") {
-        let idx = parts.next().and_then(|s| s.parse::<usize>().ok());
-        let r = parts.next().and_then(|s| s.parse::<u8>().ok());
-        let g = parts.next().and_then(|s| s.parse::<u8>().ok());
-        let b = parts.next().and_then(|s| s.parse::<u8>().ok());
-        let w = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
-        match (idx, r, g, b) {
-            (Some(i), Some(r), Some(g), Some(b)) if i < LED_COUNT => {
-                let des = index_to_designator(i).unwrap_or("?");
-                let (x, y) = index_to_xy(i).unwrap_or((0, 0));
+        let index = parts.next().and_then(|s| s.parse().ok());
+        let mut channel = || parts.next().map(str::parse::<u8>);
+        let color = (channel(), channel(), channel(), channel().unwrap_or(Ok(0)));
+        let valid = parts.next().is_none();
+        match (index, color) {
+            (Some(index), (Some(Ok(r)), Some(Ok(g)), Some(Ok(b)), Ok(w)))
+                if valid && index < LED_COUNT =>
+            {
+                let des = index_to_designator(index).unwrap_or("?");
+                let (x, y) = index_to_xy(index).unwrap_or((0, 0));
                 let _ = writeln!(
                     out,
-                    "OK led_raw idx={i} ({des} @{x},{y}) rgbw=({r},{g},{b},{w})"
+                    "OK led_raw idx={index} ({des} @{x},{y}) rgbw=({r},{g},{b},{w})"
                 );
                 app.set_test_led_override(Some(TestLedMode::Single {
-                    index: i,
+                    index,
                     color: Rgbw::new(r, g, b, w),
                 }));
                 return true;
@@ -640,7 +578,8 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     let sub = parts.next().unwrap_or("status");
-    if sub.eq_ignore_ascii_case("status") {
+    let (arg, extra) = (parts.next(), parts.next());
+    if sub.eq_ignore_ascii_case("status") && arg.is_none() {
         let mode = app.planned_sleep_mode();
         let (light_sleeps, light_sleep_ms) = app.light_sleep_stats();
         let _ = writeln!(
@@ -654,28 +593,28 @@ fn handle_hw_sleep<'a, H: BoardHal, W: core::fmt::Write>(
             light_sleeps,
             light_sleep_ms / 1000
         );
-        true
-    } else if sub.eq_ignore_ascii_case("light") {
-        let secs = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(60)
-            .clamp(1, 86_400);
-        app.test_light_sleep(secs * 1000, now_ms);
-        let _ = writeln!(out, "OK sleep_scheduled=light ignore_usb_s={secs}");
-        true
-    } else if sub.eq_ignore_ascii_case("deep") {
-        let secs = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(5)
-            .clamp(1, 86_400);
-        app.test_deep_sleep(secs * 1000, now_ms);
-        let _ = writeln!(out, "OK sleep_scheduled=deep wake_s={secs}");
-        true
-    } else {
-        let _ = writeln!(out, "ERR usage: hw sleep <status|light [secs]|deep [secs]>");
-        false
+        return true;
+    }
+    let light = sub.eq_ignore_ascii_case("light");
+    let secs = match arg.map(str::parse::<u64>) {
+        None => Some(if light { 60 } else { 5 }),
+        Some(secs) => secs.ok(),
+    };
+    match (secs.map(|secs| secs.clamp(1, 86_400)), extra) {
+        (Some(secs), None) if light => {
+            app.test_light_sleep(secs * 1000, now_ms);
+            let _ = writeln!(out, "OK sleep_scheduled=light ignore_usb_s={secs}");
+            true
+        }
+        (Some(secs), None) if sub.eq_ignore_ascii_case("deep") => {
+            app.test_deep_sleep(secs * 1000, now_ms);
+            let _ = writeln!(out, "OK sleep_scheduled=deep wake_s={secs}");
+            true
+        }
+        _ => {
+            let _ = writeln!(out, "ERR usage: hw sleep [status|light [secs]|deep [secs]]");
+            false
+        }
     }
 }
 
@@ -692,16 +631,18 @@ fn handle_hw_crash<'a, H: BoardHal, W: core::fmt::Write>(
             };
             true
         }
-        Some(arg) if arg.eq_ignore_ascii_case("clear") => match app.clear_last_crash() {
-            Ok(()) => {
-                let _ = writeln!(out, "OK crash_cleared");
-                true
+        Some(arg) if arg.eq_ignore_ascii_case("clear") && parts.next().is_none() => {
+            match app.clear_last_crash() {
+                Ok(()) => {
+                    let _ = writeln!(out, "OK crash_cleared");
+                    true
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "ERR crash_clear={e:?}");
+                    false
+                }
             }
-            Err(e) => {
-                let _ = writeln!(out, "ERR crash_clear={e:?}");
-                false
-            }
-        },
+        }
         Some(_) => {
             let _ = writeln!(out, "ERR usage: hw crash [clear]");
             false
@@ -792,102 +733,40 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
     out: &mut W,
 ) -> bool {
     use bulb_core::text_cmd::{
-        bytes_to_hex, format_frame_grid, format_mode_brief, format_status, parse_device_command,
-        TextAction, HELP_TEXT,
-    };
-    use bulb_core::{encode_command, BuiltinPattern, Command, MAX_PACKET_LEN};
-
-    let current = *app.state();
-    let action = match parse_device_command(line, &current) {
-        Ok(a) => a,
-        Err(err) => {
-            let _ = writeln!(out, "ERR {err}");
-            return false;
-        }
+        format_frame_grid, format_patterns, format_presets, format_status, parse_device_command,
+        preview_command, TextAction, HELP_TEXT,
     };
 
-    match action {
-        TextAction::Help => {
-            let _ = writeln!(out, "{HELP_TEXT}");
-            write_hw_help(out);
-            true
+    let reply = match parse_device_command(line, app.state()) {
+        Ok(TextAction::Help) => {
+            let _ = writeln!(out, "{HELP_TEXT}\n{HW_HELP}");
+            return true;
         }
-        TextAction::Status => {
-            let _ = writeln!(out, "{}", format_status(app.state(), &app.telemetry()));
-            true
+        Ok(TextAction::Status) => Ok(format_status(app.state(), &app.telemetry())),
+        Ok(TextAction::Frame) => Ok(format_frame_grid(&app.last_rendered_frame())),
+        Ok(TextAction::Patterns) => Ok(format_patterns()),
+        Ok(TextAction::Presets) => {
+            let active = app.state().active_preset;
+            Ok(format_presets(app.presets(), active, "<empty>"))
         }
-        TextAction::Frame => {
-            let frame = app.last_rendered_frame();
-            let _ = writeln!(out, "{}", format_frame_grid(&frame));
-            true
-        }
-        TextAction::Patterns => {
-            let _ = write!(out, "patterns:");
-            for (i, p) in BuiltinPattern::ALL.iter().enumerate() {
-                if i > 0 {
-                    let _ = write!(out, ",");
-                }
-                let _ = write!(out, " {}", p.slug());
-            }
-            let _ = writeln!(out);
-            true
-        }
-        TextAction::Presets => {
-            for (i, slot) in app.presets().iter().enumerate() {
-                let mark = if app.state().active_preset == Some(i as u8) {
-                    '*'
-                } else {
-                    ' '
-                };
-                if slot.occupied {
-                    let _ = writeln!(
-                        out,
-                        "{mark} [{}] bri={} mode={}",
-                        i + 1,
-                        slot.brightness,
-                        format_mode_brief(&slot.mode)
-                    );
-                } else {
-                    let _ = writeln!(out, "{mark} [{}] (empty)", i + 1);
-                }
-            }
-            true
-        }
-        TextAction::TogglePower => {
-            let next = !app.state().power;
-            app.apply_command(Command::SetPower { on: next }, now_ms);
-            let _ = writeln!(out, "OK power={}", if next { "ON" } else { "OFF" });
-            true
-        }
-        TextAction::Command(cmd) => {
+        Ok(TextAction::Command(cmd)) => {
             app.apply_command(cmd, now_ms);
-            let _ = writeln!(out, "{}", format_status(app.state(), &app.telemetry()));
-            true
+            Ok(format_status(app.state(), &app.telemetry()))
         }
-        TextAction::BleInspect(cmd) => {
-            let mut buf = [0u8; MAX_PACKET_LEN];
-            match encode_command(&cmd, &mut buf) {
-                Ok(n) => {
-                    let _ = writeln!(out, "gatt ({n} bytes): {}", bytes_to_hex(&buf[..n]));
-                    true
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "ERR {e}");
-                    false
-                }
-            }
-        }
-        TextAction::SimTickMs(_)
-        | TextAction::SimBatteryMv(_)
-        | TextAction::SimCharging(_)
-        | TextAction::SimButton => {
-            let _ = writeln!(
-                out,
-                "ERR 'sim ...' commands are simulator-only; use 'hw ...' on firmware"
-            );
-            false
-        }
-    }
+        Ok(TextAction::BleInspect(cmd)) => preview_command(&cmd).map(|(message, _)| message),
+        Ok(
+            TextAction::SimTickMs(_)
+            | TextAction::SimBatteryMv(_)
+            | TextAction::SimCharging(_)
+            | TextAction::SimButton,
+        ) => Err("only a simulator can do that".into()),
+        Err(err) => Err(err),
+    };
+    let _ = match &reply {
+        Ok(reply) => writeln!(out, "{reply}"),
+        Err(err) => writeln!(out, "ERR {err}"),
+    };
+    reply.is_ok()
 }
 
 #[cfg(test)]

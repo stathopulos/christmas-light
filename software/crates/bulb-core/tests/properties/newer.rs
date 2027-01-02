@@ -56,7 +56,6 @@ proptest! {
     fn console_lines_leave_a_newer_mode_alone(state in state(), mode in newer_mode(), line in other_line()) {
         let shown = decode_state(&state_packet(&state, &mode)).unwrap();
         let send = |state: &BulbState| match parse_text_command(line, state).unwrap() {
-            TextAction::TogglePower => Command::SetPower { on: !state.power },
             TextAction::Command(command) => command,
             action => panic!("{action:?}"),
         };

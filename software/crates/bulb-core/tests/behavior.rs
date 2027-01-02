@@ -273,9 +273,9 @@ fn typed_commands_mean_what_they_say() {
     }
     let (status, _) = run("sleep timer 30").unwrap();
     assert!(status.ends_with("sleep_in=1800s"), "{status}");
-    for (shown, on) in [("power -> OFF", false), ("power -> ON", true)] {
+    for (shown, on) in [(" [OFF] ", false), (" [ON] ", true)] {
         let (message, state) = run("toggle").unwrap();
-        assert_eq!((message.as_str(), state.power), (shown, on));
+        assert!(message.contains(shown) && state.power == on, "{message}");
     }
     // Previewing the toggle of a lit bulb shows the packet that switches it off.
     assert!(run("ble toggle").unwrap().0.ends_with("010100"));
@@ -289,7 +289,11 @@ fn typed_commands_mean_what_they_say() {
         let (_, state) = run(&format!("color {name}")).unwrap();
         assert_eq!(state.mode, LightMode::Solid { color }, "{name}");
     }
+    run("custom paint breathe speed=9 all:red").unwrap();
+    let (status, _) = run("custom paint rotate 4:blue").unwrap();
+    assert!(status.contains("paint3x3(rotate,spd=9)"), "{status}");
     for line in [
+        "presets save 1",
         "brightness 101%",
         "clock 24:00",
         "clock 12:60",

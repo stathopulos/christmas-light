@@ -243,7 +243,10 @@ impl BatteryMonitor {
             self.window_len += 1;
         }
 
-        let median = median_of(&self.window[..self.window_len]);
+        let mut sorted = self.window;
+        let sorted = &mut sorted[..self.window_len];
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
         if self.sample_count == 1 {
             self.ema_fp4 = (median as u32) << 4;
         } else {
@@ -335,32 +338,6 @@ impl BatteryMonitor {
         self.last_sample_ms = Some(now_ms);
         self.last_sample_ok = false;
     }
-}
-
-fn median_of(slice: &[u16]) -> u16 {
-    let mut buf = [0u16; 5];
-    let n = slice.len().min(5);
-    if n == 0 {
-        return 0;
-    }
-    let mut i = 0;
-    while i < n {
-        buf[i] = slice[i];
-        i += 1;
-    }
-    // Insertion sort on <= 5 elements (no_std, zero alloc)
-    let mut j = 1;
-    while j < n {
-        let key = buf[j];
-        let mut k = j;
-        while k > 0 && buf[k - 1] > key {
-            buf[k] = buf[k - 1];
-            k -= 1;
-        }
-        buf[k] = key;
-        j += 1;
-    }
-    buf[n / 2]
 }
 
 #[cfg(test)]

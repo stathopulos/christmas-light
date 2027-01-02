@@ -519,14 +519,14 @@ On the USB Serial/JTAG console (`IO18`/`IO19`), you can run `bulb_core::text_cmd
 ```text
 hw info                                  Version, build ID, HW rev, boot count, reset reason, pins
 hw pins                                  Current IO4/IO6/IO7/IO9 pin and rail snapshot
-hw boost <on|off|auto>                   Manual TPS61023 5 V boost override
+hw boost [on|off|auto]                   Show or override TPS61023 5 V boost enable
 hw adc [cal <850..1150>]                 Read IO4 VBATT_ADC or set calibration trim
 hw batt                                  Battery level, runtime and learned pack values
-hw led <off|red|green|blue|white|walk|resume|raw idx r g b [w]>
+hw led [off|red|green|blue|white|walk|resume|raw idx r g b [w]]
 hw button                                Current SW1 (IO9) state and press count
 hw flash <info|save|verify|erase|factory-reset>
 hw ble                                   BLE link and GATT command counters
-hw sleep <status|light [s]|deep [s]>     Sleep totals since boot and manual sleep test
+hw sleep [light [s]|deep [s]]            Sleep totals since boot and manual sleep test
 hw perf                                  Heap and stack use, frame times since the last call
 hw crash [clear]                         What stopped the firmware last time, or forget it
 owner [claim <key> [replace]|release]    Who may update this bulb over Bluetooth

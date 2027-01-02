@@ -502,15 +502,15 @@ impl Default for DailySchedule {
 pub struct SleepConfig {
     /// Countdown timer in minutes (`0` = disabled, `1..=1440` = auto-sleep after N minutes).
     pub timer_mins: u16,
-    /// Smooth fade-out duration in seconds before cutting `BOOST_EN` and entering deep sleep (`0..=600`).
+    /// Fade-out in seconds before the LEDs turn off (`0..=600`).
     pub fade_out_secs: u16,
     /// Optional daily on/off schedule.
     pub schedule: DailySchedule,
     /// Soft low-battery auto-sleep cutoff in mV (`0` = disabled, default `3200` mV).
     pub low_battery_mv: u16,
-    /// Allow physical button `SW1` (IO9) to wake the ESP32-C3 from deep sleep.
+    /// Let the button (`SW1`) wake the bulb.
     pub wake_on_button: bool,
-    /// Periodic deep-sleep BLE wake/advertising window interval in seconds (`0` = button/schedule only).
+    /// How often the sleeping bulb turns on Bluetooth for a moment, in seconds (`0` = never).
     pub ble_wake_interval_secs: u16,
 }
 

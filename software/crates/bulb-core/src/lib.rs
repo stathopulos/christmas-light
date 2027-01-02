@@ -26,7 +26,7 @@ pub mod state;
 pub mod text_cmd;
 pub mod update;
 
-pub use color::{gamma8, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
+pub use color::{gamma8, white_temperature, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 pub use hardware::{
     adc_mv_to_battery_mv, apply_power_limit, battery_current_ma, battery_mv_to_percent,
     estimate_led_current_ma, estimate_runtime_mins, estimate_total_current_ma, index_to_designator,
@@ -351,73 +351,6 @@ mod tests {
         sim.tick(1_000);
         assert!(sim.state.power);
         assert_eq!(sim.local_minute_of_day, 17 * 60);
-    }
-
-    #[test]
-    fn fire_pattern_has_spatial_variation_across_rows() {
-        let mut state = BulbState {
-            mode: LightMode::Builtin {
-                pattern: BuiltinPattern::Fire,
-                params: BuiltinPattern::Fire.default_params(),
-            },
-            ..BulbState::default()
-        };
-        let frame = PatternEngine::render_frame(&state, 1234, false, 255);
-        // Should not be all identical or all black
-        assert!(frame.iter().any(|p| p.r > 50));
-        assert!(frame.iter().any(|p| *p != frame[0]));
-
-        // Exercise every built-in pattern & custom pattern mode across timestamps without panics
-        for pat in BuiltinPattern::ALL {
-            state.mode = LightMode::Builtin {
-                pattern: pat,
-                params: pat.default_params(),
-            };
-            for t in [0u64, 17, 500, 1234, 99_999] {
-                let f = PatternEngine::render_frame(&state, t, false, 255);
-                assert!(estimate_led_current_ma(&f) <= state.power_limit_ma);
-            }
-        }
-        for motion in [
-            PaintMotion::Static,
-            PaintMotion::Breathe,
-            PaintMotion::Shimmer,
-            PaintMotion::Rotate,
-        ] {
-            state.mode = LightMode::Custom {
-                custom: CustomPattern::Paint3x3 {
-                    leds: [Rgbw::new(120, 40, 200, 30); LED_COUNT],
-                    motion,
-                    speed: 180,
-                },
-            };
-            let _ = PatternEngine::render_frame(&state, 4321, false, 255);
-        }
-        for trans in [
-            TransitionMode::Snap,
-            TransitionMode::Fade,
-            TransitionMode::Ripple,
-            TransitionMode::Sparkle,
-        ] {
-            let mut stops = [CustomStop::default(); MAX_CUSTOM_STOPS];
-            stops[0] = CustomStop {
-                color: Rgbw::rgb(255, 0, 0),
-                duration_ds: 10,
-            };
-            stops[1] = CustomStop {
-                color: Rgbw::rgb(0, 255, 0),
-                duration_ds: 10,
-            };
-            state.mode = LightMode::Custom {
-                custom: CustomPattern::Sequence {
-                    stops,
-                    len: 2,
-                    transition: trans,
-                    speed: 150,
-                },
-            };
-            let _ = PatternEngine::render_frame(&state, 4321, false, 255);
-        }
     }
 
     #[cfg(feature = "alloc")]

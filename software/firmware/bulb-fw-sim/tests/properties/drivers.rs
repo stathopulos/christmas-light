@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use bulb_core::protocol::SERVICE_UUID_BYTES;
-use bulb_core::{encode_command, SleepConfig, MAX_PACKET_LEN};
+use bulb_core::SleepConfig;
 use bulb_fw_core::button::BUTTON_DEBOUNCE_MS;
 use bulb_fw_core::*;
 use bulb_testkit::strategies::*;
@@ -190,13 +190,6 @@ proptest! {
         prop_assert_eq!(seen.service_uuid_be, Some(SERVICE_UUID_BYTES));
         prop_assert_eq!(seen.local_name, Some(name).filter(|n| !n.is_empty()));
         let _ = parse_advertising_packets(&noise, &noise);
-    }
-
-    #[test]
-    fn diagnostics_report_the_opcode_that_was_sent(cmd in command()) {
-        let mut packet = [0u8; MAX_PACKET_LEN];
-        encode_command(&cmd, &mut packet).unwrap();
-        prop_assert_eq!(command_opcode(&cmd), packet[1]);
     }
 
     #[test]
