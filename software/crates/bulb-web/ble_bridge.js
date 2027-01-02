@@ -356,6 +356,8 @@
           followedUp.add(kind);
           continue;
         }
+        // The next clipped report starts over.
+        if (!entry.snapshots.has(kind)) followedUp.delete(kind);
         if (bytes && callbacks.validSnapshot(kind, bytes)) {
           invokeAsync(callbacks.onBleNotify, entry.id, kind, bytes);
         }

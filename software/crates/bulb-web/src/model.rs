@@ -875,7 +875,7 @@ impl AppModel {
         }
     }
 
-    /// Add a Bluetooth bulb and show it, unless another one was chosen after it.
+    /// Add a Bluetooth bulb and show it, unless the one on screen was chosen after it.
     /// Only a new connection needs a clock sync.
     pub fn on_ble_connected(&mut self, remote_id: &str, name: &str, chosen_ms: f64) -> bool {
         // The picker may repeat a cached advertising name after a rename.
@@ -884,8 +884,7 @@ impl AppModel {
             self.devices
                 .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
         }
-        let hub_ms = self.hub_chosen_ms.unwrap_or(0.0);
-        if chosen_ms >= self.chosen_ms.max(hub_ms) {
+        if chosen_ms >= self.chosen_ms {
             self.chosen_ms = chosen_ms;
             let key = format!("ble:{remote_id}");
             if self.active_id != key {
@@ -1520,7 +1519,9 @@ mod tests {
         m.on_ws_status(WsStatus::Disconnected, 35.0);
         m.on_ws_status(WsStatus::Connecting, 40.0);
         assert!(m.on_ble_connected("older", "Older", 35.0));
-        assert_eq!(m.active_id, "ble:newer", "the hub was chosen later");
+        assert_eq!(m.active_id, "ble:older");
+        m.on_ws_message(&listing, 45.0).unwrap();
+        assert_eq!(m.active_id, "ws:sim-1", "the hub was chosen last");
     }
 
     #[test]

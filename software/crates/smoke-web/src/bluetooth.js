@@ -569,7 +569,7 @@
       await connected("Indigo");
     },
 
-    async "show diagnostics, recovery warning, copy fallback, reconnect and blocked storage"() {
+    async "show diagnostics, recovery warning, copy, reconnect and blocked storage"() {
       const hexToBytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
       const setDiagnostics = async bytes => {
         hasDiagnostics = bytes !== null;

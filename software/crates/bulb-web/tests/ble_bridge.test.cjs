@@ -289,7 +289,7 @@ function fakeTimers() {
   return {
     pending,
     setTimeout(fn, ms) {
-      assert.ok([1000, 5000, 620_000].includes(ms));
+      assert.ok([5000, 620_000].includes(ms));
       fn.delay = ms;
       pending.add(fn);
       return fn;
@@ -685,10 +685,8 @@ test("the last of many clipped changes arrives", async () => {
     const before = state.bytes.slice();
     if (ops.length < 5) change();
     // Some browsers report the read itself too, here after the change.
-    const after = state.bytes;
-    state.bytes = before;
-    state.notify(20);
-    state.bytes = after;
+    state.value = new DataView(before.buffer, 0, 20);
+    state.dispatchEvent(new Event("characteristicvaluechanged"));
     return new DataView(before.buffer);
   };
   change();
