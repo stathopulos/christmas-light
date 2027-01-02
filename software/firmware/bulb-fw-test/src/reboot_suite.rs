@@ -112,9 +112,9 @@ fn keeps_the_schedule(qemu: &Path, image: &Path) -> Result<String, String> {
     std::thread::sleep(Duration::from_secs(2));
     bulb.expect("sleep_in=")?;
     bulb.restart("crash-test panic", "RTC_SW_SYS_RST")?;
-    bulb.expect("[OFF]")?;
+    bulb.expect("[SLEEP]")?;
     Ok(format!(
-        "came on at 17:00 during a hang and stayed off after a crash past 23:00, off by {error} ms"
+        "came on at 17:00 during a hang and stayed asleep after a crash past 23:00, off by {error} ms"
     ))
 }
 
