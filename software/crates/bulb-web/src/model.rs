@@ -11,10 +11,10 @@ use bulb_core::{
         bytes_to_hex, execute_text_on_sim, format_frame_grid, format_patterns, format_presets,
         format_status, parse_text_command, preview_command, TextAction, TextResult, HELP_TEXT,
     },
-    BuiltinPattern, BulbName, BulbState, Command, CustomPattern, CustomStop, DeviceTelemetry,
-    LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw, SleepConfig,
-    TransitionMode, VirtualBulb, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN, PALETTE_SWATCHES,
-    PRESET_COUNT,
+    white_temperature, BuiltinPattern, BulbName, BulbState, Command, CustomPattern, CustomStop,
+    DeviceTelemetry, LightMode, PaintMotion, PatternEngine, PatternParams, PresetSlot, Rgbw,
+    SleepConfig, TransitionMode, VirtualBulb, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN,
+    PALETTE_SWATCHES, PRESET_COUNT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1318,27 +1318,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Kelvin isn't transmitted. Match the RGB tint produced by the temperature slider,
-/// allowing the independent white channel to be adjusted separately.
-pub fn white_temperature(color: Rgbw) -> Option<u16> {
-    if color == Rgbw::BLACK {
-        return None;
-    }
-    let same_tint = |c: Rgbw| (color.r, color.g, color.b) == (c.r, c.g, c.b);
-    if same_tint(Rgbw::WARM_WHITE) {
-        return Some(2800);
-    }
-    if same_tint(Rgbw::COOL_WHITE) {
-        return Some(6500);
-    }
-    if let Some(index) = PALETTE_SWATCHES[..3].iter().position(|&c| same_tint(c)) {
-        return Some([2400, 3000, 6000][index]);
-    }
-    (1800..=6500)
-        .step_by(50)
-        .find(|&k| same_tint(Rgbw::from_kelvin(k)))
-}
-
 pub fn rgbw_to_css(c: Rgbw) -> String {
     let (r, g, b) = c.picker_preview();
     format!("rgb({r}, {g}, {b})")
@@ -1410,17 +1389,6 @@ pub const fn pattern_label(pattern: BuiltinPattern) -> &'static str {
 pub fn format_hhmm(minute_of_day: u16) -> String {
     let m = minute_of_day % 1440;
     format!("{:02}:{:02}", m / 60, m % 60)
-}
-
-pub fn parse_hhmm(s: &str) -> Option<u16> {
-    let (hs, ms) = s.trim().split_once(':')?;
-    let h: u16 = hs.parse().ok()?;
-    let m: u16 = ms.parse().ok()?;
-    if h < 24 && m < 60 {
-        Some(h * 60 + m)
-    } else {
-        None
-    }
 }
 
 pub fn format_countdown(secs: u32) -> String {
@@ -1878,8 +1846,6 @@ mod tests {
     #[test]
     fn formatting_helpers() {
         assert_eq!(format_hhmm(17 * 60), "17:00");
-        assert_eq!(parse_hhmm("23:15"), Some(23 * 60 + 15));
-        assert_eq!(parse_hhmm("25:00"), None);
         assert_eq!(format_countdown(95), "01:35");
         assert_eq!(format_countdown(3661), "1:01:01");
     }

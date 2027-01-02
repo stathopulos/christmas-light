@@ -896,7 +896,7 @@ pub fn parse_single_color(tok: &str) -> Result<Rgbw, String> {
     })
 }
 
-fn parse_hhmm(s: &str) -> Result<u16, String> {
+pub fn parse_hhmm(s: &str) -> Result<u16, String> {
     let (hs, ms) = s
         .split_once(':')
         .ok_or_else(|| format!("invalid time '{s}' (expected HH:MM)"))?;

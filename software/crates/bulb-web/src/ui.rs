@@ -3,10 +3,10 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
-    diagnostics::CHAR_DIAGNOSTICS_UUID, index_to_designator, BuiltinPattern, BulbName, Command,
-    CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, SleepConfig, TransitionMode,
-    CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT,
-    MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
+    diagnostics::CHAR_DIAGNOSTICS_UUID, index_to_designator, white_temperature, BuiltinPattern,
+    BulbName, Command, CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, SleepConfig,
+    TransitionMode, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID,
+    LED_COUNT, MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
 use js_sys::{Array, Date, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
@@ -16,13 +16,12 @@ use web_sys::{
     HtmlElement, HtmlInputElement, HtmlSelectElement, KeyboardEvent, PointerEvent, Window,
 };
 
-use bulb_core::text_cmd::battery_time;
+use bulb_core::text_cmd::{battery_time, parse_hhmm};
 
 use crate::model::{
-    format_countdown, format_hhmm, hex_to_bytes, parse_hhmm, pattern_label, pct_from_u8,
-    preset_preview_css, rgbw_hex, rgbw_to_css, white_temperature, ActiveTab, AppModel,
-    BuildSubMode, BulbBackend, ColorTarget, OutAction, PickerMode, TransportKind, WsStatus,
-    ANIMATED_PATTERNS,
+    format_countdown, format_hhmm, hex_to_bytes, pattern_label, pct_from_u8, preset_preview_css,
+    rgbw_hex, rgbw_to_css, ActiveTab, AppModel, BuildSubMode, BulbBackend, ColorTarget, OutAction,
+    PickerMode, TransportKind, WsStatus, ANIMATED_PATTERNS,
 };
 use crate::view::{self, COLORS, MOTIONS, PICKERS, TABS, TIMERS, TRANSITIONS, WHITES};
 use crate::{bridge, canvas, icons};
@@ -1318,7 +1317,7 @@ impl AppController {
                 let mut sleep = state.sleep;
                 if id == "sl-fade" {
                     sleep.fade_out_secs = number;
-                } else if let Some(t) = parse_hhmm(&value) {
+                } else if let Ok(t) = parse_hhmm(&value) {
                     if id == "in-sched-on" {
                         sleep.schedule.on_minute = t;
                     } else {

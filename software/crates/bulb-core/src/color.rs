@@ -371,6 +371,31 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// The color temperature that the sliders show for a white, whatever its white LED level, or `None`
+/// for any other color. Kelvin isn't transmitted, so this looks for the slider position or swatch
+/// with the same RGB tint.
+pub fn white_temperature(color: Rgbw) -> Option<u16> {
+    if color == Rgbw::BLACK {
+        return None;
+    }
+    let same_tint = |c: Rgbw| (color.r, color.g, color.b) == (c.r, c.g, c.b);
+    // The middle white swatch is the slider's 3000 K.
+    let [amber, _, cool, ..] = PALETTE_SWATCHES;
+    [
+        (Rgbw::WARM_WHITE, 2800),
+        (Rgbw::COOL_WHITE, 6500),
+        (amber, 2400),
+        (cool, 6000),
+    ]
+    .into_iter()
+    .find_map(|(white, kelvin)| same_tint(white).then_some(kelvin))
+    .or_else(|| {
+        (1800..=6500)
+            .step_by(50)
+            .find(|&kelvin| same_tint(Rgbw::from_kelvin(kelvin)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,8 +1,10 @@
 //! The app must agree with the bulb and hub it talks to, using their own types on the other end.
 
 use bulb_client::{WsDeviceSnapshot, WsServerMessage};
-use bulb_core::text_cmd::{bytes_to_hex, execute_text_on_sim};
-use bulb_core::{BuiltinPattern, BulbState, Command, Rgbw, VirtualBulb, MAX_PACKET_LEN};
+use bulb_core::text_cmd::{bytes_to_hex, execute_text_on_sim, parse_hhmm};
+use bulb_core::{
+    white_temperature, BuiltinPattern, BulbState, Command, Rgbw, VirtualBulb, MAX_PACKET_LEN,
+};
 use bulb_testkit::newer::{newer_mode, other_command, NewerBulb};
 use bulb_testkit::sim::{bulb, tick_ms};
 use bulb_testkit::strategies::unchecked_command;
@@ -160,7 +162,7 @@ proptest! {
     #[test]
     fn hex_and_times_roundtrip(bytes in vec(any::<u8>(), 0..64), minute in 0..1440u16, text in ".{0,12}") {
         prop_assert_eq!(hex_to_bytes(&bytes_to_hex(&bytes)), Some(bytes));
-        prop_assert_eq!(parse_hhmm(&format_hhmm(minute)), Some(minute));
+        prop_assert_eq!(parse_hhmm(&format_hhmm(minute)), Ok(minute));
         let _ = (hex_to_bytes(&text), parse_hhmm(&text));
     }
 

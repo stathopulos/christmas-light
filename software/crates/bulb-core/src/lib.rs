@@ -26,7 +26,7 @@ pub mod state;
 pub mod text_cmd;
 pub mod update;
 
-pub use color::{gamma8, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
+pub use color::{gamma8, white_temperature, Hsv, Rgbw, PALETTE_NAMES, PALETTE_SWATCHES};
 pub use hardware::{
     adc_mv_to_battery_mv, apply_power_limit, battery_current_ma, battery_mv_to_percent,
     estimate_led_current_ma, estimate_runtime_mins, estimate_total_current_ma, index_to_designator,
