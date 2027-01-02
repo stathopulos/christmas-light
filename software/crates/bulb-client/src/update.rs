@@ -85,69 +85,46 @@ pub async fn read_status(transport: &dyn UpdateTransport) -> Result<UpdateStatus
         .map_err(unwrap_error)
 }
 
-/// Send the image, then reconnect to the same bulb and call [`confirm_in_slot`].
+/// See [`bulb_update::check_ready`].
+pub fn check_ready(
+    transport: &dyn UpdateTransport,
+    status: &UpdateStatus,
+) -> Result<(), BulbError> {
+    bulb_update::check_ready(&Native(transport), status).map_err(unwrap_error)
+}
+
+/// See [`bulb_update::send`].
 pub async fn send(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,
-    sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
+    before: &UpdateStatus,
+    sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_LEN],
     progress: impl FnMut(usize),
 ) -> Result<(), BulbError> {
     bulb_update::send(
         &Native(transport),
         &image.0,
-        |bytes| sign(bytes).map_err(wrap),
+        before,
+        |bytes| Ok(sign(bytes)),
         progress,
     )
     .await
     .map_err(unwrap_error)
 }
 
-/// Review the challenge status before signing and always call [`confirm_in_slot`].
-/// A reboot can interrupt the last reply. Success here means proceed to confirmation.
-pub async fn send_with_status(
-    transport: &dyn UpdateTransport,
-    image: &FirmwareImage,
-    sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
-    progress: impl FnMut(usize),
-) -> Result<(), BulbError> {
-    bulb_update::send_with_status(
-        &Native(transport),
-        &image.0,
-        |status, bytes| sign(status, bytes).map_err(wrap),
-        progress,
-    )
-    .await
-    .map_err(unwrap_error)
-}
-
-/// Confirm without a previous slot. Prefer [`confirm_in_slot`] to detect stale success.
+/// See [`bulb_update::confirm`]. This has the time limit already.
 pub async fn confirm(
     transport: &dyn UpdateTransport,
     image: &FirmwareImage,
-    mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
+    before: &UpdateStatus,
+    mut sign: impl FnMut(&[u8]) -> [u8; SIGNATURE_LEN],
 ) -> Result<(), BulbError> {
     within_trial(bulb_update::confirm(
         &Native(transport),
         &image.0,
+        before,
         tokio::time::sleep,
-        |bytes| sign(bytes).map_err(wrap),
-    ))
-    .await
-}
-
-/// Confirm only in the slot opposite the one running before the update.
-pub async fn confirm_in_slot(
-    transport: &dyn UpdateTransport,
-    image: &FirmwareImage,
-    expected_slot: u8,
-    mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], BulbError>,
-) -> Result<(), BulbError> {
-    within_trial(bulb_update::confirm_in_slot(
-        &Native(transport),
-        &image.0,
-        expected_slot,
-        tokio::time::sleep,
-        |bytes| sign(bytes).map_err(wrap),
+        |bytes| Ok(sign(bytes)),
     ))
     .await
 }

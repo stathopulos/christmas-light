@@ -1,12 +1,10 @@
 //! A single suspended sender. Only the completion of its outstanding action can
 //! make progress, so no executor or callback into Swift is needed.
 use super::ffi_guard_ptr;
-use bulb_core::update::{UpdateError, UpdatePhase, BEGIN_LEN, DATA_HEADER_LEN, MAX_UPDATE_LEN};
 use bulb_update::{
-    confirm_in_slot,
+    check_ready, confirm,
     owner::{OwnerFile, OwnerSigner},
-    read_status, send_with_status, Error, FirmwareImage, FirmwareVersion, UpdateTransport,
-    CONFIRM_TIMEOUT,
+    read_status, send, Error, FirmwareImage, FirmwareVersion, UpdateTransport, CONFIRM_TIMEOUT,
 };
 use serde_json::{json, Value};
 use std::{
@@ -71,32 +69,9 @@ async fn run(
     input: Result<(FirmwareImage, FirmwareVersion, OwnerSigner), Failure>,
 ) -> Result<(), Failure> {
     let (image, target, signer) = input?;
-    if link.write_limit() < BEGIN_LEN {
-        return Err(Error::Transport(
-            "this connection's packets are too small for an update".into(),
-        ));
-    }
-    let status = read_status(&link).await?;
-    if !status.claimed {
-        return Err(Error::Update(UpdateError::Unclaimed));
-    }
-    if status.phase != UpdatePhase::Idle {
-        return Err(Error::Update(UpdateError::Busy));
-    }
-    if status.slot > 1 {
-        return Err(Error::Command("Unsupported firmware slot. Use USB.".into()));
-    }
-    let step = usize::from(status.max_data).min(
-        link.write_limit()
-            .min(MAX_UPDATE_LEN)
-            .saturating_sub(DATA_HEADER_LEN),
-    ) & !3;
-    if step + DATA_HEADER_LEN < BEGIN_LEN {
-        return Err(Error::Transport(
-            "this connection's packets are too small for an update".into(),
-        ));
-    }
-    let [a, b, c] = status.fw_version;
+    let before = read_status(&link).await?;
+    check_ready(&link, &before)?;
+    let [a, b, c] = before.fw_version;
     let total = image.bytes().len();
     link.port.lock().unwrap().total = total;
     link.ask(json!({
@@ -104,23 +79,14 @@ async fn run(
         "current": format!("{a}.{b}.{c}"),
         "version": image.version(),
         "total": total,
-        "downgrade": target.is_downgrade_from(status.fw_version),
+        "downgrade": target.is_downgrade_from(before.fw_version),
     }))
     .await?;
-    send_with_status(
+    send(
         &link,
         &image,
-        |challenge, bytes| {
-            if challenge.phase != status.phase
-                || challenge.slot != status.slot
-                || challenge.fw_version != status.fw_version
-            {
-                return Err(Error::Command(
-                    "Firmware status changed. Review the update again.".into(),
-                ));
-            }
-            Ok(signer.sign(bytes))
-        },
+        &before,
+        |bytes| Ok(signer.sign(bytes)),
         |n| link.port.lock().unwrap().sent = n,
     )
     .await?;
@@ -145,10 +111,10 @@ async fn run(
         // Read status even on a small link. Only a live trial requires
         // another write, and the sender checks the limit before signing.
         let link_ref = &link;
-        let result = confirm_in_slot(
+        let result = confirm(
             &link,
             &image,
-            1 - status.slot,
+            &before,
             |duration| async move {
                 let _ = link_ref
                     .ask(json!({"kind":"delay","milliseconds":duration.as_millis()}))
@@ -331,7 +297,9 @@ pub unsafe extern "C" fn bulb_update_free(session: *mut BulbUpdate) {
 mod tests {
     use super::*;
     use crate::bulb_string_free;
-    use bulb_core::update::{UpdateOutcome, UpdatePhase, UpdateRequest, UpdateStatus, NONCE_LEN};
+    use bulb_core::update::{
+        UpdateError, UpdateOutcome, UpdatePhase, UpdateRequest, UpdateStatus, BEGIN_LEN, NONCE_LEN,
+    };
     use sha2::{Digest, Sha256};
     use ssh_key::{private::Ed25519Keypair, Cipher, Kdf, LineEnding, PrivateKey};
     use std::ffi::CStr;
@@ -556,22 +524,19 @@ mod tests {
     #[test]
     fn rejects_small_mtu_and_unclaimed_before_review() {
         let bytes = image();
-        for limit in [20, BEGIN_LEN - 1] {
+        let status = idle_status(&bytes);
+        let small_peer = UpdateStatus {
+            max_data: 20,
+            ..status
+        };
+        for (limit, status) in [(20, status), (BEGIN_LEN - 1, status), (128, small_peer)] {
             let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", limit);
-            let result = session.step(true, &[]);
+            assert_eq!(session.step(true, &[])["kind"], "read");
+            let result = session.step(true, &status.encode());
             assert_eq!(result["kind"], "failed");
             assert_eq!(result["uncertain"], false);
             assert!(result["message"].as_str().unwrap().contains("too small"));
         }
-
-        let mut small_peer = idle_status(&bytes);
-        small_peer.max_data = 20;
-        let mut session = BulbUpdate::new(&bytes, &key(true), b"fixture", 128);
-        assert_eq!(session.step(true, &[])["kind"], "read");
-        let result = session.step(true, &small_peer.encode());
-        assert_eq!(result["kind"], "failed");
-        assert_eq!(result["uncertain"], false);
-        assert!(result["message"].as_str().unwrap().contains("too small"));
 
         let mut unclaimed = idle_status(&bytes);
         unclaimed.claimed = false;

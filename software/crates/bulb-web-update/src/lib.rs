@@ -49,32 +49,20 @@ pub fn characteristic() -> String {
     CHAR_UPDATE_UUID.into()
 }
 
-#[derive(PartialEq)]
-struct Installed {
-    version: [u8; 3],
-    slot: u8,
-}
-
-fn ready(status: UpdateStatus) -> Result<Installed, String> {
-    if status.slot > 1 {
-        return Err("Unsupported firmware slot. Use USB.".into());
-    }
-    if !status.claimed {
-        return Err("Claim this bulb over USB with the CLI first.".into());
-    }
-    if status.phase != UpdatePhase::Idle {
-        return Err("An update is already in progress. Wait for it to finish or roll back.".into());
-    }
-    Ok(Installed {
-        version: status.fw_version,
-        slot: status.slot,
-    })
+/// The status of a bulb that can take an update.
+fn ready(bytes: &[u8]) -> Result<UpdateStatus, String> {
+    let status = UpdateStatus::decode(bytes).ok_or("Unsupported update status. Use USB.")?;
+    bulb_update::check_ready(&Link, &status).map_err(|e| match e {
+        // Nobody asked for an update yet, so nothing was refused.
+        Error::Update(reason) => reason.to_string(),
+        other => other.to_string(),
+    })?;
+    Ok(status)
 }
 
 #[wasm_bindgen]
 pub fn current(bytes: &[u8]) -> Result<String, String> {
-    let [a, b, c] =
-        ready(UpdateStatus::decode(bytes).ok_or("Unsupported update status. Use USB.")?)?.version;
+    let [a, b, c] = ready(bytes)?.fw_version;
     Ok(format!("{a}.{b}.{c}"))
 }
 
@@ -82,7 +70,7 @@ pub fn current(bytes: &[u8]) -> Result<String, String> {
 pub struct Update {
     image: FirmwareImage,
     target: [u8; 3],
-    original: Installed,
+    original: UpdateStatus,
     transport_failures: u8,
     signer: Option<OwnerSigner>,
 }
@@ -93,10 +81,9 @@ impl Update {
     pub fn new(bytes: Vec<u8>, installed: &[u8]) -> Result<Update, String> {
         let image = FirmwareImage::parse(bytes)?;
         let target = FirmwareVersion::parse(image.version()).ok_or("Unknown firmware version")?;
-        let original =
-            ready(UpdateStatus::decode(installed).ok_or("Unsupported update status. Use USB.")?)?;
-        if target.is_downgrade_from(original.version) {
-            let [a, b, c] = original.version;
+        let original = ready(installed)?;
+        if target.is_downgrade_from(original.fw_version) {
+            let [a, b, c] = original.fw_version;
             return Err(format!(
                 "{} is older than {a}.{b}.{c}. Use the CLI for a deliberate downgrade.",
                 image.version()
@@ -126,24 +113,11 @@ impl Update {
 
     pub async fn send(&self) -> Result<(), String> {
         let signer = self.signer.as_ref().ok_or("Key locked")?;
-        let check = |status| {
-            if ready(status)? != self.original {
-                return Err("Installed firmware changed. Choose the bulb again.".to_string());
-            }
-            Ok(())
-        };
-        check(
-            bulb_update::read_status(&Link)
-                .await
-                .map_err(|e| e.to_string())?,
-        )?;
-        bulb_update::send_with_status(
+        bulb_update::send(
             &Link,
             &self.image,
-            |challenge, bytes| {
-                check(*challenge).map_err(Error::Command)?;
-                Ok(signer.sign(bytes))
-            },
+            &self.original,
+            |bytes| Ok(signer.sign(bytes)),
             |sent| progress(sent, self.image.bytes().len()),
         )
         .await
@@ -171,7 +145,7 @@ impl Update {
             // A lost Install can also leave an earlier rollback report intact.
             return Err(if status.image_id == self.image.info().id()
                 && status.slot == self.original.slot
-                && status.fw_version == self.original.version
+                && status.fw_version == self.original.fw_version
             {
                 "The previous firmware is running. The last recorded installation of this image rolled back."
             } else {
@@ -188,10 +162,10 @@ impl Update {
             return Err("The bulb did not start the selected firmware. Check for rollback.".into());
         }
         confirming(bulb_update::CONFIRM_TIMEOUT.as_millis() as u32);
-        if let Err(error) = bulb_update::confirm_in_slot(
+        if let Err(error) = bulb_update::confirm(
             &Link,
             &self.image,
-            1 - self.original.slot,
+            &self.original,
             |d| delay(d.as_millis() as u32),
             |bytes| Ok(signer.sign(bytes)),
         )

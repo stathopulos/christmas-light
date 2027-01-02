@@ -143,18 +143,19 @@ impl Bulb {
         self.chip()?.read_until(BOOT_BANNER, timeout)
     }
 
-    async fn send(&self, image: &FirmwareImage) -> Result {
+    /// Returns the status from before.
+    async fn send(&self, image: &FirmwareImage) -> Result<UpdateStatus> {
         let link = Link::new(self, Spoil::Nothing)?;
         send_signed(&link, image, &self.owner).await.map_err(text)
     }
 
     /// Send an image, restart into it and confirm it.
     async fn update(&mut self, image: &FirmwareImage) -> Result {
-        self.send(image).await?;
+        let before = self.send(image).await?;
         self.wait_for_boot(BOOT_TIMEOUT)?;
         let owner = &self.owner;
-        confirm(&self.console()?, image, |bytes| {
-            Ok(owner.sign(bytes).to_bytes())
+        confirm(&self.console()?, image, &before, |bytes| {
+            owner.sign(bytes).to_bytes()
         })
         .await
         .map_err(text)
@@ -186,12 +187,17 @@ async fn send_signed(
     transport: &Link,
     image: &FirmwareImage,
     key: &SigningKey,
-) -> std::result::Result<(), BulbError> {
-    let sign = |bytes: &[u8]| Ok(key.sign(bytes).to_bytes());
-    send(transport, image, sign, |_| {}).await
+) -> std::result::Result<UpdateStatus, BulbError> {
+    let before = read_status(transport).await?;
+    let sign = |bytes: &[u8]| key.sign(bytes).to_bytes();
+    send(transport, image, &before, sign, |_| {}).await?;
+    Ok(before)
 }
 
-fn expect_refusal(result: std::result::Result<(), BulbError>, reason: UpdateError) -> Result {
+fn expect_refusal(
+    result: std::result::Result<UpdateStatus, BulbError>,
+    reason: UpdateError,
+) -> Result {
     match result {
         Err(BulbError::Update(actual)) if actual == reason => Ok(()),
         other => Err(format!("expected {reason:?}, got {other:?}")),
@@ -306,12 +312,16 @@ async fn cut_during_update(bulb: &mut Bulb, image: &FirmwareImage, cut: Cut) -> 
         .ok_or("too long")?;
         link.write_update(&raw[..len]).await
     } else {
-        send_signed(&link, image, &bulb.owner).await
+        send_signed(&link, image, &bulb.owner).await.map(drop)
     };
     std::thread::sleep(delay);
     bulb.chip = None;
     match result {
         Err(BulbError::Transport(reason)) if reason == Link::POWER_FAILS => Ok(()),
+        // `send` leaves it to the confirmation to find out whether a lost `Install` arrived.
+        Ok(()) if message == Message::Install && link.messages.load(Ordering::Relaxed) > last => {
+            Ok(())
+        }
         other => Err(format!("{cut:?} didn't happen: {other:?}")),
     }
 }

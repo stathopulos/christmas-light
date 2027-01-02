@@ -1,9 +1,7 @@
 use std::{cell::RefCell, collections::VecDeque, future::ready, time::Duration};
 
 use bulb_core::update::*;
-use bulb_update::{
-    confirm, confirm_in_slot, send, Error, FirmwareImage, FirmwareVersion, UpdateTransport,
-};
+use bulb_update::{confirm, send, Error, FirmwareImage, FirmwareVersion, UpdateTransport};
 use futures::executor::block_on;
 use sha2::{Digest, Sha256};
 
@@ -75,6 +73,17 @@ fn trial(image: &FirmwareImage) -> UpdateStatus {
         fw_version: [1, 2, 3],
         nonce: [7; NONCE_LEN],
         image_id: image.info().id(),
+    }
+}
+
+/// The bulb that `trial` ran on before the update.
+fn idle(image: &FirmwareImage) -> UpdateStatus {
+    UpdateStatus {
+        phase: UpdatePhase::Idle,
+        slot: 0,
+        fw_version: [1, 2, 2],
+        image_id: [0; IMAGE_ID_LEN],
+        ..trial(image)
     }
 }
 
@@ -160,6 +169,7 @@ fn resumes_at_acknowledged_offset_and_sends_unaligned_tail() {
     block_on(send(
         &link,
         &image,
+        &start,
         |bytes| {
             assert_eq!(bytes, image.info().signed_bytes(&start.nonce));
             Ok([3; SIGNATURE_LEN])
@@ -191,30 +201,66 @@ fn resumes_at_acknowledged_offset_and_sends_unaligned_tail() {
 }
 
 #[test]
-fn refuses_to_sign_before_claim_or_with_small_packets() {
+fn signs_only_for_a_ready_bulb_that_did_not_change() {
     let image = image();
-    for status in [
-        UpdateStatus {
-            claimed: false,
-            ..trial(&image)
-        },
-        UpdateStatus {
-            max_data: 20,
-            ..trial(&image)
-        },
-    ] {
-        let link = Link::new([status], [Ok(())]);
+    let ready = idle(&image);
+    let unclaimed = UpdateStatus {
+        claimed: false,
+        ..ready
+    };
+    let small = UpdateStatus {
+        max_data: 20,
+        ..ready
+    };
+    let unknown_slot = UpdateStatus { slot: 2, ..ready };
+    let other_slot = UpdateStatus { slot: 1, ..ready };
+    let other_version = UpdateStatus {
+        fw_version: [1, 2, 4],
+        ..ready
+    };
+    let busy = [
+        UpdatePhase::Receiving,
+        UpdatePhase::Restarting,
+        UpdatePhase::Trial,
+    ]
+    .map(|phase| UpdateStatus { phase, ..ready });
+    let refused = |before: UpdateStatus, challenged: Option<UpdateStatus>| {
+        let link = Link::new(
+            challenged.into_iter().collect::<VecDeque<_>>(),
+            VecDeque::from_iter(challenged.map(|_| Ok(()))),
+        );
         let result = block_on(send(
             &link,
             &image,
+            &before,
             |_| panic!("must not sign"),
             |_| panic!("no progress"),
         ));
-        if status.claimed {
-            assert!(matches!(result, Err(Error::Transport(_))));
-        } else {
-            assert!(matches!(result, Err(Error::Update(UpdateError::Unclaimed))));
-        }
+        assert_eq!(link.writes.borrow().len(), challenged.iter().len());
+        result.unwrap_err()
+    };
+    // The bulb isn't asked for a challenge if the last status already rules an update out.
+    for (now, reason) in [
+        (unclaimed, UpdateError::Unclaimed),
+        (busy[0], UpdateError::Busy),
+        (busy[1], UpdateError::Busy),
+        (busy[2], UpdateError::Busy),
+    ] {
+        assert!(matches!(refused(now, None), Error::Update(actual) if actual == reason));
+    }
+    assert!(matches!(refused(small, None), Error::Transport(_)));
+    assert!(matches!(refused(unknown_slot, None), Error::Command(_)));
+
+    assert!(matches!(
+        refused(ready, Some(unclaimed)),
+        Error::Update(UpdateError::Unclaimed)
+    ));
+    assert!(matches!(refused(ready, Some(small)), Error::Transport(_)));
+    for now in [busy[0], busy[2], unknown_slot, other_slot, other_version] {
+        assert!(matches!(
+            refused(ready, Some(now)),
+            Error::Command(reason) if reason.contains("changed")
+        ));
     }
 }
 
@@ -241,6 +287,7 @@ fn rechecks_identity_and_ownership_after_challenge() {
         assert!(block_on(confirm(
             &link,
             &image,
+            &idle(&image),
             |_| ready(()),
             |_| panic!("must not sign")
         ))
@@ -262,11 +309,15 @@ fn only_the_new_slot_can_sign_or_report_kept() {
             slot: 1 - expected,
             ..running
         };
+        let before = UpdateStatus {
+            slot: 1 - expected,
+            ..idle(&image)
+        };
         let link = Link::new([restarting, running, running], [Ok(()), Ok(())]);
-        block_on(confirm_in_slot(
+        block_on(confirm(
             &link,
             &image,
-            expected,
+            &before,
             |_| ready(()),
             |_| Ok([0; SIGNATURE_LEN]),
         ))
@@ -290,10 +341,10 @@ fn only_the_new_slot_can_sign_or_report_kept() {
                     } else {
                         Link::new([status], [])
                     };
-                    let result = block_on(confirm_in_slot(
+                    let result = block_on(confirm(
                         &link,
                         &image,
-                        expected,
+                        &before,
                         |_| ready(()),
                         |_| panic!("unexpected signature"),
                     ));
@@ -314,25 +365,25 @@ fn lost_confirm_reply_requires_kept_in_the_new_slot() {
         outcome: UpdateOutcome::Kept,
         ..running
     };
-    let confirm = |reply| {
+    let confirm_with = |reply| {
         let link = Link::new(
             [running, running, reply],
             [Ok(()), Err(Error::Adapter("lost confirm reply"))],
         );
-        let result = block_on(confirm_in_slot(
+        let result = block_on(confirm(
             &link,
             &image,
-            running.slot,
+            &idle(&image),
             |_| ready(()),
             |_| Ok([0; SIGNATURE_LEN]),
         ));
         assert_eq!(link.writes.borrow().len(), 2);
         result
     };
-    confirm(kept).unwrap();
+    confirm_with(kept).unwrap();
     for slot in [0, 2] {
         assert!(matches!(
-            confirm(UpdateStatus { slot, ..kept }),
+            confirm_with(UpdateStatus { slot, ..kept }),
             Err(Error::Command(_))
         ));
     }
@@ -342,33 +393,35 @@ fn lost_confirm_reply_requires_kept_in_the_new_slot() {
         ..kept
     };
     assert!(
-        matches!(confirm(rollback), Err(Error::Command(reason)) if reason.contains("went back"))
+        matches!(confirm_with(rollback), Err(Error::Command(reason)) if reason.contains("went back"))
     );
     assert!(matches!(
-        confirm(running),
+        confirm_with(running),
         Err(Error::Adapter("lost confirm reply"))
     ));
 }
 
 #[test]
-fn invalid_expected_slot_is_never_signed_and_rollback_keeps_its_diagnostic() {
+fn an_unknown_slot_is_never_signed_and_a_rollback_is_reported_as_one() {
     let image = image();
-    let invalid = UpdateStatus {
-        slot: 2,
+    let in_slot = |slot| UpdateStatus {
+        slot,
         ..trial(&image)
     };
-    let rollback = UpdateStatus {
-        phase: UpdatePhase::Idle,
+    let rolled_back = UpdateStatus {
         outcome: UpdateOutcome::RolledBack,
-        slot: 0,
-        ..invalid
+        image_id: image.info().id(),
+        ..idle(&image)
     };
-    for (status, expected, message) in [(invalid, 2, "slot"), (rollback, 1, "went back")] {
+    for (before, status, message) in [
+        (in_slot(2), in_slot(3), "slot"),
+        (idle(&image), rolled_back, "went back"),
+    ] {
         let link = Link::new([status], []);
-        let err = block_on(confirm_in_slot(
+        let err = block_on(confirm(
             &link,
             &image,
-            expected,
+            &before,
             |_| ready(()),
             |_| panic!("unexpected signature"),
         ))
@@ -404,6 +457,7 @@ fn busy_reuses_only_the_same_trial_nonce() {
     block_on(confirm(
         &link,
         &image,
+        &idle(&image),
         |delay| {
             waits.push(delay);
             ready(())
@@ -489,7 +543,13 @@ fn local_and_remote_packet_limits_are_checked_before_signing() {
     let mut link = Link::new([], []);
     link.max_write = BEGIN_LEN - 1;
     assert!(matches!(
-        block_on(send(&link, &image, |_| panic!("signed"), |_| {})),
+        block_on(send(
+            &link,
+            &image,
+            &idle(&image),
+            |_| panic!("signed"),
+            |_| {}
+        )),
         Err(Error::Transport(_))
     ));
     assert!(link.writes.borrow().is_empty());
@@ -506,6 +566,7 @@ fn local_and_remote_packet_limits_are_checked_before_signing() {
             block_on(confirm(
                 &link,
                 &image,
+                &idle(&image),
                 |_| async { panic!("waited") },
                 |_| panic!("signed")
             )),
@@ -541,6 +602,7 @@ fn an_acknowledgement_cannot_skip_bytes_or_continue_a_busy_transfer() {
         let result = block_on(send(
             &link,
             &image,
+            &start,
             |_| Ok([4; SIGNATURE_LEN]),
             |_| panic!("invalid progress"),
         ));
@@ -593,7 +655,13 @@ fn lost_install_reply_requires_the_matching_image_to_be_restarting_or_on_trial()
                 Err(Error::Adapter("lost install reply")),
             ],
         );
-        let result = block_on(send(&link, &image, |_| Ok([4; SIGNATURE_LEN]), |_| {}));
+        let result = block_on(send(
+            &link,
+            &image,
+            &start,
+            |_| Ok([4; SIGNATURE_LEN]),
+            |_| {},
+        ));
         assert_eq!(result.is_ok(), accepted, "{phase:?} {ours}");
         if !accepted {
             // An answering bulb that did not install must never look like a lost connection.
@@ -604,27 +672,24 @@ fn lost_install_reply_requires_the_matching_image_to_be_restarting_or_on_trial()
 }
 
 #[test]
-fn lost_link_only_allows_slot_checked_recovery_after_the_last_chunk() {
+fn a_lost_link_leaves_the_outcome_to_confirmation_only_after_the_last_chunk() {
     let image = image();
     let start = UpdateStatus {
         phase: UpdatePhase::Idle,
         ..trial(&image)
     };
-    for (reviewed, successes, recover) in [(true, 5, false), (true, 6, true), (false, 6, false)] {
+    for (successes, recover) in [(5, false), (6, true)] {
         let mut replies = (0..successes).map(|_| Ok(())).collect::<VecDeque<_>>();
         replies.push_back(Err(Error::Adapter("lost write")));
         let mut link = Link::new([start], replies);
         link.offline_after_reads = true;
-        let result = if reviewed {
-            block_on(bulb_update::send_with_status(
-                &link,
-                &image,
-                |_, _| Ok([4; SIGNATURE_LEN]),
-                |_| {},
-            ))
-        } else {
-            block_on(send(&link, &image, |_| Ok([4; SIGNATURE_LEN]), |_| {}))
-        };
+        let result = block_on(send(
+            &link,
+            &image,
+            &start,
+            |_| Ok([4; SIGNATURE_LEN]),
+            |_| {},
+        ));
         assert_eq!(result.is_ok(), recover);
         assert_eq!(link.writes.borrow().len(), successes + 1);
     }
@@ -633,7 +698,7 @@ fn lost_link_only_allows_slot_checked_recovery_after_the_last_chunk() {
 #[test]
 fn smallest_transport_handles_aligned_packets_and_exact_confirmation_limit() {
     let image = image();
-    let mut start = trial(&image);
+    let mut start = idle(&image);
     start.max_data = 236;
     let mut link = Link::new([start], (0..7).map(|_| Ok(())).collect::<VecDeque<_>>());
     link.max_write = BEGIN_LEN;
@@ -641,6 +706,7 @@ fn smallest_transport_handles_aligned_packets_and_exact_confirmation_limit() {
     block_on(send(
         &link,
         &image,
+        &start,
         |_| Ok([1; SIGNATURE_LEN]),
         |n| sent.push(n),
     ))
@@ -648,12 +714,16 @@ fn smallest_transport_handles_aligned_packets_and_exact_confirmation_limit() {
     assert_eq!(sent, [96, 192, 288, 307]);
     assert!(link.writes.borrow().iter().all(|m| m.len() <= BEGIN_LEN));
 
-    start.max_data = (CONFIRM_LEN - DATA_HEADER_LEN) as u8;
-    let mut link = Link::new([start, start], [Ok(()), Ok(())]);
+    let running = UpdateStatus {
+        max_data: (CONFIRM_LEN - DATA_HEADER_LEN) as u8,
+        ..trial(&image)
+    };
+    let mut link = Link::new([running, running], [Ok(()), Ok(())]);
     link.max_write = CONFIRM_LEN;
     block_on(confirm(
         &link,
         &image,
+        &start,
         |_| ready(()),
         |_| Ok([2; SIGNATURE_LEN]),
     ))
