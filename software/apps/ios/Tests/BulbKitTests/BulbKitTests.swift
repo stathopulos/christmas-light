@@ -456,6 +456,7 @@ final class BulbKitTests: XCTestCase {
         XCTAssertEqual(actual.brightness, vm.presets[7].brightness)
         XCTAssertEqual(vm.selectedTab, .white)
         XCTAssertEqual(vm.whiteDraft, warm)
+        XCTAssertEqual(vm.whiteDraft.whiteTemperature, 2800)
     }
 
     @MainActor
