@@ -48,7 +48,7 @@ After the update, dismiss the sheet and tap **Reconnect Bluetooth** for controls
    CoreBluetooth completions using an opaque Rust session handle. Bind callbacks to the active
    connection so stale completions cannot reach a new session.
 4. Call `read_status(&link).await` and `check_ready(&link, &status)`. The bulb must be claimed
-   and idle, and the packets large enough. Keep this status for the whole update. Parse the image
+   and idle in slot 0 or 1, and the packets large enough. Keep this status for the whole update. Parse the image
    version with `FirmwareVersion::parse(image.version())` and show both versions. Each component
    must fit in one byte. Use `target.is_downgrade_from(status.fw_version)` to decide if
    explicit approval is needed. The bulb reports only three numbers, so a local prerelease
