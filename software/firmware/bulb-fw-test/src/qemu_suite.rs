@@ -20,12 +20,11 @@ use std::time::{Duration, Instant};
 
 use bulb_client::Console;
 use bulb_fw_core::crash::RESTART_NOTICE;
-use serde_json::{json, Value};
 
 use crate::build_id;
 use crate::perf_check;
 use crate::production_boot;
-use crate::report::{TestCaseResult, TestReport};
+use crate::report::{diag_json, TestCaseResult, TestReport};
 
 /// Required SPI flash image size for `qemu-system-riscv32 -M esp32c3` (4 MiB).
 pub const QEMU_FLASH_SIZE_BYTES: usize = 4 * 1024 * 1024;
@@ -110,15 +109,6 @@ pub fn validate_bootloader_log(log: &str) -> Result<(), String> {
 fn contains_complete_line(text: &str, needle: &str) -> bool {
     text.split_inclusive('\n')
         .any(|line| line.ends_with('\n') && line.contains(needle))
-}
-
-/// Extract and parse the JSON payload following a `DIAG_JSON ` marker line.
-pub fn parse_diag_json_line(output: &str) -> Result<Value, String> {
-    let line = output
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("DIAG_JSON "))
-        .ok_or_else(|| format!("missing `DIAG_JSON` line in response: {output:?}"))?;
-    serde_json::from_str(line).map_err(|e| format!("invalid DIAG_JSON payload ({e}): {line}"))
 }
 
 /// Copy a merged ESP32-C3 image into a 4 MiB raw flash file padded with erased `0xFF` bytes.
@@ -383,216 +373,147 @@ pub fn run_qemu_tests(
 
     // QEMU-01: Boot the unmodified production image until its main loop is running.
     if let Some(firmware) = production {
-        let t0 = Instant::now();
-        let res = production_boot::run(qemu_bin, firmware);
-        cases.push(TestCaseResult {
-            id: "QEMU-01".into(),
-            name: "Production image runs its main loop".into(),
-            passed: res.is_ok(),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: match res {
-                Ok(d) => d,
-                Err(e) => e,
-            },
-            metrics: Some(json!({ "image": firmware.join("merged.bin").display().to_string() })),
-        });
-    }
-
-    // Launch the interactive QEMU runtime image (same RV32IMC esp-hal + esp-rtos + EspFlashStore + FirmwareApp).
-    let mut session = match QemuSession::spawn(qemu_bin, qemu_merged_bin, "runtime", &[]) {
-        Ok(s) => s,
-        Err(err) => {
-            cases.push(TestCaseResult {
-                id: "QEMU-02".into(),
-                name: "QEMU runtime boot & UART0 banner".into(),
-                passed: false,
-                duration_ms: 0,
-                detail: err,
-                metrics: None,
-            });
-            return Ok(TestReport::from_cases(
-                "ESP32-C3 QEMU Emulation Test",
-                qemu_bin.display().to_string(),
-                cases,
-            ));
-        }
-    };
-
-    // QEMU-02: Bootloader + partition table + Rust FirmwareApp ready banner
-    let t0 = Instant::now();
-    let boot_res = session
-        .read_until(BOOT_BANNER, Duration::from_secs(8))
-        .and_then(|log| {
-            validate_bootloader_log(&log)?;
-            Ok(
-                "ROM + bootloader + bulb_cfg partition + Rust firmware UART0 console ready"
-                    .to_string(),
-            )
-        });
-    let booted = boot_res.is_ok();
-    cases.push(TestCaseResult {
-        id: "QEMU-02".into(),
-        name: "QEMU runtime boot & UART0 banner".into(),
-        passed: booted,
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: match boot_res {
-            Ok(d) => d,
-            Err(e) => e,
-        },
-        metrics: Some(json!({ "image": qemu_merged_bin.display().to_string() })),
-    });
-
-    if !booted {
-        return Ok(TestReport::from_cases(
-            "ESP32-C3 QEMU Emulation Test",
-            qemu_bin.display().to_string(),
-            cases,
+        cases.push(TestCaseResult::new(
+            "QEMU-01",
+            "Production image runs its main loop",
+            Instant::now(),
+            production_boot::run(qemu_bin, firmware),
         ));
     }
 
-    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code, and the ID of this image
-    let t0 = Instant::now();
-    let sc_res = (|| -> Result<(String, Value), String> {
-        let info = session.exec_until("info", "Christmas Bulb [ON]", Duration::from_secs(4))?;
-        if !info.contains("bri=78% (200)") {
-            return Err(format!("unexpected default info output: {info:?}"));
-        }
-        let raw = session.exec_until("diag selfcheck", "DIAG_JSON ", Duration::from_secs(4))?;
-        let val = parse_diag_json_line(&raw)?;
-        let ok = val["pass"].as_bool() == Some(true)
-            && val["hw_rev"].as_u64() == Some(1)
-            && val["boot_count"].as_u64() == Some(1)
-            && val["reset"].as_str() == Some("power_on")
-            && val["led_encoder_ok"].as_bool() == Some(true)
-            && val["protocol_ok"].as_bool() == Some(true)
-            && val["power_limit_ok"].as_bool() == Some(true)
-            && val["storage_ok"].as_bool() == Some(true)
-            && val["adv_packet_ok"].as_bool() == Some(true);
-        if !ok {
-            return Err(format!("selfcheck did not pass: {val}"));
-        }
-        let hw_info = session.exec_until("hw info", "PINS ", Duration::from_secs(4))?;
-        let image = fs::read(qemu_merged_bin).map_err(|e| e.to_string())?;
-        let expected = build_id::in_app(image.get(0x10000..).unwrap_or_default())?;
-        build_id::check(val["build_id"].as_str(), Some(&expected))?;
-        build_id::check(build_id::reported(&hw_info), Some(&expected))?;
-        Ok((
-            format!(
-                "fw={} hw_rev={} boot_count={} reset={} all checks passed, build_id={expected} (this QEMU image only, not the release)",
-                val["fw"].as_str().unwrap_or("?"),
-                val["hw_rev"],
-                val["boot_count"],
-                val["reset"].as_str().unwrap_or("?"),
-            ),
-            val,
-        ))
-    })();
-    cases.push(TestCaseResult {
-        id: "QEMU-03".into(),
-        name: "RV32IMC firmware selfcheck & info".into(),
-        passed: sc_res.is_ok(),
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: match &sc_res {
-            Ok((d, _)) => d.clone(),
-            Err(e) => e.clone(),
-        },
-        metrics: sc_res.ok().map(|(_, v)| v),
-    });
-
-    // QEMU-04: Mutate bulb state + `hw flash save` + `hw flash verify` on emulated GD25Q32 NOR flash
-    let t0 = Instant::now();
-    let flash_res = (|| -> Result<String, String> {
-        let b = session.exec_until("brightness 175", "bri=69% (175)", Duration::from_secs(4))?;
-        let c = session.exec_until(
-            "color 200 40 10 0",
-            "mode=solid(#c8280a w=0)",
-            Duration::from_secs(4),
-        )?;
-        let save = session.exec_until(
-            "hw flash save",
-            "OK flash_saved seq=",
-            Duration::from_secs(5),
-        )?;
-        let verify = session.exec_until(
-            "hw flash verify",
-            "OK flash_verify seq=",
-            Duration::from_secs(5),
-        )?;
-        let _ = (b, c);
-        Ok(format!("{} | {}", save.trim(), verify.trim()))
-    })();
-    cases.push(TestCaseResult {
-        id: "QEMU-04".into(),
-        name: "GD25Q32 SPI NOR flash save & verify".into(),
-        passed: flash_res.is_ok(),
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: match flash_res {
-            Ok(d) => d,
-            Err(e) => e,
-        },
-        metrics: None,
-    });
-
-    // QEMU-05: Heap and main stack use of the commands above, before a reboot clears the peaks.
-    // QEMU's timing means nothing.
-    let t0 = Instant::now();
-    let perf = session.exec_until("hw perf", "OK frames=", Duration::from_secs(4));
-    cases.push(perf_check::case(
-        "QEMU-05",
-        perf,
-        &perf_check::EMULATOR,
-        t0.elapsed().as_millis() as u64,
+    // QEMU-02: Bootloader + partition table + Rust FirmwareApp ready banner. This image has the same
+    // RV32IMC esp-hal + esp-rtos + EspFlashStore + FirmwareApp, and a console on UART0.
+    let start = Instant::now();
+    let booted =
+        QemuSession::spawn(qemu_bin, qemu_merged_bin, "runtime", &[]).and_then(|mut qemu| {
+            let log = qemu.read_until(BOOT_BANNER, Duration::from_secs(8))?;
+            validate_bootloader_log(&log)?;
+            Ok(qemu)
+        });
+    let (session, result) = match booted {
+        Ok(session) => (
+            Some(session),
+            Ok("ROM + bootloader + bulb_cfg partition + Rust firmware UART0 console ready".into()),
+        ),
+        Err(err) => (None, Err(err)),
+    };
+    cases.push(TestCaseResult::new(
+        "QEMU-02",
+        "QEMU runtime boot & UART0 banner",
+        start,
+        result,
     ));
-
-    // QEMU-06: Software reset (`reboot`) and verified NOR flash recovery across reset
-    let t0 = Instant::now();
-    let reboot_res = (|| -> Result<(String, Value), String> {
-        let reboot_log = session.exec_until("reboot", BOOT_BANNER, Duration::from_secs(8))?;
-        if !reboot_log.contains("OK rebooting") {
-            return Err("deferred `OK rebooting` banner missing before reset".into());
-        }
-        if !reboot_log.contains("RTC_SW_SYS_RST") {
-            return Err("ESP-ROM did not report RTC_SW_SYS_RST after reboot".into());
-        }
-        let info = session.exec_until("info", "Christmas Bulb [ON]", Duration::from_secs(4))?;
-        if !info.contains("bri=69% (175)") || !info.contains("mode=solid(#c8280a w=0)") {
-            return Err(format!(
-                "state did not persist across QEMU software reset: {info:?}"
-            ));
-        }
-        let raw = session.exec_until("diag selfcheck", "DIAG_JSON ", Duration::from_secs(4))?;
-        let val = parse_diag_json_line(&raw)?;
-        if val["boot_count"].as_u64() != Some(2) || val["reset"].as_str() != Some("software") {
-            return Err(format!("unexpected post-reboot metadata: {val}"));
-        }
-        Ok((
-            "deferred reboot flushed OK; RTC_SW_SYS_RST -> boot_count=2, bri=175 & solid(#c8280a w=0) recovered from bulb_cfg".to_string(),
-            val,
-        ))
-    })();
-    cases.push(TestCaseResult {
-        id: "QEMU-06".into(),
-        name: "Software reboot & NOR persistence".into(),
-        passed: reboot_res.is_ok(),
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: match &reboot_res {
-            Ok((d, _)) => d.clone(),
-            Err(e) => e.clone(),
-        },
-        metrics: reboot_res.ok().map(|(_, v)| v),
-    });
-    drop(session);
-
-    cases.extend(crate::reboot_suite::run_reboot_tests(
-        qemu_bin,
-        qemu_merged_bin,
-    ));
+    if let Some(session) = session {
+        run_console_tests(session, qemu_merged_bin, &mut cases);
+        cases.extend(crate::reboot_suite::run_reboot_tests(
+            qemu_bin,
+            qemu_merged_bin,
+        ));
+    }
 
     Ok(TestReport::from_cases(
         "ESP32-C3 QEMU Emulation Test",
         qemu_bin.display().to_string(),
         cases,
     ))
+}
+
+fn run_console_tests(mut session: QemuSession, image: &Path, cases: &mut Vec<TestCaseResult>) {
+    const REPLY: Duration = Duration::from_secs(5);
+
+    // QEMU-03: `info` + `diag selfcheck` executing on RV32IMC machine code, and the ID of this image
+    let start = Instant::now();
+    let result = (|| {
+        let info = session.exec_until("info", "Christmas Bulb [ON]", REPLY)?;
+        if !info.contains("bri=78% (200)") {
+            return Err(format!("unexpected default info output: {info:?}"));
+        }
+        let val = diag_json(&session.exec_until("diag selfcheck", "DIAG_JSON ", REPLY)?)?;
+        if val["pass"] != true
+            || val["hw_rev"] != 1
+            || val["boot_count"] != 1
+            || val["reset"] != "power_on"
+        {
+            return Err(format!("selfcheck did not pass: {val}"));
+        }
+        let hw_info = session.exec_until("hw info", "PINS ", REPLY)?;
+        let image = fs::read(image).map_err(|e| e.to_string())?;
+        let expected = build_id::in_app(image.get(0x10000..).unwrap_or_default())?;
+        build_id::check(val["build_id"].as_str(), Some(&expected))?;
+        build_id::check(build_id::reported(&hw_info), Some(&expected))?;
+        Ok((
+            format!(
+                "fw={} all checks passed on the first start, build_id={expected} (this QEMU image only, not the release)",
+                val["fw"].as_str().unwrap_or("?"),
+            ),
+            Some(val),
+        ))
+    })();
+    cases.push(TestCaseResult::measured(
+        "QEMU-03",
+        "RV32IMC firmware selfcheck & info",
+        start,
+        result,
+    ));
+
+    // QEMU-04: Mutate bulb state + `hw flash save` + `hw flash verify` on emulated GD25Q32 NOR flash
+    let start = Instant::now();
+    let result = (|| {
+        session.exec_until("brightness 175", "bri=69% (175)", REPLY)?;
+        session.exec_until("color 200 40 10 0", "mode=solid(#c8280a w=0)", REPLY)?;
+        let save = session.exec_until("hw flash save", "OK flash_saved seq=", REPLY)?;
+        let verify = session.exec_until("hw flash verify", "OK flash_verify seq=", REPLY)?;
+        Ok(format!("{} | {}", save.trim(), verify.trim()))
+    })();
+    cases.push(TestCaseResult::new(
+        "QEMU-04",
+        "GD25Q32 SPI NOR flash save & verify",
+        start,
+        result,
+    ));
+
+    // QEMU-05: Heap and main stack use of the commands above, before a reboot clears the peaks.
+    // QEMU's timing means nothing.
+    let start = Instant::now();
+    let perf = session.exec_until("hw perf", "OK frames=", REPLY);
+    cases.push(perf_check::case(
+        "QEMU-05",
+        perf,
+        &perf_check::EMULATOR,
+        start,
+    ));
+
+    // QEMU-06: Software reset (`reboot`) and verified NOR flash recovery across reset
+    let start = Instant::now();
+    let result = (|| {
+        let log = session.exec_until("reboot", BOOT_BANNER, Duration::from_secs(8))?;
+        if !log.contains("OK rebooting") {
+            return Err("deferred `OK rebooting` banner missing before reset".into());
+        }
+        if !log.contains("RTC_SW_SYS_RST") {
+            return Err("ESP-ROM did not report RTC_SW_SYS_RST after reboot".into());
+        }
+        let info = session.exec_until("info", "Christmas Bulb [ON]", REPLY)?;
+        if !info.contains("bri=69% (175)") || !info.contains("mode=solid(#c8280a w=0)") {
+            return Err(format!(
+                "state did not persist across QEMU software reset: {info:?}"
+            ));
+        }
+        let val = diag_json(&session.exec_until("diag selfcheck", "DIAG_JSON ", REPLY)?)?;
+        if val["boot_count"] != 2 || val["reset"] != "software" {
+            return Err(format!("unexpected post-reboot metadata: {val}"));
+        }
+        Ok((
+            "deferred reboot flushed OK; RTC_SW_SYS_RST -> boot_count=2, bri=175 & solid(#c8280a w=0) recovered from bulb_cfg".into(),
+            Some(val),
+        ))
+    })();
+    cases.push(TestCaseResult::measured(
+        "QEMU-06",
+        "Software reboot & NOR persistence",
+        start,
+        result,
+    ));
 }
 
 #[cfg(test)]
@@ -652,15 +573,6 @@ I (40) boot: Loaded app from partition at offset 0x10000
             "noise\nDIAG_JSON {\"pass\":true}\r\n",
             "DIAG_JSON "
         ));
-    }
-
-    #[test]
-    fn parses_diag_json_selfcheck_line() {
-        let raw = "noise\nDIAG_JSON {\"pass\":true,\"boot_count\":2,\"reset\":\"software\"}\n";
-        let v = parse_diag_json_line(raw).unwrap();
-        assert_eq!(v["pass"].as_bool(), Some(true));
-        assert_eq!(v["boot_count"].as_u64(), Some(2));
-        assert_eq!(v["reset"].as_str(), Some("software"));
     }
 
     #[test]

@@ -64,7 +64,11 @@ pub fn reported(hw_info: &str) -> Option<&str> {
     hw_info
         .split_whitespace()
         .find_map(|field| field.strip_prefix("build_id="))
-        .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|id| is_valid(id))
+}
+
+pub fn is_valid(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Check the ID that a board reported against the image it should run, if there is one.

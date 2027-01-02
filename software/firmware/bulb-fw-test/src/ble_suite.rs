@@ -199,20 +199,17 @@ async fn run_connected(
         Ok(ctrl) => cleanup(ctrl, original).await,
         Err(e) => vec![format!("{e}; restoration skipped")],
     };
-    cases.push(TestCaseResult {
-        id: "GATT-05".into(),
-        name: "Restore, verify and disconnect".into(),
-        passed: errors.is_empty(),
-        duration_ms: start.elapsed().as_millis() as u64,
-        detail: if errors.is_empty() && blocked {
-            "original settings and sleep state verified on a fresh BLE link".into()
-        } else if errors.is_empty() {
-            "original settings and sleep state verified".into()
-        } else {
-            errors.join("; ")
-        },
-        metrics: None,
-    });
+    let result = match (errors.is_empty(), blocked) {
+        (true, true) => Ok("original settings and sleep state verified on a fresh BLE link".into()),
+        (true, false) => Ok("original settings and sleep state verified".into()),
+        (false, _) => Err(errors.join("; ")),
+    };
+    cases.push(TestCaseResult::new(
+        "GATT-05",
+        "Restore, verify and disconnect",
+        start,
+        result,
+    ));
     Ok(TestReport::from_cases(
         "BLE GATT Tests",
         target_label,
@@ -224,44 +221,37 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
     let mut cases = Vec::new();
 
     // 1. Telemetry & clock sync
-    let t0 = Instant::now();
-    match ctrl.read_telemetry().await {
-        Ok(telem) if telem.hw_rev == 1 && telem.clock_synced && telem.battery_mv >= 2400 => {
-            cases.push(TestCaseResult {
-                id: "GATT-01".into(),
-                name: "Telemetry read & SyncClock verification".into(),
-                passed: true,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: format!(
-                    "fw={}.{}.{} hw_rev={} batt={}mV ({}%) clock_synced=true",
-                    telem.fw_major,
-                    telem.fw_minor,
-                    telem.fw_patch,
-                    telem.hw_rev,
-                    telem.battery_mv,
-                    telem.battery_pct
-                ),
-                metrics: Some(json!({
-                    "battery_mv": telem.battery_mv,
-                    "battery_pct": telem.battery_pct,
-                    "hw_rev": telem.hw_rev
-                })),
-            });
-        }
-        other => cases.push(TestCaseResult {
-            id: "GATT-01".into(),
-            name: "Telemetry read & SyncClock verification".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("unexpected telemetry: {other:?}"),
-            metrics: None,
-        }),
-    }
+    let start = Instant::now();
+    let result = match ctrl.read_telemetry().await {
+        Ok(telem) if telem.hw_rev == 1 && telem.clock_synced && telem.battery_mv >= 2400 => Ok((
+            format!(
+                "fw={}.{}.{} hw_rev={} batt={}mV ({}%) clock_synced=true",
+                telem.fw_major,
+                telem.fw_minor,
+                telem.fw_patch,
+                telem.hw_rev,
+                telem.battery_mv,
+                telem.battery_pct
+            ),
+            Some(json!({
+                "battery_mv": telem.battery_mv,
+                "battery_pct": telem.battery_pct,
+                "hw_rev": telem.hw_rev
+            })),
+        )),
+        other => Err(format!("unexpected telemetry: {other:?}")),
+    };
+    cases.push(TestCaseResult::measured(
+        "GATT-01",
+        "Telemetry read & SyncClock verification",
+        start,
+        result,
+    ));
 
     // 2. Solid color & brightness roundtrip
-    let t0 = Instant::now();
+    let start = Instant::now();
     let test_color = Rgbw::new(180, 40, 20, 60);
-    let res = async {
+    let state = async {
         ctrl.send_command(&Command::SetBrightness { brightness: 215 })
             .await?;
         ctrl.send_command(&Command::SetSolidColor { color: test_color })
@@ -269,34 +259,26 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
         ctrl.read_state().await
     }
     .await;
-    match res {
+    let result = match state {
         Ok(st)
             if st.power
                 && st.brightness == 215
                 && st.mode == LightMode::Solid { color: test_color } =>
         {
-            cases.push(TestCaseResult {
-                id: "GATT-02".into(),
-                name: "SetBrightness & SetSolidColor roundtrip".into(),
-                passed: true,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: "bri=215 rgbw=(180,40,20,60) verified".into(),
-                metrics: None,
-            });
+            Ok("bri=215 rgbw=(180,40,20,60) verified".into())
         }
-        other => cases.push(TestCaseResult {
-            id: "GATT-02".into(),
-            name: "SetBrightness & SetSolidColor roundtrip".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("mismatch: {other:?}"),
-            metrics: None,
-        }),
-    }
+        other => Err(format!("mismatch: {other:?}")),
+    };
+    cases.push(TestCaseResult::new(
+        "GATT-02",
+        "SetBrightness & SetSolidColor roundtrip",
+        start,
+        result,
+    ));
 
     // 3. Builtin pattern roundtrip + Frame readback
-    let t0 = Instant::now();
-    let res = async {
+    let start = Instant::now();
+    let readback = async {
         ctrl.send_command(&Command::SetBuiltinPattern {
             pattern: BuiltinPattern::Fire,
             params: BuiltinPattern::Fire.default_params(),
@@ -307,7 +289,7 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
         Ok::<_, bulb_client::BulbError>((st, frame))
     }
     .await;
-    match res {
+    let result = match readback {
         Ok((st, frame))
             if matches!(
                 st.mode,
@@ -317,30 +299,22 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
                 }
             ) && frame.iter().any(|c| c.r > 0 || c.w > 0) =>
         {
-            cases.push(TestCaseResult {
-                id: "GATT-03".into(),
-                name: "SetBuiltinPattern & 36B Frame characteristic".into(),
-                passed: true,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: "pattern=fire active & live 9-LED frame decoded".into(),
-                metrics: None,
-            });
+            Ok("pattern=fire active & live 9-LED frame decoded".into())
         }
-        other => cases.push(TestCaseResult {
-            id: "GATT-03".into(),
-            name: "SetBuiltinPattern & 36B Frame characteristic".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("pattern/frame error: {other:?}"),
-            metrics: None,
-        }),
-    }
+        other => Err(format!("pattern/frame error: {other:?}")),
+    };
+    cases.push(TestCaseResult::new(
+        "GATT-03",
+        "SetBuiltinPattern & 36B Frame characteristic",
+        start,
+        result,
+    ));
 
     // 4. Power limit & Identify command
-    let t0 = Instant::now();
+    let start = Instant::now();
     // Exercise a different limit where possible without raising the user's cap.
     let limit_ma = (original_limit - 1).clamp(MIN_POWER_LIMIT_MA, 300);
-    let res = async {
+    let state = async {
         ctrl.send_command(&Command::SetPowerLimit { limit_ma })
             .await?;
         let st = ctrl.read_state().await?;
@@ -354,24 +328,18 @@ async fn exercise(ctrl: &BulbController, original_limit: u16) -> Vec<TestCaseRes
         Ok::<_, bulb_client::BulbError>(st)
     }
     .await;
-    match res {
-        Ok(st) if st.power_limit_ma == limit_ma => cases.push(TestCaseResult {
-            id: "GATT-04".into(),
-            name: "SetPowerLimit & Identify".into(),
-            passed: true,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("power_limit_ma={limit_ma} applied, identify sent"),
-            metrics: None,
-        }),
-        other => cases.push(TestCaseResult {
-            id: "GATT-04".into(),
-            name: "SetPowerLimit & Identify".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("failed: {other:?}"),
-            metrics: None,
-        }),
-    }
+    let result = match state {
+        Ok(st) if st.power_limit_ma == limit_ma => {
+            Ok(format!("power_limit_ma={limit_ma} applied, identify sent"))
+        }
+        other => Err(format!("failed: {other:?}")),
+    };
+    cases.push(TestCaseResult::new(
+        "GATT-04",
+        "SetPowerLimit & Identify",
+        start,
+        result,
+    ));
 
     cases
 }

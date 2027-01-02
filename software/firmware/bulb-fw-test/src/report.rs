@@ -2,9 +2,11 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Outcome of one individual test check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,7 +17,47 @@ pub struct TestCaseResult {
     pub duration_ms: u64,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metrics: Option<serde_json::Value>,
+    pub metrics: Option<Value>,
+}
+
+impl TestCaseResult {
+    /// A check that began at `start` and returned what it found, or why it failed.
+    pub fn new(
+        id: impl Into<String>,
+        name: &str,
+        start: Instant,
+        result: Result<String, String>,
+    ) -> Self {
+        Self::measured(id, name, start, result.map(|detail| (detail, None)))
+    }
+
+    /// Like `new`, for a check that may also return values for the JSON report.
+    pub fn measured(
+        id: impl Into<String>,
+        name: &str,
+        start: Instant,
+        result: Result<(String, Option<Value>), String>,
+    ) -> Self {
+        let passed = result.is_ok();
+        let (detail, metrics) = result.unwrap_or_else(|err| (err, None));
+        Self {
+            id: id.into(),
+            name: name.into(),
+            passed,
+            duration_ms: start.elapsed().as_millis() as u64,
+            detail,
+            metrics,
+        }
+    }
+}
+
+/// Parse the `DIAG_JSON` line in a reply from the firmware.
+pub fn diag_json(reply: &str) -> Result<Value, String> {
+    let line = reply
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("DIAG_JSON "))
+        .ok_or_else(|| format!("no DIAG_JSON line in {reply:?}"))?;
+    serde_json::from_str(line).map_err(|err| format!("invalid DIAG_JSON ({err}): {line}"))
 }
 
 /// Complete test suite report serializable to JSON or Markdown.

@@ -4,14 +4,14 @@
 //! to execute automated hardware self-checks, rail checks, ADC validation, LED walk tests,
 //! flash persistence verification, and optional interactive visual/DMM sign-offs.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::Value;
 
 use crate::build_id;
 use crate::perf_check;
-use crate::report::{TestCaseResult, TestReport};
+use crate::report::{diag_json, TestCaseResult, TestReport};
 
 struct SerialConsole {
     port: Box<dyn serialport::SerialPort>,
@@ -97,16 +97,20 @@ fn parse_button_response(resp: &str) -> Option<(bool, u32)> {
     Some((raw_pressed?, press_count?))
 }
 
-fn prompt_yes_no(question: &str) -> bool {
-    print!("[INTERACTIVE] {question} [y/N]: ");
+/// The next line that the user types.
+fn read_answer() -> String {
     let _ = io::stdout().flush();
     let mut line = String::new();
-    let mut stdin = BufReader::new(io::stdin());
-    if stdin.read_line(&mut line).is_ok() {
-        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-    } else {
-        false
-    }
+    let _ = io::stdin().read_line(&mut line);
+    line
+}
+
+fn prompt_yes_no(question: &str) -> bool {
+    print!("[INTERACTIVE] {question} [y/N]: ");
+    matches!(
+        read_answer().trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    )
 }
 
 /// List available host serial ports for quick board test discovery.
@@ -150,7 +154,7 @@ fn run_checks(
     let suite = "USB Serial/JTAG Hardware Test";
 
     // 1. Hardware info and firmware build
-    let t0 = Instant::now();
+    let start = Instant::now();
     let info = execute("hw info", 1_200);
     let build = info
         .as_deref()
@@ -165,27 +169,28 @@ fn run_checks(
         other => Err(format!("unexpected response: {other:?}")),
     };
     let identity_ok = identity.is_ok();
-    cases.push(TestCaseResult {
-        id: "USB-01".into(),
-        name: "USB Serial/JTAG identity & build".into(),
-        passed: identity_ok,
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: identity.unwrap_or_else(|err| err),
-        metrics: None,
-    });
+    cases.push(TestCaseResult::new(
+        "USB-01",
+        "USB Serial/JTAG identity & build",
+        start,
+        identity,
+    ));
     if !identity_ok {
         return TestReport::from_cases(suite, port_path, cases).with_build_id(build);
     }
 
     // 2. Built-in firmware selfcheck
-    let t0 = Instant::now();
-    let (selfcheck_case, selfcheck_identity_ok) = evaluate_selfcheck_response(
-        execute("diag selfcheck", 1_500),
-        build.as_deref(),
-        t0.elapsed().as_millis() as u64,
-    );
-    cases.push(selfcheck_case);
-    if !selfcheck_identity_ok {
+    let start = Instant::now();
+    let selfcheck = execute("diag selfcheck", 1_500)
+        .and_then(|reply| selfcheck_of_build(&reply, build.as_deref()));
+    let identity_ok = selfcheck.is_ok();
+    cases.push(TestCaseResult::measured(
+        "USB-02",
+        "Firmware built-in selfcheck",
+        start,
+        selfcheck.and_then(selfcheck_result),
+    ));
+    if !identity_ok {
         return TestReport::from_cases(suite, port_path, cases).with_build_id(build);
     }
 
@@ -196,16 +201,13 @@ fn run_checks(
     };
 
     // 3. TPS61023 5V boost enable toggle (+ optional DMM check at J3)
-    let t0 = Instant::now();
-    let boost_res = execute("hw boost on", 800).and_then(|on_resp| {
+    let start = Instant::now();
+    let result = execute("hw boost on", 800).and_then(|on_resp| {
         if !on_resp.contains("OK boost=force_on io6=1") {
             return Err(format!("missing boost confirmation: {on_resp:?}"));
         }
-        let dmm_on_ok = if interactive {
-            prompt_yes_no("Measure J3 (+5V) vs J5 (GND): is rail within 4.85 V - 5.05 V?")
-        } else {
-            true
-        };
+        let dmm_on_ok = !interactive
+            || prompt_yes_no("Measure J3 (+5V) vs J5 (GND): is rail within 4.85 V - 5.05 V?");
         let off_resp = execute("hw boost off", 800)?;
         // Allow BOOST_SHUTDOWN_DWELL_MS + one firmware tick for IO6 to reach Off.
         std::thread::sleep(Duration::from_millis(40));
@@ -216,32 +218,20 @@ fn run_checks(
         {
             return Err(format!("unexpected shutdown: {off_resp:?} {off_status:?}"));
         }
-        let dmm_off_ok = if interactive {
-            prompt_yes_no("Measure J3 (+5V) vs J5 (GND): did rail drop below 0.2 V?")
-        } else {
-            true
-        };
+        let dmm_off_ok = !interactive
+            || prompt_yes_no("Measure J3 (+5V) vs J5 (GND): did rail drop below 0.2 V?");
         if !dmm_on_ok || !dmm_off_ok {
-            return Err("J3 voltage check failed".to_string());
+            return Err("J3 voltage check failed".into());
         }
-        Ok(())
-    });
-    // A missing reply can mean the command took effect. Always clear the override.
-    let automatic = release(&mut execute, "hw boost auto", "boost=auto");
-    let mut boost = TestCaseResult {
-        id: "USB-03".into(),
-        name: "TPS61023 5V boost control (IO6)".into(),
-        passed: boost_res.is_ok(),
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: if let Err(error) = boost_res {
-            format!("boost check failed: {error}")
-        } else if interactive {
+        Ok(if interactive {
             "IO6 force_on -> force_off and J3 +5V DMM checks confirmed".into()
         } else {
             "IO6 force_on -> force_off (io6=0, rail=Off) confirmed".into()
-        },
-        metrics: None,
-    };
+        })
+    });
+    // A missing reply can mean the command took effect. Always clear the override.
+    let automatic = release(&mut execute, "hw boost auto", "boost=auto");
+    let mut boost = TestCaseResult::new("USB-03", "TPS61023 5V boost control (IO6)", start, result);
     let restored = record_release(&mut boost, automatic);
     cases.push(boost);
     if !restored {
@@ -249,50 +239,36 @@ fn run_checks(
     }
 
     // 4. LED channels & serpentine walk
-    let t0 = Instant::now();
-    let mut led_ok = true;
-    for step in [
-        "hw led red",
-        "hw led green",
-        "hw led blue",
-        "hw led white",
-        "hw led walk",
-    ] {
-        match execute(step, 800) {
-            Ok(r) if r.contains("OK led_override=") => {
-                if interactive {
-                    std::thread::sleep(Duration::from_millis(600));
-                }
+    let start = Instant::now();
+    let result = (|| {
+        for step in ["red", "green", "blue", "white", "walk"] {
+            let reply = execute(&format!("hw led {step}"), 800)?;
+            if !reply.contains("OK led_override=") {
+                return Err(format!("`hw led {step}` failed: {reply:?}"));
             }
-            _ => {
-                led_ok = false;
-                break;
+            if interactive {
+                std::thread::sleep(Duration::from_millis(600));
             }
         }
-    }
-    if interactive && led_ok {
-        led_ok = prompt_yes_no(
+        if !interactive {
+            return Ok(
+                "LED commands accepted; visual verification skipped (non-interactive mode)".into(),
+            );
+        }
+        if !prompt_yes_no(
             "Did all 9 LEDs show clean R/G/B/W and walk LED9 (bottom-right) -> LED1 (top-left)?",
-        );
-    }
+        ) {
+            return Err("visual confirmation failed".into());
+        }
+        Ok("R/G/B/W + LED9..LED1 serpentine walk visual check passed".into())
+    })();
     let resumed = release(&mut execute, "hw led resume", "led_override=none");
-    let mut leds = TestCaseResult {
-        id: "USB-04".into(),
-        name: "SKC6812RGBW channels & serpentine walk".into(),
-        passed: led_ok,
-        duration_ms: t0.elapsed().as_millis() as u64,
-        detail: if !led_ok {
-            "LED test command or visual confirmation failed".into()
-        } else if interactive {
-            "R/G/B/W + LED9..LED1 serpentine walk visual check passed".into()
-        } else {
-            "LED commands accepted; visual verification skipped (non-interactive mode)".into()
-        },
-        metrics: Some(json!({
-            "commands_acked": led_ok,
-            "visual_verified": interactive && led_ok
-        })),
-    };
+    let mut leds = TestCaseResult::new(
+        "USB-04",
+        "SKC6812RGBW channels & serpentine walk",
+        start,
+        result,
+    );
     let restored = record_release(&mut leds, resumed);
     cases.push(leds);
     if !restored {
@@ -300,113 +276,72 @@ fn run_checks(
     }
 
     // 5. SW1 button test (automated idle check; interactive press count increment)
-    let t0 = Instant::now();
-    let btn_res = execute("hw button", 800).and_then(|before| {
-        if interactive {
-            println!("[INTERACTIVE] Press and release SW1 (IO9) once, then press Enter...");
-            let mut dummy = String::new();
-            let _ = io::stdin().read_line(&mut dummy);
-            let after = execute("hw button", 800)?;
-            Ok((before, Some(after)))
-        } else {
-            Ok((before, None))
-        }
-    });
-    match btn_res {
-        Ok((before, Some(after))) => {
-            let passed = matches!(
-                (parse_button_response(&before), parse_button_response(&after)),
-                (Some((_, c0)), Some((false, c1))) if c1 > c0
-            );
-            cases.push(TestCaseResult {
-                id: "USB-05".into(),
-                name: "SW1 tactile switch (IO9)".into(),
-                passed,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("before='{}' after='{}'", before.trim(), after.trim()),
-                metrics: None,
-            });
-        }
-        Ok((before, None)) if matches!(parse_button_response(&before), Some((false, _))) => {
-            cases.push(TestCaseResult {
-                id: "USB-05".into(),
-                name: "SW1 tactile switch (IO9)".into(),
-                passed: true,
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: format!(
+    let start = Instant::now();
+    let result = execute("hw button", 800).and_then(|before| {
+        let unexpected = |reply: &str| format!("unexpected SW1 state: {reply:?}");
+        let (pressed, count) = parse_button_response(&before).ok_or_else(|| unexpected(&before))?;
+        if !interactive {
+            return if pressed {
+                Err(unexpected(&before))
+            } else {
+                Ok(format!(
                     "{} (idle unpressed verified; actuation skipped in non-interactive mode)",
                     before.trim()
-                ),
-                metrics: Some(json!({"raw_pressed": false, "actuation_verified": false})),
-            });
+                ))
+            };
         }
-        other => cases.push(TestCaseResult {
-            id: "USB-05".into(),
-            name: "SW1 tactile switch (IO9)".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("button check failed (expected raw_pressed=false): {other:?}"),
-            metrics: None,
-        }),
-    }
+        println!("[INTERACTIVE] Press and release SW1 (IO9) once, then press Enter...");
+        read_answer();
+        let after = execute("hw button", 800)?;
+        let detail = format!("before='{}' after='{}'", before.trim(), after.trim());
+        match parse_button_response(&after) {
+            Some((false, presses)) if presses > count => Ok(detail),
+            _ => Err(detail),
+        }
+    });
+    cases.push(TestCaseResult::new(
+        "USB-05",
+        "SW1 tactile switch (IO9)",
+        start,
+        result,
+    ));
 
     // 6. NOR flash persistence verify
-    let t0 = Instant::now();
-    match execute("hw flash verify", 1_500) {
-        Ok(r) if r.contains("OK flash_verify") => cases.push(TestCaseResult {
-            id: "USB-06".into(),
-            name: "Internal NOR flash A/B CRC32 verify".into(),
-            passed: true,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: r.trim().to_string(),
-            metrics: None,
-        }),
-        other => cases.push(TestCaseResult {
-            id: "USB-06".into(),
-            name: "Internal NOR flash A/B CRC32 verify".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("flash verify failed: {other:?}"),
-            metrics: None,
-        }),
-    }
+    let start = Instant::now();
+    let result = match execute("hw flash verify", 1_500) {
+        Ok(reply) if reply.contains("OK flash_verify") => Ok(reply.trim().to_string()),
+        other => Err(format!("flash verify failed: {other:?}")),
+    };
+    cases.push(TestCaseResult::new(
+        "USB-06",
+        "Internal NOR flash A/B CRC32 verify",
+        start,
+        result,
+    ));
 
     // 7. Capture final test state JSON
-    let t0 = Instant::now();
-    match execute("diag state", 1_000) {
-        Ok(resp) => {
-            let metrics = resp
-                .lines()
-                .find(|l| l.starts_with("DIAG_JSON "))
-                .and_then(|l| {
-                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DIAG_JSON "))
-                        .ok()
-                });
-            cases.push(TestCaseResult {
-                id: "USB-07".into(),
-                name: "Live test state telemetry capture".into(),
-                passed: metrics.is_some(),
-                duration_ms: t0.elapsed().as_millis() as u64,
-                detail: metrics
-                    .as_ref()
-                    .map(|m| format!("batt={}mV frames_tx={}", m["battery_mv"], m["frames_tx"]))
-                    .unwrap_or_else(|| format!("unparseable response: {resp}")),
-                metrics: metrics.or_else(|| Some(json!({"raw": resp}))),
-            });
-        }
-        Err(e) => cases.push(TestCaseResult {
-            id: "USB-07".into(),
-            name: "Live test state telemetry capture".into(),
-            passed: false,
-            duration_ms: t0.elapsed().as_millis() as u64,
-            detail: e,
-            metrics: None,
-        }),
-    }
+    let start = Instant::now();
+    let result = execute("diag state", 1_000)
+        .and_then(|reply| diag_json(&reply))
+        .map(|val| {
+            (
+                format!(
+                    "batt={}mV frames_tx={}",
+                    val["battery_mv"], val["frames_tx"]
+                ),
+                Some(val),
+            )
+        });
+    cases.push(TestCaseResult::measured(
+        "USB-07",
+        "Live test state telemetry capture",
+        start,
+        result,
+    ));
 
     // 8. Frame times and memory use. The walk lights a bulb that is off or asleep, as after the
     //    button check. Save first, because a flash erase holds up a frame.
-    let t0 = Instant::now();
+    let start = Instant::now();
     let perf = (|| {
         for command in ["hw led walk", "hw flash save", "hw perf"] {
             let response = execute(command, 1_500)?;
@@ -418,12 +353,7 @@ fn run_checks(
         execute("hw perf", 800)
     })();
     let resumed = release(&mut execute, "hw led resume", "led_override=none");
-    let mut case = perf_check::case(
-        "USB-08",
-        perf,
-        &perf_check::BOARD,
-        t0.elapsed().as_millis() as u64,
-    );
+    let mut case = perf_check::case("USB-08", perf, &perf_check::BOARD, start);
     record_release(&mut case, resumed);
     cases.push(case);
     report(cases)
@@ -461,90 +391,25 @@ fn record_release(case: &mut TestCaseResult, release: Result<(), String>) -> boo
     true
 }
 
-fn evaluate_selfcheck_response(
-    response: Result<String, String>,
-    expected_build: Option<&str>,
-    duration_ms: u64,
-) -> (TestCaseResult, bool) {
-    match response {
-        Ok(resp) => {
-            let parsed = resp
-                .lines()
-                .find(|l| l.starts_with("DIAG_JSON "))
-                .and_then(|l| {
-                    serde_json::from_str::<serde_json::Value>(l.trim_start_matches("DIAG_JSON "))
-                        .ok()
-                });
-            match parsed {
-                Some(val) => match validate_selfcheck(&val, expected_build) {
-                    Ok(detail) => (
-                        TestCaseResult {
-                            id: "USB-02".into(),
-                            name: "Firmware built-in selfcheck".into(),
-                            passed: true,
-                            duration_ms,
-                            detail,
-                            metrics: Some(val),
-                        },
-                        true,
-                    ),
-                    Err((detail, identity_mismatch)) => (
-                        TestCaseResult {
-                            id: "USB-02".into(),
-                            name: "Firmware built-in selfcheck".into(),
-                            passed: false,
-                            duration_ms,
-                            detail,
-                            metrics: Some(val),
-                        },
-                        !identity_mismatch,
-                    ),
-                },
-                None => (
-                    TestCaseResult {
-                        id: "USB-02".into(),
-                        name: "Firmware built-in selfcheck".into(),
-                        passed: false,
-                        duration_ms,
-                        detail: format!("selfcheck failed or malformed: {resp:?}"),
-                        metrics: None,
-                    },
-                    false,
-                ),
-            }
-        }
-        Err(e) => (
-            TestCaseResult {
-                id: "USB-02".into(),
-                name: "Firmware built-in selfcheck".into(),
-                passed: false,
-                duration_ms,
-                detail: e,
-                metrics: None,
-            },
-            false,
-        ),
-    }
+/// The self-check in `reply`, if it is from the expected build.
+fn selfcheck_of_build(reply: &str, expected_build: Option<&str>) -> Result<Value, String> {
+    let val = diag_json(reply)?;
+    let reported = val["build_id"].as_str().filter(|id| build_id::is_valid(id));
+    build_id::check(reported, expected_build)?;
+    Ok(val)
 }
 
-fn validate_selfcheck(
-    val: &serde_json::Value,
-    expected_build: Option<&str>,
-) -> Result<String, (String, bool)> {
-    let reported = val["build_id"]
-        .as_str()
-        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-    if let Err(err) = build_id::check(reported, expected_build) {
-        return Err((format!("selfcheck build_id mismatch: {err}"), true));
+fn selfcheck_result(val: Value) -> Result<(String, Option<Value>), String> {
+    if val["pass"] != true {
+        return Err(format!("selfcheck failed: {val}"));
     }
-    if val["pass"] == true {
-        Ok(format!(
+    Ok((
+        format!(
             "all checks passed (batt={}mV adc={}mV)",
             val["battery_mv"], val["adc_mv"]
-        ))
-    } else {
-        Err((format!("selfcheck failed or malformed: {val}"), false))
-    }
+        ),
+        Some(val),
+    ))
 }
 
 #[cfg(test)]
@@ -655,47 +520,23 @@ mod tests {
     #[test]
     fn selfcheck_requires_matching_build_id() {
         let id = "a".repeat(64);
-        let other = "b".repeat(64);
-        let ok =
-            serde_json::json!({"pass": true, "build_id": id, "battery_mv": 4000, "adc_mv": 2000});
-        assert!(validate_selfcheck(&ok, Some(&id)).is_ok());
-
-        let mismatch = serde_json::json!({"pass": true, "build_id": other, "battery_mv": 4000, "adc_mv": 2000});
-        assert!(matches!(
-            validate_selfcheck(&mismatch, Some(&id)),
-            Err((_, true))
-        ));
-
-        let none = serde_json::json!({"pass": true, "build_id": "none", "battery_mv": 4000, "adc_mv": 2000});
-        assert!(matches!(
-            validate_selfcheck(&none, Some(&id)),
-            Err((_, true))
-        ));
-
-        let failed =
-            serde_json::json!({"pass": false, "build_id": id, "battery_mv": 4000, "adc_mv": 2000});
-        assert!(matches!(
-            validate_selfcheck(&failed, Some(&id)),
-            Err((_, false))
-        ));
-
-        // Missing JSON, invalid JSON, and serial errors must fail closed on identity verification.
-        let (case, id_ok) = evaluate_selfcheck_response(Ok("OK\n".into()), Some(&id), 1);
-        assert!(!case.passed && !id_ok);
-        let (case, id_ok) =
-            evaluate_selfcheck_response(Ok("DIAG_JSON {not json}\n".into()), Some(&id), 1);
-        assert!(!case.passed && !id_ok);
-        let (case, id_ok) = evaluate_selfcheck_response(Err("timeout".into()), Some(&id), 1);
-        assert!(!case.passed && !id_ok);
-        let (case, id_ok) =
-            evaluate_selfcheck_response(Ok(format!("DIAG_JSON {mismatch}\n")), Some(&id), 1);
-        assert!(!case.passed && !id_ok);
-        let (case, id_ok) =
-            evaluate_selfcheck_response(Ok(format!("DIAG_JSON {failed}\n")), Some(&id), 1);
-        assert!(!case.passed && id_ok);
-        let (case, id_ok) =
-            evaluate_selfcheck_response(Ok(format!("DIAG_JSON {ok}\n")), Some(&id), 1);
-        assert!(case.passed && id_ok);
+        let reply = |build: &str| {
+            format!("noise\nDIAG_JSON {{\"pass\":false,\"build_id\":\"{build}\"}}\r\n")
+        };
+        // Another build, a build without an ID, and replies without a readable result.
+        for reply in [
+            reply(&"b".repeat(64)),
+            reply("none"),
+            "OK\n".into(),
+            "DIAG_JSON {not json}\n".into(),
+        ] {
+            assert!(selfcheck_of_build(&reply, Some(&id)).is_err(), "{reply}");
+        }
+        // A failed check of the right build still identifies the board.
+        let mut val = selfcheck_of_build(&reply(&id), Some(&id)).unwrap();
+        assert!(selfcheck_result(val.clone()).is_err());
+        val["pass"] = true.into();
+        assert!(selfcheck_result(val).is_ok());
     }
 
     #[test]
