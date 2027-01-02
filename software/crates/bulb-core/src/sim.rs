@@ -1,8 +1,7 @@
-//! Complete `no_std`-compatible virtual firmware state machine (`VirtualBulb`).
+//! The state machine of a bulb: what commands, timers, the schedule and the clock do to the light.
 //!
-//! Speaks the exact binary BLE GATT wire protocol so CLI, Web BLE, iOS, and automated tests
-//! can exercise the entire stack before physical boards arrive — and so the ESP32-C3 firmware
-//! can reuse the exact same state machine logic directly.
+//! The firmware runs this same code. On its own, with a simulated battery, it stands in for a bulb
+//! in the apps, the CLI and tests.
 
 use crate::color::Rgbw;
 use crate::hardware::{
@@ -26,6 +25,12 @@ const SIM_FULL_UV: u32 = 4_200_000;
 /// Voltage change (uV) of the simulated battery over one full capacity.
 const SIM_SPAN_UV: u32 = 1_200_000;
 
+const MS_PER_MINUTE: u64 = 60_000;
+const MINUTES_PER_DAY: u16 = 24 * 60;
+/// The longest jump of the clock that still counts as a correction. A bulb's own clock drifts by
+/// less than this between two visits from an app, and a new time zone is further away.
+const MAX_CLOCK_CORRECTION_MINUTES: u16 = 10;
+
 /// Simulated / firmware-equivalent Christmas Bulb runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -46,6 +51,7 @@ pub struct VirtualBulb {
     pub is_sleeping: bool,
     pub clock_synced: bool,
     pub local_minute_of_day: u16,
+    /// Milliseconds since the start of that minute.
     clock_ms_acc: u64,
 }
 
@@ -169,7 +175,9 @@ impl VirtualBulb {
                 local_minute_of_day,
                 unix_secs,
             } => {
-                self.local_minute_of_day = local_minute_of_day % 1440;
+                let minute = local_minute_of_day % MINUTES_PER_DAY;
+                self.catch_up_with_clock(minute);
+                self.local_minute_of_day = minute;
                 self.clock_ms_acc = (unix_secs % 60) * 1000;
                 self.clock_synced = true;
             }
@@ -299,7 +307,7 @@ impl VirtualBulb {
         let estimated_ma = if self.is_sleeping {
             0
         } else {
-            estimate_total_current_ma(&frame, self.state.power)
+            estimate_total_current_ma(&frame)
         };
         let sleep_rem_ms = self
             .sleep_remaining_ms
@@ -340,108 +348,108 @@ impl VirtualBulb {
         encode_frame(&self.render_frame(), out)
     }
 
-    /// Advance the virtual bulb clock, sleep timer, fade-out, daily schedule, and battery model.
-    pub fn tick(&mut self, delta_ms: u64) {
-        if delta_ms == 0 {
-            return;
-        }
-        let mut remaining_ms = delta_ms;
-        // Advance wall clock if synced, evaluating every crossed minute so large ticks don't skip schedules
-        if self.clock_synced {
-            self.clock_ms_acc = self.clock_ms_acc.saturating_add(delta_ms);
-            let mins_elapsed = self.clock_ms_acc / 60_000;
-            if mins_elapsed > 0 {
-                self.clock_ms_acc %= 60_000;
-                // Skip full earlier days before stepping the final <=24h window so final schedule state is exact
-                let steps = mins_elapsed.min(1440);
-                if mins_elapsed > steps {
-                    let skip_mins = ((mins_elapsed - steps) % 1440) as u16;
-                    self.local_minute_of_day = (self.local_minute_of_day + skip_mins) % 1440;
-                }
-                for minutes_left in (0..steps).rev() {
-                    self.local_minute_of_day = (self.local_minute_of_day + 1) % 1440;
-                    let schedule = self.state.sleep.schedule;
-                    if schedule.enabled
-                        && (self.local_minute_of_day == schedule.on_minute
-                            || self.local_minute_of_day == schedule.off_minute)
-                    {
-                        // Only time after this boundary applies to a newly armed timer or fade.
-                        let after_ms = minutes_left * 60_000 + self.clock_ms_acc;
-                        self.advance_interval(remaining_ms - after_ms);
-                        remaining_ms = after_ms;
-                        self.evaluate_schedule();
-                    }
-                }
-            }
-        }
-
-        self.advance_interval(remaining_ms);
+    /// Local time in milliseconds since midnight, if the bulb knows it.
+    pub fn clock_ms_of_day(&self) -> Option<u32> {
+        self.clock_synced.then(|| {
+            u32::from(self.local_minute_of_day) * MS_PER_MINUTE as u32 + self.clock_ms_acc as u32
+        })
     }
 
-    fn advance_interval(&mut self, delta_ms: u64) {
-        self.uptime_ms = self.uptime_ms.saturating_add(delta_ms);
+    /// Milliseconds since the last full minute.
+    pub fn sub_minute_ms(&self) -> u16 {
+        self.clock_ms_acc as u16
+    }
 
-        // Identify flash timer
-        self.identify_remaining_ms = self.identify_remaining_ms.saturating_sub(delta_ms);
+    /// Let time pass for the clock, the daily schedule, timers and the simulated battery.
+    pub fn tick(&mut self, delta_ms: u64) {
+        self.pass(delta_ms, true);
+    }
 
-        // Handle active fade-out into deep sleep
-        if self.fade_remaining_ms > 0 {
-            if delta_ms >= self.fade_remaining_ms {
-                self.fade_remaining_ms = 0;
-                self.fade_total_ms = 0;
-                self.enter_deep_sleep();
-            } else {
-                self.fade_remaining_ms -= delta_ms;
-            }
-        } else if self.sleep_remaining_ms > 0 {
-            // Handle countdown timer
-            if delta_ms >= self.sleep_remaining_ms {
-                let overflow = delta_ms - self.sleep_remaining_ms;
-                self.sleep_remaining_ms = 0;
-                self.begin_sleep(self.state.sleep.fade_out_secs);
-                if overflow > 0 && self.fade_remaining_ms > 0 {
-                    if overflow >= self.fade_remaining_ms {
-                        self.fade_remaining_ms = 0;
-                        self.fade_total_ms = 0;
-                        self.enter_deep_sleep();
-                    } else {
-                        self.fade_remaining_ms -= overflow;
-                    }
+    /// Like [`Self::tick`], for firmware that measures a real battery.
+    pub fn tick_without_battery(&mut self, delta_ms: u64) {
+        self.pass(delta_ms, false);
+    }
+
+    fn pass(&mut self, delta_ms: u64, battery: bool) {
+        let mut remaining_ms = delta_ms;
+        if self.clock_synced {
+            self.clock_ms_acc = self.clock_ms_acc.saturating_add(delta_ms);
+            let minutes = self.clock_ms_acc / MS_PER_MINUTE;
+            self.clock_ms_acc %= MS_PER_MINUTE;
+            // Every minute counts for the schedule, but the last day decides how it ends.
+            let day = u64::from(MINUTES_PER_DAY);
+            let steps = minutes.min(day);
+            let skipped = ((minutes - steps) % day) as u16;
+            self.local_minute_of_day = (self.local_minute_of_day + skipped) % MINUTES_PER_DAY;
+            for minutes_left in (0..steps).rev() {
+                if self.next_minute_is_scheduled() {
+                    // Only time after this boundary applies to a newly armed timer or fade.
+                    let after_ms = minutes_left * MS_PER_MINUTE + self.clock_ms_acc;
+                    self.advance_interval(remaining_ms - after_ms, battery);
+                    remaining_ms = after_ms;
+                    self.apply_schedule();
                 }
-            } else {
-                self.sleep_remaining_ms -= delta_ms;
             }
         }
+        self.advance_interval(remaining_ms, battery);
+    }
 
-        // Realistic battery voltage integration (u128 + remainder prevents 60fps truncation & large-tick wrap)
+    fn advance_interval(&mut self, mut left_ms: u64, battery: bool) {
+        // Stop where a timer or fade ends, because the battery drains at another rate from there.
+        while left_ms > 0 {
+            let step_ms = match (self.fade_remaining_ms, self.sleep_remaining_ms) {
+                (0, 0) => left_ms,
+                (0, timer_ms) => left_ms.min(timer_ms),
+                (fade_ms, _) => left_ms.min(fade_ms),
+            };
+            left_ms -= step_ms;
+            self.uptime_ms = self.uptime_ms.saturating_add(step_ms);
+            self.identify_remaining_ms = self.identify_remaining_ms.saturating_sub(step_ms);
+            if battery {
+                self.use_battery(step_ms);
+            }
+            if self.fade_remaining_ms > 0 {
+                self.fade_remaining_ms -= step_ms;
+                if self.fade_remaining_ms == 0 {
+                    self.enter_deep_sleep();
+                }
+            } else if self.sleep_remaining_ms > 0 {
+                self.sleep_remaining_ms -= step_ms;
+                if self.sleep_remaining_ms == 0 {
+                    self.begin_sleep(self.state.sleep.fade_out_secs);
+                }
+            }
+        }
+    }
+
+    fn use_battery(&mut self, delta_ms: u64) {
         if self.charging {
-            let cap = self.state.battery_capacity_mah.max(500) as u128;
-            let den = cap * 3_600_000;
-            let num = SIM_CHARGE_MA as u128 * (delta_ms as u128) * SIM_SPAN_UV as u128
-                + (self.battery_uv_rem as u128);
-            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
-            self.battery_uv_rem = (num % den) as u64;
+            let uv = self.battery_change_uv(SIM_CHARGE_MA, delta_ms);
             // A battery set above the charge limit stays there instead of dropping to it.
             let full_uv = self.battery_uv.max(SIM_FULL_UV);
-            self.battery_uv = self.battery_uv.saturating_add(delta_uv).min(full_uv);
+            self.battery_uv = self.battery_uv.saturating_add(uv).min(full_uv);
         } else if !self.is_sleeping {
-            let draw_ma = estimate_total_current_ma(&self.render_frame(), self.state.power) as u128;
-            let cap = self.state.battery_capacity_mah.max(500) as u128;
-            let den = cap * 3_600_000;
-            let num =
-                draw_ma * (delta_ms as u128) * SIM_SPAN_UV as u128 + (self.battery_uv_rem as u128);
-            let delta_uv = (num / den).min(u32::MAX as u128) as u32;
-            self.battery_uv_rem = (num % den) as u64;
+            let draw_ma = estimate_total_current_ma(&self.render_frame());
+            let uv = self.battery_change_uv(draw_ma, delta_ms);
             // Likewise, one set below the discharge floor stays there instead of recovering.
             let empty_uv = self.battery_uv.min(2_400_000);
-            self.battery_uv = self.battery_uv.saturating_sub(delta_uv).max(empty_uv);
+            self.battery_uv = self.battery_uv.saturating_sub(uv).max(empty_uv);
 
-            // Low-battery protection soft sleep cutoff
             let low_mv = self.state.sleep.low_battery_mv;
             if low_mv > 0 && (self.battery_uv / 1000) as u16 <= low_mv {
                 self.enter_deep_sleep();
             }
         }
+    }
+
+    /// How far a current moves the voltage. The remainder counts next time, so that many short
+    /// steps add up to the same as a long one.
+    fn battery_change_uv(&mut self, ma: u16, delta_ms: u64) -> u32 {
+        let full = u128::from(self.state.battery_capacity_mah.max(500)) * 3_600_000;
+        let moved = u128::from(ma) * u128::from(delta_ms) * u128::from(SIM_SPAN_UV)
+            + u128::from(self.battery_uv_rem);
+        self.battery_uv_rem = (moved % full) as u64;
+        (moved / full).min(u128::from(u32::MAX)) as u32
     }
 
     fn wake_into_active(&mut self) {
@@ -462,11 +470,16 @@ impl VirtualBulb {
 
     fn begin_sleep(&mut self, fade_out_secs: u16) {
         self.sleep_remaining_ms = 0;
-        if fade_out_secs == 0 || !self.state.power || self.is_sleeping {
+        let ms = u64::from(fade_out_secs) * 1000;
+        let left_ms = self.fade_remaining_ms;
+        if ms == 0 || !self.state.power || self.is_sleeping {
             self.enter_deep_sleep();
-        } else {
-            let ms = (fade_out_secs as u64) * 1000;
+        } else if left_ms == 0 {
             self.fade_total_ms = ms;
+            self.fade_remaining_ms = ms;
+        } else if ms < left_ms {
+            // Finish sooner, starting from the brightness that the fade has reached.
+            self.fade_total_ms = self.fade_total_ms.saturating_mul(ms).div_ceil(left_ms);
             self.fade_remaining_ms = ms;
         }
     }
@@ -480,13 +493,32 @@ impl VirtualBulb {
         self.fade_total_ms = 0;
     }
 
-    /// Called once per crossed minute, so each boundary applies once a day.
-    fn evaluate_schedule(&mut self) {
-        let sched = self.state.sleep.schedule;
-        let now = self.local_minute_of_day;
-        if now == sched.on_minute {
+    /// Catch up with the schedule if the clock is about to be corrected to a time slightly ahead, so
+    /// that a switching time in between isn't lost.
+    fn catch_up_with_clock(&mut self, next_minute: u16) {
+        // Whole minutes are all that an app knows of the bulb's clock, so both decide the same.
+        let ahead = (next_minute + MINUTES_PER_DAY - self.local_minute_of_day) % MINUTES_PER_DAY;
+        if self.clock_synced && ahead <= MAX_CLOCK_CORRECTION_MINUTES {
+            for _ in 0..ahead {
+                if self.next_minute_is_scheduled() {
+                    self.apply_schedule();
+                }
+            }
+        }
+    }
+
+    /// Move the clock to the next minute. Returns whether the schedule has something for it.
+    fn next_minute_is_scheduled(&mut self) -> bool {
+        self.local_minute_of_day = (self.local_minute_of_day + 1) % MINUTES_PER_DAY;
+        let schedule = self.state.sleep.schedule;
+        schedule.enabled
+            && [schedule.on_minute, schedule.off_minute].contains(&self.local_minute_of_day)
+    }
+
+    fn apply_schedule(&mut self) {
+        if self.local_minute_of_day == self.state.sleep.schedule.on_minute {
             self.wake_into_active();
-        } else if now == sched.off_minute {
+        } else {
             self.begin_sleep(self.state.sleep.fade_out_secs);
         }
     }

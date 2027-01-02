@@ -219,10 +219,7 @@ const fn rail_current_ma(rgb: u32, w: u32) -> u16 {
 }
 
 /// Estimate total battery-side current draw in mA (with the 5 V boost converter at 3.7 V).
-pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT], power_on: bool) -> u16 {
-    if !power_on {
-        return CONTROLLER_ACTIVE_MA;
-    }
+pub fn estimate_total_current_ma(frame: &[Rgbw; LED_COUNT]) -> u16 {
     battery_current_ma(estimate_led_current_ma(frame))
 }
 

@@ -3,6 +3,7 @@
 use bulb_core::*;
 use bulb_testkit::sim::*;
 use bulb_testkit::strategies::*;
+use proptest::option;
 use proptest::prelude::*;
 
 proptest! {
@@ -55,6 +56,39 @@ proptest! {
         prop_assert_eq!(stepped, bulb);
     }
 
+    /// An app corrects the clock on every visit. That must not cost a switching time, and a time
+    /// that isn't near must not replay what the schedule had in between.
+    #[test]
+    fn a_clock_correction_keeps_the_schedule(
+        mut bulb in bulb(), schedule in schedule(), on in any::<bool>(),
+        before in prop_oneof![0..=1_200u32, 0..86_400u32],
+        ahead in prop_oneof![0..=1_200u32, 0..86_400u32],
+    ) {
+        prop_assume!(schedule.on_minute != schedule.off_minute);
+        let from = (u32::from(schedule.on_minute) * 60 + 86_400 - before) % 86_400;
+        let set = |secs: u32| Command::SyncClock {
+            local_minute_of_day: (secs / 60 % 1440) as u16,
+            unix_secs: secs.into(),
+        };
+        let mut sleep = bulb.state.sleep;
+        (sleep.timer_mins, sleep.fade_out_secs, sleep.low_battery_mv) = (0, 0, 0);
+        sleep.schedule = DailySchedule { enabled: false, ..schedule };
+        bulb.apply_command(Command::SetSleepConfig { sleep });
+        bulb.apply_command(Command::SetPower { on });
+        bulb.apply_command(set(from));
+        sleep.schedule.enabled = true;
+        bulb.apply_command(Command::SetSleepConfig { sleep });
+
+        let mut expected = bulb.clone();
+        if (from + ahead) / 60 - from / 60 <= 10 {
+            expected.tick(u64::from(ahead) * 1000);
+        }
+        bulb.apply_command(set(from + ahead));
+        prop_assert_eq!(bulb.state.power, expected.state.power);
+        prop_assert_eq!(bulb.is_sleeping, expected.is_sleeping);
+        prop_assert_eq!(bulb.clock_ms_of_day(), Some((from + ahead) % 86_400 * 1000));
+    }
+
     /// Each day the user may have switched the schedule off and on again since it last fired.
     #[test]
     fn the_schedule_fires_on_every_day_it_is_enabled(
@@ -103,12 +137,17 @@ proptest! {
         prop_assert!(bulb.is_sleeping);
     }
 
-    /// The schedule is off because its "off" minute restarts a fade that is already running.
+    /// Also if somebody asks again, or the schedule has its "off" time.
     #[test]
     fn fade_only_ever_dims(
-        mut bulb in bulb(), secs in 1..=600u16, ticks in prop::collection::vec(1..=60_000u64, 1..20),
+        mut bulb in bulb(), secs in 1..=600u16,
+        steps in prop::collection::vec((1..=60_000u64, option::of(0..=600u16)), 1..20),
     ) {
-        bulb.state.sleep.schedule.enabled = false;
+        bulb.state.sleep.schedule = DailySchedule {
+            enabled: true,
+            on_minute: bulb.local_minute_of_day,
+            off_minute: (bulb.local_minute_of_day + 1) % 1440,
+        };
         bulb.apply_command(Command::Wake);
         bulb.apply_command(Command::SleepNow { fade_out_secs: secs });
         let mut sleep = bulb.state.sleep;
@@ -117,7 +156,14 @@ proptest! {
         prop_assert_eq!(bulb.telemetry().sleep_remaining_secs, u32::from(secs));
         let mut last = bulb.current_fade_scale();
         prop_assert_eq!(last, 255);
-        for ms in ticks {
+        for (ms, again) in steps {
+            let left_ms = bulb.fade_remaining_ms;
+            if let Some(fade_out_secs) = again {
+                bulb.apply_command(Command::SleepNow { fade_out_secs });
+                prop_assert!(bulb.fade_remaining_ms <= left_ms);
+                // Rounding can take one step off.
+                prop_assert!(bulb.current_fade_scale().saturating_add(1) >= last || fade_out_secs == 0);
+            }
             bulb.tick(ms);
             prop_assert!(bulb.current_fade_scale() <= last);
             last = bulb.current_fade_scale();

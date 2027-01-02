@@ -380,7 +380,7 @@ impl VirtualPcbHal {
             return CONTROLLER_ACTIVE_MA;
         }
         let leds = self.physical_leds();
-        estimate_total_current_ma(&leds, true)
+        estimate_total_current_ma(&leds)
     }
 
     /// Let the RTC timer count for `ms`.

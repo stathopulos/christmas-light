@@ -74,6 +74,8 @@ Every app sets the time when it connects. The daily schedule needs it.
 | `SW2`, which switches the chip off, or no power | Stop until an app connects |
 | Brownout, RTC or super watchdog | Stop, unless the RTC timer went on |
 
+An app's time replaces the bulb's. If it is up to ten minutes ahead, the bulb catches up with the schedule times in between. A larger jump, such as another time zone, skips them.
+
 Once a second, the [firmware](../firmware/bulb-fw-core/src/clock.rs) saves the time and the count of the RTC timer in RTC memory, which does not wear out. After a restart, the timer shows how long ago that was. If its oscillator were off by 5%, a `reboot` would move the clock by up to 0.15 seconds and a hang by up to 0.65. `diag state` has the time as `clock_ms`, in milliseconds since midnight.
 
 In light sleep the bulb times the interval with its internal RC oscillator. Its rate changes as the chip warms after waking. Starting with 0.1.4 the bulb compares the oscillator with the crystal on the first control tick at least 40 ms after wake, usually about 47 ms. It applies that measurement to the next sleep. The first sleep after boot still uses the startup calibration.
@@ -138,7 +140,7 @@ Or send `hw crash` on the [serial console](#flashing-and-serial-console), save t
 - **Discard saved settings.** After the wait, hold `SW1` for eight seconds for a factory reset. This also releases ownership. To keep the owner, use USB `hw flash erase` then `reboot`. Successful erase ends recovery and enables saves again. Neither action clears the crash report.
 - **Hangs:** if the processor was idle, something never woke the main loop, and the record cannot tell what. If interrupts were off, the watchdog resets the chip a second later and only the kind and an approximate time are left.
 - **ROM code:** functions in the chip's ROM, such as `memcpy`, have no names, so look at the function below them, which called them. If one ROM function calls another, the caller of the first is missing.
-- **Outside recovery:** the light is on or off as before, and the [clock and schedule](#clock-and-daily-schedule) go on.
+- **Outside recovery:** the light is on or off as before, a sleep timer starts again, and the [clock and schedule](#clock-and-daily-schedule) go on.
 - **Not recorded:** a crash while flash is being written looks like a hang without a backtrace, because the code that saves records is in flash itself.
 
 `hw info` reports `reset=crash` after a panic or an exception, and `reset=watchdog` after a hang. `diag selfcheck` has the kind in `last_crash`, which does not fail the check.

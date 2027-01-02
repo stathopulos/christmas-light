@@ -598,6 +598,33 @@ fn a_level_change_does_not_postpone_saving_settings() {
     assert_eq!(board.app.state().sleep, sleep);
 }
 
+/// Every save stores the level, so the next ten points count from there.
+#[test]
+fn the_level_is_saved_ten_points_from_the_last_save() {
+    let mut board = lit_board(3_900);
+    board.app.hal_mut().battery_capacity_mah = 500;
+    let small = Command::SetBatteryCapacity { capacity_mah: 500 };
+    board.send_ble_command(&small).unwrap();
+    board.advance(SAVE_DEBOUNCE_MS + 1_000, 100);
+    let level = |board: &VirtualBoard| board.app.telemetry().battery_pct;
+    let until = |board: &mut VirtualBoard, pct: u8| {
+        for _ in 0..4 * 3_600 {
+            if level(board) == pct {
+                return;
+            }
+            assert!(!board.app.storage_stats().dirty, "{}%", level(board));
+            board.advance(1_000, 1_000);
+        }
+        panic!("still at {}%", level(board));
+    };
+    let lower = level(&board) - 6;
+    until(&mut board, lower);
+    board.app.flush_storage_now(true).unwrap();
+    board.app.hal_mut().usb_vbus_present = true;
+    until(&mut board, lower + 10);
+    assert!(board.app.storage_stats().dirty);
+}
+
 fn enter_timed_deep_sleep(board: &mut VirtualBoard) {
     assert!(board.console_cmd("hw sleep deep 30").0);
     for _ in 0..100 {

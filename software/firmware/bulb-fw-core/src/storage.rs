@@ -79,8 +79,11 @@ pub struct StorageStats {
 #[derive(Debug, Clone)]
 pub struct StorageManager {
     stats: StorageStats,
-    /// Offset of the newest record.
+    /// Offset of the newest record, whose sequence number is in `stats`.
     newest: Option<usize>,
+    /// Highest sequence number that may be in flash. A record can have been written although
+    /// reading it back failed, and a later one must not share its number.
+    last_sequence: u32,
     dirty_since_ms: Option<u64>,
     /// When the last save failed, if none has succeeded since.
     failed_at_ms: Option<u64>,
@@ -111,6 +114,7 @@ impl StorageManager {
                 scan_ok: false,
             },
             newest: None,
+            last_sequence: 0,
             dirty_since_ms: None,
             failed_at_ms: None,
             final_retry_tried: false,
@@ -227,6 +231,7 @@ impl StorageManager {
 
         if let Some((seq, sector, slot, cfg)) = best {
             self.stats.sequence = seq;
+            self.last_sequence = seq;
             self.stats.active_sector = sector;
             self.newest = Some(sector * F::SECTOR_SIZE + slot * RECORD_SIZE);
             // Find the first truly erased slot AFTER `slot` in `active_sector` so a torn tail slot is skipped!
@@ -246,6 +251,7 @@ impl StorageManager {
             // Nothing valid found; start cleanly on sector 0 (erasing if dirty/corrupt)
             self.newest = None;
             self.stats.sequence = 0;
+            self.last_sequence = 0;
             self.stats.active_sector = 0;
             self.stats.next_slot = if corrupt_count > 0 {
                 SLOTS_PER_SECTOR
@@ -258,6 +264,8 @@ impl StorageManager {
     }
 
     /// Atomically append `cfg` to NOR flash with wear-leveling across sectors 0 and 1.
+    // Inlined into its only caller, a save takes 3% more instructions.
+    #[inline(never)]
     pub fn save<F: NorFlash>(
         &mut self,
         flash: &mut F,
@@ -270,7 +278,7 @@ impl StorageManager {
             return Err(FlashError::OutOfBounds);
         }
 
-        let next_seq = self.stats.sequence.saturating_add(1);
+        let next_seq = self.last_sequence.saturating_add(1);
         let mut record = [0xFFu8; RECORD_SIZE];
         // One buffer for everything read back here, because three don't fit in the stack budget.
         let mut buf = [0u8; RECORD_SIZE];
@@ -313,6 +321,7 @@ impl StorageManager {
         };
 
         let offset = target_sector * F::SECTOR_SIZE + target_slot * RECORD_SIZE;
+        self.last_sequence = next_seq;
         let write_ok = match flash.write(offset, &record) {
             Ok(()) => {
                 // Read-back verification guarantees flash programming succeeded before updating state
@@ -362,6 +371,7 @@ impl StorageManager {
         self.stats.next_slot = 0;
         self.peer_next_slot = 0;
         self.stats.sequence = 0;
+        self.last_sequence = 0;
         self.stats.erases_this_boot = self.stats.erases_this_boot.saturating_add(2);
         self.stats.dirty = false;
         self.stats.scan_ok = true;
@@ -683,6 +693,9 @@ mod tests {
     struct MemNorFlash {
         bytes: [u8; 8192],
         fail_write_after: Option<usize>,
+        /// Fail the first read after the next write.
+        fail_read_back: bool,
+        fail_read: bool,
         /// Byte offsets whose bit 0 stays 1 (cannot program to 0).
         stuck_high: &'static [usize],
         /// Byte offsets whose bit 0 stays 0 (cannot erase to 1).
@@ -694,6 +707,8 @@ mod tests {
             Self {
                 bytes: [0xFF; 8192],
                 fail_write_after: None,
+                fail_read_back: false,
+                fail_read: false,
                 stuck_high: &[],
                 stuck_low: &[],
             }
@@ -718,6 +733,9 @@ mod tests {
             if !offset.is_multiple_of(4) || offset + out.len() > self.bytes.len() {
                 return Err(FlashError::OutOfBounds);
             }
+            if core::mem::take(&mut self.fail_read) {
+                return Err(FlashError::IoError);
+            }
             out.copy_from_slice(&self.bytes[offset..offset + out.len()]);
             Ok(())
         }
@@ -739,6 +757,7 @@ mod tests {
                 self.bytes[offset + i] = existing & b;
             }
             self.apply_stuck_cells();
+            self.fail_read = core::mem::take(&mut self.fail_read_back);
             Ok(())
         }
 
@@ -787,6 +806,25 @@ mod tests {
         let mut next = loaded;
         next.boot_count = 21;
         assert_eq!(rebooted.save(&mut flash, &next).unwrap(), 21);
+    }
+
+    /// The record of the failed save is complete, so it competes with the next one.
+    #[test]
+    fn a_save_wins_over_an_earlier_one_that_could_not_be_read_back() {
+        let mut flash = MemNorFlash::new();
+        let mut mgr = StorageManager::new();
+        mgr.load(&mut flash).unwrap();
+        let mut cfg = PersistedConfig::default();
+        mgr.save(&mut flash, &cfg).unwrap();
+
+        cfg.state.brightness = 33;
+        flash.fail_read_back = true;
+        assert_eq!(mgr.save(&mut flash, &cfg), Err(FlashError::IoError));
+        cfg.state.brightness = 88;
+        mgr.save(&mut flash, &cfg).unwrap();
+
+        let loaded = StorageManager::new().load(&mut flash).unwrap();
+        assert_eq!(loaded, Some(cfg));
     }
 
     #[test]
@@ -843,14 +881,8 @@ mod tests {
         for i in 1..=20u32 {
             cfg.boot_count = i;
             cfg.state.brightness = (i as u8).wrapping_mul(9);
-            let mut saved = None;
-            for _ in 0..3 {
-                if let Ok(seq) = mgr.save(&mut flash, &cfg) {
-                    saved = Some(seq);
-                    break;
-                }
-            }
-            assert_eq!(saved, Some(i), "save {i} stayed stuck on a broken slot");
+            let saved = (0..3).any(|_| mgr.save(&mut flash, &cfg).is_ok());
+            assert!(saved, "save {i} stayed stuck on a broken slot");
 
             let mut rebooted = StorageManager::new();
             let loaded = rebooted.load(&mut flash).unwrap().unwrap();
@@ -885,7 +917,7 @@ mod tests {
         assert_eq!(mgr.stats().next_slot, 2);
         flash.fail_write_after = None;
         cfg.boot_count = 2;
-        assert_eq!(mgr.save(&mut flash, &cfg).unwrap(), 2);
+        mgr.save(&mut flash, &cfg).unwrap();
         assert_eq!(mgr.stats().next_slot, 3);
 
         // Transient failure across all 4 peer slots wraps back to re-erase once flash recovers.
@@ -905,7 +937,7 @@ mod tests {
         assert_eq!(mgr.stats().erases_this_boot, erases_before + 1);
         flash.fail_write_after = None;
         cfg.boot_count = 5;
-        assert_eq!(mgr.save(&mut flash, &cfg).unwrap(), 5);
+        mgr.save(&mut flash, &cfg).unwrap();
         assert_eq!(mgr.stats().erases_this_boot, erases_before + 2);
     }
 }

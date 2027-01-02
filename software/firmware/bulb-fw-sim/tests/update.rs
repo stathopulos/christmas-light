@@ -396,6 +396,26 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
 }
 
 #[tokio::test]
+async fn a_failed_read_cannot_cost_the_way_back() {
+    let (owner, image) = (key(1), image(1));
+    for (failing_reads, phase) in [(1, UpdatePhase::Trial), (3, UpdatePhase::Idle)] {
+        let bulb = Bulb::claimed_by(&owner);
+        let old = bulb.running();
+        bulb.send(&image, &owner).await.unwrap();
+        bulb.flash(|flash| flash.failing_reads = failing_reads);
+        bulb.with(|board| {
+            let hal = board.app.hal().clone();
+            *board = VirtualBoard::boot_with_hal(hal, board.now_ms());
+        });
+        assert_eq!(bulb.status().phase, phase);
+        // Another update would replace the only image that is known to work.
+        assert_eq!(bulb.offer(image.info(), &owner), Err(UpdateError::Busy));
+        bulb.restart(ResetReason::Watchdog);
+        assert_eq!(bulb.running().bytes(), old.bytes());
+    }
+}
+
+#[tokio::test]
 async fn restart_keeps_the_clock_and_power_of_the_firmware_that_won() {
     let owner = key(1);
     for keep in [false, true] {

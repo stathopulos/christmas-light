@@ -33,6 +33,8 @@ pub struct VirtualUpdateFlash {
     pub rollback: bool,
     /// Writes and erases that still succeed before the power fails.
     cut: Option<(u32, Tear)>,
+    /// Reads of the boot selection that still fail.
+    pub failing_reads: u32,
     pub operations: u32,
     random: u64,
 }
@@ -46,6 +48,7 @@ impl Default for VirtualUpdateFlash {
             running: 0,
             rollback: true,
             cut: None,
+            failing_reads: 0,
             operations: 0,
             random: 0,
         };
@@ -254,6 +257,10 @@ impl UpdateHal for VirtualUpdateFlash {
     fn read(&mut self, area: UpdateArea, offset: usize, out: &mut [u8]) -> Result<(), FlashError> {
         if !self.has_power() {
             return Err(FlashError::PowerLoss);
+        }
+        if area == UpdateArea::BootSelect && self.failing_reads > 0 {
+            self.failing_reads -= 1;
+            return Err(FlashError::IoError);
         }
         self.area(area).read(offset, out)
     }

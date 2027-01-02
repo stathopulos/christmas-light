@@ -98,7 +98,12 @@ fn owner_survives_an_update() {
 fn capture_retained() {
     let mut notes = Vec::new();
     for (ms_of_day, lit) in [(86_399_987, true), (123_456, false)] {
-        let note = ClockNote::new(KeptClock { ms_of_day, lit }, TICKS);
+        let clock = KeptClock {
+            ms_of_day,
+            lit,
+            asleep: false,
+        };
+        let note = ClockNote::new(clock, TICKS);
         notes.push(entry(
             None,
             &clock_bytes(note),

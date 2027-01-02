@@ -301,6 +301,7 @@ trailing comments.
 The web and iPhone consoles show the current fade, button wake and BLE wake settings. Each edit sends the whole sleep configuration, preserving the other fields. Setting it again restarts an active timer.
 
 - `sleep fade 45s` sets the fade duration for future sleep events. Zero skips the fade.
+- `sleep now fade=5` during a longer fade finishes it in five seconds, from the brightness it has reached. A fade that ends sooner anyway goes on.
 - `sleep button off` prevents a normal button press from waking a sleeping bulb.
 - `sleep blewake 90s` sets the interval between Bluetooth discovery windows. The bulb stores 0–65535 seconds and caps the wait between windows at ten minutes. Zero or `off` hides a sleeping bulb from Bluetooth. It still wakes for USB and battery checks.
 
