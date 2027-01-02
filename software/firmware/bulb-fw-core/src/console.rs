@@ -725,26 +725,31 @@ fn handle_shared_text_cmd<H: BoardHal, W: core::fmt::Write>(
         preview_command, TextAction, HELP_TEXT,
     };
 
-    let reply = parse_device_command(line, app.state()).and_then(|action| match action {
-        TextAction::Help => Ok(format!("{HELP_TEXT}\n{HW_HELP}")),
-        TextAction::Frame => Ok(format_frame_grid(&app.last_rendered_frame())),
-        TextAction::Patterns => Ok(format_patterns()),
-        TextAction::Presets => Ok(format_presets(
-            app.presets(),
-            app.state().active_preset,
-            "<empty>",
-        )),
-        TextAction::BleInspect(cmd) => preview_command(&cmd).map(|(message, _)| message),
-        TextAction::Status => Ok(format_status(app.state(), &app.telemetry())),
-        TextAction::Command(cmd) => {
+    let reply = match parse_device_command(line, app.state()) {
+        Ok(TextAction::Help) => {
+            let _ = writeln!(out, "{HELP_TEXT}\n{HW_HELP}");
+            return true;
+        }
+        Ok(TextAction::Status) => Ok(format_status(app.state(), &app.telemetry())),
+        Ok(TextAction::Frame) => Ok(format_frame_grid(&app.last_rendered_frame())),
+        Ok(TextAction::Patterns) => Ok(format_patterns()),
+        Ok(TextAction::Presets) => {
+            let active = app.state().active_preset;
+            Ok(format_presets(app.presets(), active, "<empty>"))
+        }
+        Ok(TextAction::Command(cmd)) => {
             app.apply_command(cmd, now_ms);
             Ok(format_status(app.state(), &app.telemetry()))
         }
-        TextAction::SimTickMs(_)
-        | TextAction::SimBatteryMv(_)
-        | TextAction::SimCharging(_)
-        | TextAction::SimButton => Err("'sim' commands are for simulators".into()),
-    });
+        Ok(TextAction::BleInspect(cmd)) => preview_command(&cmd).map(|(message, _)| message),
+        Ok(
+            TextAction::SimTickMs(_)
+            | TextAction::SimBatteryMv(_)
+            | TextAction::SimCharging(_)
+            | TextAction::SimButton,
+        ) => Err("only a simulator can do that".into()),
+        Err(err) => Err(err),
+    };
     let _ = match &reply {
         Ok(reply) => writeln!(out, "{reply}"),
         Err(err) => writeln!(out, "ERR {err}"),

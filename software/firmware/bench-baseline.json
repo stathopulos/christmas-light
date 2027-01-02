@@ -21,8 +21,8 @@
   },
   "console/state_json": {
     "heap_bytes": 0,
-    "instructions": 10677,
-    "stack_bytes": 1976
+    "instructions": 11007,
+    "stack_bytes": 2216
   },
   "console/status": {
     "heap_bytes": 408,
