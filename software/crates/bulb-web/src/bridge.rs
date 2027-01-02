@@ -4,7 +4,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use js_sys::Object;
+    use js_sys::{Array, Object};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -24,6 +24,9 @@ mod imp {
             frame_uuid: &str,
             diag_uuid: &str,
         );
+
+        #[wasm_bindgen(js_namespace = BulbBridge, js_name = connectingBle)]
+        pub fn connecting_ble() -> Array;
 
         #[wasm_bindgen(js_namespace = BulbBridge, js_name = disconnectBle)]
         pub fn disconnect_ble(id: &str);
@@ -54,7 +57,7 @@ mod imp {
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 mod imp {
-    use js_sys::Object;
+    use js_sys::{Array, Object};
 
     pub fn is_ble_supported() -> bool {
         false
@@ -68,6 +71,9 @@ mod imp {
         _frame_uuid: &str,
         _diag_uuid: &str,
     ) {
+    }
+    pub fn connecting_ble() -> Array {
+        Array::new()
     }
     pub fn disconnect_ble(_id: &str) {}
     pub fn write_ble(_id: &str, _bytes: &[u8]) -> bool {

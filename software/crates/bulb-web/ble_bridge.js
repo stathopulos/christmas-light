@@ -222,17 +222,19 @@
             if (!isOpen(entry)) return;
             const val = ev.target && ev.target.value;
             if (!val) return;
+            const bytes = dataViewToBytes(val);
             if (kind === "state" || kind === "telemetry") {
-              // At ATT MTU 23 only 20 bytes fit. Even the shortest v1 snapshots
-              // need more. A full notification supersedes a pending read.
+              // A notification is cut off at the ATT MTU, which is as low as 23. A full one
+              // supersedes a pending read.
+              const clipped = !callbacks.validSnapshot(kind, bytes);
               if (entry.reading?.kind === kind) {
                 // The read's own value event can arrive after a clipped change
                 // from the bulb. Remember the change across the whole read.
-                if (val.byteLength === 20) entry.reading.clipped = true;
-                else entry.reading.latest = val;
+                if (clipped) entry.reading.clipped = true;
+                else entry.reading.latest = bytes;
                 return;
               }
-              if (val.byteLength === 20) {
+              if (clipped) {
                 if (!entry.snapshots.has(kind)) {
                   entry.snapshots.set(kind, ch);
                   if (entry.ready) queueMicrotask(() => flushBle(entry));
@@ -241,7 +243,6 @@
               }
               entry.snapshots.delete(kind);
             }
-            const bytes = dataViewToBytes(val);
             if (!entry.ready) {
               if (kind === "state") initState = bytes;
               else if (kind === "telemetry") initTelem = bytes;
@@ -264,7 +265,7 @@
       const initialRead = async (kind, ch) => {
         for (let attempt = 0; attempt < 2 && isOpen(entry); attempt++) {
           try {
-            const bytes = dataViewToBytes(await readSnapshot(entry, kind, ch));
+            const bytes = await readSnapshot(entry, kind, ch);
             if (callbacks.validSnapshot(kind, bytes)) return bytes;
           } catch (_) {
             // A transient read failure gets a single retry on the same link.
@@ -300,6 +301,13 @@
     }
   }
 
+  // Bulbs that are still connecting, as [id, name] pairs. `disconnectBle` cancels.
+  function connectingBle() {
+    return [...bleDevices.values()]
+      .filter((entry) => !entry.ready)
+      .map((entry) => [entry.id, entry.device.name || "Christmas Bulb"]);
+  }
+
   function disconnectBle(id) {
     const entry = bleDevices.get(id);
     if (entry && closeBle(entry)) invokeAsync(callbacks.onBleDisconnected, id);
@@ -322,11 +330,11 @@
     const read = { kind, clipped: false, latest: null };
     entry.reading = read;
     try {
-      const value = await runGatt(entry, () => ch.readValue());
-      if (read.clipped && followUp && value.byteLength > 20 && isOpen(entry)) {
+      const bytes = dataViewToBytes(await runGatt(entry, () => ch.readValue()));
+      if (read.clipped && followUp && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
         entry.snapshots.set(kind, ch);
       }
-      return read.latest || value;
+      return read.latest || bytes;
     } finally {
       entry.reading = null;
     }
@@ -349,9 +357,9 @@
           break;
         }
         const [kind, ch] = entry.snapshots.entries().next().value;
-        let value;
+        let bytes;
         try {
-          value = await readSnapshot(entry, kind, ch, !followedUp.has(kind));
+          bytes = await readSnapshot(entry, kind, ch, !followedUp.has(kind));
         } catch (_) {
           // Wait for another notification instead of retrying a failed read.
         }
@@ -365,8 +373,8 @@
           followedUp.add(kind);
           continue;
         }
-        if (value && value.byteLength > 20) {
-          invokeAsync(callbacks.onBleNotify, entry.id, kind, dataViewToBytes(value));
+        if (bytes && callbacks.validSnapshot(kind, bytes)) {
+          invokeAsync(callbacks.onBleNotify, entry.id, kind, bytes);
         }
         continue;
       }
@@ -392,7 +400,7 @@
           attempt++
         ) {
           try {
-            const state = dataViewToBytes(await readSnapshot(entry, "state", entry.stateChar));
+            const state = await readSnapshot(entry, "state", entry.stateChar);
             if (!isOpen(entry)) break;
             // A change made during the read is newer. Read again after sending it.
             if (entry.writeQueue.length > 0) {
@@ -426,15 +434,12 @@
     if (!entry?.ready) return false;
     entry.activeAt = Date.now();
     const payload = new Uint8Array(bytes);
-    const opcode = payload.length >= 2 ? payload[1] : -1;
+    const opcode = payload[1];
     const lastIdx = entry.writeQueue.length - 1;
-    if (
-      lastIdx >= 0 &&
-      COALESCE_OPCODES.has(opcode) &&
-      entry.writeQueue[lastIdx].length >= 2 &&
-      entry.writeQueue[lastIdx][1] === opcode
-    ) {
-      // Coalesce consecutive queued writes of the same high-rate drag opcode without dropping other commands.
+    // Zero brightness doesn't wake a sleeping bulb, but the step before it does.
+    const dimToZero = opcode === 0x02 && payload[2] === 0;
+    if (COALESCE_OPCODES.has(opcode) && !dimToZero && entry.writeQueue[lastIdx]?.[1] === opcode) {
+      // Only the newest step of a drag matters. Other commands stay in the queue.
       entry.writeQueue[lastIdx] = payload;
     } else {
       entry.writeQueue.push(payload);
@@ -574,6 +579,7 @@
     isBleSupported,
     registerCallbacks,
     connectBle,
+    connectingBle,
     disconnectBle,
     writeBle,
     copyText,

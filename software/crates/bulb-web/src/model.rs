@@ -808,7 +808,7 @@ impl AppModel {
                 unconfirmed,
                 edited_ms,
                 ..
-            } if unconfirmed.len() > 1 && now_ms - edited_ms >= 2000.0 => {}
+            } if unconfirmed.first() != unconfirmed.last() && now_ms - edited_ms >= 2000.0 => {}
             _ => return None,
         }
         self.dispatch_command(Command::RequestState, now_ms).ok()?.1
@@ -1171,7 +1171,7 @@ impl AppModel {
                 let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
                 format!("patterns: {}", list.join(", "))
             }
-            TextAction::Presets => {
+            TextAction::Presets if transport == TransportKind::Ble => {
                 let mut lines = Vec::new();
                 for (i, slot) in self.active_device().presets().iter().enumerate() {
                     if slot.occupied {
@@ -1223,7 +1223,9 @@ impl AppModel {
                 gatt_hex = Some(hex.clone());
                 format!("gatt ({n} bytes): {hex}")
             }
-            TextAction::SimTickMs(_)
+            // A hub can look up its bulb's presets. Over Bluetooth, bulbs don't report them.
+            TextAction::Presets
+            | TextAction::SimTickMs(_)
             | TextAction::SimBatteryMv(_)
             | TextAction::SimCharging(_)
             | TextAction::SimButton => {
@@ -1859,6 +1861,13 @@ mod tests {
         assert!(m.request_overdue_state(3000.0).is_some());
         notify(&mut m, &confirmed, 3001.0);
         assert_eq!(m.active_state().mode, saved);
+
+        // An edit that was taken back leaves nothing to ask about.
+        for brightness in [1, m.active_state().brightness] {
+            m.dispatch_command(Command::SetBrightness { brightness }, 4000.0)
+                .unwrap();
+        }
+        assert!(m.request_overdue_state(7000.0).is_none());
     }
 
     #[test]

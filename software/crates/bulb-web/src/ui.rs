@@ -8,7 +8,7 @@ use bulb_core::{
     CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT,
     MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
-use js_sys::{Date, Function, Object, Reflect, Uint8Array};
+use js_sys::{Array, Date, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
@@ -900,7 +900,24 @@ impl AppController {
             }
             html.push_str("</div>");
         }
+        let connecting: BTreeMap<String, String> = bridge::connecting_ble()
+            .iter()
+            .filter_map(|pair| {
+                let pair = Array::from(&pair);
+                Some((pair.get(0).as_string()?, pair.get(1).as_string()?))
+            })
+            .collect();
+        for (id, name) in &connecting {
+            // The advertised name can be from before a rename.
+            let name = self.paused_ble.get(id).map_or(name, |(name, _)| name);
+            let name = escape_html(name);
+            let id = escape_attr(id);
+            html.push_str(&format!(r#"<div class="device-row"><button disabled><span>{name}<small>Connecting…</small></span></button><button class="text-button" data-disconnect="{id}">Cancel</button></div>"#));
+        }
         for (id, (name, _)) in &self.paused_ble {
+            if connecting.contains_key(id) {
+                continue;
+            }
             let id = escape_attr(id);
             let name = escape_html(name);
             html.push_str(&format!(r#"<div class="device-row"><button data-reconnect="{id}"><span>{name}<small>Reconnect Bluetooth</small></span></button></div>"#));

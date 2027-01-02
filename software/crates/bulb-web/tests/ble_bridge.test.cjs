@@ -74,6 +74,12 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   await new Promise(setImmediate);
   assert.deepEqual(writes.slice(1), [fade, interval]);
 
+  // A drag back to zero must still wake a sleeping bulb on the way.
+  const drag = [10, 20, 30, 0].map(level => [1, 2, level]);
+  for (const packet of drag) bridge.writeBle(device.id, packet);
+  await new Promise(setImmediate);
+  assert.deepEqual(writes.slice(3), [drag[0], drag[2], drag[3]]);
+
   bridge.disconnectBle(device.id);
   await Promise.resolve();
   assert.equal(disconnects.length, 2);
@@ -533,14 +539,14 @@ test("failed long commands explain the packet limit without blocking valid write
   assert.equal(errors[1], "rejected");
 });
 
-test("20-byte state and telemetry bursts recover full snapshots after writes", async () => {
+test("clipped state and telemetry bursts recover full snapshots after writes", async () => {
   const { bridge, ops, reports, state, telemetry, frame } = await snapshotLink();
   bridge.writeBle("bulb", [1, 2, 42]);
   state.bytes[2] = 42;
   telemetry.bytes[2] = 15;
   for (let i = 0; i < 8; i++) {
-    state.notify(20);
-    telemetry.notify(20);
+    state.notify(20 + i % 7);
+    telemetry.notify(20 + i % 3);
   }
   frame.notify(20);
   assert.deepEqual(ops, ["write"]);
@@ -735,7 +741,7 @@ test("a stalled OS connection releases the ID and late completion respects a ret
   const gatt = device.gatt;
   const original = gatt.connect;
   const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
-  for (const retry of [false, true]) {
+  for (const [cancel, retry] of [[false, false], [false, true], [true, false], [true, true]]) {
     bridge.disconnectBle(device.id);
     let finish;
     gatt.connect = () => new Promise(resolve => {
@@ -743,9 +749,12 @@ test("a stalled OS connection releases the ID and late completion respects a ret
     });
     const opening = connect();
     await settle();
-    timers.current()();
+    assert.equal(bridge.connectingBle().length, 1);
+    if (cancel) bridge.disconnectBle(device.id);
+    else timers.current()();
     await opening;
-    assert.match(errors.shift(), /setup timed out.*retry/i);
+    assert.equal(bridge.connectingBle().length, 0);
+    if (!cancel) assert.match(errors.shift(), /setup timed out.*retry/i);
     gatt.connect = original;
     if (retry) await connect();
     finish();
