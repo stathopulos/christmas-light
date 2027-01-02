@@ -457,10 +457,20 @@
       check(app().via === "Simulator", "The app should let go of the bulb");
       check(!link, "The app reconnected without a request");
       click("btn-device");
-      const reconnect = document.querySelector("[data-reconnect]");
-      check(reconnect?.textContent.includes("Mantel"), "The last bulb should be available to reconnect");
+      const reconnect = () => {
+        const button = document.querySelector("[data-reconnect]");
+        check(button?.textContent.includes("Mantel"), "The last bulb should be available to reconnect");
+        button.click();
+      };
       before.set("choose", () => { throw new Error("Reconnect should skip the chooser"); });
-      reconnect.click();
+      const finishCancelled = hold("connect");
+      reconnect();
+      const cancel = document.querySelector("[data-disconnect]");
+      check(cancel?.textContent === "Cancel", "A reconnection that takes long should be possible to cancel");
+      cancel.click();
+      await said("Bluetooth disconnected");
+      reconnect();
+      finishCancelled(); // It must not take the link from the new attempt.
       await showsBulb("Indigo");
       await said("Connected to Mantel");
       before.delete("choose");

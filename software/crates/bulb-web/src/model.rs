@@ -801,7 +801,7 @@ impl AppModel {
         }
     }
 
-    /// The bulb only reports changes. Ask again when an edit's echo never came.
+    /// Ask for the state when an edit's echo never came.
     pub fn request_overdue_state(&mut self, now_ms: f64) -> Option<OutAction> {
         match &self.active_device().backend {
             BulbBackend::Remote {
@@ -1171,7 +1171,7 @@ impl AppModel {
                 let list: Vec<&str> = BuiltinPattern::ALL.iter().map(|p| p.slug()).collect();
                 format!("patterns: {}", list.join(", "))
             }
-            TextAction::Presets => {
+            TextAction::Presets if transport == TransportKind::Ble => {
                 let mut lines = Vec::new();
                 for (i, slot) in self.active_device().presets().iter().enumerate() {
                     if slot.occupied {
@@ -1223,7 +1223,9 @@ impl AppModel {
                 gatt_hex = Some(hex.clone());
                 format!("gatt ({n} bytes): {hex}")
             }
-            TextAction::SimTickMs(_)
+            // A hub can look up its bulb's presets. Over Bluetooth, bulbs don't report them.
+            TextAction::Presets
+            | TextAction::SimTickMs(_)
             | TextAction::SimBatteryMv(_)
             | TextAction::SimCharging(_)
             | TextAction::SimButton => {
@@ -1716,6 +1718,11 @@ mod tests {
 
         m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#, 0.0);
         assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
+
+        // Reports don't include presets, so only the hub can list them.
+        let (device_id, line) = ("sim-1".into(), "presets".to_string());
+        let (_, out) = m.execute_text_cmd(&line, 0.0).unwrap();
+        assert_eq!(out, Some(OutAction::WsTextCmd { device_id, line }));
     }
 
     #[test]

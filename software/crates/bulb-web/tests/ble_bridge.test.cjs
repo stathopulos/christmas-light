@@ -74,6 +74,12 @@ test("an idle link can be resumed on demand without another chooser or stale wri
   await new Promise(setImmediate);
   assert.deepEqual(writes.slice(1), [fade, interval]);
 
+  // A drag back to zero must still wake a sleeping bulb on the way.
+  const drag = [10, 20, 30, 0].map(level => [1, 2, level]);
+  for (const packet of drag) bridge.writeBle(device.id, packet);
+  await new Promise(setImmediate);
+  assert.deepEqual(writes.slice(3), [drag[0], drag[2], drag[3]]);
+
   bridge.disconnectBle(device.id);
   await Promise.resolve();
   assert.equal(disconnects.length, 2);
@@ -533,14 +539,14 @@ test("failed long commands explain the packet limit without blocking valid write
   assert.equal(errors[1], "rejected");
 });
 
-test("20-byte state and telemetry bursts recover full snapshots after writes", async () => {
+test("clipped state and telemetry bursts recover full snapshots after writes", async () => {
   const { bridge, ops, reports, state, telemetry, frame } = await snapshotLink();
   bridge.writeBle("bulb", [1, 2, 42]);
   state.bytes[2] = 42;
   telemetry.bytes[2] = 15;
   for (let i = 0; i < 8; i++) {
-    state.notify(20);
-    telemetry.notify(20);
+    state.notify(20 + i % 7);
+    telemetry.notify(20 + i % 3);
   }
   frame.notify(20);
   assert.deepEqual(ops, ["write"]);
@@ -560,6 +566,61 @@ test("full reports supersede pending and in-flight reads, including legacy telem
   await settle();
   assert.deepEqual(ops, ["state"]);
   assert.deepEqual(reports, [["telemetry", 23, 0], ["state", 27, 80]]);
+});
+
+test("a full report during a long read is newer than what the read returns", async () => {
+  for (const fails of [false, true]) {
+    const { ops, state, reports } = await snapshotLink();
+    state.bytes[2] = 60;
+    let finish;
+    state.readValue = async () => {
+      ops.push("state");
+      const original = new DataView(state.bytes.slice().buffer);
+      await new Promise(resolve => { finish = resolve; });
+      if (fails) throw new Error("read failed");
+      state.value = original;
+      state.dispatchEvent(new Event("characteristicvaluechanged"));
+      return original;
+    };
+    state.notify(20);
+    await Promise.resolve();
+    state.bytes[2] = 90;
+    state.notify();
+    finish();
+    await settle();
+    assert.deepEqual(ops, ["state"]);
+    assert.deepEqual(reports, [["state", 27, 90]]);
+  }
+});
+
+test("a full report that a clipped one followed does not replace a failed read", async () => {
+  const { bridge, reports, cmd, state } = await snapshotLink();
+  cmd.writeValueWithResponse = async () => { throw new Error("lost write"); };
+  const { readValue } = state;
+  state.readValue = async () => {
+    state.readValue = readValue;
+    state.bytes[2] = 60;
+    state.notify();
+    state.bytes[2] = 90;
+    state.notify(20);
+    throw new Error("read failed");
+  };
+  bridge.writeBle("bulb", [1, 2, 80]);
+  await settle();
+  assert.deepEqual(reports, [["reread", 27, 90]]);
+});
+
+test("asking for the state does not restart a read that brings it", async () => {
+  const { bridge, ops, reports, state } = await snapshotLink();
+  state.notify(20);
+  await Promise.resolve();
+  assert.ok(bridge.writeBle("bulb", [1, 0x10]));
+  await settle();
+  assert.deepEqual(ops, ["state"]);
+  assert.equal(reports.length, 1);
+  bridge.writeBle("bulb", [1, 0x10]);
+  await settle();
+  assert.deepEqual(ops, ["state", "write"]);
 });
 
 test("a write arriving during recovery takes priority over the stale snapshot", async () => {
@@ -734,8 +795,9 @@ test("a stalled OS connection releases the ID and late completion respects a ret
   bridge.registerCallbacks({ onBleError: msg => errors.push(msg) });
   const gatt = device.gatt;
   const original = gatt.connect;
+  const hangUp = gatt.disconnect;
   const connect = () => bridge.connectBle("service", "cmd", "state", "telemetry", "frame", "diag");
-  for (const retry of [false, true]) {
+  for (const [cancel, retry] of [[false, false], [false, true], [true, false], [true, true]]) {
     bridge.disconnectBle(device.id);
     let finish;
     gatt.connect = () => new Promise(resolve => {
@@ -743,9 +805,16 @@ test("a stalled OS connection releases the ID and late completion respects a ret
     });
     const opening = connect();
     await settle();
-    timers.current()();
+    assert.equal(bridge.connectingBle().length, 1);
+    let hungUp = false;
+    gatt.disconnect = () => { hungUp = true; };
+    if (cancel) bridge.disconnectBle(device.id);
+    else timers.current()();
     await opening;
-    assert.match(errors.shift(), /setup timed out.*retry/i);
+    assert.ok(hungUp, "The browser should stop trying too");
+    gatt.disconnect = hangUp;
+    assert.equal(bridge.connectingBle().length, 0);
+    if (!cancel) assert.match(errors.shift(), /setup timed out.*retry/i);
     gatt.connect = original;
     if (retry) await connect();
     finish();
