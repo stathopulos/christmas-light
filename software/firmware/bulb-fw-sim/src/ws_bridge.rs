@@ -1,11 +1,9 @@
-//! WebSocket & HTTP Firmware Simulator Bridge (`bulb-fw-sim`).
+//! Serves the firmware running on the simulated Rev A board over WebSocket and HTTP.
 //!
-//! Speaks the exact `bulb_client::{WsClientMessage, WsServerMessage, WsDeviceSnapshot}` schema
-//! so `bulb --transport ws --ws-url ws://127.0.0.1:9754/ws` (and the web app) can interact live
-//! with the actual `bulb-fw-core` firmware running on the simulated Rev A PCB!
+//! It speaks the messages of `bulb_client::ws`, so the CLI
+//! (`bulb --transport ws --ws-url ws://127.0.0.1:9754/ws`) and the web app can control it.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,34 +18,73 @@ use bulb_fw_core::{FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, HW_REV_
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::RwLock;
 
 use crate::board::VirtualBoard;
 
 const DEVICE_ID: &str = "fw-sim-1";
+const TICK: Duration = Duration::from_millis(33);
+const IN_DEEP_SLEEP: &str = "the simulated bulb is in deep sleep until its timer wakes it";
 
 /// Shared live virtual firmware server state.
 pub struct FirmwareSimServer {
-    board: RwLock<VirtualBoard>,
-    broadcast_tx: broadcast::Sender<String>,
-    connected_clients: AtomicUsize,
+    bulb: RwLock<Bulb>,
 }
 
-impl FirmwareSimServer {
-    pub fn new() -> Arc<Self> {
-        let mut board = VirtualBoard::new();
-        // Let boost settle and render initial boot frame immediately
-        board.advance(20, 4);
-        board.app.set_ble_connection_state(false, true);
-        let (broadcast_tx, _) = broadcast::channel(256);
-        Arc::new(Self {
-            board: RwLock::new(board),
-            broadcast_tx,
-            connected_clients: AtomicUsize::new(0),
-        })
+struct Bulb {
+    board: VirtualBoard,
+    /// The open WebSockets, each with one queue that keeps messages in order. Together they count
+    /// as one Bluetooth connection, which keeps the bulb awake.
+    clients: Vec<UnboundedSender<Message>>,
+    /// State and telemetry that the clients know, in hex.
+    sent: [String; 2],
+}
+
+impl Bulb {
+    /// Keep the connection of the clients, also after the bulb restarted.
+    fn reconnect(&mut self) {
+        if !self.clients.is_empty()
+            && !self.board.app.ble_stats().connected
+            && !self.board.is_deep_sleeping()
+        {
+            // Mark it before the step, or the bulb goes straight back to sleep.
+            self.board.app.set_ble_connection_state(true, false);
+            self.board.step_now();
+        }
     }
 
-    fn snapshot_from_board(board: &VirtualBoard) -> WsDeviceSnapshot {
+    /// Run a console line. The next tick moves the time.
+    fn console(&mut self, line: &str) -> (bool, String) {
+        if self.board.is_deep_sleeping() {
+            return (false, IN_DEEP_SLEEP.to_string());
+        }
+        let reply = self.board.console_cmd(line);
+        self.board.step_now();
+        reply
+    }
+
+    fn write(&mut self, hex: &str) -> Result<(), String> {
+        let bytes = decode_hex(hex).map_err(|e| e.to_string())?;
+        self.board
+            .write_gatt_raw(&bytes)
+            .map_err(|e| e.to_string())?;
+        self.board.step_now();
+        Ok(())
+    }
+
+    fn read(&self, characteristic: &str) -> Result<String, String> {
+        let gatt = self.board.app.gatt_snapshot();
+        match characteristic {
+            "state" => Ok(encode_hex(gatt.state_bytes())),
+            "telemetry" => Ok(encode_hex(&gatt.telemetry_buf)),
+            "frame" => Ok(encode_hex(&gatt.frame_buf)),
+            other => Err(format!("unknown characteristic '{other}'")),
+        }
+    }
+
+    fn snapshot(&self) -> WsDeviceSnapshot {
+        let board = &self.board;
         let gatt = board.app.gatt_snapshot();
         WsDeviceSnapshot {
             id: DEVICE_ID.to_string(),
@@ -61,36 +98,64 @@ impl FirmwareSimServer {
         }
     }
 
-    fn broadcast_msg(&self, msg: &WsServerMessage) {
-        if let Ok(text) = serde_json::to_string(msg) {
-            let _ = self.broadcast_tx.send(text);
+    /// Tell every client what it doesn't know yet.
+    fn broadcast_changes(&mut self) {
+        let gatt = self.board.app.gatt_snapshot();
+        let now = [
+            encode_hex(gatt.state_bytes()),
+            encode_hex(&gatt.telemetry_buf),
+        ];
+        if now == self.sent {
+            return;
         }
+        for (i, characteristic) in ["state", "telemetry"].into_iter().enumerate() {
+            if now[i] != self.sent[i] {
+                self.broadcast(&notification(characteristic, now[i].clone(), None));
+            }
+        }
+        self.broadcast(&WsServerMessage::Devices {
+            devices: vec![self.snapshot()],
+        });
+        self.sent = now;
     }
 
-    async fn broadcast_updates(&self) {
-        let snap = {
-            let guard = self.board.read().await;
-            Self::snapshot_from_board(&guard)
-        };
-        if let Some(hex) = &snap.state_hex {
-            self.broadcast_msg(&WsServerMessage::GattNotify {
-                device_id: DEVICE_ID.to_string(),
-                characteristic: "state".to_string(),
-                hex: hex.clone(),
-                req_id: None,
-            });
+    fn broadcast(&self, msg: &WsServerMessage) {
+        for client in &self.clients {
+            send(client, msg);
         }
-        if let Some(hex) = &snap.telemetry_hex {
-            self.broadcast_msg(&WsServerMessage::GattNotify {
-                device_id: DEVICE_ID.to_string(),
-                characteristic: "telemetry".to_string(),
-                hex: hex.clone(),
-                req_id: None,
-            });
+    }
+}
+
+fn send(client: &UnboundedSender<Message>, msg: &WsServerMessage) {
+    if let Ok(text) = serde_json::to_string(msg) {
+        let _ = client.send(Message::Text(text.into()));
+    }
+}
+
+impl FirmwareSimServer {
+    pub fn new() -> Arc<Self> {
+        let mut board = VirtualBoard::new();
+        // Let boost settle and render initial boot frame immediately
+        board.advance(20, 4);
+        Arc::new(Self {
+            bulb: RwLock::new(Bulb {
+                board,
+                clients: Vec::new(),
+                sent: Default::default(),
+            }),
+        })
+    }
+
+    /// Keep the bulb running in real time.
+    async fn run(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(TICK);
+        loop {
+            interval.tick().await;
+            let mut bulb = self.bulb.write().await;
+            bulb.board.run(TICK.as_millis() as u64, 16);
+            bulb.reconnect();
+            bulb.broadcast_changes();
         }
-        self.broadcast_msg(&WsServerMessage::Devices {
-            devices: vec![snap],
-        });
     }
 }
 
@@ -128,16 +193,7 @@ impl Drop for EphemeralSimServer {
 /// Start an in-process `FirmwareSimServer` on an OS-assigned loopback port (`127.0.0.1:0`).
 pub async fn spawn_ephemeral_sim_server() -> Result<EphemeralSimServer, std::io::Error> {
     let hub = FirmwareSimServer::new();
-    let ticker = Arc::clone(&hub);
-    let ticker_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(33));
-        loop {
-            interval.tick().await;
-            let mut guard = ticker.board.write().await;
-            guard.advance(33, 16);
-        }
-    });
-
+    let ticker_task = tokio::spawn(Arc::clone(&hub).run());
     let app = build_router(hub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -158,18 +214,7 @@ pub async fn run_firmware_sim_server(
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let hub = FirmwareSimServer::new();
-
-    // Background 30 Hz firmware tick loop updating the board model and SK6812 waveforms
-    let ticker = Arc::clone(&hub);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(33));
-        loop {
-            interval.tick().await;
-            let mut guard = ticker.board.write().await;
-            guard.advance(33, 16);
-        }
-    });
-
+    tokio::spawn(Arc::clone(&hub).run());
     let app = build_router(hub);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -185,14 +230,11 @@ pub async fn run_firmware_sim_server(
 }
 
 async fn http_devices(State(hub): State<Arc<FirmwareSimServer>>) -> impl IntoResponse {
-    let guard = hub.board.read().await;
-    let snap = FirmwareSimServer::snapshot_from_board(&guard);
-    Json(json!({ "devices": [snap] }))
+    Json(json!({ "devices": [hub.bulb.read().await.snapshot()] }))
 }
 
 async fn http_hardware(State(hub): State<Arc<FirmwareSimServer>>) -> impl IntoResponse {
-    let guard = hub.board.read().await;
-    Json(guard.pcb_snapshot())
+    Json(hub.bulb.read().await.board.pcb_snapshot())
 }
 
 #[derive(Deserialize)]
@@ -204,14 +246,10 @@ async fn http_console(
     State(hub): State<Arc<FirmwareSimServer>>,
     Json(req): Json<ConsoleReq>,
 ) -> impl IntoResponse {
-    let (ok, output, snap) = {
-        let mut guard = hub.board.write().await;
-        let (ok, output) = guard.console_cmd(&req.line);
-        guard.advance(16, 8);
-        (ok, output, guard.pcb_snapshot())
-    };
-    hub.broadcast_updates().await;
-    Json(json!({ "ok": ok, "output": output, "hardware": snap }))
+    let mut bulb = hub.bulb.write().await;
+    let (ok, output) = bulb.console(&req.line);
+    bulb.broadcast_changes();
+    Json(json!({ "ok": ok, "output": output, "hardware": bulb.board.pcb_snapshot() }))
 }
 
 async fn ws_handler(
@@ -223,42 +261,19 @@ async fn ws_handler(
 
 async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut bcast_rx = hub.broadcast_tx.subscribe();
-    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<String>();
-
-    let send_direct = |msg: &WsServerMessage| {
-        if let Ok(txt) = serde_json::to_string(msg) {
-            let _ = direct_tx.send(txt);
-        }
-    };
-
-    // Track active WS clients and send initial device snapshot only to this socket
-    hub.connected_clients.fetch_add(1, Ordering::AcqRel);
+    let (client, mut queue) = mpsc::unbounded_channel();
     {
-        let mut guard = hub.board.write().await;
-        // Mark connected before stepping so `step_now()` wakes standby instead of re-sleeping.
-        guard.app.set_ble_connection_state(true, false);
-        guard.step_now();
-        send_direct(&WsServerMessage::Devices {
-            devices: vec![FirmwareSimServer::snapshot_from_board(&guard)],
-        });
+        let mut bulb = hub.bulb.write().await;
+        bulb.clients.push(client.clone());
+        bulb.reconnect();
+        let devices = vec![bulb.snapshot()];
+        send(&client, &WsServerMessage::Devices { devices });
     }
 
     let send_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                direct = direct_rx.recv() => {
-                    let Some(msg) = direct else { break };
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
-                }
-                bcast = bcast_rx.recv() => {
-                    let Ok(msg) = bcast else { continue };
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
-                }
+        while let Some(msg) = queue.recv().await {
+            if sender.send(msg).await.is_err() {
+                break;
             }
         }
     });
@@ -268,137 +283,93 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
         let Ok(client_msg) = serde_json::from_str::<WsClientMessage>(&text) else {
             continue;
         };
+        let mut bulb = hub.bulb.write().await;
+        let deep_sleep = bulb.board.is_deep_sleeping();
         match client_msg {
-            WsClientMessage::Ping => {
-                send_direct(&WsServerMessage::Pong);
+            WsClientMessage::Ping => send(&client, &WsServerMessage::Pong),
+            WsClientMessage::Select { req_id, .. }
+            | WsClientMessage::GattWrite { req_id, .. }
+            | WsClientMessage::GattRead { req_id, .. }
+                if deep_sleep =>
+            {
+                send(&client, &error(IN_DEEP_SLEEP.to_string(), req_id));
             }
-            WsClientMessage::Select {
-                device_id: _,
-                req_id,
-            } => {
-                let (state_hex, telem_hex) = {
-                    let guard = hub.board.read().await;
-                    let g = guard.app.gatt_snapshot();
-                    (encode_hex(g.state_bytes()), encode_hex(&g.telemetry_buf))
-                };
-                send_direct(&WsServerMessage::GattNotify {
-                    device_id: DEVICE_ID.to_string(),
-                    characteristic: "state".to_string(),
-                    hex: state_hex,
-                    req_id,
-                });
-                send_direct(&WsServerMessage::GattNotify {
-                    device_id: DEVICE_ID.to_string(),
-                    characteristic: "telemetry".to_string(),
-                    hex: telem_hex,
-                    req_id,
-                });
-            }
-            WsClientMessage::GattWrite {
-                device_id,
-                hex,
-                req_id,
-            } => {
-                let res = {
-                    let mut guard = hub.board.write().await;
-                    decode_hex(&hex)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| {
-                            guard
-                                .write_gatt_raw(&bytes)
-                                .map(|_| {
-                                    guard.advance(16, 8);
-                                })
-                                .map_err(|e| e.to_string())
-                        })
-                };
-                match res {
-                    Ok(()) => {
-                        let state_hex = {
-                            let guard = hub.board.read().await;
-                            encode_hex(guard.app.gatt_snapshot().state_bytes())
-                        };
-                        send_direct(&WsServerMessage::GattNotify {
-                            device_id,
-                            characteristic: "state".to_string(),
-                            hex: state_hex,
-                            req_id,
-                        });
-                        hub.broadcast_updates().await;
-                    }
-                    Err(message) => {
-                        send_direct(&WsServerMessage::Error {
-                            device_id: Some(device_id),
-                            message,
-                            req_id,
-                        });
-                    }
+            WsClientMessage::Select { req_id, .. } => {
+                for characteristic in ["state", "telemetry"] {
+                    send(&client, &reply(&bulb, characteristic, req_id));
                 }
             }
+            WsClientMessage::GattWrite { hex, req_id, .. } => match bulb.write(&hex) {
+                Ok(()) => {
+                    send(&client, &reply(&bulb, "state", req_id));
+                    bulb.broadcast_changes();
+                }
+                Err(message) => send(&client, &error(message, req_id)),
+            },
             WsClientMessage::GattRead {
-                device_id,
                 characteristic,
                 req_id,
-            } => {
-                let hex_res = {
-                    let guard = hub.board.read().await;
-                    let gatt = guard.app.gatt_snapshot();
-                    match characteristic.as_str() {
-                        "state" => Ok(encode_hex(gatt.state_bytes())),
-                        "telemetry" => Ok(encode_hex(&gatt.telemetry_buf)),
-                        "frame" => Ok(encode_hex(&gatt.frame_buf)),
-                        other => Err(format!("unknown characteristic '{other}'")),
-                    }
-                };
-                match hex_res {
-                    Ok(hex) => {
-                        send_direct(&WsServerMessage::GattNotify {
-                            device_id,
-                            characteristic,
-                            hex,
-                            req_id,
-                        });
-                    }
-                    Err(message) => {
-                        send_direct(&WsServerMessage::Error {
-                            device_id: Some(device_id),
-                            message,
-                            req_id,
-                        });
-                    }
-                }
-            }
-            WsClientMessage::TextCmd { device_id, line } => {
-                let result = {
-                    let mut guard = hub.board.write().await;
-                    let (ok, message) = guard.console_cmd(&line);
-                    guard.advance(16, 8);
-                    TextResult {
-                        ok,
-                        message: message.trim_end().to_string(),
-                        gatt_hex: None,
-                        state: *guard.app.state(),
-                        telemetry: guard.app.telemetry(),
-                        frame: guard.app.hal().physical_leds(),
-                    }
-                };
-                send_direct(&WsServerMessage::TextResult { device_id, result });
-                hub.broadcast_updates().await;
+                ..
+            } => send(&client, &reply(&bulb, &characteristic, req_id)),
+            WsClientMessage::TextCmd { line, .. } => {
+                let (ok, message) = bulb.console(&line);
+                let board = &bulb.board;
+                send(
+                    &client,
+                    &WsServerMessage::TextResult {
+                        device_id: DEVICE_ID.to_string(),
+                        result: TextResult {
+                            ok,
+                            message: message.trim_end().to_string(),
+                            gatt_hex: None,
+                            state: *board.app.state(),
+                            telemetry: board.app.telemetry(),
+                            frame: board.app.hal().physical_leds(),
+                        },
+                    },
+                );
+                bulb.broadcast_changes();
             }
         }
     }
 
     send_task.abort();
-    hub.connected_clients.fetch_sub(1, Ordering::AcqRel);
-    let mut guard = hub.board.write().await;
-    if hub.connected_clients.load(Ordering::Acquire) == 0 {
-        guard.app.set_ble_connection_state(false, true);
+    let mut bulb = hub.bulb.write().await;
+    bulb.clients.retain(|other| !other.same_channel(&client));
+    if bulb.clients.is_empty() {
+        bulb.board.disconnect_ble();
+    }
+}
+
+fn notification(characteristic: &str, hex: String, req_id: Option<u64>) -> WsServerMessage {
+    WsServerMessage::GattNotify {
+        device_id: DEVICE_ID.to_string(),
+        characteristic: characteristic.to_string(),
+        hex,
+        req_id,
+    }
+}
+
+fn error(message: String, req_id: Option<u64>) -> WsServerMessage {
+    WsServerMessage::Error {
+        device_id: Some(DEVICE_ID.to_string()),
+        message,
+        req_id,
+    }
+}
+
+/// The value of a characteristic, for the client that asked.
+fn reply(bulb: &Bulb, characteristic: &str, req_id: Option<u64>) -> WsServerMessage {
+    match bulb.read(characteristic) {
+        Ok(hex) => notification(characteristic, hex, req_id),
+        Err(message) => error(message, req_id),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bulb_fw_core::ResetReason;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> String {
@@ -426,11 +397,46 @@ mod tests {
         String::from_utf8(payload).unwrap()
     }
 
+    #[test]
+    fn requests_take_no_time_and_the_chip_restarts_by_itself() {
+        let server = FirmwareSimServer::new();
+        let mut bulb = server.bulb.blocking_write();
+        bulb.clients.push(mpsc::unbounded_channel().0);
+        bulb.board.run(1_000, 16);
+        bulb.reconnect();
+        let started_ms = bulb.board.now_ms();
+        for _ in 0..100 {
+            assert!(bulb.console("brightness 50").0);
+        }
+        assert_eq!(bulb.board.now_ms(), started_ms);
+
+        assert!(bulb.console("reboot").0);
+        bulb.board.run(100, 16);
+        assert_eq!(bulb.board.app.reset_reason(), ResetReason::Software);
+        assert_eq!(bulb.board.app.state().brightness, 50);
+
+        bulb.board.app.hal_mut().usb_vbus_present = true;
+        assert!(bulb.console("hw sleep deep 600").0);
+        bulb.board.run(5_000, 16);
+        let asleep_uv = bulb.board.app.hal().battery_ocv_uv;
+        assert_eq!(bulb.console("on"), (false, IN_DEEP_SLEEP.to_string()));
+        bulb.reconnect();
+        bulb.board.run(590_000, 1_000);
+        assert!(bulb.board.is_deep_sleeping());
+        assert!(bulb.board.app.hal().battery_ocv_uv > asleep_uv, "no charge");
+        bulb.board.run(10_000, 16);
+        assert_eq!(
+            bulb.board.app.reset_reason(),
+            ResetReason::DeepSleepWakeTimer
+        );
+        assert!(bulb.board.app.is_sleeping());
+    }
+
     #[tokio::test]
     async fn readonly_ws_client_wakes_sleeping_board_and_receives_telemetry() {
         let server = FirmwareSimServer::new();
         {
-            let mut board = server.board.write().await;
+            let board = &mut server.bulb.write().await.board;
             board.advance(1_000, 16);
             board
                 .send_ble_command(&bulb_core::Command::SleepNow { fade_out_secs: 0 })
@@ -448,22 +454,7 @@ mod tests {
             );
         }
 
-        let ticker_hub = Arc::clone(&server);
-        let ticker = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(20));
-            let mut ticks = 0u32;
-            loop {
-                interval.tick().await;
-                ticks = ticks.wrapping_add(1);
-                {
-                    let mut guard = ticker_hub.board.write().await;
-                    guard.advance(50, 25);
-                }
-                if ticks.is_multiple_of(5) {
-                    ticker_hub.broadcast_updates().await;
-                }
-            }
-        });
+        let ticker = tokio::spawn(Arc::clone(&server).run());
         let app = build_router(Arc::clone(&server));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -493,13 +484,13 @@ mod tests {
             .unwrap();
         assert!(first.contains("\"type\":\"devices\""), "{first}");
         let initial_uptime = {
-            let guard = server.board.read().await;
+            let board = &server.bulb.read().await.board;
             assert!(
-                !guard.is_light_sleeping(),
+                !board.is_light_sleeping(),
                 "read-only WebSocket connection must keep the board awake"
             );
-            assert!(guard.app.ble_stats().connected);
-            guard.app.telemetry().uptime_secs
+            assert!(board.app.ble_stats().connected);
+            board.app.telemetry().uptime_secs
         };
 
         // Wait for telemetry to progress while the read-only client stays connected and awake.
@@ -511,12 +502,12 @@ mod tests {
                     .await
             {
                 if txt.contains("\"char\":\"telemetry\"") {
-                    let guard = server.board.read().await;
+                    let board = &server.bulb.read().await.board;
                     assert!(
-                        !guard.is_light_sleeping(),
+                        !board.is_light_sleeping(),
                         "board re-entered sleep while read-only WS client stayed connected"
                     );
-                    if guard.app.telemetry().uptime_secs > initial_uptime {
+                    if board.app.telemetry().uptime_secs > initial_uptime {
                         saw_telemetry = true;
                         break;
                     }

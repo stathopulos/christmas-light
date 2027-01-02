@@ -57,7 +57,7 @@ impl Sim {
     pub async fn firmware<R>(&self, f: impl FnOnce(&mut FirmwareApp<VirtualPcbHal>) -> R) -> R {
         let mut app = self.app.lock().await;
         // Nothing reaches a chip in light sleep, so this only works because it wakes the board.
-        app.hal_mut().end_light_sleep();
+        app.hal_mut().end_sleep();
         f(&mut app)
     }
 
@@ -84,7 +84,7 @@ impl Sim {
                     Some(ms) if ms > 0 => ms.min(app.step_interval_ms()),
                     _ => {
                         let drivers = self.radio.is_on() || app.drivers_wanted();
-                        app.hal_mut().end_light_sleep();
+                        app.hal_mut().end_sleep();
                         app.hal_mut().set_drivers(drivers);
                         let outcome = app.step(now_ms);
                         signal_advertising(&app, &outcome, &mut last_radio, &self.adv_ctrl);

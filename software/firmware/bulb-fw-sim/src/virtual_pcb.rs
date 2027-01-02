@@ -128,8 +128,8 @@ pub struct VirtualPcbHal {
     /// Slow voltage offset left by recent charging or discharging, in mV.
     polarization_mv: f64,
     charge_finished: bool,
-    /// Hardware sleep lasts until the next step.
-    asleep: bool,
+    /// When the wake timer restarts the chip from the deep sleep that it is in now.
+    deep_sleep_until_ms: Option<u64>,
     /// When the wake timer ends the light sleep that stops the firmware now.
     light_sleep_until_ms: Option<u64>,
     /// Current the USB supply lets the charger use, in mA.
@@ -205,7 +205,7 @@ impl VirtualPcbHal {
             last_usb_vbus_present: false,
             polarization_mv: 0.0,
             charge_finished: false,
-            asleep: false,
+            deep_sleep_until_ms: None,
             light_sleep_until_ms: None,
             charge_current_ma: CHARGE_CURRENT_MA,
             battery_capacity_mah: 5_000,
@@ -270,9 +270,16 @@ impl VirtualPcbHal {
             .map(|until| until.saturating_sub(self.now_ms))
     }
 
-    pub fn end_light_sleep(&mut self) {
+    /// The firmware runs on. Only a model of the chip can do that after deep sleep.
+    pub fn end_sleep(&mut self) {
         self.light_sleep_until_ms = None;
-        self.asleep = false;
+        self.deep_sleep_until_ms = None;
+    }
+
+    /// Time until the wake timer restarts the chip from deep sleep. `None` outside of it.
+    pub fn deep_sleep_remaining_ms(&self) -> Option<u64> {
+        self.deep_sleep_until_ms
+            .map(|until| until.saturating_sub(self.now_ms))
     }
 
     /// Physical LEDs currently latched on the 3×3 LED board (black if 5 V boost is off).
@@ -305,11 +312,9 @@ impl VirtualPcbHal {
     }
 
     /// Continue with the battery and supply of `old`, which a reset of the controller leaves alone.
-    /// The cells settle for the `asleep_ms` since then.
-    pub fn keep_power_from(&mut self, old: &Self, asleep_ms: u32) {
+    pub fn keep_power_from(&mut self, old: &Self) {
         self.battery_ocv_uv = old.battery_ocv_uv;
-        self.polarization_mv =
-            old.polarization_mv * (-f64::from(asleep_ms) / 1000.0 / POLARIZATION_TAU_S).exp();
+        self.polarization_mv = old.polarization_mv;
         self.charge_finished = old.charge_finished;
         self.battery_capacity_mah = old.battery_capacity_mah;
         self.battery_internal_mohm = old.battery_internal_mohm;
@@ -343,7 +348,7 @@ impl VirtualPcbHal {
             -self.charger_current_ma()
         } else if self.light_sleep_until_ms.is_some() {
             f64::from(CONTROLLER_LIGHT_SLEEP_UA) / 1000.0
-        } else if self.asleep {
+        } else if self.deep_sleep_until_ms.is_some() {
             f64::from(CONTROLLER_SLEEP_UA) / 1000.0
         } else {
             f64::from(self.total_battery_current_ma())
@@ -446,8 +451,6 @@ impl VirtualPcbHal {
                     battery_mv: term_mv,
                 });
         }
-        // Deep sleep ends the program, so the model only skips one step.
-        self.asleep = false;
     }
 
     /// Capture a structured snapshot of all simulated PCB rails, pins, and stats.
@@ -628,8 +631,10 @@ impl BoardHal for VirtualPcbHal {
                 self.light_sleep_until_ms = Some(self.now_ms.saturating_add(sleep_ms));
                 WakeEvent::Timer
             }
-            SleepMode::Deep { .. } => {
-                self.asleep = true;
+            SleepMode::Deep { wake_after_ms, .. } => {
+                // The board sleeps for a day if it gets no time.
+                let sleep_ms = wake_after_ms.unwrap_or(24 * 3_600_000).max(100);
+                self.deep_sleep_until_ms = Some(self.now_ms.saturating_add(sleep_ms));
                 WakeEvent::DeepSleepEntered
             }
         };

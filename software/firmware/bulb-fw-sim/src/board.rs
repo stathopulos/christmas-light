@@ -47,31 +47,51 @@ impl VirtualBoard {
 
     /// Advance simulated wall time by `delta_ms` in increments of `step_ms`, running both
     /// analog board model and `FirmwareApp::step` at every tick. The firmware does not run during
-    /// light sleep, which ends early only when `SW1` is pressed.
+    /// sleep. Only light sleep ends early when `SW1` is pressed, and deep sleep ends in a restart.
     pub fn advance(&mut self, delta_ms: u64, step_ms: u64) -> StepOutcome {
         let step_ms = step_ms.max(1);
         let mut remaining = delta_ms;
         let mut last = StepOutcome::default();
         while remaining > 0 {
-            let asleep_ms = self.app.hal().light_sleep_remaining_ms();
+            let hal = self.app.hal();
+            let asleep_ms = hal
+                .deep_sleep_remaining_ms()
+                .or(hal.light_sleep_remaining_ms());
             let chunk = remaining.min(step_ms).min(asleep_ms.unwrap_or(step_ms));
             self.now_ms = self.now_ms.saturating_add(chunk);
             self.app.hal_mut().advance_model(chunk);
             remaining -= chunk;
-            if self.is_light_sleeping() {
-                continue;
+            match self.app.hal().deep_sleep_remaining_ms() {
+                Some(0) => self.restart(ResetReason::DeepSleepWakeTimer, 0),
+                Some(_) => continue,
+                None if self.is_light_sleeping() => continue,
+                None => {}
             }
             last = self.step_now();
         }
         last
     }
 
+    /// Like [`Self::advance`], and also restart when the firmware asks for it. Tests use
+    /// [`Self::reboot`] for that.
+    pub fn run(&mut self, delta_ms: u64, step_ms: u64) {
+        let end_ms = self.now_ms.saturating_add(delta_ms);
+        while self.now_ms < end_ms {
+            self.advance(step_ms.clamp(1, end_ms - self.now_ms), step_ms);
+            // The USB task does this once its reply to `reboot` went out.
+            self.app.execute_pending_reboot();
+            if self.app.hal().reboot_count > 0 {
+                self.restart(ResetReason::Software, 0);
+            }
+        }
+    }
+
     /// Step once without advancing time (useful right after injecting a command or pin change).
     pub fn step_now(&mut self) -> StepOutcome {
-        self.app.hal_mut().end_light_sleep();
+        self.app.hal_mut().end_sleep();
         let outcome = self.app.step(self.now_ms);
         // The other tasks run once the chip is awake again.
-        if !self.is_light_sleeping() {
+        if !self.is_light_sleeping() && !self.is_deep_sleeping() {
             self.run_drivers();
         }
         outcome
@@ -81,6 +101,11 @@ impl VirtualBoard {
     pub fn is_light_sleeping(&self) -> bool {
         let hal = self.app.hal();
         !hal.button_pressed && hal.light_sleep_remaining_ms().is_some_and(|ms| ms > 0)
+    }
+
+    /// The chip is switched off until its timer restarts it. Nothing can reach it.
+    pub fn is_deep_sleeping(&self) -> bool {
+        self.app.hal().deep_sleep_remaining_ms().is_some()
     }
 
     /// What the radio and USB tasks of `bulb-fw-esp32c3` do after each step.
@@ -96,7 +121,9 @@ impl VirtualBoard {
 
     /// Connect a BLE client. Fails unless the bulb advertises, as for a real one.
     pub fn connect_ble(&mut self) -> bool {
-        let found = !self.is_light_sleeping() && self.app.ble_stats().advertising;
+        let found = !self.is_light_sleeping()
+            && !self.is_deep_sleeping()
+            && self.app.ble_stats().advertising;
         if found {
             self.app.set_ble_connection_state(true, false);
         }
@@ -128,12 +155,25 @@ impl VirtualBoard {
     }
 
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
+    /// A wake from deep sleep first waits for the timer.
     pub fn reboot(self, reason: ResetReason) -> Self {
         self.reboot_for(reason, 0)
     }
 
     /// Like [`Self::reboot`], for a restart that takes `ms`.
-    pub fn reboot_for(self, reason: ResetReason, ms: u64) -> Self {
+    pub fn reboot_for(mut self, reason: ResetReason, ms: u64) -> Self {
+        self.restart(reason, ms);
+        self
+    }
+
+    fn restart(&mut self, reason: ResetReason, ms: u64) {
+        if reason == ResetReason::DeepSleepWakeTimer {
+            while let Some(left @ 1..) = self.app.hal().deep_sleep_remaining_ms() {
+                let chunk = left.min(1_000);
+                self.now_ms += chunk;
+                self.app.hal_mut().advance_model(chunk);
+            }
+        }
         let rtc_retention = if matches!(
             reason,
             ResetReason::DeepSleepWakeTimer
@@ -179,15 +219,11 @@ impl VirtualBoard {
             hal.rtc_ticks = self.app.hal().rtc_ticks;
         }
         hal.advance_rtc(ms);
-        let asleep_ms = match (reason, rtc_retention) {
-            (ResetReason::DeepSleepWakeTimer, Some(retained)) => retained.sleep_duration_ms,
-            _ => 0,
-        };
-        hal.keep_power_from(self.app.hal(), asleep_ms);
-        Self::boot_with_hal(hal, now + ms)
+        hal.keep_power_from(self.app.hal());
+        *self = Self::boot_with_hal(hal, now + ms);
     }
 
-    /// Test inputs can interrupt light sleep even though real drivers are off. Charge
+    /// Test inputs can interrupt sleep even though real drivers are off. Charge
     /// the elapsed time to the old state before a command can start a new timer.
     fn wake_for_input(&mut self) {
         if self.app.hal().light_sleep_remaining_ms().is_some() {
@@ -196,7 +232,7 @@ impl VirtualBoard {
             self.app.hal_mut().set_drivers(true);
             self.step_now();
         } else {
-            self.app.hal_mut().end_light_sleep();
+            self.app.hal_mut().end_sleep();
         }
     }
 
