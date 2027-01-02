@@ -1654,11 +1654,12 @@ async fn push_one_dirty_notification<P: PacketPool, H: BoardHal>(
     };
 
     let subscribed = characteristic.should_notify(conn);
+    // The MTU can grow while the notification waits for room in the queue.
+    let max_inline = usize::from(conn.raw().att_mtu().saturating_sub(3));
     if characteristic.notify(conn, &value, false).await.is_err() {
         return false;
     }
     if subscribed {
-        let max_inline = usize::from(conn.raw().att_mtu().saturating_sub(3));
         let cont = (value.len() > max_inline).then_some(max_inline as u16);
         let n = &mut *notified.borrow_mut();
         match turn {
