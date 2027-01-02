@@ -59,8 +59,8 @@ fn an_update_arrives_over_the_radio() {
         // The packet pool of the server limits the MTU to 247.
         assert_eq!((status.max_data, status.claimed), (236, true));
 
-        let sign = |bytes: &[u8]| Ok(key.sign(bytes).to_bytes());
-        send(&link, &image, sign, |_| {}).await.unwrap();
+        let sign = |bytes: &[u8]| key.sign(bytes).to_bytes();
+        send(&link, &image, &status, sign, |_| {}).await.unwrap();
         assert_eq!(
             read_status(&link).await.unwrap().phase,
             UpdatePhase::Restarting
@@ -83,8 +83,9 @@ fn a_stranger_is_refused_over_the_radio_and_learns_why() {
         claimed(&sim).await;
         let link = link(sim.client(1)).await;
         let stranger = SigningKey::from_bytes(&[6; 32]);
-        let sign = |bytes: &[u8]| Ok(stranger.sign(bytes).to_bytes());
-        let result = send(&link, &image(), sign, |_| {}).await;
+        let sign = |bytes: &[u8]| stranger.sign(bytes).to_bytes();
+        let before = read_status(&link).await.unwrap();
+        let result = send(&link, &image(), &before, sign, |_| {}).await;
         assert!(
             matches!(result, Err(BulbError::Update(UpdateError::BadSignature))),
             "{result:?}"
@@ -107,12 +108,13 @@ fn a_client_that_vanishes_during_an_update_leaves_the_bulb_ready_for_another() {
     simulate(|sim| async move {
         let key = claimed(&sim).await;
         let first = link(sim.client(1)).await;
-        let sign = |bytes: &[u8]| Ok(key.sign(bytes).to_bytes());
+        let sign = |bytes: &[u8]| key.sign(bytes).to_bytes();
         let image = image();
         let mut sent = 0;
         {
             let client = first.client.clone();
-            let sending = send(&first, &image, sign, |at| {
+            let before = read_status(&first).await.unwrap();
+            let sending = send(&first, &image, &before, sign, |at| {
                 sent = at;
                 if at > 4_000 {
                     client.vanish();
@@ -124,8 +126,9 @@ fn a_client_that_vanishes_during_an_update_leaves_the_bulb_ready_for_another() {
         assert!(sent > 4_000 && sent < image.bytes().len());
         Timer::after(Duration::from_secs(30)).await;
         let second = link(sim.client(2)).await;
-        assert_eq!(read_status(&second).await.unwrap().phase, UpdatePhase::Idle);
-        send(&second, &image, sign, |_| {}).await.unwrap();
+        let before = read_status(&second).await.unwrap();
+        assert_eq!(before.phase, UpdatePhase::Idle);
+        send(&second, &image, &before, sign, |_| {}).await.unwrap();
     });
 }
 
@@ -138,8 +141,9 @@ fn a_client_with_tiny_packets_is_told_that_it_cannot_update() {
         client.connect().await;
         let bulb = client.find_bulb().await;
         let link = ClientTransport { client, bulb };
-        let sign = |bytes: &[u8]| Ok(key.sign(bytes).to_bytes());
-        let result = send(&link, &image(), sign, |_| {}).await;
+        let sign = |bytes: &[u8]| key.sign(bytes).to_bytes();
+        let before = read_status(&link).await.unwrap();
+        let result = send(&link, &image(), &before, sign, |_| {}).await;
         assert!(matches!(result, Err(BulbError::Transport(_))), "{result:?}");
         assert_eq!(read_status(&link).await.unwrap().phase, UpdatePhase::Idle);
     });

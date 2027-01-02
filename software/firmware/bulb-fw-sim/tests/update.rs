@@ -79,19 +79,25 @@ impl Bulb {
         })
     }
 
-    async fn send(&self, image: &FirmwareImage, key: &SigningKey) -> Result<(), BulbError> {
-        send(self, image, |bytes| Ok(sign(key, bytes)), |_| {}).await?;
+    /// Returns the status from before.
+    async fn send(
+        &self,
+        image: &FirmwareImage,
+        key: &SigningKey,
+    ) -> Result<UpdateStatus, BulbError> {
+        let before = self.status();
+        send(self, image, &before, |bytes| sign(key, bytes), |_| {}).await?;
         self.wait(1_000);
         self.with(|board| assert_eq!(board.app.hal().reboot_count, 1));
         self.restart(ResetReason::Software);
-        Ok(())
+        Ok(before)
     }
 
     /// Send, restart and confirm.
     async fn update(&self, image: &FirmwareImage, key: &SigningKey) -> Result<(), BulbError> {
-        self.send(image, key).await?;
+        let before = self.send(image, key).await?;
         self.wait(TRIAL_MIN_MS);
-        confirm(self, image, |bytes| Ok(sign(key, bytes))).await
+        confirm(self, image, &before, |bytes| sign(key, bytes)).await
     }
 
     fn confirm_signed(&self, key: &SigningKey) -> Result<(), UpdateError> {
@@ -338,11 +344,11 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
 
     // It crashes, hangs or loses power.
     for reason in [ResetReason::Watchdog, ResetReason::PowerOn] {
-        bulb.send(&image, &owner).await.unwrap();
+        let before = bulb.send(&image, &owner).await.unwrap();
         assert_eq!(bulb.status().phase, UpdatePhase::Trial);
         bulb.restart(reason);
         went_back();
-        assert!(confirm(&bulb, &image, |bytes| Ok(sign(&owner, bytes)))
+        assert!(confirm(&bulb, &image, &before, |bytes| sign(&owner, bytes))
             .await
             .is_err());
     }
@@ -379,7 +385,7 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
     went_back();
 
     // If the new firmware loses owner storage, both client and bulb refuse to confirm it.
-    bulb.send(&image, &owner).await.unwrap();
+    let before = bulb.send(&image, &owner).await.unwrap();
     bulb.flash(|flash| flash.raw_mut(UpdateArea::Owner)[0] ^= 0x10);
     bulb.with(|board| {
         let hal = board.app.hal().clone();
@@ -388,7 +394,7 @@ async fn firmware_that_fails_its_trial_is_replaced_by_the_old_one() {
     bulb.wait(TRIAL_MIN_MS);
     assert!(!bulb.status().claimed);
     assert_eq!(
-        refused(confirm(&bulb, &image, |bytes| Ok(sign(&owner, bytes))).await),
+        refused(confirm(&bulb, &image, &before, |bytes| sign(&owner, bytes)).await),
         UpdateError::Unclaimed
     );
     assert_eq!(bulb.confirm_signed(&owner), Err(UpdateError::Unclaimed));
@@ -583,7 +589,8 @@ async fn cut_power_everywhere(prepare: impl AsyncFn(&SigningKey) -> Bulb) {
             bulb.flash(|flash| flash.cut_power_after(cut, tear));
 
             let finished = async {
-                send(&bulb, &new, |bytes| Ok(sign(&owner, bytes)), |_| {}).await?;
+                let before = bulb.status();
+                send(&bulb, &new, &before, |bytes| sign(&owner, bytes), |_| {}).await?;
                 bulb.wait(1_000);
                 // The bootloader writes to flash as well.
                 bulb.flash(|flash| flash.boot())
@@ -595,7 +602,7 @@ async fn cut_power_everywhere(prepare: impl AsyncFn(&SigningKey) -> Bulb) {
                     *board = VirtualBoard::boot_with_hal(hal, board.now_ms());
                 });
                 bulb.wait(TRIAL_MIN_MS);
-                confirm(&bulb, &new, |bytes| Ok(sign(&owner, bytes))).await?;
+                confirm(&bulb, &new, &before, |bytes| sign(&owner, bytes)).await?;
                 Ok::<_, BulbError>(())
             }
             .await

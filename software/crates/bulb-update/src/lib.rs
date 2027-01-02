@@ -176,60 +176,70 @@ async fn request<T: UpdateTransport>(
     }
 }
 
-/// Send `image`, signed by `sign`, and tell the bulb to restart into it. Follow up with
-/// [`confirm_in_slot`] on a new connection, or the bulb goes back to its previous firmware.
-pub async fn send<T: UpdateTransport>(
+/// Whether a bulb with this status can take an update over this connection now.
+pub fn check_ready<T: UpdateTransport>(
     transport: &T,
-    image: &FirmwareImage,
-    sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
-    progress: impl FnMut(usize),
+    status: &UpdateStatus,
 ) -> Result<(), Error<T::Error>> {
-    send_inner(transport, image, |_, bytes| sign(bytes), progress, false).await
-}
-
-/// Send with a reviewed starting slot. Always follow this with [`confirm_in_slot`].
-/// If the reboot interrupts both the Install reply and its status read, this returns
-/// `Ok(())` to allow verification. Only confirmation proves the new image is running.
-pub async fn send_with_status<T: UpdateTransport>(
-    transport: &T,
-    image: &FirmwareImage,
-    sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
-    progress: impl FnMut(usize),
-) -> Result<(), Error<T::Error>> {
-    send_inner(transport, image, sign, progress, true).await
-}
-
-async fn send_inner<T: UpdateTransport>(
-    transport: &T,
-    image: &FirmwareImage,
-    sign: impl FnOnce(&UpdateStatus, &[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
-    mut progress: impl FnMut(usize),
-    verify_slot: bool,
-) -> Result<(), Error<T::Error>> {
-    if transport.write_limit() < BEGIN_LEN {
-        return Err(Error::Transport(
-            "this connection's packets are too small for an update".into(),
-        ));
-    }
-    request(transport, UpdateRequest::Challenge).await?;
-    let status = read_status(transport).await?;
     if !status.claimed {
         return Err(Error::Update(UpdateError::Unclaimed));
     }
-    let step = usize::from(status.max_data).min(
-        transport
-            .write_limit()
-            .min(MAX_UPDATE_LEN)
-            .saturating_sub(DATA_HEADER_LEN),
-    ) & !3;
+    if status.phase != UpdatePhase::Idle {
+        return Err(Error::Update(UpdateError::Busy));
+    }
+    if status.slot > 1 {
+        return Err(Error::Command(
+            "the bulb reported an unknown firmware slot".into(),
+        ));
+    }
+    data_step(transport, status).map(drop)
+}
+
+/// The data bytes that fit in one message.
+fn data_step<T: UpdateTransport>(
+    transport: &T,
+    status: &UpdateStatus,
+) -> Result<usize, Error<T::Error>> {
+    let limit = transport.write_limit().min(MAX_UPDATE_LEN);
+    let step = usize::from(status.max_data).min(limit.saturating_sub(DATA_HEADER_LEN)) & !3;
     if step + DATA_HEADER_LEN < BEGIN_LEN {
         return Err(Error::Transport(
             "this connection's packets are too small for an update".into(),
         ));
     }
+    Ok(step)
+}
+
+/// Send `image`, signed by `sign`, and tell the bulb to restart into it. `before` is the status
+/// that the owner approved the update for. Nothing is signed if the bulb runs something else by now.
+///
+/// Always follow up with [`confirm`] on a new connection, or the bulb goes back to its previous
+/// firmware. Only that proves that the new image runs: if the restart interrupts both the last
+/// reply and the status read after it, this returns `Ok(())` too.
+pub async fn send<T: UpdateTransport>(
+    transport: &T,
+    image: &FirmwareImage,
+    before: &UpdateStatus,
+    sign: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
+    mut progress: impl FnMut(usize),
+) -> Result<(), Error<T::Error>> {
+    check_ready(transport, before)?;
+    request(transport, UpdateRequest::Challenge).await?;
+    let status = read_status(transport).await?;
+    if !status.claimed {
+        return Err(Error::Update(UpdateError::Unclaimed));
+    }
+    if (status.phase, status.slot, status.fw_version)
+        != (before.phase, before.slot, before.fw_version)
+    {
+        return Err(Error::Command(
+            "the bulb's firmware status changed. Start the update again".into(),
+        ));
+    }
+    let step = data_step(transport, &status)?;
 
     let info = image.info();
-    let signature = sign(&status, &info.signed_bytes(&status.nonce))?;
+    let signature = sign(&info.signed_bytes(&status.nonce))?;
     let begin = UpdateRequest::Begin {
         image: info,
         signature: &signature,
@@ -299,46 +309,26 @@ async fn send_inner<T: UpdateTransport>(
         Ok(_) => Err(Error::Command(
             "the bulb did not start the selected firmware update".into(),
         )),
-        // Only callers with the original slot can distinguish an old installation
-        // of the same image from a lost reply. Never repeat the Install write.
-        Err(Error::Adapter(_)) if verify_slot => Ok(()),
-        Err(Error::Adapter(_)) => Err(err),
+        // Confirmation finds out. Never repeat the Install write.
+        Err(Error::Adapter(_)) => Ok(()),
         Err(other) => Err(other),
     }
-}
-
-/// Confirm without knowing the pre-update slot. This cannot distinguish a previous
-/// installation of the same image. Prefer [`confirm_in_slot`] when sending an update.
-pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
-    transport: &T,
-    image: &FirmwareImage,
-    sleep: impl FnMut(Duration) -> F,
-    sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
-) -> Result<(), Error<T::Error>> {
-    confirm_impl(transport, image, None, sleep, sign).await
 }
 
 /// Ask a bulb that restarted into `image` to keep it, signing the trial confirmation nonce with
 /// the owner's key. Bound the entire future with [`CONFIRM_TIMEOUT`], including I/O.
 /// Supply a runtime timer for `sleep`. Only a claimed trial can be signed.
-/// Pass the opposite of the slot running before the update (0 or 1).
-pub async fn confirm_in_slot<T: UpdateTransport, F: std::future::Future<Output = ()>>(
+///
+/// `before` is the status that [`send`] got. The new image must run in the other slot. Otherwise an
+/// earlier installation of the same image could pass for this one.
+pub async fn confirm<T: UpdateTransport, F: std::future::Future<Output = ()>>(
     transport: &T,
     image: &FirmwareImage,
-    expected_slot: u8,
-    sleep: impl FnMut(Duration) -> F,
-    sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
-) -> Result<(), Error<T::Error>> {
-    confirm_impl(transport, image, Some(expected_slot), sleep, sign).await
-}
-
-async fn confirm_impl<T: UpdateTransport, F: std::future::Future<Output = ()>>(
-    transport: &T,
-    image: &FirmwareImage,
-    expected_slot: Option<u8>,
+    before: &UpdateStatus,
     mut sleep: impl FnMut(Duration) -> F,
     mut sign: impl FnMut(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error<T::Error>>,
 ) -> Result<(), Error<T::Error>> {
+    let new_slot = before.slot ^ 1;
     let image_id = image.info().id();
     let rollback = || {
         Error::Command(
@@ -350,7 +340,7 @@ async fn confirm_impl<T: UpdateTransport, F: std::future::Future<Output = ()>>(
         if matches!(
             (status.phase, status.outcome),
             (UpdatePhase::Trial, _) | (UpdatePhase::Idle, UpdateOutcome::Kept)
-        ) && expected_slot.is_some_and(|slot| slot > 1 || status.slot != slot)
+        ) && status.slot != new_slot
         {
             return Err(Error::Command(
                 "the bulb didn't switch to the expected firmware slot".into(),

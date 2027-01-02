@@ -47,9 +47,9 @@ After the update, dismiss the sheet and tap **Reconnect Bluetooth** for controls
    adapter can await local promises without `Send`. An iOS adapter can drive the future from
    CoreBluetooth completions using an opaque Rust session handle. Bind callbacks to the active
    connection so stale completions cannot reach a new session.
-4. Call `read_status(&link).await`. Check that the bulb is claimed and idle in slot 0 or 1.
-   Save its status and the expected new slot (`1 - status.slot`). Parse the image version
-   with `FirmwareVersion::parse(image.version())` and show both versions. Each component
+4. Call `read_status(&link).await` and `check_ready(&link, &status)`. The bulb must be claimed
+   and idle, and the packets large enough. Keep this status for the whole update. Parse the image
+   version with `FirmwareVersion::parse(image.version())` and show both versions. Each component
    must fit in one byte. Use `target.is_downgrade_from(status.fw_version)` to decide if
    explicit approval is needed. The bulb reports only three numbers, so a local prerelease
    such as `1.2.3-rc.1` counts as older than an installed `1.2.3`. Build metadata is ignored.
@@ -57,18 +57,16 @@ After the update, dismiss the sheet and tap **Reconnect Bluetooth** for controls
 
 ## Transfer and restart
 
-Call `send_with_status(&link, &image, sign, progress).await`. The signing callback
-receives the challenge status and the bytes to sign. Refuse to sign if the phase,
-slot or installed version changed since review. See [the CLI](../crates/bulb-cli/src/update.rs).
-Progress reports bytes against `image.bytes().len()`. The sender handles the challenge,
-chunk sizing, lost data replies and installation. A successful send still needs confirmation.
+Call `send(&link, &image, &status, sign, progress).await` with the status from before.
+It signs nothing if the phase, slot or installed version changed since. Progress reports bytes
+against `image.bytes().len()`. The sender handles the challenge, chunk sizing, lost data replies
+and installation. See [the CLI](../crates/bulb-cli/src/update.rs).
 
-If the connection drops during `Install` and the status read also loses the
-link, `send_with_status` can return success so the caller proceeds to
-`confirm_in_slot`. This applies only after every data chunk was acknowledged.
-Never send `Install` twice. A refusal or a live report that the selected image
-did not start is terminal. The simpler `send` returns the error on loss of both
-replies because its caller may lack the original slot.
+A successful send still needs confirmation. If the connection drops during `Install` and the
+status read after it also fails, `send` returns success too, because only `confirm` can tell
+whether the bulb restarted into the image. This applies only after every data chunk was
+acknowledged. Never send `Install` twice. A refusal or a live report that the selected image
+did not start is terminal.
 
 Close the original link. The CLI and iPhone wait three seconds between connection attempts
 and allow 90 seconds for reconnection. The browser uses a 150-second overall window,
@@ -78,13 +76,13 @@ read/write so a stalled post-reboot link drops and retries within the reconnect 
 instead of blocking until the outer deadline. Reopen the **same device** by its stable
 identifier, even when several have the same name, refresh the connection's `write_limit`,
 rediscover Update and call
-`confirm_in_slot(&link, &image, expected_slot, sleep, |bytes| Ok(signer.sign(bytes))).await`.
+`confirm(&link, &image, &status, sleep, |bytes| Ok(signer.sign(bytes))).await`, again with the
+status from before.
 Supply an async delay taking `Duration` and wrap each confirmation attempt, including reads
 and writes, in a `CONFIRM_TIMEOUT` deadline (60 seconds). The sender checks the image ID
-and trial ownership, handles busy replies and recognizes an already kept image in
-the expected slot. This prevents a stale reply from an earlier installation of
-the same image from passing as confirmation. The simpler `send` and `confirm`
-entry points remain available for callers without review and slot checks.
+and trial ownership, handles busy replies and recognizes an already kept image. The image must
+run in the other slot than before, so an earlier installation of the same image can't pass for
+this one.
 
 Retry transient connection failures within the reconnect window, but surface persistent
 packet-size errors rather than spinning to timeout. Treat `Error::Command` and

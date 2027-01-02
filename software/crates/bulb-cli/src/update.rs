@@ -5,11 +5,11 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bulb_client::update::{confirm_in_slot, read_status, send_with_status};
+use bulb_client::update::{confirm, read_status, send};
 #[cfg(feature = "ble")]
 use bulb_client::BulbTransport;
 use bulb_client::{BulbError, FirmwareImage, UpdateTransport};
-use bulb_core::update::{UpdatePhase, SIGNATURE_LEN};
+use bulb_core::update::{UpdateStatus, SIGNATURE_LEN};
 use bulb_update::FirmwareVersion;
 use clap::Args;
 
@@ -19,6 +19,8 @@ use crate::owner::{self, KeyArg, Signer};
 const RESTART: Duration = Duration::from_secs(3);
 /// Well inside the five minutes after which the bulb gives up on its new firmware.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(feature = "ble")]
+const RECONNECT_ATTEMPT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
@@ -66,7 +68,9 @@ impl Reconnect {
             Self::Usb(port) => Ok(Link::Usb(owner::open_port(Some(port))?)),
             #[cfg(feature = "ble")]
             Self::Bluetooth { id, timeout } => {
-                let link = bulb_client::connect_ble_by_id(id, remaining.min(*timeout)).await?;
+                // One attempt that stalls must leave time for another.
+                let timeout = remaining.min(*timeout).min(RECONNECT_ATTEMPT);
+                let link = bulb_client::connect_ble_by_id(id, timeout).await?;
                 Ok(Link::Bluetooth(Box::new(link)))
             }
         }
@@ -137,7 +141,7 @@ pub async fn run(args: &UpdateArgs, target: Target) -> Result<String, BulbError>
     )
     .await;
     link.close().await;
-    let (expected_slot, change) = sent?;
+    let (before, change) = sent?;
 
     eprintln!("Restarting the bulb to check the new firmware. This takes about 15 seconds.");
     let deadline = Instant::now() + RECONNECT_TIMEOUT;
@@ -149,8 +153,8 @@ pub async fn run(args: &UpdateArgs, target: Target) -> Result<String, BulbError>
             .await
         {
             Ok(link) => {
-                let result = confirm_in_slot(link.transport(), &image, expected_slot, |bytes| {
-                    Ok(signer.sign(bytes))
+                let result = confirm(link.transport(), &image, &before, |bytes| {
+                    signer.sign(bytes)
                 })
                 .await;
                 link.close().await;
@@ -190,10 +194,9 @@ async fn send_image(
     image: &FirmwareImage,
     sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_LEN],
     allow_older: bool,
-) -> Result<(u8, String), BulbError> {
-    let status = read_status(transport).await?;
-    let expected_slot = next_slot(status.phase, status.slot)?;
-    let change = check_version(status.fw_version, image.version(), allow_older)?;
+) -> Result<(UpdateStatus, String), BulbError> {
+    let before = read_status(transport).await?;
+    let change = check_version(before.fw_version, image.version(), allow_older)?;
     eprintln!("Updating firmware {change}.");
     let total = image.bytes().len();
     let interactive = io::stderr().is_terminal();
@@ -206,42 +209,11 @@ async fn send_image(
             let _ = io::stderr().flush();
         }
     };
-    let result = send_with_status(
-        transport,
-        image,
-        |challenge, bytes| {
-            if challenge.phase != status.phase
-                || challenge.slot != status.slot
-                || challenge.fw_version != status.fw_version
-            {
-                return Err(BulbError::Command(
-                    "the bulb's firmware status changed before signing".into(),
-                ));
-            }
-            Ok(sign(bytes))
-        },
-        progress,
-    )
-    .await;
+    let result = send(transport, image, &before, sign, progress).await;
     if interactive {
         eprintln!();
     }
-    result.map(|()| (expected_slot, change))
-}
-
-fn next_slot(phase: UpdatePhase, slot: u8) -> Result<u8, BulbError> {
-    if phase != UpdatePhase::Idle {
-        return Err(BulbError::Command(
-            "a firmware update is already in progress".into(),
-        ));
-    }
-    match slot {
-        0 => Ok(1),
-        1 => Ok(0),
-        _ => Err(BulbError::Command(
-            "the bulb reported an invalid firmware slot".into(),
-        )),
-    }
+    result.map(|()| (before, change))
 }
 
 fn firmware_version(text: &str) -> Result<FirmwareVersion, BulbError> {
@@ -297,7 +269,7 @@ fn load(path: &Path) -> Result<FirmwareImage, BulbError> {
 mod tests {
     use super::*;
     use bulb_client::{encode_hex, Console};
-    use bulb_core::update::{UpdateOutcome, UpdateStatus, IMAGE_ID_LEN, NONCE_LEN};
+    use bulb_core::update::{UpdateOutcome, UpdatePhase, IMAGE_ID_LEN, NONCE_LEN};
     use sha2::{Digest, Sha256};
 
     struct Port {
@@ -334,7 +306,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_before_sending_and_rechecks_the_challenge_before_signing() {
+    async fn an_older_version_needs_permission_before_anything_is_sent() {
         let mut bytes = vec![0; 256];
         bytes[0] = 0xe9;
         bytes[12] = 5;
@@ -362,70 +334,21 @@ mod tests {
                 write_status: idle,
             })
         };
-        let refuse = |_: &[u8]| panic!("unexpected signature");
-        for (status, allow_older, reason) in [
-            (idle, false, "--allow-older"),
-            (
-                UpdateStatus { slot: 2, ..idle },
-                true,
-                "invalid firmware slot",
-            ),
-            (
-                UpdateStatus {
-                    phase: UpdatePhase::Trial,
-                    ..idle
-                },
-                true,
-                "in progress",
-            ),
-        ] {
-            let link = port([status].into(), false);
-            let err = send_image(&link, &image, refuse, allow_older)
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains(reason), "{err}");
-        }
+        let link = port([idle].into(), false);
+        let err = send_image(&link, &image, |_| panic!("unexpected signature"), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--allow-older"), "{err}");
+
         let challenge = UpdateStatus {
             nonce: [1; NONCE_LEN],
             ..idle
         };
-        for changed in [
-            UpdateStatus {
-                slot: 0,
-                ..challenge
-            },
-            UpdateStatus {
-                phase: UpdatePhase::Trial,
-                ..challenge
-            },
-            UpdateStatus {
-                fw_version: [0, 11, 0],
-                ..challenge
-            },
-        ] {
-            let link = port([idle, changed].into(), true);
-            let err = send_image(&link, &image, refuse, true).await.unwrap_err();
-            assert!(err.to_string().contains("changed before signing"), "{err}");
-        }
         let link = port([idle, challenge].into(), true);
         let sent = send_image(&link, &image, |_| [0; SIGNATURE_LEN], true)
             .await
             .unwrap();
-        assert_eq!(sent, (0, "from 0.10.0 to 0.9.0".into()));
-    }
-
-    #[test]
-    fn only_idle_bulbs_with_two_known_slots_can_start() {
-        assert_eq!(next_slot(UpdatePhase::Idle, 0).unwrap(), 1);
-        assert_eq!(next_slot(UpdatePhase::Idle, 1).unwrap(), 0);
-        assert!(next_slot(UpdatePhase::Idle, 2).is_err());
-        for phase in [
-            UpdatePhase::Receiving,
-            UpdatePhase::Restarting,
-            UpdatePhase::Trial,
-        ] {
-            assert!(next_slot(phase, 0).is_err());
-        }
+        assert_eq!(sent, (idle, "from 0.10.0 to 0.9.0".into()));
     }
 
     #[test]

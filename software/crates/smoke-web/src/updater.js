@@ -35,7 +35,7 @@
       const kept = writes === fixture.writes.length;
       if (kept) keptReads++;
       let bytes = scenario === "older" ? fixture.newer : fixture.installed;
-      // Both the initial review and the post-unlock read must still pass.
+      // The review must still pass.
       if (changedChallenge && writes === 1) bytes = fixture[scenario];
       if (scenario === "stale") bytes = fixture.stale;
       if (links > 1) bytes = fixture[scenario] || fixture.trial;
