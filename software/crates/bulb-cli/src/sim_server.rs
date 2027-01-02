@@ -46,13 +46,14 @@ impl HubEntry {
             req_id,
         })
     }
+
+    fn snapshot(&self) -> WsDeviceSnapshot {
+        WsDeviceSnapshot::from_virtual_bulb(self.id.clone(), &self.bulb)
+    }
 }
 
 fn snapshots(bulbs: &[HubEntry]) -> Vec<WsDeviceSnapshot> {
-    bulbs
-        .iter()
-        .map(|e| WsDeviceSnapshot::from_virtual_bulb(e.id.clone(), &e.bulb))
-        .collect()
+    bulbs.iter().map(HubEntry::snapshot).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -288,7 +289,7 @@ fn http_not_found(selector: Option<&str>) -> Response {
 async fn http_state(State(hub): State<Arc<SimHub>>, Query(q): Query<DeviceQuery>) -> Response {
     let bulbs = hub.bulbs.read().await;
     match find_entry_index(&bulbs, q.device.as_deref()) {
-        Some(idx) => Json(&snapshots(&bulbs)[idx]).into_response(),
+        Some(idx) => Json(bulbs[idx].snapshot()).into_response(),
         None => http_not_found(q.device.as_deref()),
     }
 }
