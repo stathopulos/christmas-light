@@ -513,6 +513,24 @@
       await said("Bluetooth disconnected");
     },
 
+    async "choose another bulb while one connects"() {
+      const found = hold("find service");
+      connect();
+      await until(() => link, "The pick should connect");
+      const choose = id => {
+        click("btn-device");
+        document.querySelector(`[data-device='${id}']`).click();
+      };
+      choose("local-1");
+      found();
+      await said("Connected to Mantel");
+      check(app().via === "Simulator", "A slow connection replaced a newer choice");
+      choose("ble:bulb-1");
+      await showsBulb("Indigo");
+      disconnect();
+      await said("Bluetooth disconnected");
+    },
+
     async "fail to connect, then succeed"() {
       const missing = error("NotFoundError", "No Characteristics matching UUID found in Service.");
       fail("find command", missing);
@@ -666,32 +684,23 @@
       }
       check(element("diag-banner").hidden, "Crash notice should disappear once viewed");
 
-      // Copy button works through clipboard fallback when navigator.clipboard rejects.
-      const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-      const origExec = document.execCommand;
-      let copiedFallback = false;
+      const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      const copies = [];
+      let allowed = false;
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
-        value: { writeText: async () => { throw new Error("blocked"); } },
+        value: { async writeText(text) { if (!allowed) throw new Error("blocked"); copies.push(text); } },
       });
-      document.execCommand = cmd => {
-        if (cmd === "copy") {
-          const active = document.activeElement;
-          check(active?.tagName === "TEXTAREA" && active.value === expectedReport,
-            "Fallback copy should select a textarea with the exact report");
-          copiedFallback = true;
-          return true;
-        }
-        return false;
-      };
       try {
         click("btn-copy-report");
+        await said("Select the report text to copy");
+        allowed = true;
+        click("btn-copy-report");
         await said("Crash report copied");
-        check(copiedFallback, "Clipboard fallback should run when Clipboard API rejects");
+        check(copies.length === 1 && copies[0] === expectedReport, "Copy should have the exact report");
         check(element("copy-report-label").textContent === "Copied", "Copy button should show Copied");
       } finally {
-        document.execCommand = origExec;
-        if (origClipboard) Object.defineProperty(navigator, "clipboard", origClipboard);
+        if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
         else delete navigator.clipboard;
       }
       element("settings").close();

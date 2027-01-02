@@ -16,6 +16,20 @@ use proptest::sample::select;
 use crate::model::*;
 use crate::ui::mode_label;
 
+/// What a hub sends when its bulbs change.
+pub fn hub_listing<I: Into<String>>(
+    ids: impl IntoIterator<Item = I>,
+    bulb: &VirtualBulb,
+) -> String {
+    let devices = ids
+        .into_iter()
+        .map(|id| WsDeviceSnapshot::from_virtual_bulb(id, bulb));
+    let listing = WsServerMessage::Devices {
+        devices: devices.collect(),
+    };
+    serde_json::to_string(&listing).unwrap()
+}
+
 /// The app connected over Bluetooth to a bulb that only exchanges GATT bytes with it.
 struct Link {
     app: AppModel,
@@ -25,7 +39,7 @@ struct Link {
 impl Link {
     fn new(bulb: VirtualBulb) -> Self {
         let mut app = AppModel::new(true);
-        app.on_ble_connected("b1", bulb.state.name.as_str());
+        app.on_ble_connected("b1", bulb.state.name.as_str(), 0.0);
         let mut link = Self { app, bulb };
         link.notify();
         link
@@ -141,11 +155,8 @@ proptest! {
     #[test]
     fn hub_messages_reach_the_right_bulb(bulb in bulb(), line in line()) {
         let mut app = AppModel::new(false);
-        app.on_ws_status(WsStatus::Connected);
-        let listing = WsServerMessage::Devices {
-            devices: vec![WsDeviceSnapshot::from_virtual_bulb("sim-9", &bulb)],
-        };
-        prop_assert_eq!(app.on_ws_devices_json(&serde_json::to_string(&listing).unwrap(), 0.0), Ok(1));
+        app.on_ws_status(WsStatus::Connected, 0.0);
+        prop_assert_eq!(app.on_ws_message(&hub_listing(["sim-9"], &bulb), 0.0), Ok(true));
         prop_assert_eq!(&app.active_id, "ws:sim-9");
         prop_assert_eq!(app.active_state(), bulb.state);
         prop_assert_eq!(app.active_telemetry(), bulb.telemetry());
@@ -154,7 +165,7 @@ proptest! {
         bulb.state = line.state;
         let result = execute_text_on_sim(&mut bulb, &line.text).unwrap();
         let reply = WsServerMessage::TextResult { device_id: "sim-9".into(), result };
-        app.on_ws_text_result_json(&serde_json::to_string(&reply).unwrap(), 0.0);
+        prop_assert_eq!(app.on_ws_message(&serde_json::to_string(&reply).unwrap(), 0.0), Ok(true));
         prop_assert_eq!(app.active_state(), bulb.state);
         prop_assert_eq!(app.active_telemetry(), bulb.telemetry());
     }
@@ -202,7 +213,7 @@ proptest! {
         let mut bulb = NewerBulb::new(bulb, mode);
         let mut app = AppModel::new(true);
         let transport = if over_hub {
-            app.on_ws_status(WsStatus::Connected);
+            app.on_ws_status(WsStatus::Connected, 0.0);
             // The hub sends JSON first, for all of its bulbs, and packets from then on.
             let mut state = serde_json::to_value(bulb.bulb.state).unwrap();
             state["mode"] = serde_json::from_str(&bulb.mode.as_ref().unwrap().json).unwrap();
@@ -214,11 +225,11 @@ proptest! {
                     { "id": "b2", "name": "Other", "state": BulbState::default(), "telemetry": telemetry },
                 ],
             });
-            prop_assert_eq!(app.on_ws_devices_json(&listing.to_string(), 0.0), Ok(2));
+            prop_assert_eq!(app.on_ws_message(&listing.to_string(), 0.0), Ok(true));
             check_newer(&app, &bulb)?;
             TransportKind::Ws
         } else {
-            app.on_ble_connected("b1", "Newer");
+            app.on_ble_connected("b1", "Newer", 0.0);
             TransportKind::Ble
         };
         let notify = |app: &mut AppModel, bulb: &NewerBulb| {
@@ -298,21 +309,18 @@ proptest! {
         let mut app = AppModel::new(true);
         for event in events {
             match event {
-                Event::BleConnected(id) => { app.on_ble_connected(&format!("b{id}"), "Mantel"); }
+                Event::BleConnected(id) => { app.on_ble_connected(&format!("b{id}"), "Mantel", 0.0); }
                 Event::BleDisconnected(id) => app.on_ble_disconnected(&format!("b{id}")),
-                Event::WsStatus(status) => app.on_ws_status(status),
+                Event::WsStatus(status) => app.on_ws_status(status, 0.0),
                 // The JavaScript bridge drops messages unless the socket is open.
                 Event::WsListing(_) if app.ws_status != WsStatus::Connected => {}
                 Event::WsListing(ids) => {
-                    let devices = ids.iter().map(|id| {
-                        WsDeviceSnapshot::from_virtual_bulb(format!("s{id}"), &VirtualBulb::default())
-                    });
-                    let listing = WsServerMessage::Devices { devices: devices.collect() };
-                    app.on_ws_devices_json(&serde_json::to_string(&listing).unwrap(), 0.0).unwrap();
+                    let ids = ids.iter().map(|id| format!("s{id}"));
+                    app.on_ws_message(&hub_listing(ids, &VirtualBulb::default()), 0.0).unwrap();
                 }
                 Event::Select(index) => {
                     let id = index.get(&app.devices).id.clone();
-                    prop_assert!(app.select_device(&id));
+                    prop_assert!(app.select_device(&id, 0.0));
                     prop_assert_eq!(&app.active_id, &id);
                 }
                 Event::Send(cmd) => {

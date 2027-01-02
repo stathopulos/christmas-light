@@ -5,19 +5,8 @@
 
   const bleDevices = new Map();
   let ws = null;
-  let wsUrl = "ws://127.0.0.1:9753/ws";
-  let callbacks = {
-    validSnapshot: null,
-    onBleConnected: null,
-    onBleDisconnected: null,
-    onBleNotify: null,
-    onBleError: null,
-    onCopyResult: null,
-    onWsStatus: null,
-    onWsDevices: null,
-    onWsNotify: null,
-    onWsTextResult: null,
-  };
+  // See `register_bridge_callbacks` in `ui.rs`.
+  const callbacks = {};
 
   // High-rate drag opcodes safe to coalesce when already queued behind an in-flight BLE write:
   // 0x02 = SetBrightness, 0x03 = SetSolidColor, 0x04 = SetBuiltinPattern, 0x05 = SetCustomPattern,
@@ -30,17 +19,15 @@
   }
 
   function registerCallbacks(cbs) {
-    callbacks = Object.assign(callbacks, cbs || {});
+    Object.assign(callbacks, cbs);
   }
 
   // Dispatch UI callbacks on a microtask so synchronous bridge calls from Rust
   // event handlers never re-enter `RefCell::borrow_mut()`.
-  function invokeAsync(fn) {
-    if (typeof fn !== "function") return;
-    const args = Array.prototype.slice.call(arguments, 1);
-    queueMicrotask(function () {
+  function invokeAsync(fn, ...args) {
+    queueMicrotask(() => {
       try {
-        fn.apply(null, args);
+        fn?.(...args);
       } catch (err) {
         console.error("BulbBridge callback error:", err);
       }
@@ -107,7 +94,9 @@
     }
   }
 
-  async function connectBle(serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid) {
+  // `uuids` has the service, then its command, state, telemetry, frame and diagnostics
+  // characteristics. The last two are optional.
+  async function connectBle(...uuids) {
     if (!isBleSupported()) {
       emitBleError("Web Bluetooth unavailable");
       return;
@@ -115,7 +104,7 @@
     let device;
     try {
       device = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [serviceUuid] }],
+        filters: [{ services: [uuids[0]] }],
       });
     } catch (err) {
       // Closing the chooser is not an error. A missing adapter or permission is, but only the
@@ -124,18 +113,21 @@
       if (!closed) emitBleError(err);
       return;
     }
-    const id = device.id || ("ble-" + Math.random().toString(36).slice(2, 8));
-    return openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid);
+    return openBle(device, uuids);
   }
 
-  async function openBle(device, id, serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid) {
+  async function openBle(device, uuids) {
+    const [serviceUuid, cmdUuid, stateUuid, telemUuid, frameUuid, diagUuid] = uuids;
+    const id = device.id;
     const name = device.name || "Christmas Bulb";
-
     // The chooser also lists bulbs that are connected or connecting. Another setup would
     // share the link, so its GATT operations could overlap with the first one's.
     const existing = bleDevices.get(id);
+    // Connecting can take minutes. The app compares this with what was chosen meanwhile.
+    const chosenAt = performance.now();
     if (existing) {
-      if (existing.ready) invokeAsync(callbacks.onBleConnected, id, name);
+      existing.chosenAt = chosenAt;
+      if (existing.ready) invokeAsync(callbacks.onBleConnected, id, name, chosenAt);
       else emitBleError("Still connecting to " + name);
       return;
     }
@@ -143,6 +135,7 @@
     const entry = {
       id,
       device,
+      chosenAt,
       cmdChar: null,
       stateChar: null,
       ready: false,
@@ -177,18 +170,7 @@
         }
         // A peripheral can release its idle client. Offer a fresh session on request
         // without opening the chooser, replaying writes or reclaiming the bulb on a timer.
-        const reconnect = openBle.bind(
-          null,
-          device,
-          id,
-          serviceUuid,
-          cmdUuid,
-          stateUuid,
-          telemUuid,
-          frameUuid,
-          diagUuid
-        );
-        invokeAsync(callbacks.onBleDisconnected, id, reconnect);
+        invokeAsync(callbacks.onBleDisconnected, id, () => openBle(device, uuids));
       };
       device.addEventListener("gattserverdisconnected", entry.onDisconnect);
       const service = await runGatt(entry, () => server.getPrimaryService(serviceUuid));
@@ -196,21 +178,10 @@
       entry.stateChar = await runGatt(entry, () => service.getCharacteristic(stateUuid));
       const telemChar = await runGatt(entry, () => service.getCharacteristic(telemUuid));
 
-      let frameChar = null;
-      try {
-        frameChar = await runGatt(entry, () => service.getCharacteristic(frameUuid));
-      } catch (_) {
-        frameChar = null;
-      }
-
-      let diagChar = null;
-      if (diagUuid) {
-        try {
-          diagChar = await runGatt(entry, () => service.getCharacteristic(diagUuid));
-        } catch (_) {
-          diagChar = null;
-        }
-      }
+      const optional = (uuid) =>
+        runGatt(entry, () => service.getCharacteristic(uuid)).catch(() => null);
+      const frameChar = await optional(frameUuid);
+      const diagChar = await optional(diagUuid);
       if (!isOpen(entry)) return;
 
       let initState = null;
@@ -233,7 +204,7 @@
                 // The read's own value event can arrive after a clipped change
                 // from the bulb. Remember the change across the whole read.
                 if (clipped) {
-                  entry.reading.clipped = true;
+                  entry.reading.clipped = bytes;
                   entry.reading.full = [];
                 } else {
                   entry.reading.full.push(val);
@@ -292,7 +263,7 @@
 
       entry.activeAt = Date.now();
       entry.ready = true;
-      invokeAsync(callbacks.onBleConnected, id, name);
+      invokeAsync(callbacks.onBleConnected, id, name, entry.chosenAt);
       invokeAsync(callbacks.onBleNotify, id, "state", initState);
       invokeAsync(callbacks.onBleNotify, id, "telemetry", initTelem);
       if (initDiag) invokeAsync(callbacks.onBleNotify, id, "diagnostics", initDiag);
@@ -325,16 +296,19 @@
     }
   }
 
-  // readValue() can itself fire characteristicvaluechanged. Keep full reports
-  // and coalesce any clipped ones into at most one follow-up per queue drain.
-  async function readSnapshot(entry, kind, ch, followUp = true) {
+  // readValue() can itself fire characteristicvaluechanged. Keep full reports, and read again
+  // after a clipped one. In some browsers that is only the start of the value just read, so
+  // from the second read on (`again`) it has to differ from it.
+  async function readSnapshot(entry, kind, ch, again = false) {
     entry.snapshots.delete(kind);
-    const read = { kind, clipped: false, full: [] };
+    const read = { kind, clipped: null, full: [] };
     entry.reading = read;
     let value;
     try {
       value = await runGatt(entry, () => ch.readValue());
-      if (read.clipped && followUp && callbacks.validSnapshot(kind, dataViewToBytes(value)) && isOpen(entry)) {
+      const bytes = dataViewToBytes(value);
+      const changed = read.clipped && !(again && read.clipped.every((byte, i) => byte === bytes[i]));
+      if (changed && callbacks.validSnapshot(kind, bytes) && isOpen(entry)) {
         entry.snapshots.set(kind, ch);
       }
     } catch (err) {
@@ -366,7 +340,7 @@
         const [kind, ch] = entry.snapshots.entries().next().value;
         let bytes;
         try {
-          bytes = await readSnapshot(entry, kind, ch, !followedUp.has(kind));
+          bytes = await readSnapshot(entry, kind, ch, followedUp.has(kind));
         } catch (_) {
           // Wait for another notification instead of retrying a failed read.
         }
@@ -376,7 +350,8 @@
           entry.snapshots.set(kind, ch);
           continue;
         }
-        if (entry.snapshots.has(kind)) {
+        if (entry.snapshots.has(kind) && !followedUp.has(kind)) {
+          // Skip this value, because a newer one follows. Show the next even if it keeps changing.
           followedUp.add(kind);
           continue;
         }
@@ -458,49 +433,30 @@
   }
 
   function connectWs(url) {
-    if (url) wsUrl = url;
-    if (ws) {
-      disconnectWs();
-    }
-    invokeAsync(callbacks.onWsStatus, "connecting", wsUrl);
+    disconnectWs();
+    invokeAsync(callbacks.onWsStatus, "connecting");
     try {
-      const socket = new WebSocket(wsUrl);
+      const socket = new WebSocket(url);
       ws = socket;
       socket.addEventListener("open", () => {
         if (ws !== socket) return;
-        invokeAsync(callbacks.onWsStatus, "connected", wsUrl);
+        invokeAsync(callbacks.onWsStatus, "connected");
       });
       socket.addEventListener("close", () => {
         if (ws !== socket) return;
         ws = null;
-        invokeAsync(callbacks.onWsStatus, "disconnected", wsUrl);
+        invokeAsync(callbacks.onWsStatus, "disconnected");
       });
       socket.addEventListener("error", () => {
         if (ws !== socket) return;
-        invokeAsync(callbacks.onWsStatus, "error", wsUrl);
+        invokeAsync(callbacks.onWsStatus, "error");
       });
       socket.addEventListener("message", (ev) => {
-        if (ws !== socket || typeof ev.data !== "string") return;
-        try {
-          const msg = JSON.parse(ev.data);
-          if (!msg || typeof msg !== "object") return;
-          if (msg.type === "devices") {
-            invokeAsync(callbacks.onWsDevices, ev.data);
-          } else if (msg.type === "gatt_notify") {
-            invokeAsync(
-              callbacks.onWsNotify,
-              String(msg.device_id || ""),
-              String(msg.char || ""),
-              String(msg.hex || "")
-            );
-          } else if (msg.type === "text_result" || msg.type === "error") {
-            invokeAsync(callbacks.onWsTextResult, ev.data);
-          }
-        } catch (_) {}
+        if (ws === socket) invokeAsync(callbacks.onWsMessage, ev.data);
       });
     } catch (_) {
       ws = null;
-      invokeAsync(callbacks.onWsStatus, "error", wsUrl);
+      invokeAsync(callbacks.onWsStatus, "error");
     }
   }
 
@@ -511,77 +467,29 @@
     try {
       old.close();
     } catch (_) {}
-    invokeAsync(callbacks.onWsStatus, "disconnected", wsUrl);
+    invokeAsync(callbacks.onWsStatus, "disconnected");
   }
 
-  function isWsConnected() {
-    return !!ws && ws.readyState === WebSocket.OPEN;
+  function wsSend(message) {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
   }
 
   function wsSendGattWrite(deviceId, hex) {
-    if (!isWsConnected()) return false;
-    ws.send(JSON.stringify({ type: "gatt_write", device_id: deviceId, hex }));
-    return true;
+    wsSend({ type: "gatt_write", device_id: deviceId, hex });
   }
 
   function wsSendTextCmd(deviceId, line) {
-    if (!isWsConnected()) return false;
-    ws.send(JSON.stringify({ type: "text_cmd", device_id: deviceId, line }));
-    return true;
-  }
-
-  function copyTextFallback(text) {
-    if (typeof document === "undefined") return false;
-    // A modal dialog marks document.body inert, so mount the temporary field inside it when open.
-    const host =
-      (document.querySelector && document.querySelector("dialog[open]")) || document.body;
-    if (!host) return false;
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    area.style.pointerEvents = "none";
-    const active = document.activeElement;
-    host.appendChild(area);
-    let ok = false;
-    try {
-      area.focus({ preventScroll: true });
-      area.select();
-      if (typeof area.setSelectionRange === "function") {
-        area.setSelectionRange(0, text.length);
-      }
-      ok = typeof document.execCommand === "function" && document.execCommand("copy");
-    } catch (_) {
-      ok = false;
-    } finally {
-      area.remove();
-      if (active && typeof active.focus === "function") {
-        try {
-          active.focus({ preventScroll: true });
-        } catch (_) {}
-      }
-    }
-    return ok;
+    wsSend({ type: "text_cmd", device_id: deviceId, line });
   }
 
   async function copyText(text, deviceId, token) {
-    let ok = false;
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.clipboard &&
-      typeof navigator.clipboard.writeText === "function"
-    ) {
-      try {
-        await navigator.clipboard.writeText(text);
-        ok = true;
-      } catch (_) {}
+    let ok = true;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      ok = false;
     }
-    if (!ok) ok = copyTextFallback(text);
-    if (typeof callbacks.onCopyResult === "function" && deviceId !== undefined) {
-      invokeAsync(callbacks.onCopyResult, String(deviceId), String(token || ""), ok);
-    }
-    return ok;
+    invokeAsync(callbacks.onCopyResult, deviceId, token, ok);
   }
 
   window.BulbBridge = {
@@ -594,7 +502,6 @@
     copyText,
     connectWs,
     disconnectWs,
-    isWsConnected,
     wsSendGattWrite,
     wsSendTextCmd,
   };

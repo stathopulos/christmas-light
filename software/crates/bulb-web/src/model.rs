@@ -391,7 +391,11 @@ pub struct AppModel {
     pub active_id: String,
     pub ble_supported: bool,
     pub ws_status: WsStatus,
-    select_first_ws: bool,
+    /// When the bulb on screen was chosen. Connecting can take minutes, and a bulb that was
+    /// chosen earlier must not replace it then.
+    chosen_ms: f64,
+    /// When the hub was chosen, until it lists a bulb.
+    hub_chosen_ms: Option<f64>,
     pub ws_url: String,
     pub active_tab: ActiveTab,
     pub build_sub_mode: BuildSubMode,
@@ -469,7 +473,8 @@ impl AppModel {
             active_id: "local-1".to_string(),
             ble_supported,
             ws_status: WsStatus::Disconnected,
-            select_first_ws: false,
+            chosen_ms: 0.0,
+            hub_chosen_ms: None,
             ws_url: DEFAULT_WS_URL.to_string(),
             active_tab: ActiveTab::White,
             build_sub_mode: BuildSubMode::Sequence,
@@ -508,12 +513,8 @@ impl AppModel {
     }
 
     pub fn active_device_mut(&mut self) -> &mut BulbDevice {
-        let active = self.active_id.clone();
-        if let Some(pos) = self.devices.iter().position(|d| d.id == active) {
-            &mut self.devices[pos]
-        } else {
-            &mut self.devices[0]
-        }
+        let active = self.devices.iter().position(|d| d.id == self.active_id);
+        &mut self.devices[active.unwrap_or(0)]
     }
 
     pub fn active_state(&self) -> BulbState {
@@ -524,20 +525,15 @@ impl AppModel {
         self.active_device().telemetry()
     }
 
+    /// Only bulbs on Bluetooth have any.
     pub fn active_diagnostics(&self) -> Option<&BulbDiagnostics> {
-        let dev = self.active_device();
-        if dev.transport() != TransportKind::Ble {
-            return None;
-        }
-        dev.diagnostics()
+        self.active_device().diagnostics()
     }
 
-    pub fn ble_diagnostics(&self, remote_id: &str) -> Option<&BulbDiagnostics> {
-        let key = format!("ble:{remote_id}");
+    pub fn ble_device(&self, remote_id: &str) -> Option<&BulbDevice> {
         self.devices
             .iter()
-            .find(|d| d.id == key && d.transport() == TransportKind::Ble)
-            .and_then(BulbDevice::diagnostics)
+            .find(|d| d.transport() == TransportKind::Ble && d.remote_id == remote_id)
     }
 
     pub fn seed_seen_crash(&mut self, remote_id: &str, token: String) {
@@ -546,39 +542,39 @@ impl AppModel {
 
     pub fn has_new_crash(&self) -> bool {
         let dev = self.active_device();
-        if dev.transport() != TransportKind::Ble {
-            return false;
-        }
-        let Some(token) = dev.diagnostics().and_then(|d| d.token.as_deref()) else {
-            return false;
-        };
-        self.seen_crashes.get(&dev.remote_id).map(String::as_str) != Some(token)
+        dev.diagnostics()
+            .and_then(|d| d.token.as_ref())
+            .is_some_and(|token| self.seen_crashes.get(&dev.remote_id) != Some(token))
     }
 
     /// Mark the active Bluetooth bulb's current crash report as viewed.
     /// Returns `(remote_id, token)` when this transitions from unviewed to viewed.
     pub fn acknowledge_active_crash(&mut self) -> Option<(String, String)> {
-        let dev = self.active_device();
-        if dev.transport() != TransportKind::Ble {
+        if !self.has_new_crash() {
             return None;
         }
+        let dev = self.active_device();
         let token = dev.diagnostics()?.token.clone()?;
         let remote_id = dev.remote_id.clone();
-        if self.seen_crashes.get(&remote_id).map(String::as_str) == Some(token.as_str()) {
-            return None;
-        }
         self.seen_crashes.insert(remote_id.clone(), token.clone());
         Some((remote_id, token))
     }
 
-    pub fn select_device(&mut self, id: &str) -> bool {
-        if self.devices.iter().any(|d| d.id == id) {
-            self.select_first_ws = false;
+    pub fn select_device(&mut self, id: &str, now_ms: f64) -> bool {
+        let known = self.devices.iter().any(|d| d.id == id);
+        if known {
+            self.chosen_ms = now_ms;
             self.active_id = id.to_string();
             self.open_active_mode();
-            true
-        } else {
-            false
+        }
+        known
+    }
+
+    /// Show another bulb if the one on screen is gone.
+    fn leave_removed_device(&mut self) {
+        if !self.devices.iter().any(|d| d.id == self.active_id) {
+            self.active_id = self.devices[0].id.clone();
+            self.open_active_mode();
         }
     }
 
@@ -879,31 +875,31 @@ impl AppModel {
         }
     }
 
-    /// Select a BLE bulb. Only a new connection needs a clock sync and initial snapshots.
-    pub fn on_ble_connected(&mut self, remote_id: &str, name: &str) -> bool {
-        let key = format!("ble:{remote_id}");
+    /// Add a Bluetooth bulb and show it, unless another one was chosen after it.
+    /// Only a new connection needs a clock sync.
+    pub fn on_ble_connected(&mut self, remote_id: &str, name: &str, chosen_ms: f64) -> bool {
         // The picker may repeat a cached advertising name after a rename.
-        if self.active_id == key {
-            self.select_first_ws = false;
-            return false;
+        let new = self.ble_device(remote_id).is_none();
+        if new {
+            self.devices
+                .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
         }
-        if self.select_device(&key) {
-            return false;
+        if chosen_ms >= self.chosen_ms {
+            self.chosen_ms = chosen_ms;
+            let key = format!("ble:{remote_id}");
+            if self.active_id != key {
+                self.active_id = key;
+                self.open_active_mode();
+            }
         }
-        self.devices
-            .push(BulbDevice::new_remote(remote_id, name, TransportKind::Ble));
-        self.select_device(&key);
-        true
+        new
     }
 
     /// Remove a disconnected BLE bulb and fall back safely if it was selected.
     pub fn on_ble_disconnected(&mut self, remote_id: &str) {
         self.devices
             .retain(|d| !(d.remote_id == remote_id && d.transport() == TransportKind::Ble));
-        if !self.devices.iter().any(|d| d.id == self.active_id) {
-            self.active_id = self.devices[0].id.clone();
-            self.open_active_mode();
-        }
+        self.leave_removed_device();
     }
 
     /// Apply raw GATT notification bytes (`state` | `telemetry` | `frame`) for any BLE/WS bulb.
@@ -964,10 +960,7 @@ impl AppModel {
                     *remote_frame_ms = now_ms;
                     return Ok(true);
                 }
-                "diagnostics" => {
-                    if transport != TransportKind::Ble {
-                        return Ok(false);
-                    }
+                "diagnostics" if transport == TransportKind::Ble => {
                     let decoded = BulbDiagnostics::decode(bytes);
                     let clear_seen = decoded.as_ref().is_some_and(|d| d.record.is_none());
                     *diagnostics = decoded;
@@ -983,139 +976,88 @@ impl AppModel {
     }
 
     /// Handle WebSocket status transition.
-    pub fn on_ws_status(&mut self, status: WsStatus) {
-        // A choice made while connecting takes precedence over the first hub listing.
-        if matches!(self.ws_status, WsStatus::Disconnected | WsStatus::Error) {
-            self.select_first_ws = matches!(status, WsStatus::Connecting | WsStatus::Connected);
+    pub fn on_ws_status(&mut self, status: WsStatus, now_ms: f64) {
+        let closed = |status| matches!(status, WsStatus::Disconnected | WsStatus::Error);
+        if closed(status) {
+            self.hub_chosen_ms = None;
+            self.devices.retain(|d| d.transport() != TransportKind::Ws);
+            self.leave_removed_device();
+        } else if closed(self.ws_status) {
+            self.hub_chosen_ms = Some(now_ms);
         }
         self.ws_status = status;
-        if matches!(status, WsStatus::Disconnected | WsStatus::Error) {
-            self.devices.retain(|d| d.transport() != TransportKind::Ws);
-            if !self.devices.iter().any(|d| d.id == self.active_id) {
-                self.active_id = self.devices[0].id.clone();
-                self.open_active_mode();
-            }
-        }
     }
 
-    /// Handle incoming WS `{"type":"devices","devices":[...]}` JSON envelope.
-    pub fn on_ws_devices_json(&mut self, json: &str, now_ms: f64) -> Result<usize, String> {
-        let env: WsDevicesEnvelope =
-            serde_json::from_str(json).map_err(|e| format!("ws devices json: {e}"))?;
-        let previous_id = self.active_id.clone();
-        let previous_mode = self.active_state().mode;
-        let mut incoming_keys = Vec::with_capacity(env.devices.len());
-
-        for info in env.devices {
-            let remote_id = info.effective_id();
-            if remote_id.is_empty() {
-                continue;
+    /// Handle a JSON message from `bulb sim-server`. Returns whether more than a frame changed.
+    pub fn on_ws_message(&mut self, json: &str, now_ms: f64) -> Result<bool, String> {
+        let message: HubMessage =
+            serde_json::from_str(json).map_err(|e| format!("hub message: {e}"))?;
+        let id = message.device_id;
+        match message.r#type.as_str() {
+            "devices" => self.on_ws_devices(message.devices, now_ms),
+            "gatt_notify" => {
+                let kind = message.r#char;
+                let bytes = hex_to_bytes(&message.hex).ok_or("invalid hex from the hub")?;
+                let known = self.on_gatt_notify(TransportKind::Ws, &id, &kind, &bytes, now_ms)?;
+                return Ok(known && kind != "frame");
             }
-            let key = format!("ws:{remote_id}");
-            incoming_keys.push(key.clone());
+            "text_result" => {
+                let result = message.result.ok_or("no result from the hub")?;
+                let key = format!("ws:{id}");
+                self.update_ws_device(&key, result.state, result.telemetry, now_ms);
+                if self.active_id == key {
+                    if let Some(hex) = result.gatt_hex {
+                        self.last_gatt_hex = hex;
+                    }
+                    self.push_console_log("", &result.message);
+                }
+            }
+            "error" => self.push_console_log("", &message.message),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
 
-            let decoded_state = info.state.or_else(|| {
-                info.state_hex
-                    .as_deref()
-                    .and_then(hex_to_bytes)
-                    .and_then(|b| decode_state(&b).ok())
-            });
-            let decoded_telemetry = info.telemetry.or_else(|| {
-                info.telemetry_hex
-                    .as_deref()
-                    .and_then(hex_to_bytes)
-                    .and_then(|b| decode_telemetry(&b).ok())
-            });
-
-            if let Some(existing) = self.devices.iter_mut().find(|d| d.id == key) {
-                if let Some(s) = decoded_state {
-                    existing.receive_state(s, now_ms);
+    fn on_ws_devices(&mut self, listed: Vec<HubDevice>, now_ms: f64) {
+        let keys: Vec<_> = listed.iter().map(|d| format!("ws:{}", d.id)).collect();
+        for (key, info) in keys.iter().zip(listed) {
+            if !self.devices.iter().any(|d| d.id == *key) {
+                self.devices
+                    .push(BulbDevice::new_remote(&info.id, "", TransportKind::Ws));
+            }
+            self.update_ws_device(key, info.state, info.telemetry, now_ms);
+        }
+        self.devices
+            .retain(|d| d.transport() != TransportKind::Ws || keys.contains(&d.id));
+        if let Some(first) = keys.first() {
+            // The hub was chosen, not one of its bulbs.
+            if let Some(chosen_ms) = self.hub_chosen_ms.take() {
+                if chosen_ms >= self.chosen_ms {
+                    self.select_device(first, chosen_ms);
                 }
-                if let BulbBackend::Remote {
-                    state, telemetry, ..
-                } = &mut existing.backend
-                {
-                    if let Some(n) = info.name.filter(|_| decoded_state.is_none()) {
-                        state.name = BulbName::from_str_trunc(&n);
-                    }
-                    if let Some(t) = decoded_telemetry {
-                        *telemetry = t;
-                    }
-                }
-            } else {
-                let label = info
-                    .name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&remote_id);
-                let mut dev = BulbDevice::new_remote(&remote_id, label, TransportKind::Ws);
-                if let BulbBackend::Remote {
-                    state, telemetry, ..
-                } = &mut dev.backend
-                {
-                    if let Some(s) = decoded_state {
-                        *state = s;
-                    }
-                    if let Some(t) = decoded_telemetry {
-                        *telemetry = t;
-                    }
-                }
-                self.devices.push(dev);
             }
         }
+        self.leave_removed_device();
+    }
 
-        // Remove stale WS bulbs no longer listed by server
-        self.devices.retain(|d| {
-            d.transport() != TransportKind::Ws || incoming_keys.iter().any(|k| k == &d.id)
-        });
-
-        if self.select_first_ws {
-            if let Some(first_key) = incoming_keys.first() {
-                self.select_first_ws = false;
-                self.active_id = first_key.clone();
-            }
-        } else if !self.devices.iter().any(|d| d.id == self.active_id) {
-            self.active_id = self.devices[0].id.clone();
+    fn update_ws_device(
+        &mut self,
+        key: &str,
+        state: BulbState,
+        reported: DeviceTelemetry,
+        now_ms: f64,
+    ) {
+        let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) else {
+            return;
+        };
+        let previous = dev.state().mode;
+        dev.receive_state(state, now_ms);
+        if let BulbBackend::Remote { telemetry, .. } = &mut dev.backend {
+            *telemetry = reported;
         }
-
-        if self.active_id != previous_id || self.active_state().mode != previous_mode {
+        if dev.state().mode != previous && self.active_id == key {
             self.open_active_mode();
         }
-        Ok(incoming_keys.len())
-    }
-
-    /// Handle incoming WS `text_result` or `error` envelope from `bulb sim-server`.
-    pub fn on_ws_text_result_json(&mut self, json: &str, now_ms: f64) {
-        if let Ok(env) = serde_json::from_str::<WsTextResultEnvelope>(json) {
-            if let Some(result) = env.result {
-                if let Some(remote_id) = env.device_id {
-                    let key = format!("ws:{remote_id}");
-                    let previous_mode = self.active_state().mode;
-                    if let Some(dev) = self.devices.iter_mut().find(|d| d.id == key) {
-                        dev.receive_state(result.state, now_ms);
-                        if let BulbBackend::Remote { telemetry, .. } = &mut dev.backend {
-                            *telemetry = result.telemetry;
-                        }
-                    }
-                    if self.active_id != key {
-                        return;
-                    }
-                    if previous_mode != self.active_state().mode {
-                        self.open_active_mode();
-                    }
-                }
-                if let Some(hex) = result.gatt_hex {
-                    self.last_gatt_hex = hex;
-                }
-                self.push_console_log("", &result.message);
-                return;
-            }
-            if let Some(msg) = env.message.or(env.error) {
-                self.push_console_log("", &msg);
-                return;
-            }
-        }
-        self.push_console_log("", json);
     }
 
     /// Execute a `bulb_core::text_cmd` line against the active bulb (local sim, BLE, or WS).
@@ -1135,16 +1077,9 @@ impl AppModel {
             self.history_cursor = None;
         }
 
-        let transport = self.active_device().transport();
-        if transport == TransportKind::Sim {
-            let previous_mode = self.active_state().mode;
-            let res = {
-                let dev = self.active_device_mut();
-                match &mut dev.backend {
-                    BulbBackend::LocalSim(sim) => execute_text_on_sim(sim, trimmed)?,
-                    BulbBackend::Remote { .. } => unreachable!(),
-                }
-            };
+        let previous_mode = self.active_state().mode;
+        if let BulbBackend::LocalSim(sim) = &mut self.active_device_mut().backend {
+            let res = execute_text_on_sim(sim, trimmed)?;
             if let Some(ref hex) = res.gatt_hex {
                 self.last_gatt_hex = hex.clone();
             }
@@ -1156,6 +1091,7 @@ impl AppModel {
         }
 
         // BLE or WS remote device
+        let transport = self.active_device().transport();
         let state = self.active_state();
         let telemetry = self.active_telemetry();
         let frame = self.active_device().render_frame(now_ms);
@@ -1247,75 +1183,35 @@ impl AppModel {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct WsDevicesEnvelope {
-    devices: Vec<WsDeviceInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WsDeviceInfo {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    device_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    state: Option<BulbState>,
-    #[serde(default)]
-    telemetry: Option<DeviceTelemetry>,
-    #[serde(default)]
-    state_hex: Option<String>,
-    #[serde(default)]
-    telemetry_hex: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WsTextResultEnvelope {
-    #[serde(default)]
-    device_id: Option<String>,
-    #[serde(default)]
+/// What the app reads of `bulb_client::WsServerMessage`. That crate can't be built for browsers,
+/// and an enum like it would add 15 KB to the download.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HubMessage {
+    r#type: String,
+    devices: Vec<HubDevice>,
+    device_id: String,
+    r#char: String,
+    hex: String,
     result: Option<TextResult>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
+    message: String,
 }
 
-impl WsDeviceInfo {
-    fn effective_id(&self) -> String {
-        self.id
-            .clone()
-            .or_else(|| self.device_id.clone())
-            .unwrap_or_default()
-    }
+#[derive(Deserialize)]
+struct HubDevice {
+    id: String,
+    state: BulbState,
+    telemetry: DeviceTelemetry,
 }
 
-/// Decode a lowercase/uppercase hex string into raw bytes.
 pub fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    let clean = hex.trim().strip_prefix("0x").unwrap_or(hex.trim());
-    if (clean.len() & 1) != 0 {
+    let (pairs, []) = hex.as_bytes().as_chunks::<2>() else {
         return None;
-    }
-    let bytes = clean.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    };
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 pub fn rgbw_to_css(c: Rgbw) -> String {
@@ -1387,8 +1283,7 @@ pub const fn pattern_label(pattern: BuiltinPattern) -> &'static str {
 }
 
 pub fn format_hhmm(minute_of_day: u16) -> String {
-    let m = minute_of_day % 1440;
-    format!("{:02}:{:02}", m / 60, m % 60)
+    format!("{:02}:{:02}", minute_of_day / 60, minute_of_day % 60)
 }
 
 pub fn format_countdown(secs: u32) -> String {
@@ -1409,6 +1304,7 @@ pub fn pct_from_u8(v: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::properties::hub_listing;
     use bulb_core::{encode_state, encode_telemetry};
 
     #[test]
@@ -1460,9 +1356,9 @@ mod tests {
         ] {
             model.dispatch_command(command, 0.0).unwrap();
         }
-        model.select_device("local-2");
+        model.select_device("local-2", 0.0);
         assert_eq!(model.active_tab, ActiveTab::Patterns);
-        model.select_device("local-1");
+        model.select_device("local-1", 0.0);
         assert_eq!(model.active_tab, ActiveTab::Color);
         assert_eq!(model.solid, Rgbw::rgb(12, 80, 49));
         model
@@ -1525,10 +1421,9 @@ mod tests {
     #[test]
     fn ws_devices_and_gatt_notifications_decode_cleanly() {
         let mut m = AppModel::new(false);
-        let listing = r#"{"type":"devices","devices":[{"id":"sim-1","name":"Eaves West"}]}"#;
-        m.on_ws_status(WsStatus::Connected);
-        let count = m.on_ws_devices_json(listing, 0.0).unwrap();
-        assert_eq!(count, 1);
+        let listing = hub_listing(["sim-1"], &VirtualBulb::new("Eaves West"));
+        m.on_ws_status(WsStatus::Connected, 0.0);
+        assert_eq!(m.on_ws_message(&listing, 0.0), Ok(true));
         assert_eq!(m.active_id, "ws:sim-1");
         assert_eq!(m.active_device().transport(), TransportKind::Ws);
         assert!(m
@@ -1538,10 +1433,10 @@ mod tests {
             .all(|slot| !slot.occupied));
 
         // Switching back to local-1 is NOT clobbered by subsequent periodic WS devices broadcasts
-        assert!(m.select_device("local-1"));
-        m.on_ws_devices_json(listing, 0.0).unwrap();
+        assert!(m.select_device("local-1", 0.0));
+        m.on_ws_message(&listing, 0.0).unwrap();
         assert_eq!(m.active_id, "local-1");
-        assert!(m.select_device("ws:sim-1"));
+        assert!(m.select_device("ws:sim-1", 0.0));
 
         // Dispatch command over WS produces WsGattWrite using raw remote_id "sim-1"
         let (hex, out) = m
@@ -1580,36 +1475,28 @@ mod tests {
             .unwrap());
         assert_eq!(m.active_telemetry().battery_mv, sim.telemetry().battery_mv);
 
-        // Verify state encode roundtrip via hex_to_bytes
-        let sn2 = encode_state(&sim.state, &mut buf).unwrap();
-        let hex_state = bytes_to_hex(&buf[..sn2]);
-        assert_eq!(hex_to_bytes(&hex_state).unwrap(), buf[..sn2]);
-
         // Disconnecting WS removes ws:sim-1 and falls back to local-1
-        m.on_ws_status(WsStatus::Disconnected);
+        m.on_ws_status(WsStatus::Disconnected, 0.0);
         assert_eq!(m.active_id, "local-1");
         assert_eq!(m.devices.len(), 2);
 
         // A slow reconnect must not redirect the next command to another bulb.
-        m.on_ws_status(WsStatus::Connecting);
-        assert!(m.select_device("local-2"));
-        m.on_ws_status(WsStatus::Connected);
-        m.on_ws_devices_json(listing, 0.0).unwrap();
+        m.on_ws_status(WsStatus::Connecting, 1.0);
+        assert!(m.select_device("local-2", 2.0));
+        m.on_ws_status(WsStatus::Connected, 3.0);
+        m.on_ws_message(&listing, 3.0).unwrap();
         assert_eq!(m.active_id, "local-2");
     }
 
     #[test]
     fn ble_connect_and_disconnect_lifecycle() {
         let mut m = AppModel::new(true);
-        assert!(m.on_ble_connected("ble-abc", "Mantle Bulb"));
-        m.on_ws_status(WsStatus::Connecting);
-        assert!(!m.on_ble_connected("ble-abc", "Cached name"));
-        m.on_ws_status(WsStatus::Connected);
-        m.on_ws_devices_json(
-            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
-            0.0,
-        )
-        .unwrap();
+        assert!(m.on_ble_connected("ble-abc", "Mantle Bulb", 0.0));
+        m.on_ws_status(WsStatus::Connecting, 1.0);
+        assert!(!m.on_ble_connected("ble-abc", "Cached name", 2.0));
+        m.on_ws_status(WsStatus::Connected, 3.0);
+        let listing = hub_listing(["sim-1"], &VirtualBulb::default());
+        m.on_ws_message(&listing, 3.0).unwrap();
         assert_eq!(m.active_device().state().name.as_str(), "Mantle Bulb");
         assert_eq!(m.active_id, "ble:ble-abc");
         assert_eq!(m.active_device().transport(), TransportKind::Ble);
@@ -1622,19 +1509,22 @@ mod tests {
 
         m.on_ble_disconnected("ble-abc");
         assert_eq!(m.active_id, "local-1");
+
+        // A bulb that took long to connect doesn't replace one chosen after it.
+        m.select_device("local-2", 20.0);
+        assert!(m.on_ble_connected("slow", "Slow", 10.0));
+        assert_eq!(m.active_id, "local-2");
+        assert!(m.on_ble_connected("newer", "Newer", 30.0));
+        assert_eq!(m.active_id, "ble:newer");
     }
 
     #[test]
     fn ws_text_result_updates_remote_state_and_console() {
         let mut m = AppModel::new(false);
-        m.on_ws_status(WsStatus::Connected);
-        m.on_ws_devices_json(
-            r#"{"type":"devices","devices":[{"id":"sim-1","name":"Porch Left"}]}"#,
-            0.0,
-        )
-        .unwrap();
-
+        m.on_ws_status(WsStatus::Connected, 0.0);
         let mut sim = VirtualBulb::new("Porch Left");
+        m.on_ws_message(&hub_listing(["sim-1"], &sim), 0.0).unwrap();
+
         let res = execute_text_on_sim(&mut sim, "pattern snowfall speed=160").unwrap();
         let envelope = serde_json::json!({
             "type": "text_result",
@@ -1643,7 +1533,7 @@ mod tests {
         })
         .to_string();
 
-        m.on_ws_text_result_json(&envelope, 0.0);
+        m.on_ws_message(&envelope, 0.0).unwrap();
         assert!(matches!(
             m.active_state().mode,
             LightMode::Builtin {
@@ -1654,7 +1544,8 @@ mod tests {
         assert!(!m.last_gatt_hex.is_empty());
         assert!(m.console_lines.iter().any(|l| l.contains("snowfall")));
 
-        m.on_ws_text_result_json(r#"{"type":"error","message":"bad cmd"}"#, 0.0);
+        m.on_ws_message(r#"{"type":"error","message":"bad cmd"}"#, 0.0)
+            .unwrap();
         assert_eq!(m.console_lines.last().map(String::as_str), Some("bad cmd"));
 
         // Reports don't include presets, so only the hub can list them.
@@ -1666,7 +1557,7 @@ mod tests {
     #[test]
     fn color_picker_keeps_its_target_on_white_and_preserves_exact_channels() {
         let mut model = AppModel::new(false);
-        model.on_ble_connected("bulb", "Bulb");
+        model.on_ble_connected("bulb", "Bulb", 0.0);
         model.active_tab = ActiveTab::Color;
         for color in PALETTE_SWATCHES[..3]
             .iter()
@@ -1693,7 +1584,7 @@ mod tests {
     #[test]
     fn late_echoes_keep_the_newest_edit_until_the_bulb_confirms_it() {
         let mut m = AppModel::new(false);
-        m.on_ble_connected("bulb", "Bulb");
+        m.on_ble_connected("bulb", "Bulb", 0.0);
         let snapshot = |m: &AppModel| {
             let mut buf = [0; MAX_PACKET_LEN];
             let n = encode_state(&m.active_state(), &mut buf).unwrap();
@@ -1859,7 +1750,7 @@ mod tests {
         assert!(m.active_diagnostics().is_none());
         assert!(!m.has_new_crash());
 
-        m.on_ble_connected("bulb-1", "Mantel");
+        m.on_ble_connected("bulb-1", "Mantel", 0.0);
         assert!(m.active_diagnostics().is_none());
         assert!(!m.has_new_crash());
 
@@ -1877,13 +1768,13 @@ mod tests {
         assert!(m.has_new_crash());
 
         // Switching to simulator does not leak BLE diagnostics.
-        assert!(m.select_device("local-1"));
+        assert!(m.select_device("local-1", 0.0));
         assert!(m.active_diagnostics().is_none());
         assert!(!m.has_new_crash());
         assert!(m.acknowledge_active_crash().is_none());
 
         // Acknowledge on bulb-1 only when viewed.
-        assert!(m.select_device("ble:bulb-1"));
+        assert!(m.select_device("ble:bulb-1", 0.0));
         assert_eq!(
             m.acknowledge_active_crash(),
             Some(("bulb-1".to_string(), token.clone()))
@@ -1908,14 +1799,14 @@ mod tests {
         assert!(!m.has_new_crash());
 
         // A second bulb with the same name still treats the identical crash packet as new.
-        m.on_ble_connected("bulb-2", "Mantel");
+        m.on_ble_connected("bulb-2", "Mantel", 0.0);
         assert!(m
             .on_gatt_notify(TransportKind::Ble, "bulb-2", "diagnostics", &packet, 2.0)
             .unwrap());
         assert!(m.has_new_crash());
 
         // Malformed or unsupported packets clear live diagnostics without clearing the seen token.
-        assert!(m.select_device("ble:bulb-1"));
+        assert!(m.select_device("ble:bulb-1", 0.0));
         for bad in [vec![2, 0, 0], packet[..packet.len() - 1].to_vec(), vec![]] {
             assert!(m
                 .on_gatt_notify(TransportKind::Ble, "bulb-1", "diagnostics", &bad, 3.0)
@@ -1964,11 +1855,11 @@ mod tests {
 
         // Disconnecting removes the device and its diagnostics.
         m.on_ble_disconnected("bulb-1");
-        assert!(m.ble_diagnostics("bulb-1").is_none());
+        assert!(m.ble_device("bulb-1").is_none());
         // Reconnecting with a seeded storage token remembers the viewed state.
         let next_token = BulbDiagnostics::decode(&next_event).unwrap().token.unwrap();
         m.seed_seen_crash("bulb-1", next_token);
-        m.on_ble_connected("bulb-1", "Mantel");
+        m.on_ble_connected("bulb-1", "Mantel", 0.0);
         assert!(m
             .on_gatt_notify(
                 TransportKind::Ble,

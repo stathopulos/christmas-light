@@ -3,12 +3,16 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bulb_core::{
-    diagnostics::CHAR_DIAGNOSTICS_UUID, index_to_designator, white_temperature, BuiltinPattern,
-    BulbName, Command, CustomPattern, Hsv, LightMode, PaintMotion, Rgbw, SleepConfig,
-    TransitionMode, CHAR_COMMAND_UUID, CHAR_FRAME_UUID, CHAR_STATE_UUID, CHAR_TELEMETRY_UUID,
-    LED_COUNT, MAX_CUSTOM_STOPS, PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
+    decode_state, decode_telemetry,
+    diagnostics::CHAR_DIAGNOSTICS_UUID,
+    encode_command, index_to_designator,
+    text_cmd::{battery_time, parse_hhmm, TextResult},
+    white_temperature, BuiltinPattern, BulbName, Command, CustomPattern, Hsv, LightMode,
+    PaintMotion, Rgbw, SleepConfig, TransitionMode, CHAR_COMMAND_UUID, CHAR_FRAME_UUID,
+    CHAR_STATE_UUID, CHAR_TELEMETRY_UUID, LED_COUNT, MAX_CUSTOM_STOPS, MAX_PACKET_LEN,
+    PALETTE_SWATCHES, PRESET_COUNT, SERVICE_UUID,
 };
-use js_sys::{Array, Date, Function, Object, Reflect, Uint8Array};
+use js_sys::{Array, Date, Function, Object, Reflect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
@@ -16,12 +20,10 @@ use web_sys::{
     HtmlElement, HtmlInputElement, HtmlSelectElement, KeyboardEvent, PointerEvent, Window,
 };
 
-use bulb_core::text_cmd::{battery_time, parse_hhmm};
-
 use crate::model::{
-    format_countdown, format_hhmm, hex_to_bytes, pattern_label, pct_from_u8, preset_preview_css,
-    rgbw_hex, rgbw_to_css, ActiveTab, AppModel, BuildSubMode, BulbBackend, ColorTarget, OutAction,
-    PickerMode, TransportKind, WsStatus, ANIMATED_PATTERNS,
+    format_countdown, format_hhmm, pattern_label, pct_from_u8, preset_preview_css, rgbw_hex,
+    rgbw_to_css, ActiveTab, AppModel, BuildSubMode, BulbBackend, BulbDevice, BulbDiagnostics,
+    ColorTarget, OutAction, PickerMode, TransportKind, WsStatus, ANIMATED_PATTERNS,
 };
 use crate::view::{self, COLORS, MOTIONS, PICKERS, TABS, TIMERS, TRANSITIONS, WHITES};
 use crate::{bridge, canvas, icons};
@@ -54,20 +56,15 @@ pub struct AppController {
     hsv_edit: Option<(ColorTarget, Rgbw, Hsv)>,
     playhead: Option<usize>,
     copied_report: Option<(String, String)>,
-    _closures: Vec<JsValue>,
 }
 
 impl AppController {
     pub fn mount(window: Window, document: Document) -> Result<Rc<RefCell<Self>>, JsValue> {
         let root = document.get_element_by_id("app").ok_or("missing #app")?;
         let mut model = AppModel::new(bridge::is_ble_supported());
-        let (local_minute_of_day, unix_secs) = browser_clock();
         for dev in &mut model.devices {
             if let BulbBackend::LocalSim(ref mut sim) = dev.backend {
-                sim.apply_command(Command::SyncClock {
-                    local_minute_of_day,
-                    unix_secs,
-                });
+                sim.apply_command(sync_clock());
             }
         }
         root.set_inner_html(&view::shell());
@@ -93,7 +90,6 @@ impl AppController {
             hsv_edit: None,
             playhead: None,
             copied_report: None,
-            _closures: Vec::new(),
         }));
         wire_events(&app)?;
         register_bridge_callbacks(&app)?;
@@ -279,14 +275,6 @@ impl AppController {
         el.set_class_name("show");
     }
 
-    fn sync_clock(&mut self) {
-        let (local_minute_of_day, unix_secs) = browser_clock();
-        self.send_command(Command::SyncClock {
-            local_minute_of_day,
-            unix_secs,
-        });
-    }
-
     fn send_command(&mut self, cmd: Command) {
         let now = now_ms(&self.window);
         match self.model.dispatch_command(cmd, now) {
@@ -296,7 +284,7 @@ impl AppController {
         }
     }
 
-    fn run_text_cmd(&mut self, line: &str) -> Result<bulb_core::text_cmd::TextResult, String> {
+    fn run_text_cmd(&mut self, line: &str) -> Result<TextResult, String> {
         let now = now_ms(&self.window);
         let result = self.model.execute_text_cmd(line, now);
         if let Err(err) = &result {
@@ -979,7 +967,7 @@ impl AppController {
             return;
         }
         if let Some(id) = button.get_attribute("data-device") {
-            self.model.select_device(&id);
+            self.model.select_device(&id, now_ms(&self.window));
             self.close();
         } else if let Some(id) = button.get_attribute("data-disconnect") {
             bridge::disconnect_ble(&id);
@@ -996,15 +984,13 @@ impl AppController {
             "btn-timer" => self.open("timer"),
             "btn-console" => self.open("console"),
             "btn-copy-report" => {
-                let dev = self.model.active_device();
-                if dev.transport() == TransportKind::Ble {
-                    if let Some(diag) = dev.diagnostics() {
-                        if let (Some(report), Some(token)) =
-                            (diag.record.as_deref(), diag.token.as_deref())
-                        {
-                            bridge::copy_text(report, &dev.remote_id, token);
-                        }
-                    }
+                if let Some(BulbDiagnostics {
+                    record: Some(report),
+                    token: Some(token),
+                    ..
+                }) = self.model.active_diagnostics()
+                {
+                    bridge::copy_text(report, &self.model.active_device().remote_id, token);
                 }
             }
             "btn-ble" => bridge::connect_ble(
@@ -1109,12 +1095,12 @@ impl AppController {
                 wake_on_button: !state.sleep.wake_on_button,
                 ..state.sleep
             }),
-            "sync-clock" => self.sync_clock(),
+            "sync-clock" => self.send_command(sync_clock()),
             "schedule" => {
                 let mut sleep = state.sleep;
                 sleep.schedule.enabled = !sleep.schedule.enabled;
                 if sleep.schedule.enabled {
-                    self.sync_clock();
+                    self.send_command(sync_clock());
                 }
                 self.send_command(Command::SetSleepConfig { sleep });
             }
@@ -1557,35 +1543,24 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
     app.borrow()
         .window
         .add_event_listener_with_callback("resize", resize.as_ref().unchecked_ref())?;
-    app.borrow_mut()._closures.push(resize.into_js_value());
+    resize.forget();
 
     // Console Up/Down command history
     on_event(app, &doc, "console-input", "keydown", |ctrl, ev| {
         let Ok(kev) = ev.dyn_into::<KeyboardEvent>() else {
             return;
         };
-        let key = kev.key();
-        if key != "ArrowUp" && key != "ArrowDown" {
-            return;
-        }
         let len = ctrl.model.cmd_history.len();
-        if len == 0 {
-            return;
-        }
-        kev.prevent_default();
-        let next = match (key.as_str(), ctrl.model.history_cursor) {
-            ("ArrowUp", None) => Some(len - 1),
-            ("ArrowUp", Some(i)) => Some(i.saturating_sub(1)),
-            ("ArrowDown", Some(i)) if i + 1 < len => Some(i + 1),
-            ("ArrowDown", _) => None,
-            _ => None,
+        let next = match (kev.key().as_str(), ctrl.model.history_cursor) {
+            _ if len == 0 => return,
+            ("ArrowUp", cursor) => Some(cursor.unwrap_or(len).saturating_sub(1)),
+            ("ArrowDown", cursor) => cursor.map(|i| i + 1).filter(|&i| i < len),
+            _ => return,
         };
+        kev.prevent_default();
         ctrl.model.history_cursor = next;
-        let text = next
-            .and_then(|i| ctrl.model.cmd_history.get(i))
-            .cloned()
-            .unwrap_or_default();
-        ctrl.input("console-input").set_value(&text);
+        let text = next.map_or("", |i| &ctrl.model.cmd_history[i]);
+        ctrl.input("console-input").set_value(text);
     })?;
 
     on_event(app, &doc, "diag-report-details", "toggle", |ctrl, _| {
@@ -1600,236 +1575,181 @@ fn wire_events(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
     Ok(())
 }
 
-/// Register JS callbacks on `window.BulbBridge` for Web BLE & WebSocket events.
+/// What `ble_bridge.js` reports.
+impl AppController {
+    fn ble_connected(&mut self, id: &str, name: &str, chosen_ms: f64) {
+        self.paused_ble.remove(id);
+        if let Some(seen) = load_seen_crash(&self.window, id) {
+            self.model.seed_seen_crash(id, seen);
+        }
+        if self.model.on_ble_connected(id, name, chosen_ms) {
+            // Another bulb can be on screen.
+            let mut packet = [0; MAX_PACKET_LEN];
+            if let Ok(len) = encode_command(&sync_clock(), &mut packet) {
+                bridge::write_ble(id, &packet[..len]);
+            }
+        }
+        let name = self.model.ble_device(id).map(|d| d.state().name);
+        self.sync_ui();
+        self.show_toast(&format!("Connected to {}", name.unwrap_or_default()));
+    }
+
+    fn ble_disconnected(&mut self, id: &str, reconnect: Option<Function>) {
+        if let Some(reconnect) = reconnect {
+            if let Some(dev) = self.model.ble_device(id) {
+                let name = dev.state().name.to_string();
+                self.paused_ble.insert(id.to_owned(), (name, reconnect));
+                self.show_toast("Bluetooth paused. Reconnect from the bulb list.");
+            }
+        } else {
+            self.show_toast("Bluetooth disconnected");
+        }
+        self.model.on_ble_disconnected(id);
+        self.sync_ui();
+    }
+
+    fn ble_notified(&mut self, id: &str, kind: &str, bytes: &[u8]) {
+        let now = now_ms(&self.window);
+        let transport = TransportKind::Ble;
+        if self.model.on_gatt_notify(transport, id, kind, bytes, now) != Ok(true) {
+            return;
+        }
+        let diagnostics = self.model.ble_device(id).and_then(BulbDevice::diagnostics);
+        if kind == "diagnostics" && diagnostics.is_some_and(|d| d.record.is_none()) {
+            clear_seen_crash(&self.window, id);
+        }
+        if kind != "frame" {
+            self.sync_ui();
+        }
+    }
+
+    fn report_copied(&mut self, device_id: String, token: String, ok: bool) {
+        if !ok {
+            self.show_toast("Select the report text to copy");
+            return;
+        }
+        let shown = self.model.active_diagnostics();
+        if self.model.active_device().remote_id == device_id
+            && shown.and_then(|d| d.token.as_ref()) == Some(&token)
+        {
+            self.copied_report = Some((device_id, token));
+            self.sync_ui();
+        }
+        self.show_toast("Crash report copied");
+    }
+
+    fn ws_status(&mut self, status: &str) {
+        let status = match status {
+            "connected" => {
+                if self.dialog().is_some_and(|d| d.id() == "devices") {
+                    self.close();
+                }
+                self.show_toast("Hub connected");
+                WsStatus::Connected
+            }
+            "connecting" => WsStatus::Connecting,
+            "error" => {
+                self.show_toast("Simulator hub unavailable");
+                WsStatus::Error
+            }
+            _ => WsStatus::Disconnected,
+        };
+        self.model.on_ws_status(status, now_ms(&self.window));
+        self.sync_ui();
+    }
+
+    fn ws_message(&mut self, json: &str) {
+        if self.model.on_ws_message(json, now_ms(&self.window)) == Ok(true) {
+            self.sync_ui();
+        }
+    }
+}
+
 fn register_bridge_callbacks(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
-    let cbs = Object::new();
+    let callbacks = Object::new();
+    let on = |name: &str, callback: JsValue| Reflect::set(&callbacks, &name.into(), &callback);
 
-    // Pure codec check. The bridge can call this synchronously without
-    // borrowing the controller or exposing a partially initialized device.
-    {
-        let cb = Closure::<dyn Fn(String, Uint8Array) -> bool>::new(
-            |kind: String, bytes: Uint8Array| match kind.as_str() {
-                "state" => bulb_core::decode_state(&bytes.to_vec()).is_ok(),
-                "telemetry" => bulb_core::decode_telemetry(&bytes.to_vec()).is_ok(),
-                _ => false,
-            },
-        );
-        Reflect::set(&cbs, &JsValue::from_str("validSnapshot"), cb.as_ref())?;
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    // The bridge calls this one synchronously, so it can't borrow the controller.
+    let valid = |kind: String, bytes: Vec<u8>| match kind.as_str() {
+        "state" => decode_state(&bytes).is_ok(),
+        "telemetry" => decode_telemetry(&bytes).is_ok(),
+        _ => false,
+    };
+    on(
+        "validSnapshot",
+        Closure::<dyn Fn(_, _) -> _>::new(valid).into_js_value(),
+    )?;
 
-    // onBleConnected(id, name)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String, String)>::new(move |id: String, name: String| {
-            let mut ctrl = app_c.borrow_mut();
-            ctrl.paused_ble.remove(&id);
-            if let Some(seen) = load_seen_crash(&ctrl.window, &id) {
-                ctrl.model.seed_seen_crash(&id, seen);
-            }
-            if ctrl.model.on_ble_connected(&id, &name) {
-                let (local_min, unix_secs) = browser_clock();
-                ctrl.send_command(Command::SyncClock {
-                    local_minute_of_day: local_min,
-                    unix_secs,
-                });
-            }
-            let name = ctrl.model.active_device().state().name;
-            ctrl.sync_ui();
-            ctrl.show_toast(&format!("Connected to {name}"));
-        });
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onBleConnected"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let connected = move |id: String, name: String, chosen_ms| {
+        ctrl.borrow_mut().ble_connected(&id, &name, chosen_ms)
+    };
+    on(
+        "onBleConnected",
+        Closure::<dyn FnMut(_, _, _)>::new(connected).into_js_value(),
+    )?;
 
-    // onBleDisconnected(id, reconnect?)
-    {
-        let app_c = Rc::clone(app);
-        let cb =
-            Closure::<dyn FnMut(String, Option<Function>)>::new(
-                move |id: String, reconnect: Option<Function>| {
-                    let mut ctrl = app_c.borrow_mut();
-                    if let Some(reconnect) = reconnect {
-                        if let Some(dev) = ctrl.model.devices.iter().find(|dev| {
-                            dev.transport() == TransportKind::Ble && dev.remote_id == id
-                        }) {
-                            let name = dev.state().name.as_str().to_owned();
-                            ctrl.paused_ble.insert(id.clone(), (name, reconnect));
-                            ctrl.show_toast("Bluetooth paused. Reconnect from the bulb list.");
-                        }
-                    } else {
-                        ctrl.show_toast("Bluetooth disconnected");
-                    }
-                    ctrl.model.on_ble_disconnected(&id);
-                    ctrl.sync_ui();
-                },
-            );
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onBleDisconnected"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let disconnected =
+        move |id: String, reconnect| ctrl.borrow_mut().ble_disconnected(&id, reconnect);
+    on(
+        "onBleDisconnected",
+        Closure::<dyn FnMut(_, _)>::new(disconnected).into_js_value(),
+    )?;
 
-    // onBleNotify(id, charKind, uint8Array)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String, String, Uint8Array)>::new(
-            move |id: String, kind: String, arr: Uint8Array| {
-                let bytes = arr.to_vec();
-                let mut ctrl = app_c.borrow_mut();
-                let now = now_ms(&ctrl.window);
-                if let Ok(true) =
-                    ctrl.model
-                        .on_gatt_notify(TransportKind::Ble, &id, &kind, &bytes, now)
-                {
-                    if kind == "diagnostics"
-                        && ctrl
-                            .model
-                            .ble_diagnostics(&id)
-                            .is_some_and(|d| d.record.is_none())
-                    {
-                        clear_seen_crash(&ctrl.window, &id);
-                    }
-                    if kind != "frame" {
-                        ctrl.sync_ui();
-                    }
-                }
-            },
-        );
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onBleNotify"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let notified = move |id: String, kind: String, bytes: Vec<u8>| {
+        ctrl.borrow_mut().ble_notified(&id, &kind, &bytes)
+    };
+    on(
+        "onBleNotify",
+        Closure::<dyn FnMut(_, _, _)>::new(notified).into_js_value(),
+    )?;
 
-    // onBleError(msg)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
-            let mut ctrl = app_c.borrow_mut();
-            ctrl.show_toast(&msg);
-        });
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onBleError"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let failed = move |message: String| ctrl.borrow_mut().show_toast(&message);
+    on(
+        "onBleError",
+        Closure::<dyn FnMut(_)>::new(failed).into_js_value(),
+    )?;
 
-    // onCopyResult(deviceId, token, ok)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String, String, bool)>::new(
-            move |device_id: String, token: String, ok: bool| {
-                let mut ctrl = app_c.borrow_mut();
-                if ok {
-                    let dev = ctrl.model.active_device();
-                    if dev.transport() == TransportKind::Ble
-                        && dev.remote_id == device_id
-                        && dev.diagnostics().and_then(|d| d.token.as_deref())
-                            == Some(token.as_str())
-                    {
-                        ctrl.copied_report = Some((device_id, token));
-                        ctrl.sync_ui();
-                    }
-                    ctrl.show_toast("Crash report copied");
-                } else {
-                    ctrl.show_toast("Select the report text to copy");
-                }
-            },
-        );
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onCopyResult"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let copied = move |id, token, ok| ctrl.borrow_mut().report_copied(id, token, ok);
+    on(
+        "onCopyResult",
+        Closure::<dyn FnMut(_, _, _)>::new(copied).into_js_value(),
+    )?;
 
-    // onWsStatus(status, url)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String, String)>::new(move |status: String, _url: String| {
-            let mut ctrl = app_c.borrow_mut();
-            let ws = match status.as_str() {
-                "connected" => {
-                    if ctrl.dialog().is_some_and(|d| d.id() == "devices") {
-                        ctrl.close();
-                    }
-                    ctrl.show_toast("Hub connected");
-                    WsStatus::Connected
-                }
-                "connecting" => WsStatus::Connecting,
-                "error" => {
-                    ctrl.show_toast("Simulator hub unavailable");
-                    WsStatus::Error
-                }
-                _ => WsStatus::Disconnected,
-            };
-            ctrl.model.on_ws_status(ws);
-            ctrl.sync_ui();
-        });
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onWsStatus"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let status = move |status: String| ctrl.borrow_mut().ws_status(&status);
+    on(
+        "onWsStatus",
+        Closure::<dyn FnMut(_)>::new(status).into_js_value(),
+    )?;
 
-    // onWsDevices(jsonStr)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String)>::new(move |json: String| {
-            let mut ctrl = app_c.borrow_mut();
-            let now = now_ms(&ctrl.window);
-            if ctrl.model.on_ws_devices_json(&json, now).is_ok() {
-                ctrl.sync_ui();
-            }
-        });
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onWsDevices"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
+    let ctrl = Rc::clone(app);
+    let message = move |json: String| ctrl.borrow_mut().ws_message(&json);
+    on(
+        "onWsMessage",
+        Closure::<dyn FnMut(_)>::new(message).into_js_value(),
+    )?;
 
-    // onWsNotify(deviceId, charKind, hex)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String, String, String)>::new(
-            move |id: String, kind: String, hex: String| {
-                if let Some(bytes) = hex_to_bytes(&hex) {
-                    let mut ctrl = app_c.borrow_mut();
-                    let now = now_ms(&ctrl.window);
-                    if let Ok(true) =
-                        ctrl.model
-                            .on_gatt_notify(TransportKind::Ws, &id, &kind, &bytes, now)
-                    {
-                        if kind != "frame" {
-                            ctrl.sync_ui();
-                        }
-                    }
-                }
-            },
-        );
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onWsNotify"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
-
-    // onWsTextResult(jsonStr)
-    {
-        let app_c = Rc::clone(app);
-        let cb = Closure::<dyn FnMut(String)>::new(move |json: String| {
-            let mut ctrl = app_c.borrow_mut();
-            let now = now_ms(&ctrl.window);
-            ctrl.model.on_ws_text_result_json(&json, now);
-            ctrl.sync_ui();
-        });
-        let _ = Reflect::set(&cbs, &JsValue::from_str("onWsTextResult"), cb.as_ref());
-        app.borrow_mut()._closures.push(cb.into_js_value());
-    }
-
-    bridge::register_callbacks(&cbs);
+    bridge::register_callbacks(&callbacks);
     Ok(())
 }
 
-/// Expose `window.bulbTextCmd(line)` globally for Playwright / DevTools / AI automation loops.
+/// Expose `window.bulbTextCmd(line)` for scripts and the browser console.
 fn register_global_text_cmd(app: &Rc<RefCell<AppController>>) -> Result<(), JsValue> {
-    let app_c = Rc::clone(app);
-    let cb = Closure::<dyn FnMut(String) -> JsValue>::new(move |line: String| {
-        let mut ctrl = app_c.borrow_mut();
-        let json = match ctrl.run_text_cmd(&line) {
-            Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":true}"#.to_string()),
-            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    let ctrl = Rc::clone(app);
+    let run = move |line: String| {
+        let result = match ctrl.borrow_mut().run_text_cmd(&line) {
+            Ok(result) => serde_json::json!(result),
+            Err(error) => serde_json::json!({ "ok": false, "error": error }),
         };
-        js_sys::JSON::parse(&json).unwrap_or_else(|_| JsValue::from_str(&json))
-    });
-    let win = app.borrow().window.clone();
-    Reflect::set(&win, &JsValue::from_str("bulbTextCmd"), cb.as_ref())?;
-    app.borrow_mut()._closures.push(cb.into_js_value());
+        js_sys::JSON::parse(&result.to_string()).unwrap_or_default()
+    };
+    let run = Closure::<dyn FnMut(_) -> JsValue>::new(run).into_js_value();
+    Reflect::set(&app.borrow().window, &"bulbTextCmd".into(), &run)?;
     Ok(())
 }
 
@@ -1892,7 +1812,7 @@ where
         handler(&mut ctrl, ev);
     });
     el.add_event_listener_with_callback(event_name, cb.as_ref().unchecked_ref())?;
-    app.borrow_mut()._closures.push(cb.into_js_value());
+    cb.forget();
     Ok(())
 }
 
@@ -1903,11 +1823,13 @@ fn now_ms(window: &Window) -> f64 {
         .unwrap_or_else(Date::now)
 }
 
-fn browser_clock() -> (u16, u64) {
-    let d = Date::new_0();
-    let local_min = (d.get_hours() * 60 + d.get_minutes()) as u16 % 1440;
-    let unix_secs = (d.get_time() / 1000.0).max(0.0) as u64;
-    (local_min, unix_secs)
+/// The browser's time for a bulb.
+fn sync_clock() -> Command {
+    let now = Date::new_0();
+    Command::SyncClock {
+        local_minute_of_day: (now.get_hours() * 60 + now.get_minutes()) as u16,
+        unix_secs: (now.get_time() / 1000.0) as u64,
+    }
 }
 
 fn crash_storage_key(remote_id: &str) -> String {
