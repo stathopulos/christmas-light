@@ -608,7 +608,9 @@ public final class BulbViewModel: ObservableObject {
             let previous = sent
             let wasUnknown = awaitsUnknownPreset
             perform(command, on: &sent, unknown: &awaitsUnknownPreset, atMs: atMs)
-            if sent != previous { lastPrediction = now() }
+            var expected = sent
+            expected.presets = previous.presets // Telemetry says nothing about these.
+            if expected != previous { lastPrediction = now() }
             let expectsState: Bool
             switch command {
             case .recallPreset, .requestState:

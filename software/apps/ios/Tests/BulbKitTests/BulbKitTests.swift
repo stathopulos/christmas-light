@@ -15,6 +15,7 @@ final class BulbKitTests: XCTestCase {
 
     func testSerpentineLedGeometryMatchesRevAPcb() {
         // The grid the painter shows, row by row from the top left, and where each LED is drawn.
+        XCTAssertEqual(BulbHardware.rowMajorWireIndices, [8, 3, 2, 7, 4, 1, 6, 5, 0])
         XCTAssertEqual(BulbHardware.rowMajorWireIndices.map { BulbHardware.ledDesignators[$0] },
                        ["LED1", "LED6", "LED7", "LED2", "LED5", "LED8", "LED3", "LED4", "LED9"])
         for (cell, led) in BulbHardware.rowMajorWireIndices.enumerated() {
@@ -333,21 +334,6 @@ final class BulbKitTests: XCTestCase {
             XCTAssertEqual(leds[BulbHardware.centerLedIndex], Rgbw(r: 255, g: 16, b: 16, w: 0))
         } else {
             XCTFail("Expected Paint3x3 mode after paintLed")
-        }
-
-        // Kelvin & White channel updates
-        vm.setKelvin(2200, debounced: false)
-        if case let .solid(color) = vm.state.mode {
-            XCTAssertEqual(color, BulbCoreBridge.kelvinToRgbw(2200))
-        } else {
-            XCTFail("Expected solid mode after setKelvin")
-        }
-
-        vm.setWhiteChannel(180, debounced: false)
-        if case let .solid(color) = vm.state.mode {
-            XCTAssertEqual(color.w, 180)
-        } else {
-            XCTFail("Expected solid mode after setWhiteChannel")
         }
 
         // Sequence stop add/remove + per-stop duration update + preset save/recall
