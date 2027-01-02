@@ -401,6 +401,7 @@ mod tests {
     fn requests_take_no_time_and_the_chip_restarts_by_itself() {
         let server = FirmwareSimServer::new();
         let mut bulb = server.bulb.blocking_write();
+        bulb.clients.push(mpsc::unbounded_channel().0);
         bulb.board.run(1_000, 16);
         bulb.reconnect();
         let started_ms = bulb.board.now_ms();

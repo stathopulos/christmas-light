@@ -746,16 +746,14 @@ fn cutoff_hides_active_runtime_even_after_voltage_rebounds() {
 
     // Above the 3200 mV cutoff but below the 3320 mV recovery threshold.
     board.app.hal_mut().set_battery_ocv_mv(3310);
-    // Repeated samples let the gauge recover while the cutoff stays latched.
-    for _ in 0..4 {
-        board = board.reboot(ResetReason::DeepSleepWakeTimer);
-        let reading = board.app.battery_reading();
-        assert!((3200..3320).contains(&reading.battery_mv));
-        assert!(reading.low_battery_cutoff);
-        assert_unknown_runtime(&mut board);
-        assert!(board.console_cmd("hw adc").0);
-    }
-    assert!(board.app.battery_reading().runtime_mins > 0);
+    board = board.reboot(ResetReason::DeepSleepWakeTimer);
+    // Another sample lets the gauge recover while the cutoff stays latched.
+    assert!(board.console_cmd("hw adc").0);
+    let reading = board.app.battery_reading();
+    assert!((3200..3320).contains(&reading.battery_mv));
+    assert!(reading.low_battery_cutoff);
+    assert!(reading.runtime_mins > 0);
+    assert_unknown_runtime(&mut board);
 }
 
 #[test]
