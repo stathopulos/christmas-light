@@ -388,6 +388,9 @@ nix run .#headless -- --transport ws --ws-url ws://127.0.0.1:9754/ws pattern fir
 curl -s http://127.0.0.1:9754/api/hardware
 ```
 
+The simulated bulb runs in real time. As on the board, `reboot` and the end of deep sleep start the
+firmware again, and nothing reaches the bulb during deep sleep.
+
 ### Bluetooth tests
 
 [These tests](../firmware/bulb-fw-sim/tests/bluetooth/main.rs) run the device's

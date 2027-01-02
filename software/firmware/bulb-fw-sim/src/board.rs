@@ -66,9 +66,38 @@ impl VirtualBoard {
         last
     }
 
+    /// Like [`Self::advance`], but the chip also restarts by itself, when the firmware asks for it and
+    /// at the end of deep sleep. Tests call [`Self::reboot`] when they want that.
+    pub fn run(&mut self, delta_ms: u64, step_ms: u64) {
+        let mut remaining = delta_ms;
+        while remaining > 0 {
+            let chunk = remaining.min(step_ms.max(1));
+            remaining -= chunk;
+            match self.app.hal().deep_sleep_remaining_ms() {
+                Some(ms) if ms > chunk => {
+                    self.now_ms += chunk;
+                    self.app.hal_mut().advance_model(chunk);
+                }
+                Some(_) => self.restart(ResetReason::DeepSleepWakeTimer),
+                None => {
+                    self.advance(chunk, chunk);
+                    // The USB task does this after its reply to `reboot` went out.
+                    self.app.execute_pending_reboot();
+                    if self.app.hal().reboot_count > 0 {
+                        self.restart(ResetReason::Software);
+                    }
+                }
+            }
+        }
+    }
+
+    fn restart(&mut self, reason: ResetReason) {
+        *self = std::mem::take(self).reboot(reason);
+    }
+
     /// Step once without advancing time (useful right after injecting a command or pin change).
     pub fn step_now(&mut self) -> StepOutcome {
-        self.app.hal_mut().end_light_sleep();
+        self.app.hal_mut().end_sleep();
         let outcome = self.app.step(self.now_ms);
         // The other tasks run once the chip is awake again.
         if !self.is_light_sleeping() {
@@ -128,12 +157,20 @@ impl VirtualBoard {
     }
 
     /// Simulate a full cold power-cycle / reset, preserving NOR flash contents and battery voltage!
+    /// A wake from deep sleep first waits for the timer.
     pub fn reboot(self, reason: ResetReason) -> Self {
         self.reboot_for(reason, 0)
     }
 
     /// Like [`Self::reboot`], for a restart that takes `ms`.
-    pub fn reboot_for(self, reason: ResetReason, ms: u64) -> Self {
+    pub fn reboot_for(mut self, reason: ResetReason, ms: u64) -> Self {
+        if reason == ResetReason::DeepSleepWakeTimer {
+            while let Some(left @ 1..) = self.app.hal().deep_sleep_remaining_ms() {
+                let chunk = left.min(1_000);
+                self.now_ms += chunk;
+                self.app.hal_mut().advance_model(chunk);
+            }
+        }
         let rtc_retention = if matches!(
             reason,
             ResetReason::DeepSleepWakeTimer
@@ -179,11 +216,7 @@ impl VirtualBoard {
             hal.rtc_ticks = self.app.hal().rtc_ticks;
         }
         hal.advance_rtc(ms);
-        let asleep_ms = match (reason, rtc_retention) {
-            (ResetReason::DeepSleepWakeTimer, Some(retained)) => retained.sleep_duration_ms,
-            _ => 0,
-        };
-        hal.keep_power_from(self.app.hal(), asleep_ms);
+        hal.keep_power_from(self.app.hal());
         Self::boot_with_hal(hal, now + ms)
     }
 
@@ -196,7 +229,7 @@ impl VirtualBoard {
             self.app.hal_mut().set_drivers(true);
             self.step_now();
         } else {
-            self.app.hal_mut().end_light_sleep();
+            self.app.hal_mut().end_sleep();
         }
     }
 

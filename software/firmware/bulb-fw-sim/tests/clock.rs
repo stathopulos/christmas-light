@@ -236,7 +236,7 @@ fn a_crash_right_after_deep_sleep_keeps_the_time() {
         board.advance(16, 16);
     }
     let clock = board.app.clock_ms_of_day().unwrap();
-    let board = board.reboot_for(ResetReason::DeepSleepWakeTimer, 3_600_000);
+    let board = board.reboot(ResetReason::DeepSleepWakeTimer);
     assert_eq!(board.app.telemetry().uptime_secs, 0);
     let board = board.reboot_for(ResetReason::Watchdog, 11_000);
     assert_clock(&board, clock + 3_611_000, 2);

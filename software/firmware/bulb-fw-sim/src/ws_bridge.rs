@@ -25,6 +25,8 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use crate::board::VirtualBoard;
 
 const DEVICE_ID: &str = "fw-sim-1";
+const TICK: Duration = Duration::from_millis(33);
+const IN_DEEP_SLEEP: &str = "the simulated bulb is in deep sleep until its timer wakes it";
 
 /// Shared live virtual firmware server state.
 pub struct FirmwareSimServer {
@@ -61,6 +63,29 @@ impl FirmwareSimServer {
         }
     }
 
+    /// Keep the bulb running in real time and tell the clients what changes.
+    async fn run(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(TICK);
+        loop {
+            interval.tick().await;
+            let changed = {
+                let mut board = self.board.write().await;
+                let before = board.app.gatt_snapshot().clone();
+                board.run(TICK.as_millis() as u64, 16);
+                // The WebSockets stay open when the bulb restarts.
+                if self.connected_clients.load(Ordering::Acquire) > 0 {
+                    connect(&mut board);
+                }
+                let after = board.app.gatt_snapshot();
+                after.state_bytes() != before.state_bytes()
+                    || after.telemetry_buf != before.telemetry_buf
+            };
+            if changed {
+                self.broadcast_updates().await;
+            }
+        }
+    }
+
     fn broadcast_msg(&self, msg: &WsServerMessage) {
         if let Ok(text) = serde_json::to_string(msg) {
             let _ = self.broadcast_tx.send(text);
@@ -92,6 +117,29 @@ impl FirmwareSimServer {
             devices: vec![snap],
         });
     }
+}
+
+fn in_deep_sleep(board: &VirtualBoard) -> bool {
+    board.app.hal().deep_sleep_remaining_ms().is_some()
+}
+
+/// Count a WebSocket as a Bluetooth connection, which keeps the bulb awake.
+fn connect(board: &mut VirtualBoard) {
+    if !board.app.ble_stats().connected && !in_deep_sleep(board) {
+        // Mark it before the step, or the bulb goes straight back to sleep.
+        board.app.set_ble_connection_state(true, false);
+        board.step_now();
+    }
+}
+
+/// Run a console line. The next tick moves the time.
+fn run_console(board: &mut VirtualBoard, line: &str) -> (bool, String) {
+    if in_deep_sleep(board) {
+        return (false, IN_DEEP_SLEEP.to_string());
+    }
+    let reply = board.console_cmd(line);
+    board.step_now();
+    reply
 }
 
 /// Build the Axum router serving `/ws`, `/api/devices`, `/api/hardware`, and `/api/console`.
@@ -128,16 +176,7 @@ impl Drop for EphemeralSimServer {
 /// Start an in-process `FirmwareSimServer` on an OS-assigned loopback port (`127.0.0.1:0`).
 pub async fn spawn_ephemeral_sim_server() -> Result<EphemeralSimServer, std::io::Error> {
     let hub = FirmwareSimServer::new();
-    let ticker = Arc::clone(&hub);
-    let ticker_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(33));
-        loop {
-            interval.tick().await;
-            let mut guard = ticker.board.write().await;
-            guard.advance(33, 16);
-        }
-    });
-
+    let ticker_task = tokio::spawn(Arc::clone(&hub).run());
     let app = build_router(hub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -158,18 +197,7 @@ pub async fn run_firmware_sim_server(
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let hub = FirmwareSimServer::new();
-
-    // Background 30 Hz firmware tick loop updating the board model and SK6812 waveforms
-    let ticker = Arc::clone(&hub);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(33));
-        loop {
-            interval.tick().await;
-            let mut guard = ticker.board.write().await;
-            guard.advance(33, 16);
-        }
-    });
-
+    tokio::spawn(Arc::clone(&hub).run());
     let app = build_router(hub);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -206,8 +234,7 @@ async fn http_console(
 ) -> impl IntoResponse {
     let (ok, output, snap) = {
         let mut guard = hub.board.write().await;
-        let (ok, output) = guard.console_cmd(&req.line);
-        guard.advance(16, 8);
+        let (ok, output) = run_console(&mut guard, &req.line);
         (ok, output, guard.pcb_snapshot())
     };
     hub.broadcast_updates().await;
@@ -236,9 +263,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
     hub.connected_clients.fetch_add(1, Ordering::AcqRel);
     {
         let mut guard = hub.board.write().await;
-        // Mark connected before stepping so `step_now()` wakes standby instead of re-sleeping.
-        guard.app.set_ble_connection_state(true, false);
-        guard.step_now();
+        connect(&mut guard);
         send_direct(&WsServerMessage::Devices {
             devices: vec![FirmwareSimServer::snapshot_from_board(&guard)],
         });
@@ -301,16 +326,18 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
             } => {
                 let res = {
                     let mut guard = hub.board.write().await;
-                    decode_hex(&hex)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| {
-                            guard
-                                .write_gatt_raw(&bytes)
-                                .map(|_| {
-                                    guard.advance(16, 8);
-                                })
-                                .map_err(|e| e.to_string())
-                        })
+                    if in_deep_sleep(&guard) {
+                        Err(IN_DEEP_SLEEP.to_string())
+                    } else {
+                        decode_hex(&hex)
+                            .map_err(|e| e.to_string())
+                            .and_then(|bytes| {
+                                guard.write_gatt_raw(&bytes).map_err(|e| e.to_string())
+                            })
+                            .map(|_| {
+                                guard.step_now();
+                            })
+                    }
                 };
                 match res {
                     Ok(()) => {
@@ -371,8 +398,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
             WsClientMessage::TextCmd { device_id, line } => {
                 let result = {
                     let mut guard = hub.board.write().await;
-                    let (ok, message) = guard.console_cmd(&line);
-                    guard.advance(16, 8);
+                    let (ok, message) = run_console(&mut guard, &line);
                     TextResult {
                         ok,
                         message: message.trim_end().to_string(),
@@ -399,6 +425,7 @@ async fn handle_ws_socket(socket: WebSocket, hub: Arc<FirmwareSimServer>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bulb_fw_core::ResetReason;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> String {
@@ -426,6 +453,38 @@ mod tests {
         String::from_utf8(payload).unwrap()
     }
 
+    #[test]
+    fn requests_take_no_time_and_the_chip_restarts_by_itself() {
+        let mut board = VirtualBoard::new();
+        board.run(1_000, 16);
+        connect(&mut board);
+        for _ in 0..100 {
+            assert!(run_console(&mut board, "brightness 50").0);
+        }
+        assert_eq!(board.now_ms(), 1_000);
+
+        assert!(run_console(&mut board, "reboot").0);
+        board.run(100, 16);
+        assert_eq!(board.app.reset_reason(), ResetReason::Software);
+        assert_eq!(board.app.state().brightness, 50);
+
+        board.app.hal_mut().usb_vbus_present = true;
+        assert!(run_console(&mut board, "hw sleep deep 600").0);
+        board.run(5_000, 16);
+        let asleep_uv = board.app.hal().battery_ocv_uv;
+        assert_eq!(
+            run_console(&mut board, "on"),
+            (false, IN_DEEP_SLEEP.to_string())
+        );
+        connect(&mut board);
+        board.run(590_000, 1_000);
+        assert!(in_deep_sleep(&board));
+        assert!(board.app.hal().battery_ocv_uv > asleep_uv, "no charge");
+        board.run(10_000, 16);
+        assert_eq!(board.app.reset_reason(), ResetReason::DeepSleepWakeTimer);
+        assert!(board.app.is_sleeping());
+    }
+
     #[tokio::test]
     async fn readonly_ws_client_wakes_sleeping_board_and_receives_telemetry() {
         let server = FirmwareSimServer::new();
@@ -448,22 +507,7 @@ mod tests {
             );
         }
 
-        let ticker_hub = Arc::clone(&server);
-        let ticker = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(20));
-            let mut ticks = 0u32;
-            loop {
-                interval.tick().await;
-                ticks = ticks.wrapping_add(1);
-                {
-                    let mut guard = ticker_hub.board.write().await;
-                    guard.advance(50, 25);
-                }
-                if ticks.is_multiple_of(5) {
-                    ticker_hub.broadcast_updates().await;
-                }
-            }
-        });
+        let ticker = tokio::spawn(Arc::clone(&server).run());
         let app = build_router(Arc::clone(&server));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
