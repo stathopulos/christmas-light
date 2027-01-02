@@ -211,6 +211,10 @@ final class ViewModelPropertyTests: XCTestCase {
                     guessed = false
                 case .identify where !guessed, .sleepNow where !guessed:
                     continue // What these do depends on that answer, and the bulb won't report it.
+                case .sleepNow where remote:
+                    // This can't outlast a fade that is already running, and the bulb only reports a countdown.
+                    let live = try bulb.snapshot(nowMs: clock.ms)
+                    if live.fadeTotalMs > 0, live.fadeUntilMs != vm.shown.fadeUntilMs { continue }
                 default: break
                 }
                 history.append("\(tap)")
